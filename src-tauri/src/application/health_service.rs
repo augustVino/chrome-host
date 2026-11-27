@@ -279,6 +279,8 @@ mod tests {
         Environment {
             id: id.to_string(),
             name: "health-test".to_string(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,

@@ -1,4 +1,4 @@
-import type { ApiError, ExtensionConfigView } from './types';
+import type { ApiError, Environment, ExtensionConfigView, HostsRefreshResult, HostsSourceType } from './types';
 
 const BASE = 'http://127.0.0.1:17890/api/v1';
 
@@ -54,13 +54,27 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   // environments
   listEnvironments: () => request('/environments'),
-  createEnvironment: (body: { name: string; hostsSourceUrl?: string | null }) =>
-    request('/environments', { method: 'POST', body: JSON.stringify(body) }),
-  updateEnvironment: (id: string, body: Partial<{ name: string; hostsSourceUrl: string | null; startupArgs: string | null }>) =>
-    request(`/environments/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  createEnvironment: (body: {
+    name: string;
+    hostsSourceType?: HostsSourceType;
+    hostsSourceUrl?: string | null;
+    hostsLocalText?: string | null;
+  }) => request<Environment>('/environments', { method: 'POST', body: JSON.stringify(body) }),
+  updateEnvironment: (
+    id: string,
+    body: Partial<{
+      name: string;
+      hostsSourceType: HostsSourceType | null;
+      hostsSourceUrl: string | null;
+      hostsLocalText: string | null;
+      startupArgs: string | null;
+    }>,
+  ) => request<Environment>(`/environments/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteEnvironment: (id: string) => request(`/environments/${id}`, { method: 'DELETE' }),
   envStatus: (id: string) => request(`/environments/${id}/status`),
   stopAll: (id: string) => request<{ environmentId: string; stopped: string[] }>(`/environments/${id}/stop-all`, { method: 'POST' }),
+  /** 重拉 remote hosts（local 源 → 400 HOSTS_SOURCE_INVALID） */
+  refreshHosts: (id: string) => request<HostsRefreshResult>(`/environments/${id}/hosts/refresh`, { method: 'POST' }),
 
   // instances
   listInstances: (envId: string) => request(`/environments/${envId}/instances`),

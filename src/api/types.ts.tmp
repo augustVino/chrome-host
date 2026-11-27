@@ -1,8 +1,15 @@
 /// 与后端 camelCase 序列化对齐的类型
 
+/// hosts 源类型（domain/environment.rs HostsSourceType，lowercase）
+export type HostsSourceType = 'local' | 'remote';
+
 export interface Environment {
   id: string;
   name: string;
+  /** v0.8.0 新增；旧版应用无此字段 */
+  hostsSourceType: HostsSourceType;
+  /** local 源的 hosts 格式文本；remote 源为 null */
+  hostsLocalText: string | null;
   hostsSourceUrl: string | null;
   icon: string | null;
   startupArgs: string | null;
@@ -14,6 +21,13 @@ export interface Environment {
 export interface EnvironmentSummary extends Environment {
   runningInstances: number;
   totalInstances: number;
+}
+
+/** POST /environments/:id/hosts/refresh 响应 */
+export interface HostsRefreshResult {
+  environmentId: string;
+  rules: number;
+  updatedInstances: string[];
 }
 
 export type InstanceStatus =
