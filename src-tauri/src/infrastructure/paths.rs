@@ -15,11 +15,6 @@ impl AppPaths {
         self.root.join("manager.db")
     }
 
-    /// CfT 内核根目录：<root>/kernel/chrome-for-testing
-    pub fn kernel_root(&self) -> std::path::PathBuf {
-        self.root.join("kernel").join("chrome-for-testing")
-    }
-
     pub fn environments_root(&self) -> std::path::PathBuf {
         self.root.join("environments")
     }

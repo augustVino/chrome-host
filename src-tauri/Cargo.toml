@@ -38,7 +38,6 @@ r2d2_sqlite = "0.25"
 
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 socket2 = "0.5"
-zip = { version = "2", default-features = false, features = ["deflate"] }
 tauri-plugin-clipboard-manager = "2.3.3"
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2.5.1"

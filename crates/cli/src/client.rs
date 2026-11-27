@@ -25,9 +25,9 @@ use reqwest::Method;
 
 use crate::error::CliError;
 use crate::model::{
-    AppEvent, AppSettingsView, CdpEndpoint, CdpSessionView, CdpTarget, CftStatus, EnvStatus,
+    AppEvent, AppSettingsView, CdpEndpoint, CdpSessionView, CdpTarget, EnvStatus,
     Environment, EnvironmentSummary, Extension, HealthReport, Instance, InstanceStatusView,
-    InstanceView, KernelCancelResult, KernelDownloadResult, LoginProfileRow, LoginProfileView,
+    InstanceView, KernelStatus, LoginProfileRow, LoginProfileView,
     SessionCaptureResult, SessionStatus,
 };
 
@@ -58,8 +58,9 @@ impl AgentClient {
     /// 基础构造：同时准备「常规 30s 总超时」与「长操作无总超时」两个底层客户端。
     ///
     /// 为什么长操作不能设总超时：`instance create` 是「创建即启动」的复合语义，
-    /// 首次调用可能在服务端阻塞于 Chrome for Testing 内核下载（~150MB），
-    /// 30s 总超时会把正常下载误判为失败。是否用长超时由每次调用的 `long` 参数决定。
+    /// 服务端要现拉 hosts、spawn 浏览器并等 CDP 就绪，耗时随网络与机器而变，
+    /// 30s 总超时会把慢启动误判为失败。是否用长超时由每次调用的 `long` 参数决定。
+    /// （历史缘由是首次调用可能阻塞于 CfT 内核下载；0.8.0 换系统 Chrome 后该因素消失）
     ///
     /// 基地址由调用方传入（main.rs 用 `GlobalArgs::api_url()` 解析：flag > env > 默认）。
     pub fn new(base_url: &str) -> Result<Self, CliError> {
@@ -534,8 +535,8 @@ impl AgentClient {
     // runtime / status / doctor
     // -----------------------------------------------------------------------
 
-    /// GET /api/v1/kernel/status
-    pub fn kernel_status(&self) -> Result<CftStatus, CliError> {
+    /// GET /api/v1/kernel/status（系统 Chrome 定位结果）
+    pub fn kernel_status(&self) -> Result<KernelStatus, CliError> {
         Self::decode(self.send(Method::GET, "/api/v1/kernel/status", None, false))
     }
 
@@ -546,7 +547,7 @@ impl AgentClient {
 
     // -----------------------------------------------------------------------
     // 能力补齐组（instance 轻量轮询 / 标签页自动化 / activity /
-    // env status / settings / login-profile / kernel 下载控制）
+    // env status / settings / login-profile）
     // -----------------------------------------------------------------------
 
     /// GET /api/v1/instances/{id}/status —— 精简视图（轻量轮询用，区别于全量
@@ -806,18 +807,6 @@ impl AgentClient {
             Some(serde_json::json!({ "generation": generation })),
             false,
         ))
-    }
-
-    /// POST /api/v1/kernel/download —— 触发后台下载；ok=false 表示已在下载中
-    /// （服务端单飞语义，非错误）。
-    pub fn kernel_download(&self) -> Result<KernelDownloadResult, CliError> {
-        Self::decode(self.send(Method::POST, "/api/v1/kernel/download", None, false))
-    }
-
-    /// POST /api/v1/kernel/cancel —— 响应**只有 {"ok"} 一个字段**（独立 DTO，
-    /// 缘由见 model.rs [`crate::model::KernelCancelResult`] 注释）。
-    pub fn kernel_cancel(&self) -> Result<KernelCancelResult, CliError> {
-        Self::decode(self.send(Method::POST, "/api/v1/kernel/cancel", None, false))
     }
 
     // -----------------------------------------------------------------------
