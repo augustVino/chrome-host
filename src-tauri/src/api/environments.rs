@@ -31,10 +31,10 @@ pub async fn get(
     Ok(Json(json!(state.env_service.get(&id)?)))
 }
 
-/// PATCH /api/v1/environments/{id}。hosts 三字段变化且终值非空时，热更新运行中实例的代理规则表
-///（编排点在此：EnvironmentService 不持有 InstanceService，与 settings::put 调 tunnel.apply 同款）。
-/// 响应直接返回 env（简洁优先）：热更新了几个实例由 update_hosts_runtime 的 warn 日志
-/// 与代理内新连接即命中体现，不另加字段。
+/// PATCH /api/v1/environments/{id}。hosts 三字段变化时热更新运行中实例的代理规则表
+///（清空 hosts → 空表 → 全未命中直连，同样即时生效；编排点在此：EnvironmentService 不持有
+/// InstanceService，与 settings::put 调 tunnel.apply 同款）。
+/// 响应直接返回 env（简洁优先）：热更新了几个实例不另加字段（hosts/refresh 端点有）。
 pub async fn patch(
     State(state): State<ApiState>,
     Path(id): Path<String>,
