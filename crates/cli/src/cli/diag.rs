@@ -154,7 +154,7 @@ mod tests {
     fn all_ok() -> HealthReport {
         report(vec![
             check("database", true, "SELECT 1 + integrity_check 通过", None),
-            check("kernel", true, "Chrome for Testing 131.0.6778.204 已就绪", None),
+            check("kernel", true, "Google Chrome 142.0.7444.60 就绪: /usr/bin/google-chrome（来源：detected）", None),
             check("directories", true, "3 个目录存在且可写", None),
             check("extensions", true, "5 个扩展全部就绪", None),
         ])
@@ -165,7 +165,7 @@ mod tests {
         let s = doctor_report_string(&all_ok());
         let expected = "\
 ✓ database — SELECT 1 + integrity_check 通过
-✓ kernel — Chrome for Testing 131.0.6778.204 已就绪
+✓ kernel — Google Chrome 142.0.7444.60 就绪: /usr/bin/google-chrome（来源：detected）
 ✓ directories — 3 个目录存在且可写
 ✓ extensions — 5 个扩展全部就绪
 No problems found.";
@@ -179,8 +179,8 @@ No problems found.";
             check(
                 "kernel",
                 false,
-                "内核未安装（期望 131.0.6778.204）",
-                Some("运行 chrome-host runtime install 或在 GUI 设置页下载 Chrome for Testing"),
+                "未找到 Google Chrome",
+                Some("安装 Google Chrome，或在设置页 chromePath 指定可执行文件路径"),
             ),
             check("directories", true, "3 个目录存在且可写", None),
             check(
@@ -193,8 +193,8 @@ No problems found.";
         let s = doctor_report_string(&r);
         let expected = "\
 ✓ database — SELECT 1 + integrity_check 通过
-✗ kernel — 内核未安装（期望 131.0.6778.204）
-  suggestion: 运行 chrome-host runtime install 或在 GUI 设置页下载 Chrome for Testing
+✗ kernel — 未找到 Google Chrome
+  suggestion: 安装 Google Chrome，或在设置页 chromePath 指定可执行文件路径
 ✓ directories — 3 个目录存在且可写
 ✗ extensions — 1 个扩展状态异常
   suggestion: 运行 chrome-host extension list 查看具体项
@@ -207,11 +207,11 @@ No problems found.";
         let r = report(vec![check(
             "kernel",
             false,
-            "内核未安装",
+            "未找到 Google Chrome",
             None, // 服务端未给建议 → 不渲染空 suggestion 行
         )]);
         let s = doctor_report_string(&r);
-        assert!(s.contains("✗ kernel — 内核未安装\n1 problem(s) found."), "实际:\n{s}");
+        assert!(s.contains("✗ kernel — 未找到 Google Chrome\n1 problem(s) found."), "实际:\n{s}");
         assert!(!s.contains("suggestion:"), "无建议时不应出现 suggestion 行:\n{s}");
         assert_eq!(s.lines().count(), 2, "失败行 + 结论行，仅两行:\n{s}");
     }
@@ -219,7 +219,7 @@ No problems found.";
     #[test]
     fn doctor_exit_code_follows_report_ok() {
         assert_eq!(doctor_exit_code(&all_ok()), ExitCode::SUCCESS);
-        let failed = report(vec![check("kernel", false, "未安装", None)]);
+        let failed = report(vec![check("kernel", false, "未找到", None)]);
         assert_eq!(doctor_exit_code(&failed), ExitCode::GENERAL);
     }
 
@@ -232,7 +232,7 @@ No problems found.";
             ["version", "ok", "kernel", "environments", "instances", "running", "extensions"]
         );
         // kernel 行取 checks 中 kernel 项的 detail
-        assert_eq!(pairs[2], ("kernel".into(), "Chrome for Testing 131.0.6778.204 已就绪".into()));
+        assert_eq!(pairs[2], ("kernel".into(), "Google Chrome 142.0.7444.60 就绪: /usr/bin/google-chrome（来源：detected）".into()));
         assert_eq!(pairs[3], ("environments".into(), "2".into()));
         assert_eq!(pairs[5], ("running".into(), "1".into()));
     }

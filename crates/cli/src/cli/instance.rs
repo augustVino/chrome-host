@@ -911,9 +911,9 @@ fn status_kv_pairs(view: &InstanceStatusView) -> Vec<(String, String)> {
 }
 
 /// `chrome-host instance create <env_id> [--name <name>]`：创建即启动 —— 服务端内部走完
-/// 内核就绪 → hosts → spawn → CDP 等待全链路后才返回；首次运行可能阻塞于
-/// Chrome for Testing 内核下载（~150MB，本调用在 client.rs 走无总超时客户端，
-/// Ctrl-C 安全：下载槽服务端幂等）。quiet 输出新实例 id，table 模式
+/// 内核定位 → hosts → spawn → CDP 等待全链路后才返回；hosts 现拉与浏览器启动耗时
+/// 随环境而变（本调用在 client.rs 走无总超时客户端）。未找到 Google Chrome →
+/// KERNEL_NOT_READY exit 5。quiet 输出新实例 id，table 模式
 /// 输出创建后快照 kv。name 可选：同环境唯一，重名 → 409 exit 5。
 fn create(
     globals: &GlobalArgs,

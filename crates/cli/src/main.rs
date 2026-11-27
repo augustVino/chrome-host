@@ -69,8 +69,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CliError> {
         Some(Commands::Settings { command }) => {
             cli::settings::run(command, globals, &client).map(|_| ExitCode::SUCCESS)
         }
-        // runtime / doctor 显式带回业务退出码：install 超时 → 9、下载中止 → 5、
-        // doctor 存在失败检查项 → 1
+        // runtime / doctor 显式带回业务退出码（ExitCode 同型透传；doctor 存在失败检查项 → 1）
         Some(Commands::Runtime { command }) => cli::runtime::run(command, globals, &client),
         Some(Commands::Status) => {
             cli::diag::run_status(globals, &client).map(|_| ExitCode::SUCCESS)

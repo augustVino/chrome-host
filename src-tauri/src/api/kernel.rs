@@ -1,4 +1,6 @@
-//! 内核管理端点：状态、下载、取消
+//! 内核端点：系统 Google Chrome 定位状态（0.8.0 起移除下载/取消）。
+//! 路由沿用 /kernel/*：错误码 KERNEL_NOT_READY 与 CLI exit 映射不变，
+//! 仅语义从"CfT 已安装"换为"系统 Chrome 可定位"。
 
 use axum::extract::State;
 use axum::Json;
@@ -8,17 +10,5 @@ use super::server::ApiState;
 
 /// GET /api/v1/kernel/status
 pub async fn status(State(state): State<ApiState>) -> Json<serde_json::Value> {
-    Json(json!(state.kernel.status()))
-}
-
-/// POST /api/v1/kernel/download：触发后台下载；已在下载中返回 409 语义（ok:false）
-pub async fn download(State(state): State<ApiState>) -> Json<serde_json::Value> {
-    let started = state.kernel.start_download(state.app.clone());
-    Json(json!({ "ok": started, "downloading": true }))
-}
-
-/// POST /api/v1/kernel/cancel
-pub async fn cancel(State(state): State<ApiState>) -> Json<serde_json::Value> {
-    let cancelled = state.kernel.cancel_download().await;
-    Json(json!({ "ok": cancelled }))
+    Json(json!(state.chrome.status()))
 }
