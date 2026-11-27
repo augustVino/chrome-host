@@ -26,19 +26,24 @@ export const API_CATALOG: CatalogGroup[] = [
       {
         method: 'POST',
         path: '/environments',
-        desc: '创建环境（起始页缺省走 Settings 默认起始页，再退回 about:blank）',
-        body: '{ "name": "Staging", "hostsSourceUrl": null }',
+        desc: '创建环境（hosts 源 local 文本 / remote URL，创建时前移校验一次，失败即 400/500；起始页缺省走 Settings 默认起始页）',
+        body: '{ "name": "Staging", "hostsSourceType": "remote", "hostsSourceUrl": "https://example.com/hosts.txt" }',
       },
       { method: 'GET', path: '/environments/:id', desc: '环境详情' },
       {
         method: 'PATCH',
         path: '/environments/:id',
-        desc: '部分更新环境',
-        body: '{ "name": "新名称", "keepAlive": true }',
+        desc: '部分更新环境（hostsSourceType / hostsLocalText / hostsSourceUrl 变化时对终值前移校验；null 为显式置空）',
+        body: '{ "name": "新名称", "hostsSourceType": "local", "hostsLocalText": "10.0.0.1  api.example.com", "keepAlive": true }',
       },
       { method: 'DELETE', path: '/environments/:id', desc: '删除环境（运行中 → 409）' },
       { method: 'GET', path: '/environments/:id/status', desc: '运行时摘要' },
       { method: 'GET', path: '/environments/:id/activity', desc: 'Activity 流（?limit=50）' },
+      {
+        method: 'POST',
+        path: '/environments/:id/hosts/refresh',
+        desc: '重拉 remote hosts 并热更新运行中实例（local 源 → 400 HOSTS_SOURCE_INVALID）',
+      },
       {
         method: 'POST',
         path: '/environments/:id/instances',

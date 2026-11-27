@@ -40,9 +40,12 @@ use axum::{Json, Router};
 use serde_json::json;
 
 use crate::cli::page::SnapFlags;
-use crate::client::AgentClient;
+use crate::client::{AgentClient, EnvHostsInput};
 use crate::error::CliError;
-use crate::model::{ExtensionStatus, ExtensionType, InstanceStatus, KernelStatus, LoginProfileStatus};
+use crate::model::{
+    ExtensionStatus, ExtensionType, HostsSourceType, InstanceStatus, KernelStatus,
+    LoginProfileStatus,
+};
 
 // ---------------------------------------------------------------------------
 // canned 数据：与 src-tauri 服务端真实 serde 线上形态逐字段对齐（含 CJK、null、flatten）
@@ -56,6 +59,8 @@ fn canned_env() -> serde_json::Value {
     json!({
         "id": "env_1",
         "name": "测试环境",
+        "hostsSourceType": "remote",
+        "hostsLocalText": null,
         "hostsSourceUrl": "https://example.com/hosts.txt",
         "icon": null,
         "startupArgs": "--lang=zh-CN",
@@ -63,6 +68,16 @@ fn canned_env() -> serde_json::Value {
         "createdAt": 1,
         "updatedAt": 2
     })
+}
+
+/// local 源环境的 canned（hostsLocalText 多行 + url 为 null）
+fn canned_env_local() -> serde_json::Value {
+    let mut v = canned_env();
+    v["id"] = json!("env_local");
+    v["hostsSourceType"] = json!("local");
+    v["hostsLocalText"] = json!("10.0.0.1  api.example.com\n10.0.0.2  web.example.com");
+    v["hostsSourceUrl"] = json!(null);
+    v
 }
 
 fn canned_env_summary() -> serde_json::Value {
@@ -267,8 +282,32 @@ fn fixture_router() -> Router {
         // —— env ——
         .route(
             "/api/v1/environments",
+            // POST 形状锁：三 hosts 字段恒发（None → null 不是缺键）且 name 原样 → 回 canned；
+            // 否则 400 ECHO_SHAPE_MISMATCH，验证 client 恒发 {hostsSourceType, hostsSourceUrl, hostsLocalText}
             get(|| async { Json(json!([canned_env_summary()])) })
-                .post(|| async { (StatusCode::CREATED, Json(canned_env())) }),
+                .post(|body: Option<Json<serde_json::Value>>| async move {
+                    let Some(Json(v)) = body.as_ref() else {
+                        return axum::response::IntoResponse::into_response((
+                            StatusCode::BAD_REQUEST,
+                            Json(error_body("ECHO_SHAPE_MISMATCH")),
+                        ));
+                    };
+                    let ok = v.get("hostsSourceType").is_some()
+                        && v.get("hostsSourceUrl").is_some()
+                        && v.get("hostsLocalText").is_some()
+                        && v.get("name").and_then(|n| n.as_str()).is_some();
+                    if ok {
+                        axum::response::IntoResponse::into_response((
+                            StatusCode::CREATED,
+                            Json(canned_env()),
+                        ))
+                    } else {
+                        axum::response::IntoResponse::into_response((
+                            StatusCode::BAD_REQUEST,
+                            Json(error_body("ECHO_SHAPE_MISMATCH")),
+                        ))
+                    }
+                }),
         )
         .route(
             "/api/v1/environments/env_1",
@@ -289,6 +328,30 @@ fn fixture_router() -> Router {
             "/api/v1/environments/env_1/stop-all",
             post(|| async {
                 Json(json!({ "environmentId": "env_1", "stopped": ["ins_1", "ins_2"] }))
+            }),
+        )
+        .route(
+            "/api/v1/environments/env_local",
+            get(|| async { Json(canned_env_local()) }),
+        )
+        // hosts refresh：remote 环境回结果体；local 环境回 400（服务端语义：仅 remote 支持刷新）
+        .route(
+            "/api/v1/environments/env_1/hosts/refresh",
+            post(|| async {
+                Json(json!({
+                    "environmentId": "env_1",
+                    "rules": 3,
+                    "updatedInstances": ["ins_1"]
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/environments/env_local/hosts/refresh",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(error_body("HOSTS_SOURCE_INVALID")),
+                )
             }),
         )
         .route(
@@ -913,22 +976,26 @@ fn env_list_decodes_cjk_summary_and_flatten() {
     assert_eq!(summary.total_instances, 2);
 }
 
-/// env CRUD 面：create / get / patch / stop-all / delete
+/// env CRUD 面：create / get / patch / stop-all / delete / hosts refresh
 #[test]
 fn env_crud_and_stop_all_contract() {
     let client = test_client();
     let env = client
-        .env_create(
-            "测试环境",
-            Some("https://example.com/hosts"),
-            None,
-            Some("first-login"),
-        )
+        .env_create(EnvHostsInput {
+            name: "测试环境",
+            kind: Some("remote"),
+            url: Some("https://example.com/hosts"),
+            text: None,
+            icon: None,
+            session_capture: Some("first-login"),
+        })
         .expect("env_create 应成功");
     // fixture 是 canned 契约（不回显 body）：断言点在 DTO 的 Some/null 双向解码，
     // 即 Option<String> 对字符串值与 null 各自正确落位
     assert_eq!(env.id, "env_1");
     assert_eq!(env.name, "测试环境");
+    assert_eq!(env.hosts_source_type, Some(HostsSourceType::Remote));
+    assert!(env.hosts_local_text.is_none(), "null hostsLocalText → None");
     assert_eq!(
         env.hosts_source_url.as_deref(),
         Some("https://example.com/hosts.txt")
@@ -936,13 +1003,46 @@ fn env_crud_and_stop_all_contract() {
     assert_eq!(env.startup_args.as_deref(), Some("--lang=zh-CN"));
     assert!(env.icon.is_none(), "null 应解码为 None");
 
+    // create body 形状锁：三 hosts 字段恒发（None → null 不是缺键），fixture 对缺键返回 400
+    client
+        .env_create(EnvHostsInput {
+            name: "echo",
+            kind: None,
+            url: None,
+            text: None,
+            icon: None,
+            session_capture: None,
+        })
+        .expect("三 hosts 字段恒发为 null，fixture 应放行");
+
     let got = client.env_get("env_1").expect("env_get 应成功");
     assert_eq!(got.id, "env_1");
+
+    // local 源 DTO：多行文本原样解码（含换行）、url 为 null、类型 local
+    let local = client.env_get("env_local").expect("env_get local 应成功");
+    assert_eq!(local.hosts_source_type, Some(HostsSourceType::Local));
+    assert_eq!(
+        local.hosts_local_text.as_deref(),
+        Some("10.0.0.1  api.example.com\n10.0.0.2  web.example.com")
+    );
+    assert!(local.hosts_source_url.is_none());
 
     let patched = client
         .env_patch("env_1", json!({ "name": "改名" }))
         .expect("env_patch 应成功");
     assert_eq!(patched.id, "env_1");
+
+    // hosts refresh：remote → 结果体三字段；local → 400 HOSTS_SOURCE_INVALID（Api 变体透传）
+    let refreshed = client.env_hosts_refresh("env_1").expect("refresh 应成功");
+    assert_eq!(refreshed.environment_id, "env_1");
+    assert_eq!(refreshed.rules, 3);
+    assert_eq!(refreshed.updated_instances, vec!["ins_1".to_string()]);
+    match client.env_hosts_refresh("env_local").unwrap_err() {
+        CliError::Api { status, code, .. } => {
+            assert_eq!((status, code.as_str()), (400, "HOSTS_SOURCE_INVALID"));
+        }
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
 
     let stopped = client.env_stop_all("env_1").expect("env_stop_all 应成功");
     assert_eq!(stopped, vec!["ins_1".to_string(), "ins_2".to_string()]);
