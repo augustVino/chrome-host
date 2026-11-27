@@ -27,6 +27,9 @@ pub struct UpdateSettingsBody {
     pub remote_access_enabled: Option<bool>,
     #[serde(rename = "remoteAccessSshTarget")]
     pub remote_access_ssh_target: Option<String>,
+    /// 系统 Google Chrome 可执行文件路径（空 = 自动探测）
+    #[serde(rename = "chromePath")]
+    pub chrome_path: Option<String>,
 }
 
 /// PUT /api/v1/settings（部分更新：只更新传入字段）
@@ -41,6 +44,7 @@ pub async fn put(
         body.default_start_url,
         body.remote_access_enabled,
         body.remote_access_ssh_target,
+        body.chrome_path,
     )?;
     // 编排点：全项目唯一 settings 写路径，PUT 成功即收敛隧道。
     // 薄壳编排两个服务，不引入 SettingsService → TunnelService 依赖

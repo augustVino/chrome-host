@@ -168,7 +168,7 @@ mod tests {
         // 若嵌套会递归拷贝自身）
         let out = std::env::temp_dir().join(format!("cem-ext-out-{}", uuid::Uuid::new_v4()));
 
-        let config = serde_json::json!({"text": "qapub · Chrome #1", "color": "purple"});
+        let config = serde_json::json!({"text": "staging · Chrome #1", "color": "purple"});
         let dir = materialize_with_config(&tmp, &out, "config.js", &config).unwrap();
 
         assert_eq!(dir, out);
@@ -177,7 +177,7 @@ mod tests {
             js.starts_with("self.__CHROME_HOST_CONFIG__ = {"),
             "同步赋值语句: {js}"
         );
-        assert!(js.contains("qapub · Chrome #1"), "配置内容烘入: {js}");
+        assert!(js.contains("staging · Chrome #1"), "配置内容烘入: {js}");
         assert!(out.join("manifest.json").exists(), "模板文件原样拷贝");
         assert!(out.join("chrome-host.json").exists(), "元数据随目录拷贝（Chrome 忽略）");
         assert!(out.join("icons").join("icon.png").exists(), "子目录递归拷贝");

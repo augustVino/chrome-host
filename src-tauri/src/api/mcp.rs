@@ -101,7 +101,7 @@ struct CreateInstanceArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct CreateEnvironmentArgs {
-    #[schemars(description = "环境名，如 qapub")]
+    #[schemars(description = "环境名，如 staging")]
     name: String,
     #[schemars(
         description = "可选 hosts 配置源地址（返回 hosts 格式文本的 http(s) URL）；不传则不做 hosts 注入"
@@ -804,10 +804,10 @@ impl ChromeHostMcp {
 
     // ── 内核 ────────────────────────────────────────────────────────────
 
-    /// create_instance 的前置判断：内核未安装时实例创建会阻塞于首次下载（~200MB）
-    #[tool(description = "查询浏览器内核状态（pinned 版本/本地版本/是否在下载）")]
+    /// create_instance 的前置判断：未找到系统 Chrome 时实例创建会失败（KERNEL_NOT_READY）
+    #[tool(description = "查询浏览器内核状态（系统 Google Chrome 是否可定位：版本/路径/来源）")]
     async fn kernel_status(&self) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| Ok(self.state.kernel.status()))
+        run_sync(|| Ok(self.state.chrome.status()))
     }
 
     // ── 环境 ────────────────────────────────────────────────────────────
@@ -885,7 +885,7 @@ impl ChromeHostMcp {
     // ── 实例 ────────────────────────────────────────────────────────────
 
     #[tool(
-        description = "为环境创建并启动完全隔离的 Chrome 实例（独立 profile + hosts 注入 + 登录态克隆）。首次运行可能阻塞于内核下载。错误时先查 kernel_status。可选 name（1-64 字符，同环境唯一，重名 → 409 INSTANCE_NAME_CONFLICT）"
+        description = "为环境创建并启动完全隔离的 Chrome 实例（独立 profile + hosts 注入 + 登录态克隆）。未找到 Google Chrome 时返回 KERNEL_NOT_READY，可先查 kernel_status。可选 name（1-64 字符，同环境唯一，重名 → 409 INSTANCE_NAME_CONFLICT）"
     )]
     async fn create_instance(
         &self,

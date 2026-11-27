@@ -413,7 +413,7 @@ export default function EnvironmentsPage() {
   const { list, release } = useGhostList(envs, (e) => e.id, envsLoaded);
   useFlipOnChange(grid, list.map((g) => g.key + (g.leaving ? '~' : '')).join(','));
 
-  const pillOk = kernel?.installed;
+  const pillOk = kernel?.found;
   const major = kernel?.version?.split('.')[0];
 
   return (
@@ -425,7 +425,7 @@ export default function EnvironmentsPage() {
           kernel && (
             <span className={`pill ${pillOk ? 'ok' : 'err'}`}>
               <i />
-              {pillOk ? `Chrome for Testing${major ? ` ${major}` : ''} · ready` : 'Chrome 内核未安装'}
+              {pillOk ? `Chrome${major ? ` ${major}` : ''} · ready` : '未找到 Google Chrome'}
             </span>
           )
         }

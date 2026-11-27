@@ -85,7 +85,7 @@ export const api = {
 
   // settings
   getSettings: () => request('/settings'),
-  updateSettings: (body: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string }) =>
+  updateSettings: (body: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string }) =>
     request('/settings', { method: 'PUT', body: JSON.stringify(body) }),
 
   // remote access
@@ -96,10 +96,8 @@ export const api = {
   getActivity: (envId: string, limit = 50) =>
     request(`/environments/${envId}/activity?limit=${limit}`),
 
-  // kernel
+  // kernel（系统 Google Chrome 定位；0.8.0 起无下载/取消）
   kernelStatus: () => request('/kernel/status'),
-  kernelDownload: () => request<{ ok: boolean }>('/kernel/download', { method: 'POST' }),
-  kernelCancel: () => request<{ ok: boolean }>('/kernel/cancel', { method: 'POST' }),
 
   // extensions
   listExtensions: () => request('/extensions'),
