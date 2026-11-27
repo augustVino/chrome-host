@@ -104,9 +104,22 @@ struct CreateEnvironmentArgs {
     #[schemars(description = "环境名，如 staging")]
     name: String,
     #[schemars(
-        description = "可选 hosts 配置源地址（返回 hosts 格式文本的 http(s) URL）；不传则不做 hosts 注入"
+        description = "hosts 源类型：local（hostsLocalText 文本）或 remote（hostsSourceUrl 现拉）。不传则按旧语义推导：传了 hostsSourceUrl → remote，否则 local"
+    )]
+    hosts_source_type: Option<String>,
+    #[schemars(description = "local 源：hosts 格式文本（每行 `IP host1 host2`，# 注释）。创建时解析一次校验，全无效 → 500 HOSTS_EMPTY")]
+    hosts_local_text: Option<String>,
+    #[schemars(
+        description = "remote 源：hosts 格式文本的 http(s) URL。创建时拉一次仅校验（失败 → 500 HOSTS_FETCH_FAILED）；实例启动时现拉"
     )]
     hosts_source_url: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct RefreshHostsArgs {
+    #[schemars(description = "环境 id（env_ 前缀）")]
+    environment_id: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -818,7 +831,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "创建环境（name + 可选 hosts 配置源）。实例起始页由 Settings 默认起始页决定，未配置则打开 about:blank"
+        description = "创建环境（name + hosts 源：local 文本或 remote URL，创建时前移校验一次）。实例起始页由 Settings 默认起始页决定，未配置则打开 about:blank"
     )]
     async fn create_environment(
         &self,
@@ -826,11 +839,34 @@ impl ChromeHostMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let input = CreateEnvironmentInput {
             name: a.name,
+            hosts_source_type: a.hosts_source_type,
+            hosts_local_text: a.hosts_local_text,
             hosts_source_url: a.hosts_source_url,
             icon: None,
             session_capture: None,
         };
-        run_sync(|| self.state.env_service.create(input))
+        run(|| self.state.env_service.create(input)).await
+    }
+
+    #[tool(description = "重拉 remote hosts 并热更新运行中实例（local 源 → 400 HOSTS_SOURCE_INVALID，改文本走 PATCH）")]
+    async fn refresh_hosts(
+        &self,
+        Parameters(a): Parameters<RefreshHostsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| async {
+            let (env, rules) = self.state.env_service.refresh_hosts(&a.environment_id).await?;
+            let updated = self
+                .state
+                .instance_service
+                .update_hosts_runtime(&a.environment_id, &rules)
+                .await;
+            Ok(serde_json::json!({
+                "environmentId": env.id,
+                "rules": rules.len(),
+                "updatedInstances": updated,
+            }))
+        })
+        .await
     }
 
     #[tool(description = "删除环境（有运行中实例时 409，可先 stop_all_for_environment）")]
@@ -846,15 +882,22 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<SetKeepAliveArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| {
-            self.state.env_service.update(
-                &a.environment_id,
-                crate::domain::environment::UpdateEnvironmentInput {
-                    keep_alive: Some(a.keep_alive),
-                    ..Default::default()
-                },
-            )
+        // 只改 keepAlive，hosts 三字段不动 → rules 必为 None，不触发热更新，只取 env
+        run(|| async {
+            let (env, _) = self
+                .state
+                .env_service
+                .update(
+                    &a.environment_id,
+                    crate::domain::environment::UpdateEnvironmentInput {
+                        keep_alive: Some(a.keep_alive),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            Ok(env)
         })
+        .await
     }
 
     #[tool(description = "停止环境全部运行中实例（删除环境前置操作）")]

@@ -277,7 +277,7 @@ impl InstanceService {
         ins: &Instance,
     ) -> Result<Instance, AppError> {
         // 1. hosts 解析（在 spawn 之前；失败即失败，不起"缺环境"的实例）
-        let rules = match hosts::resolver::resolve(env.hosts_source_url.as_deref()).await {
+        let rules = match hosts::resolver::resolve(&env.hosts_source()).await {
             Ok(r) => r,
             Err(e) => {
                 self.mark_error(&ins.id);
@@ -860,7 +860,7 @@ impl InstanceService {
                     continue;
                 }
             };
-            let rules = match hosts::resolver::resolve(env.hosts_source_url.as_deref()).await {
+            let rules = match hosts::resolver::resolve(&env.hosts_source()).await {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
                 Err(e) => {
@@ -880,9 +880,8 @@ impl InstanceService {
 
     /// hosts 热更新：对该环境所有存活实例的代理整表替换规则，返回更新的实例 id。
     /// 新连接立即命中新规则（查表在代理内，不经 Chrome DNS 缓存）；未运行的实例
-    /// 不在返回内（下次 start 时现拉最新，本就是既有语义）。供 P4 的 hosts/refresh 调用——
-    /// 调用方在并行任务中，本任务按任务书只实现方法不加端点，合并前暂允许未使用
-    #[allow(dead_code)]
+    /// 不在返回内（下次 start 时现拉，本就是既有语义）。调用方：api environments
+    /// 的 patch / refresh_hosts handler 与 MCP refresh_hosts（handler 编排，服务层不互持）。
     pub async fn update_hosts_runtime(&self, env_id: &str, rules: &HostRules) -> Vec<String> {
         let list = match self.instances.list_by_env(env_id) {
             Ok(l) => l,
@@ -1059,6 +1058,8 @@ mod tests {
         Environment {
             id: id.into(),
             name: name.into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,
