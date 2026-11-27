@@ -177,6 +177,12 @@ export const API_CATALOG: CatalogGroup[] = [
         desc: '请求环生成 HAR 1.2',
         note: '未采集字段按规范 -1/空集占位（无请求/响应头、分阶段耗时）；_targetUrl 标注归属页面；顶层 _meta 扩展键声明占位语义与证据边界（dropped/capacity/since/live/scope）',
       },
+      {
+        method: 'GET',
+        path: '/instances/:id/metrics',
+        desc: 'Performance 指标水位（?tab=）',
+        note: '常驻订阅的 CDP Performance.metrics（整数 ms，白名单键 NavigationStart/DomContentLoaded/FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd）；接替已退役的 page-diagnostics LCP/FCP；metrics:null = 尚无快照，meta.since/live 同 console；多页面需带 tab（否则 meta.tabFilterUnavailable=true）',
+      },
     ],
   },
   {

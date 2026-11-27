@@ -682,6 +682,22 @@ impl AgentClient {
         ))
     }
 
+    /// GET /api/v1/instances/{id}/metrics —— Performance 指标水位（自由形状 JSON：
+    /// 白名单键 → 整数 ms，不建 DTO，同 diagnostics 先例）；tab 可选 query。
+    pub fn instance_metrics(
+        &self,
+        id: &str,
+        tab: Option<&str>,
+    ) -> Result<serde_json::Value, CliError> {
+        let query = join_query([tab.map(|t| format!("tab={t}")), None, None]);
+        Self::decode(self.send(
+            Method::GET,
+            &format!("/api/v1/instances/{id}/metrics{query}"),
+            None,
+            false,
+        ))
+    }
+
     /// GET /api/v1/instances/{id}/tabs —— 当前标签页列表（与 POST 同路径不同 method）。
     pub fn instance_tabs(&self, id: &str) -> Result<Vec<CdpTarget>, CliError> {
         Self::decode(self.send(
