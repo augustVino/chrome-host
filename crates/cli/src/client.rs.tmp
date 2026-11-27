@@ -26,16 +26,29 @@ use reqwest::Method;
 use crate::error::CliError;
 use crate::model::{
     AppEvent, AppSettingsView, CdpEndpoint, CdpSessionView, CdpTarget, EnvStatus,
-    Environment, EnvironmentSummary, Extension, HealthReport, Instance, InstanceStatusView,
-    InstanceView, KernelStatus, LoginProfileRow, LoginProfileView,
+    Environment, EnvironmentSummary, Extension, HealthReport, HostsRefreshResult, Instance,
+    InstanceStatusView, InstanceView, KernelStatus, LoginProfileRow, LoginProfileView,
     SessionCaptureResult, SessionStatus,
 };
+
+/// `env_create` 的 hosts 相关入参（与 clap flag 一一对应；收成结构体避免 7 参数长表，
+/// 字段表只此一份——cli/env.rs 的 create 与本方法共用）。
+#[derive(Debug, Default)]
+pub struct EnvHostsInput<'a> {
+    pub name: &'a str,
+    pub kind: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub text: Option<&'a str>,
+    pub icon: Option<&'a str>,
+    pub session_capture: Option<&'a str>,
+}
 
 /// TCP 连接超时：API 绑定本机回环地址，3s 足够；连不上即按「服务不可达」（exit 8）。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 常规请求总超时：GET / DELETE 等读操作的安全上限。
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
 
 /// Agent API 客户端。内部持有两个底层 HTTP 客户端，按次选用：
 /// - `default_http`：带 30s 总超时，常规读写操作用；
@@ -294,21 +307,30 @@ impl AgentClient {
     }
 
     /// POST /api/v1/environments —— body 镜像 `CreateEnvironmentInput`（camelCase）。
-    /// 轻操作，走 30s 总超时客户端（long = false）。
-    pub fn env_create(
-        &self,
-        name: &str,
-        hosts_source_url: Option<&str>,
-        icon: Option<&str>,
-        session_capture: Option<&str>,
-    ) -> Result<Environment, CliError> {
+    /// 轻操作，走 30s 总超时客户端（long = false）。但注意：v0.8.0 起 remote 源在
+    /// 服务端会前移拉一次校验（最多 10s 连接 + 30s 总超时），正常网络下仍在 30s 内。
+    pub fn env_create(&self, input: EnvHostsInput<'_>) -> Result<Environment, CliError> {
         let body = serde_json::json!({
-            "name": name,
-            "hostsSourceUrl": hosts_source_url,
-            "icon": icon,
-            "sessionCapture": session_capture,
+            "name": input.name,
+            // type 恒发（None → null）：服务端对 null 走兼容推导，与缺键同义
+            "hostsSourceType": input.kind,
+            "hostsSourceUrl": input.url,
+            "hostsLocalText": input.text,
+            "icon": input.icon,
+            "sessionCapture": input.session_capture,
         });
         Self::decode(self.send(Method::POST, "/api/v1/environments", Some(body), false))
+    }
+
+    /// POST /api/v1/environments/{id}/hosts/refresh —— 响应 `{environmentId, rules, updatedInstances}`。
+    /// remote 源现拉一次，服务端最多 10s 连接 + 30s 总超时，走默认客户端。
+    pub fn env_hosts_refresh(&self, id: &str) -> Result<HostsRefreshResult, CliError> {
+        Self::decode(self.send(
+            Method::POST,
+            &format!("/api/v1/environments/{id}/hosts/refresh"),
+            None,
+            false,
+        ))
     }
 
     /// PATCH /api/v1/environments/{id} —— body 由调用方（cli/env.rs）按「传入才进 body、

@@ -277,7 +277,7 @@ impl InstanceService {
         ins: &Instance,
     ) -> Result<Instance, AppError> {
         // 1. hosts 解析（在 spawn 之前；失败即失败，不起"缺环境"的实例）
-        let rules = match hosts::resolver::resolve(env.hosts_source_url.as_deref()).await {
+        let rules = match hosts::resolver::resolve(&env.hosts_source()).await {
             Ok(r) => r,
             Err(e) => {
                 self.mark_error(&ins.id);
@@ -860,7 +860,7 @@ impl InstanceService {
                     continue;
                 }
             };
-            let rules = match hosts::resolver::resolve(env.hosts_source_url.as_deref()).await {
+            let rules = match hosts::resolver::resolve(&env.hosts_source()).await {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
                 Err(e) => {
@@ -1059,6 +1059,8 @@ mod tests {
         Environment {
             id: id.into(),
             name: name.into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,

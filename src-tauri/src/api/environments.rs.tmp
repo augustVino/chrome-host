@@ -13,7 +13,7 @@ pub async fn create(
     State(state): State<ApiState>,
     Json(input): Json<CreateEnvironmentInput>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
-    let env = state.env_service.create(input)?;
+    let env = state.env_service.create(input).await?;
     Ok((StatusCode::CREATED, Json(json!(env))))
 }
 
@@ -31,13 +31,32 @@ pub async fn get(
     Ok(Json(json!(state.env_service.get(&id)?)))
 }
 
-/// PATCH /api/v1/environments/{id}
+/// PATCH /api/v1/environments/{id}。hosts 三字段变化时服务层已做终值前移校验。
+/// TODO(lead): rebase P2 后让 env_service.update 返回 (Environment, Option<HostRules>)，
+/// 此处 if let Some(r) = rules { state.instance_service.update_hosts_runtime(&id, &r).await }
+/// 热更新运行中实例（编排点在 handler：EnvironmentService 不持有 InstanceService，
+/// 与 settings::put 调 tunnel.apply 同款）。响应直接返回 env（简洁优先）。
 pub async fn patch(
     State(state): State<ApiState>,
     Path(id): Path<String>,
     Json(input): Json<UpdateEnvironmentInput>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    Ok(Json(json!(state.env_service.update(&id, input)?)))
+    Ok(Json(json!(state.env_service.update(&id, input).await?)))
+}
+
+/// POST /api/v1/environments/{id}/hosts/refresh：重拉 remote hosts。
+/// TODO(lead): rebase P2 后调 instance_service.update_hosts_runtime(&id, &rules).await
+/// 热更新运行中实例，用其返回值替换 updatedInstances（当前恒为空数组）。
+pub async fn refresh_hosts(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (env, rules) = state.env_service.refresh_hosts(&id).await?;
+    Ok(Json(json!({
+        "environmentId": env.id,
+        "rules": rules.len(),
+        "updatedInstances": Vec::<String>::new(),
+    })))
 }
 
 /// GET /api/v1/environments/{id}/status
