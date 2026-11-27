@@ -163,17 +163,16 @@ pub struct Extension {
     pub updated_at: i64,
 }
 
-/// 来源：src-tauri/src/infrastructure/kernel/manager.rs `CftStatus`（GET /api/v1/kernel/status）。
-/// pinned 单版本策略：`version` 是本地已装版本，`pinned_version` 是期望锁定版本。
+/// 来源：src-tauri/src/infrastructure/kernel/locator.rs `ChromeStatus`（GET /api/v1/kernel/status）。
+/// 系统 Google Chrome 定位结果：`version` 由 `<binary> --version` 解析，探测失败为 null。
+/// `source`："settings"（chromePath 覆盖）| "detected"（默认路径或 which）；未找到时全空。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CftStatus {
-    pub installed: bool,
+pub struct KernelStatus {
+    pub found: bool,
+    pub path: Option<String>,
     pub version: Option<String>,
-    pub pinned_version: String,
-    pub upgrade_available: bool,
-    pub downloading: bool,
-    pub binary_path: Option<String>,
+    pub source: Option<String>,
 }
 
 /// 来源：src-tauri/src/application/health_service.rs `HealthCheck`。
@@ -268,6 +267,10 @@ pub struct AppSettingsView {
     pub remote_access_ssh_target: String,
     #[serde(default)]
     pub remote_access_token: String,
+    /// 系统 Google Chrome 可执行文件路径（空 = 自动探测；非空须为已存在的文件）。
+    /// 0.8.0 新增，旧版应用无此字段 → serde default 保证 CLI 兼容不破
+    #[serde(default)]
+    pub chrome_path: String,
 }
 
 /// 来源：POST /api/v1/instances/{id}/cdp/sessions（v2 远程接入）。
@@ -336,25 +339,6 @@ pub struct InstanceStatusView {
     pub pid: Option<u32>,
     pub cdp_port: Option<u16>,
     pub browser_version: Option<String>,
-}
-
-/// 来源：src-tauri/src/api/kernel.rs `download` handler：`{"ok": bool, "downloading": true}`。
-/// `ok=false` 表示服务端已在下载中（单飞语义，非错误）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KernelDownloadResult {
-    pub ok: bool,
-    pub downloading: bool,
-}
-
-/// 来源：src-tauri/src/api/kernel.rs `cancel` handler：**只有 `{"ok": bool}` 一个字段**。
-/// 刻意不复用 [`KernelDownloadResult`]：cancel 响应没有 downloading 字段，误用联合 DTO
-/// 会在 decode 层报缺字段 → Protocol(exit 1)；tests/contract.rs 的
-/// kernel_download_and_cancel_decode 用例锁死此形状契约。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KernelCancelResult {
-    pub ok: bool,
 }
 
 // ===== Session 身份层（实例即登录源）=====
