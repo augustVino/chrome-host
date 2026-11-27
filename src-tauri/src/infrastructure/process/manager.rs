@@ -8,7 +8,9 @@ pub struct LaunchSpec {
     pub executable: PathBuf,
     pub user_data_dir: PathBuf,
     pub cdp_port: u16,
-    /// 附加参数（hosts 注入 / startupArgs / 启动页 URL），按序追加在标准参数之后
+    /// 实例本地代理端口（hosts 注入通道）；None = 环境无 hosts 规则，Chrome 不带 --proxy-server
+    pub proxy_port: Option<u16>,
+    /// 附加参数（startupArgs / 启动页 URL），按序追加在标准参数之后
     pub extra_args: Vec<String>,
 }
 
@@ -19,13 +21,19 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
         format!("--remote-debugging-port={}", spec.cdp_port),
         // Chrome 111+ 默认拒绝跨源 CDP 连接，自动化必须放开
         "--remote-allow-origins=*".to_string(),
-        // 抑制“不受支持的命令行标记”警告条（host-resolver-rules 等自定义 flag 会触发）
+        // 抑制“不受支持的命令行标记”警告条（自定义 flag 会触发）
         "--test-type".to_string(),
-        // 抑制 CfT 自带的“仅适用于自动测试”提示条（--test-type 管不住它，M131 实测有效）
-        "--disable-infobars".to_string(),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
     ];
+    if let Some(port) = spec.proxy_port {
+        // hosts 注入走本地正向代理：查表在代理内完成，规则热更新即刻生效。
+        // bypass 用 <-loopback> 显式保留回环字面量的直连（Chrome 对显式代理
+        // 默认会把 127.0.0.1 也送进代理，CDP/本地调试页需要绕开）；localhost
+        // 与 127.0.0.1 再列一次是跨版本保险
+        args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
+        args.push("--proxy-bypass-list=<-loopback>;localhost;127.0.0.1".to_string());
+    }
     args.extend(spec.extra_args.iter().cloned());
     args
 }
@@ -303,44 +311,53 @@ fn is_alive_platform(_pid: u32, _profile_dir: &Path) -> Result<bool, AppError> {
 mod tests {
     use super::*;
 
-    fn spec(extra: Vec<String>) -> LaunchSpec {
+    fn spec(proxy_port: Option<u16>, extra: Vec<String>) -> LaunchSpec {
         LaunchSpec {
-            executable: PathBuf::from("/Applications/Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+            executable: PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
             user_data_dir: PathBuf::from("/tmp/env/env_a/instances/ins_1"),
             cdp_port: 9223,
+            proxy_port,
             extra_args: extra,
         }
     }
 
+    /// 有代理端口 → --proxy-server 指向本地代理 + bypass 回环，且位于 extra 之前；
+    /// extra 顺序保持且启动页仍在最后
     #[test]
-    fn args_include_standard_set_and_keep_extra_order() {
-        let args = build_args(&spec(vec![
-            "--host-resolver-rules=MAP a.example.com 10.0.0.1".into(),
-            "--no-proxy-server".into(),
-            "https://staging.example.com".into(),
-        ]));
+    fn args_with_proxy_port_point_chrome_at_local_proxy() {
+        let args = build_args(&spec(
+            Some(18222),
+            vec!["--window-size=1280,800".into(), "https://staging.example.com".into()],
+        ));
 
         assert!(args.contains(&"--user-data-dir=/tmp/env/env_a/instances/ins_1".to_string()));
         assert!(args.contains(&"--remote-debugging-port=9223".to_string()));
         assert!(args.contains(&"--remote-allow-origins=*".to_string()));
-        assert!(args.contains(&"--disable-infobars".to_string()));
+        assert!(args.contains(&"--test-type".to_string()));
         assert!(args.contains(&"--no-first-run".to_string()));
         assert!(args.contains(&"--no-default-browser-check".to_string()));
-        // extra 保持顺序且位于标准参数之后
-        let extra_start = args
-            .iter()
-            .position(|a| a.starts_with("--host-resolver-rules"))
-            .unwrap();
-        assert_eq!(args[extra_start + 1], "--no-proxy-server");
-        assert_eq!(args[extra_start + 2], "https://staging.example.com");
+        assert!(
+            args.contains(&"--proxy-server=http://127.0.0.1:18222".to_string()),
+            "代理指向实例本地端口"
+        );
+        assert!(
+            args.contains(&"--proxy-bypass-list=<-loopback>;localhost;127.0.0.1".to_string()),
+            "回环直连绕过代理（CDP/本地页不经代理）"
+        );
+        let proxy_at = args.iter().position(|a| a.starts_with("--proxy-server=")).unwrap();
+        let extra_start = args.iter().position(|a| a == "--window-size=1280,800").unwrap();
+        assert!(proxy_at < extra_start, "代理参数在 extra 之前");
         assert_eq!(args.last().unwrap(), "https://staging.example.com", "启动页必须在最后");
     }
 
+    /// 无代理端口（环境无 hosts 规则）→ 不带任何 proxy 参数，Chrome 按系统设置走；
+    /// 已退役的注入方式不得残留
     #[test]
-    fn args_without_extra_have_no_proxy_flags() {
-        let args = build_args(&spec(vec![]));
+    fn args_without_proxy_port_have_no_proxy_flags() {
+        let args = build_args(&spec(None, vec![]));
         assert!(!args.iter().any(|a| a.contains("proxy")));
         assert!(!args.iter().any(|a| a.contains("host-resolver")));
+        assert!(!args.contains(&"--disable-infobars".to_string()), "CfT 专用参数已随内核切换移除");
     }
 
     /// 真实进程验证：spawn → watcher reap → terminate 秒级退出、无僵尸残留
