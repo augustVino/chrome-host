@@ -547,6 +547,8 @@ mod tests {
         Environment {
             id: "env_test".into(),
             name: "staging".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,

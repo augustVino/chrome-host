@@ -12,15 +12,17 @@ use super::client::DbPool;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS environments (
-    id               TEXT PRIMARY KEY,
-    name             TEXT NOT NULL,
-    hosts_source_url TEXT,
-    icon             TEXT,
-    startup_args     TEXT,
-    keep_alive       INTEGER NOT NULL DEFAULT 0,
-    created_at       INTEGER NOT NULL,
-    updated_at       INTEGER NOT NULL,
-    session_capture  TEXT NOT NULL DEFAULT 'first-login'
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL,
+    hosts_source_type TEXT NOT NULL DEFAULT 'remote',
+    hosts_local_text  TEXT,
+    hosts_source_url  TEXT,
+    icon              TEXT,
+    startup_args      TEXT,
+    keep_alive        INTEGER NOT NULL DEFAULT 0,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,
+    session_capture   TEXT NOT NULL DEFAULT 'first-login'
 );
 
 CREATE TABLE IF NOT EXISTS login_profiles (
@@ -114,6 +116,7 @@ pub fn init_schema(pool: &DbPool) -> Result<(), AppError> {
     drop_legacy_columns(&conn)?;
     drop_login_profile_cdp_port(&conn)?;
     ensure_session_capture_column(&conn)?;
+    ensure_environments_hosts_source(&conn)?;
     ensure_instances_name(&conn)?;
     ensure_instances_proxy_port(&conn)?;
     Ok(())
@@ -211,6 +214,36 @@ fn ensure_session_capture_column(conn: &PooledConnection<SqliteConnectionManager
             [],
         )?;
         tracing::info!("[schema] 已为 environments 增加 session_capture 列（默认 first-login）");
+    }
+    Ok(())
+}
+
+/// 迁移：为旧库的 environments 补 hosts_source_type / hosts_local_text 两列
+/// （v0.8.0 hosts 源本地/远程双形态）。与 ensure_session_capture_column 同款 pragma
+/// 检查 + 幂等；逐列独立检查（不假设两列同时存在，半迁移库也能收敛）。
+/// 注意列序：新库 CREATE 内联为 type → local_text → url（见 SCHEMA），旧库 ALTER 只能
+/// 追加到末尾——repository 一律按列名显式 SELECT，不用 SELECT *，列序差异不影响读取。
+/// hosts_source_type 默认 'remote'：存量行只有 hosts_source_url 一种形态，回退 remote
+/// 保持旧行为（url 为 NULL 的行派生为不注入，同样不变）。
+fn ensure_environments_hosts_source(conn: &PooledConnection<SqliteConnectionManager>) -> Result<(), AppError> {
+    let column_exists = |name: &str| -> Result<bool, AppError> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('environments') WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(n > 0)
+    };
+    if !column_exists("hosts_source_type")? {
+        conn.execute(
+            "ALTER TABLE environments ADD COLUMN hosts_source_type TEXT NOT NULL DEFAULT 'remote'",
+            [],
+        )?;
+        tracing::info!("[schema] 已为 environments 增加 hosts_source_type 列（默认 remote）");
+    }
+    if !column_exists("hosts_local_text")? {
+        conn.execute("ALTER TABLE environments ADD COLUMN hosts_local_text TEXT", [])?;
+        tracing::info!("[schema] 已为 environments 增加 hosts_local_text 列");
     }
     Ok(())
 }
@@ -326,6 +359,59 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sc, "first-login", "存量行自动取默认档");
+    }
+
+    /// 迁移：v0.7.5 库（有 hosts_source_url、无 hosts_source_type/hosts_local_text）→
+    /// init_schema 后两列补上；存量 url 行落 remote + local_text NULL + 原 url 保留；
+    /// 再次 init 幂等（不重复 ALTER 报错）。
+    /// 表达迁移核心价值：升级后旧环境仍是 remote 语义，不会因为类型缺省错位变成不注入。
+    #[test]
+    fn legacy_hosts_source_url_migrates_to_remote_type() {
+        let dir = std::env::temp_dir().join(format!("cem-mig4-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::infrastructure::db::client::init_pool(&dir.join("test.db")).unwrap();
+        let conn = pool.get().unwrap();
+        conn.execute_batch(LEGACY_INSTANCES_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO environments (id, name, hosts_source_url, created_at, updated_at)
+             VALUES ('env_url', '有源', 'https://h/hosts.txt', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO environments (id, name, hosts_source_url, created_at, updated_at)
+             VALUES ('env_nourl', '无源', NULL, 1, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        init_schema(&pool).unwrap();
+        init_schema(&pool).unwrap(); // 幂等
+
+        let conn = pool.get().unwrap();
+        let cols = column_names(&conn, "environments");
+        assert!(cols.contains(&"hosts_source_type".to_string()), "{cols:?}");
+        assert!(cols.contains(&"hosts_local_text".to_string()), "{cols:?}");
+
+        let row = |id: &str| -> (String, Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT hosts_source_type, hosts_local_text, hosts_source_url FROM environments WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            row("env_url"),
+            ("remote".into(), None, Some("https://h/hosts.txt".into())),
+            "存量 url 行：类型 remote、本地文本 NULL、url 保留"
+        );
+        assert_eq!(
+            row("env_nourl"),
+            ("remote".into(), None, None),
+            "无源行同样落 remote，url NULL 派生为不注入（行为不变）"
+        );
     }
 
     /// 幂等：新库重复 init_schema 为 no-op（迁移对新库/已迁移库不动作）
