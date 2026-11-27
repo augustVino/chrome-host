@@ -231,6 +231,23 @@ pub async fn network_body(
     Ok(Json(view))
 }
 
+#[derive(Deserialize)]
+pub struct MetricsQuery {
+    /// 按 tab 过滤（targetId，由 GET tabs 获得）：多页面时必须带 tab 才能确定读哪个页面
+    pub tab: Option<String>,
+}
+
+/// GET /api/v1/instances/{id}/metrics：Performance 指标水位（LCP/FCP 等，整数 ms）。
+/// 实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE（与 console/network 同门卫）
+pub async fn metrics(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Query(q): Query<MetricsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let view = state.diagnostics.metrics(&id, q.tab.as_deref())?;
+    Ok(Json(view))
+}
+
 /// GET /api/v1/instances/{id}/screenshot：当前页面 png 截图（base64，
 /// 复用常驻诊断连接；实例未运行/连接未就绪/无 http 页 → 409）
 pub async fn screenshot(

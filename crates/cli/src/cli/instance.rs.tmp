@@ -111,6 +111,18 @@ pub enum InstanceCommands {
         out: Option<String>,
     },
 
+    /// 页面 Performance 指标（LCP/FCP 等，整数 ms；接替 page-diagnostics）
+    #[command(
+        about = "Performance 指标水位（FCP/LCP/DomContentLoaded/Load 等，ms）：--tab 多页面时指定标签页；尚无快照输出 null"
+    )]
+    Metrics {
+        /// 实例 id 或 name（name 全局唯一命中时自动解析）
+        id: String,
+        /// 按标签页选快照（tab id，由 tabs 命令获得；多页面时不带 tab 无法确定读哪个页面）
+        #[arg(long, value_name = "TAB_ID")]
+        tab: Option<String>,
+    },
+
     /// 读网络请求的响应体（脱敏后，分页）
     #[command(
         about = "读网络请求响应体（bodyState available/partial 才可读；--offset/--limit 为 UTF-16 单位）"
@@ -250,6 +262,7 @@ pub fn run(
         } => network(globals, client, id, *failed_only, tab.as_deref(), *limit),
         InstanceCommands::Screenshot { id, out } => screenshot(globals, client, id, out.as_deref()),
         InstanceCommands::Har { id, out } => har(globals, client, id, out.as_deref()),
+        InstanceCommands::Metrics { id, tab } => metrics(globals, client, id, tab.as_deref()),
         InstanceCommands::NetworkBody {
             id,
             request_id,
@@ -745,6 +758,75 @@ fn truncate(s: &str, max: usize) -> String {
         format!("{cut}…")
     }
 }
+/// `chrome-host instance metrics <ID> [--tab T]`：Performance 指标水位。
+/// 响应为自由形状 JSON（白名单键 → 整数 ms），不建 DTO（同 diagnostics 先例）。
+/// table：kv 列出全部指标（`Nms`）；metrics 为 null 时明示「尚无快照」而非输出空；
+/// quiet：每行 `name\tms`（供管道）；json：响应原样（含 meta.since/live/tabFilterUnavailable）。
+fn metrics(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    id: &str,
+    tab: Option<&str>,
+) -> Result<(), CliError> {
+    let out = OutputCtx::from(globals);
+    let id = resolve_instance_ref(client, id)?;
+    let resp = client.instance_metrics(&id, tab)?;
+    if out.quiet {
+        for (k, v) in metrics_pairs(&resp) {
+            out.print_id(&format!("{k}\t{v}"));
+        }
+        return Ok(());
+    }
+    out.render_kv(&metrics_pairs(&resp), resp);
+    Ok(())
+}
+
+/// metrics kv：按固定白名单序输出（服务端键序来自 JSON 对象，不保证；固定序
+/// 让 table 输出稳定可 diff）。null → 单行明示；未上报的键不渲染（不脑补 0）。
+fn metrics_pairs(resp: &serde_json::Value) -> Vec<(String, String)> {
+    const ORDER: [&str; 6] = [
+        "NavigationStart",
+        "DomContentLoaded",
+        "FirstContentfulPaint",
+        "LargestContentfulPaint",
+        "DomContentLoadedEventEnd",
+        "LoadEventEnd",
+    ];
+    let Some(m) = resp.get("metrics") else {
+        return vec![("metrics".into(), "null（旧服务端无此端点）".into())];
+    };
+    if m.is_null() {
+        let live = resp
+            .pointer("/meta/live")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let why = if live {
+            "尚无快照（页面刚打开，Performance.metrics 尚未上报）"
+        } else {
+            "常驻诊断未就绪（实例刚启动或已重启）"
+        };
+        return vec![("metrics".into(), format!("null：{why}"))];
+    }
+    let mut pairs: Vec<(String, String)> = ORDER
+        .iter()
+        .filter_map(|k| {
+            m.get(k)
+                .and_then(|v| v.as_i64())
+                .map(|v| (k.to_string(), format!("{v}ms")))
+        })
+        .collect();
+    if let Some(true) = resp
+        .pointer("/meta/tabFilterUnavailable")
+        .and_then(|v| v.as_bool())
+    {
+        pairs.push((
+            "tabFilterUnavailable".into(),
+            "true（多页面且未指定 --tab，值为其中任一页面；带 --tab 精确读）".into(),
+        ));
+    }
+    pairs
+}
+
 /// `chrome-host instance diagnostics <ID>`：页面诊断快照（短连接透传）。
 /// 响应是服务端透传的自由形状 JSON（页面扩展挂载的快照），不建 DTO ——
 /// 诊断面随扩展演进，CLI 只做摘要提取 + 原样透传（json 模式完整保留）。
@@ -891,6 +973,38 @@ mod tests {
                 .any(|(k, v)| k == "diagnostics" && v.contains("未注入")),
             "null 明示原因: {pairs:?}"
         );
+    }
+
+    /// metrics kv：固定白名单序（服务端键序不保证，输出需可 diff）+ 未上报键不脑补；
+    /// null 按 meta.live 区分「尚无快照」与「watcher 未就绪」（调用方能据此决定是否重试）；
+    /// tabFilterUnavailable 在 table 里可见（否则多页场景读到的是哪个页面无从得知）
+    #[test]
+    fn metrics_pairs_ordered_and_null_reason_distinguished() {
+        let resp = json!({
+            "instanceId": "ins_1",
+            "metrics": { "LargestContentfulPaint": 732, "NavigationStart": 0, "FirstContentfulPaint": 120 },
+            "meta": { "since": 1, "live": true, "tabFilterUnavailable": true }
+        });
+        let pairs = metrics_pairs(&resp);
+        // 固定序：NavigationStart 先于 FCP 先于 LCP（与服务端键序无关）
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["NavigationStart", "FirstContentfulPaint", "LargestContentfulPaint", "tabFilterUnavailable"]
+        );
+        assert_eq!(pairs[0].1, "0ms");
+        assert_eq!(pairs[1].1, "120ms");
+        assert_eq!(pairs[2].1, "732ms");
+        assert!(pairs[3].1.contains("--tab"), "提示精确读法: {pairs:?}");
+
+        // null + live：页面尚未上报（可重试）
+        let live_null = json!({ "metrics": null, "meta": { "live": true } });
+        let pairs = metrics_pairs(&live_null);
+        assert_eq!(pairs.len(), 1);
+        assert!(pairs[0].1.contains("尚无快照"), "{:?}", pairs[0]);
+        // null + 非 live：watcher 未起
+        let dead_null = json!({ "metrics": null, "meta": { "live": false } });
+        assert!(metrics_pairs(&dead_null)[0].1.contains("未就绪"));
     }
 }
 
