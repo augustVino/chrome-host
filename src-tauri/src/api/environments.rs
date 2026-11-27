@@ -31,31 +31,34 @@ pub async fn get(
     Ok(Json(json!(state.env_service.get(&id)?)))
 }
 
-/// PATCH /api/v1/environments/{id}。hosts 三字段变化时服务层已做终值前移校验。
-/// TODO(lead): rebase P2 后让 env_service.update 返回 (Environment, Option<HostRules>)，
-/// 此处 if let Some(r) = rules { state.instance_service.update_hosts_runtime(&id, &r).await }
-/// 热更新运行中实例（编排点在 handler：EnvironmentService 不持有 InstanceService，
-/// 与 settings::put 调 tunnel.apply 同款）。响应直接返回 env（简洁优先）。
+/// PATCH /api/v1/environments/{id}。hosts 三字段变化且终值非空时，热更新运行中实例的代理规则表
+///（编排点在此：EnvironmentService 不持有 InstanceService，与 settings::put 调 tunnel.apply 同款）。
+/// 响应直接返回 env（简洁优先）：热更新了几个实例由 update_hosts_runtime 的 warn 日志
+/// 与代理内新连接即命中体现，不另加字段。
 pub async fn patch(
     State(state): State<ApiState>,
     Path(id): Path<String>,
     Json(input): Json<UpdateEnvironmentInput>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    Ok(Json(json!(state.env_service.update(&id, input).await?)))
+    let (env, rules) = state.env_service.update(&id, input).await?;
+    if let Some(rules) = rules {
+        state.instance_service.update_hosts_runtime(&id, &rules).await;
+    }
+    Ok(Json(json!(env)))
 }
 
-/// POST /api/v1/environments/{id}/hosts/refresh：重拉 remote hosts。
-/// TODO(lead): rebase P2 后调 instance_service.update_hosts_runtime(&id, &rules).await
-/// 热更新运行中实例，用其返回值替换 updatedInstances（当前恒为空数组）。
+/// POST /api/v1/environments/{id}/hosts/refresh：重拉 remote hosts 并热更新运行中实例。
+/// `updatedInstances` 为本次规则表被替换的存活实例 id（未运行的不在内，下次 start 现拉）。
 pub async fn refresh_hosts(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let (env, rules) = state.env_service.refresh_hosts(&id).await?;
+    let updated = state.instance_service.update_hosts_runtime(&id, &rules).await;
     Ok(Json(json!({
         "environmentId": env.id,
         "rules": rules.len(),
-        "updatedInstances": Vec::<String>::new(),
+        "updatedInstances": updated,
     })))
 }
 

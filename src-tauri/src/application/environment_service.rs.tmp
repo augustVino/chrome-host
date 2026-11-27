@@ -68,20 +68,29 @@ impl EnvironmentService {
         Ok(env)
     }
 
-    /// PATCH 部分更新。hosts 三字段变化时对终值前移校验（失败即 400/500，不落库）。
+    /// PATCH 部分更新。hosts 三字段变化时对终值前移校验（失败即 400/500，不落库），
+    /// 并返回解析出的规则供 api handler 热更新运行中实例（编排点在 handler：本服务不持有
+    /// InstanceService，后者已反向持有 env_repo；与 settings::put 调 tunnel.apply 同款）。
+    /// 返回 rules 的三种情况：hosts 未动 → None（PATCH 名称不该出网络）；动了且终值为空
+    ///（用户清空 hosts）→ None（运行中实例保留旧规则直至重启——任务书只要求非 None 时热更新，
+    /// 清空场景下「让代理整表换空」会使实例内域名全部走系统 DNS，与用户预期不一定一致，
+    /// 首版不做，留痕）；动了且非空 → Some(rules)。
     /// 其他字段变化仅影响之后启动的 Instance。
-    /// TODO(lead): rebase P2 后返回 (Environment, Option<HostRules>)，由 api handler
-    /// 调 instance_service.update_hosts_runtime 热更新运行中实例（与 settings::put 在
-    /// handler 调 tunnel.apply 同款编排）。当前过渡形态：rules 算完即丢，仅校验。
-    pub async fn update(&self, id: &str, input: UpdateEnvironmentInput) -> Result<Environment, AppError> {
+    pub async fn update(
+        &self,
+        id: &str,
+        input: UpdateEnvironmentInput,
+    ) -> Result<(Environment, Option<HostRules>), AppError> {
         let current = self.envs.get(id)?;
         let (env, source_changed) = apply_patch(current, input)?;
 
         // 终值校验：只对应用 patch 后的 hosts_source() resolve，避免「改了 A 字段
-        // 却因 B 字段存量问题被拦」；hosts 字段未动则不重拉（PATCH 名称不该出网络）
-        if source_changed {
-            resolver::resolve(&env.hosts_source()).await?;
-        }
+        // 却因 B 字段存量问题被拦」；hosts 字段未动则不重拉
+        let rules = if source_changed {
+            resolver::resolve(&env.hosts_source()).await?
+        } else {
+            None
+        };
 
         self.envs.update(&env)?;
 
@@ -102,7 +111,7 @@ impl EnvironmentService {
         }
 
         self.emit("environment-updated", id);
-        Ok(env)
+        Ok((env, rules))
     }
 
     /// 重拉 remote hosts 并返回规则（handler 调 InstanceService::update_hosts_runtime 热更新）。
