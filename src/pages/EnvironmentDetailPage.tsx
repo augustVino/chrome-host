@@ -5,9 +5,9 @@ import { api, errorText, RequestError } from '../api/client';
 import { copyText } from '../lib/clipboard';
 import { confirm } from '../components/confirm';
 import { confirmDeleteEnv, deleteEnv } from '../lib/deleteEnv';
-import type { AppEvent, Instance, LoginProfileView } from '../api/types';
+import type { AppEvent, Environment, Instance, LoginProfileView } from '../api/types';
 import { useStore } from '../store';
-import { EmptyState, StatusDot, btnGhostSm, btnPrimary, btnQuietDanger } from '../components/ui';
+import { EmptyState, StatusDot, btnGhostSm, btnPrimary, btnQuietDanger, inputCls } from '../components/ui';
 import { envGradient, envInitial } from '../lib/envColor';
 import { Flip, useGSAP } from '../motion/gsap';
 import { qMode } from '../motion/quality';
@@ -29,6 +29,98 @@ function displayName(list: Instance[], id: string): string {
 }
 
 const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString();
+
+/** Hosts Mapping 卡片（按源类型分流）：
+ *  - local：文本可编辑 + 保存 → PATCH（服务端对终值解析校验，全无效 → HOSTS_EMPTY）；
+ *  - remote：URL 只读 + 「刷新 hosts」→ POST hosts/refresh，toast 显示热更新实例数；
+ *  - 无源：提示。 */
+function HostsMappingCard({ env, hostsCount, onSaved }: { env: Environment; hostsCount: number | null; onSaved: () => void }) {
+  const { showToast } = useStore();
+  const [text, setText] = useState(env.hostsLocalText ?? '');
+  const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const dirty = text !== (env.hostsLocalText ?? '');
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      await api.updateEnvironment(env.id, { hostsLocalText: text || null });
+      showToast('ok', 'hosts 文本已保存');
+      onSaved();
+    } catch (e) {
+      showToast('err', errorText(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      const r = await api.refreshHosts(env.id);
+      showToast('ok', `已刷新 ${r.rules} 条映射，热更新 ${r.updatedInstances.length} 个实例`);
+      onSaved();
+    } catch (e) {
+      showToast('err', errorText(e));
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  return (
+    <div className="gcard rv p-5">
+      <h2 className="text-sm font-medium text-ink">Hosts Mapping</h2>
+      {env.hostsSourceType === 'local' ? (
+        <div className="mt-1.5 space-y-1.5">
+          <p className="text-xs text-ink-2">
+            {hostsCount !== null ? (
+              <>
+                已映射 <span className="font-medium text-ink">{hostsCount}</span> 个域名 · 来源 <b>本地文本</b>
+              </>
+            ) : (
+              '尚未有运行实例固化映射 · 来源 本地文本'
+            )}
+          </p>
+          <textarea
+            className={`${inputCls} h-32 resize-y font-mono text-xs`}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            placeholder={'10.0.0.1  api.example.com\n10.0.0.2  web.example.com'}
+            spellCheck={false}
+          />
+          <div className="flex items-center gap-1.5">
+            <button className={btnGhostSm} disabled={!dirty || saving} onClick={save}>
+              {saving ? '保存中…' : '保存'}
+            </button>
+            <p className="text-[11px] text-ink-3">实例启动时与系统 hosts 合并注入；保存后热更新运行中实例</p>
+          </div>
+        </div>
+      ) : env.hostsSourceType === 'remote' && env.hostsSourceUrl ? (
+        <div className="mt-1.5 space-y-1 text-xs text-ink-2">
+          <p>
+            {hostsCount !== null ? (
+              <>
+                已映射 <span className="font-medium text-ink">{hostsCount}</span> 个域名
+              </>
+            ) : (
+              '尚未有运行实例固化映射'
+            )}
+            {' · 来源 '}
+            <span className="font-mono text-[11px]">{env.hostsSourceUrl}</span>
+          </p>
+          <div className="flex items-center gap-1.5">
+            <button className={btnGhostSm} disabled={refreshing} onClick={refresh}>
+              {refreshing ? '刷新中…' : '刷新 hosts'}
+            </button>
+            <p className="text-[11px] text-ink-3">实例启动时现拉最新配置，经实例本地代理注入，不改系统 hosts</p>
+          </div>
+        </div>
+      ) : (
+        <p className="mt-1.5 text-xs text-ink-3">未配置 hosts 源（实例使用系统 DNS）</p>
+      )}
+    </div>
+  );
+}
 
 /** 实例诊断抽屉（M7-C⑤）：console 错误 + 失败请求 + 当前页截图，
  * 数据源为三个现成常驻诊断端点，零新后端。打开时拉取一次，刷新按钮重拉
@@ -505,29 +597,7 @@ export default function EnvironmentDetailPage() {
       </div>
 
       {/* Hosts Mapping */}
-      <div className="gcard rv p-5">
-        <h2 className="text-sm font-medium text-ink">Hosts Mapping</h2>
-        {env.hostsSourceUrl ? (
-          <div className="mt-1.5 space-y-1 text-xs text-ink-2">
-            <p>
-              {hostsCount !== null ? (
-                <>
-                  已映射 <span className="font-medium text-ink">{hostsCount}</span> 个域名
-                </>
-              ) : (
-                '尚未有运行实例固化映射'
-              )}
-              {' · 来源 '}
-              <span className="font-mono text-[11px]">{env.hostsSourceUrl}</span>
-            </p>
-            <p className="text-[11px] text-ink-3">
-              实例启动时现拉最新配置，经 --host-resolver-rules 注入，进程级隔离、不改系统 hosts
-            </p>
-          </div>
-        ) : (
-          <p className="mt-1.5 text-xs text-ink-3">未配置 hosts 源（实例使用系统 DNS）</p>
-        )}
-      </div>
+      <HostsMappingCard env={env} hostsCount={hostsCount} onSaved={refresh} />
     </div>
   );
 }

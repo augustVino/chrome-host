@@ -103,6 +103,10 @@ fn routes(state: ApiState) -> Router {
             get(crate::api::environments::status),
         )
         .route(
+            "/api/v1/environments/{id}/hosts/refresh",
+            post(crate::api::environments::refresh_hosts),
+        )
+        .route(
             "/api/v1/environments/{id}/login-profile",
             get(crate::api::login_profiles::get),
         )

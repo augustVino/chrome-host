@@ -292,6 +292,8 @@ mod tests {
         envs.insert(&Environment {
             id: "env_a".into(),
             name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,
@@ -326,6 +328,8 @@ mod tests {
         envs.insert(&Environment {
             id: "env_a".into(),
             name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,
@@ -363,6 +367,8 @@ mod tests {
         envs.insert(&Environment {
             id: "env_a".into(),
             name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,
@@ -395,6 +401,8 @@ mod tests {
         envs.insert(&Environment {
             id: "env_a".into(),
             name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,
@@ -407,6 +415,8 @@ mod tests {
         envs.insert(&Environment {
             id: "env_b".into(),
             name: "B".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,

@@ -10,13 +10,31 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 来源：src-tauri/src/domain/environment.rs `HostsSourceType`（lowercase 两变体）。
+/// `Unknown` 兜底（与 InstanceStatus 同理）：服务端未来新增类型时旧 CLI 反序列化为 Unknown
+/// 而不是报错；命令层显示为 "unknown"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostsSourceType {
+    Local,
+    Remote,
+    #[serde(other)]
+    Unknown,
+}
+
 /// 来源：src-tauri/src/domain/environment.rs `Environment`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Environment {
     pub id: String,
     pub name: String,
-    /// 动态 hosts 配置源 URL，可空
+    /// hosts 源类型；旧服务端无此字段 → None（命令层回退按 hostsSourceUrl 推导显示）
+    #[serde(default)]
+    pub hosts_source_type: Option<HostsSourceType>,
+    /// local 源 hosts 文本，可空
+    #[serde(default)]
+    pub hosts_local_text: Option<String>,
+    /// remote 源 URL，可空
     pub hosts_source_url: Option<String>,
     pub icon: Option<String>,
     /// 附加启动参数（高级逃生口）
@@ -27,6 +45,15 @@ pub struct Environment {
     pub session_capture: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// 来源：POST /api/v1/environments/{id}/hosts/refresh 响应（api/environments.rs refresh_hosts）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsRefreshResult {
+    pub environment_id: String,
+    pub rules: usize,
+    pub updated_instances: Vec<String>,
 }
 
 /// 来源：src-tauri/src/application/environment_service.rs `EnvironmentSummary`。
