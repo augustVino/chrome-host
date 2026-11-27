@@ -298,6 +298,7 @@ mod tests {
             profile_dir: format!("/tmp/health/{id}"),
             pid: None,
             cdp_port: Some(port),
+            proxy_port: None,
             status,
             host_rules: None,
             browser_version: None,

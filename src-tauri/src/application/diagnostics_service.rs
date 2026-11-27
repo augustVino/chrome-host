@@ -610,6 +610,7 @@ mod tests {
             profile_dir: "/tmp/x".into(),
             pid: None,
             cdp_port: Some(9333),
+            proxy_port: None,
             status: InstanceStatus::Running,
             host_rules: None,
             browser_version: None,
