@@ -531,6 +531,7 @@ mod tests {
             profile_dir: "/tmp/x".into(),
             pid: None,
             cdp_port: Some(9333),
+            proxy_port: None,
             status: InstanceStatus::Starting,
             host_rules: None,
             browser_version: None,
@@ -545,7 +546,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp_millis();
         Environment {
             id: "env_test".into(),
-            name: "qapub".into(),
+            name: "staging".into(),
             hosts_source_url: None,
             icon: None,
             startup_args: None,
@@ -747,7 +748,7 @@ mod tests {
 
         // env-label 配置 = 设置公式烘入 config.js
         let js = std::fs::read_to_string(label.join("config.js")).unwrap();
-        assert!(js.contains("qapub · Chrome #1"), "标签文本烘焙: {js}");
+        assert!(js.contains("staging · Chrome #1"), "标签文本烘焙: {js}");
         assert!(js.contains("bottom-left"), "位置取全局设置默认: {js}");
 
         // net-rules 配置 = 表内原始配置编译为 DNR 规则（per-env 覆盖全局）
