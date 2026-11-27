@@ -42,7 +42,7 @@ use serde_json::json;
 use crate::cli::page::SnapFlags;
 use crate::client::AgentClient;
 use crate::error::CliError;
-use crate::model::{ExtensionStatus, ExtensionType, InstanceStatus, LoginProfileStatus};
+use crate::model::{ExtensionStatus, ExtensionType, InstanceStatus, KernelStatus, LoginProfileStatus};
 
 // ---------------------------------------------------------------------------
 // canned 数据：与 src-tauri 服务端真实 serde 线上形态逐字段对齐（含 CJK、null、flatten）
@@ -138,12 +138,10 @@ fn canned_extension() -> serde_json::Value {
 
 fn canned_kernel_status() -> serde_json::Value {
     json!({
-        "installed": true,
-        "version": "131.0.6778.204",
-        "pinnedVersion": "131.0.6778.204",
-        "upgradeAvailable": false,
-        "downloading": false,
-        "binaryPath": "/tmp/kernel/chrome"
+        "found": true,
+        "path": "/usr/bin/google-chrome",
+        "version": "142.0.7444.60",
+        "source": "detected"
     })
 }
 
@@ -152,7 +150,7 @@ fn canned_health() -> serde_json::Value {
         "version": "0.0.0-test",
         "ok": true,
         "checks": [
-            { "name": "kernel", "ok": true, "detail": "Chrome for Testing 就绪", "suggestion": null },
+            { "name": "kernel", "ok": true, "detail": "Google Chrome 142.0.7444.60 就绪: /usr/bin/google-chrome（来源：detected）", "suggestion": null },
             { "name": "database", "ok": true, "detail": "SQLite 完整性校验通过（integrity_check: ok）", "suggestion": null }
         ],
         "counts": { "environments": 1, "instances": 2, "running": 1, "extensions": 1 }
@@ -608,15 +606,6 @@ fn fixture_router() -> Router {
         .route(
             "/api/v1/environments/env_2/login-profile/reset",
             post(|| async { Json(canned_login_profile_view()) }),
-        )
-        // kernel 下载控制：cancel 只回 {"ok"}（无 downloading 字段）—— 形状契约锁的靶点
-        .route(
-            "/api/v1/kernel/download",
-            post(|| async { Json(json!({ "ok": true, "downloading": true })) }),
-        )
-        .route(
-            "/api/v1/kernel/cancel",
-            post(|| async { Json(json!({ "ok": true })) }),
         )
         // —— page 控制命令族（P2-C）：正常响应 + 参数透传 echo + 错误样本 ——
         .route(
@@ -1265,17 +1254,16 @@ fn resident_diagnostics_endpoints() {
     assert_eq!(exit::from_cli_error(&err).as_u8(), 5);
 }
 
-/// runtime + health：CftStatus / HealthReport（checks + counts）
+/// runtime + health：KernelStatus（系统 Chrome 定位结果四键）/ HealthReport（checks + counts）
 #[test]
 fn kernel_status_and_health_decode() {
     let client = test_client();
 
     let kernel = client.kernel_status().expect("kernel_status 应成功");
-    assert!(kernel.installed);
-    assert_eq!(kernel.pinned_version, "131.0.6778.204");
-    assert_eq!(kernel.version.as_deref(), Some("131.0.6778.204"));
-    assert!(!kernel.downloading);
-    assert!(kernel.binary_path.is_some());
+    assert!(kernel.found);
+    assert_eq!(kernel.version.as_deref(), Some("142.0.7444.60"));
+    assert_eq!(kernel.path.as_deref(), Some("/usr/bin/google-chrome"));
+    assert_eq!(kernel.source.as_deref(), Some("detected"));
 
     let report = client.health().expect("health 应成功");
     assert!(report.ok);
@@ -1291,7 +1279,7 @@ fn kernel_status_and_health_decode() {
 
 // ---------------------------------------------------------------------------
 // 扩展方法面：instance 轻量轮询/标签页自动化/activity/env status/
-// settings/login-profile/kernel 下载控制
+// settings/login-profile
 // ---------------------------------------------------------------------------
 
 /// instance 扩展面：status 精简视图 / tabs（正常 + 空数组）/ navigate / focus + 409
@@ -1387,6 +1375,8 @@ fn settings_get_and_update_contract() {
     assert_eq!(view.env_label_position, "top-left");
     assert_eq!(view.env_label_color, "red");
     assert_eq!(view.default_start_url, "https://example.com/");
+    // 0.8.0 新增字段：服务端未返回时 serde default 兑底为空（不破 decode）
+    assert_eq!(view.chrome_path, "");
 
     // PUT body 由命令层组装，client 层只透传（fixture 是 canned 契约，不回显 body）
     let updated = client
@@ -1494,19 +1484,16 @@ fn login_profile_status_snake_case_and_unknown_fallback() {
     assert_eq!(unknown, LoginProfileStatus::Unknown);
 }
 
-/// kernel download + cancel —— cancel 响应**只回 {"ok"}（无 downloading 字段）**，
-/// 这是形状契约锁：若误用带 downloading 的联合 DTO，缺字段 decode → Protocol，本测试必红
+/// kernel/status 未找到形态：path/version/source 三键 null 必须可解码（Option 契约），
+/// found=false 不是进程错误
 #[test]
-fn kernel_download_and_cancel_decode() {
-    let client = test_client();
-
-    let download = client.kernel_download().expect("kernel_download 应成功");
-    assert!(download.ok);
-    assert!(download.downloading);
-
-    // 只含 ok 的响应体能正常解码（联合 DTO 假设下此行必炸 Protocol）
-    let cancelled = client.kernel_cancel().expect("kernel_cancel 应成功");
-    assert!(cancelled.ok);
+fn kernel_status_not_found_decodes_with_nulls() {
+    let kernel: KernelStatus = serde_json::from_value(json!({
+        "found": false, "path": null, "version": null, "source": null
+    }))
+    .expect("未找到形态应可解码");
+    assert!(!kernel.found);
+    assert!(kernel.path.is_none() && kernel.version.is_none() && kernel.source.is_none());
 }
 
 /// page 控制命令族（P2-C）全方法面：正常响应解包、请求体/query 透传

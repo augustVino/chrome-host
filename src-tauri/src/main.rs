@@ -33,7 +33,7 @@ use infrastructure::db::repositories::extension_config_repository::ExtensionConf
 use infrastructure::db::repositories::extension_repository::ExtensionRepository;
 use infrastructure::db::repositories::instance_repository::InstanceRepository;
 use infrastructure::db::repositories::login_profile_repository::LoginProfileRepository;
-use infrastructure::kernel::KernelManager;
+use infrastructure::kernel::{ChromeLocator, prune_legacy_kernel_dir};
 use infrastructure::paths::AppPaths;
 use infrastructure::process::DefaultProcessManager;
 use infrastructure::settings;
@@ -102,10 +102,16 @@ fn main() {
             let service_pool = pool.clone(); // Activity / SettingsService 共用
 
             // 基础设施服务
-            let kernel = Arc::new(KernelManager::new(paths.kernel_root()));
             let process: Arc<dyn infrastructure::process::ProcessManager> =
                 Arc::new(DefaultProcessManager::new());
             let settings_service = Arc::new(SettingsService::new(service_pool.clone()));
+            // Chrome 定位器：覆盖路径读 Settings.chromePath（空 → None 自动探测）。
+            // 须在 SettingsService 之后构造。覆盖路径为启动期一次读取：保存新 chromePath
+            // 后需重启应用才生效（定位器无状态通知机制；Settings 页已明示）
+            let chrome_path = settings_service.get()?.chrome_path;
+            let chrome = Arc::new(ChromeLocator::new(
+                (!chrome_path.is_empty()).then(|| std::path::PathBuf::from(chrome_path)),
+            ));
 
             // 应用服务（reconciler 先行，env/instance 服务共享）
             let activity = Arc::new(Activity::new(handle.clone(), service_pool.clone()));
@@ -180,7 +186,7 @@ fn main() {
             let page = Arc::new(PageService::new(ins_repo.clone()));
             let health = Arc::new(HealthService::new(
                 pool.clone(),
-                kernel.clone(),
+                chrome.clone(),
                 paths.clone(),
                 env_repo.clone(),
                 ins_repo.clone(),
@@ -201,7 +207,7 @@ fn main() {
             let instance_service = Arc::new(InstanceService::new(
                 env_repo,
                 ins_repo.clone(),
-                kernel.clone(),
+                chrome.clone(),
                 process,
                 reconciler.clone(),
                 profile_service.clone(),
@@ -213,7 +219,6 @@ fn main() {
                 Arc::new(ExtensionConfigRepository::new(service_pool.clone())),
                 settings_service.clone(),
                 paths.clone(),
-                handle.clone(),
             ));
 
             // 打破 Arc 循环：watcher 通过 Weak 回引服务执行重启
@@ -225,6 +230,10 @@ fn main() {
             keep_alive.scan_register();
             // 孤儿物化目录对账（删除编排补齐前的历史残留，一次清）
             instance_service.prune_orphan_generated_extensions();
+            // 旧版 CfT 内核目录（~150MB+）清理：0.8.0 起内核换系统 Chrome，不再需要
+            if prune_legacy_kernel_dir(&paths.root) {
+                tracing::info!("已清理旧版 Chrome for Testing 内核目录");
+            }
             // 存活实例重挂常驻诊断 watcher（应用重启丢进程内 registry）
             instance_service.reattach_diagnostics_watchers();
             // Capturing 卡死状态恢复（mark_capturing 与 mark_ready 之间崩溃遗留）
@@ -326,7 +335,7 @@ fn main() {
                 page,
                 activity,
                 health,
-                kernel,
+                chrome,
                 tunnel: tunnel.clone(),
                 sessions: sessions.clone(),
                 app: handle.clone(),
