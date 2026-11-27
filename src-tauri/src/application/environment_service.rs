@@ -69,12 +69,13 @@ impl EnvironmentService {
     }
 
     /// PATCH 部分更新。hosts 三字段变化时对终值前移校验（失败即 400/500，不落库），
-    /// 并返回解析出的规则供 api handler 热更新运行中实例（编排点在 handler：本服务不持有
+    /// 并返回规则供 api handler 热更新运行中实例（编排点在 handler：本服务不持有
     /// InstanceService，后者已反向持有 env_repo；与 settings::put 调 tunnel.apply 同款）。
-    /// 返回 rules 的三种情况：hosts 未动 → None（PATCH 名称不该出网络）；动了且终值为空
-    ///（用户清空 hosts）→ None（运行中实例保留旧规则直至重启——任务书只要求非 None 时热更新，
-    /// 清空场景下「让代理整表换空」会使实例内域名全部走系统 DNS，与用户预期不一定一致，
-    /// 首版不做，留痕）；动了且非空 → Some(rules)。
+    /// 返回 rules 的三态：hosts 未动 → None（不触发热更新，PATCH 名称不该出网络）；
+    /// 动了且终值为空（用户清空 hosts）→ Some(空表)，代理整表换空 → 全未命中 → 直连，
+    /// 即时生效（否则运行中实例仍按旧规则走代理且 UI 无提示，是静默不一致）；
+    /// 动了且非空 → Some(rules)。
+    /// instances.host_rules 快照不动：那是启动时快照（证据语义），热更新不改它。
     /// 其他字段变化仅影响之后启动的 Instance。
     pub async fn update(
         &self,
@@ -86,11 +87,7 @@ impl EnvironmentService {
 
         // 终值校验：只对应用 patch 后的 hosts_source() resolve，避免「改了 A 字段
         // 却因 B 字段存量问题被拦」；hosts 字段未动则不重拉
-        let rules = if source_changed {
-            resolver::resolve(&env.hosts_source()).await?
-        } else {
-            None
-        };
+        let rules = rules_after_patch(source_changed, &env.hosts_source()).await?;
 
         self.envs.update(&env)?;
 
@@ -345,6 +342,21 @@ fn apply_patch(
     Ok((env, source_changed))
 }
 
+/// PATCH 后的热更新规则三态（纯函数供单测，update 内联调用）：
+/// - hosts 未动 → None（handler 不调 update_hosts_runtime）
+/// - 动了且终值为空 → Some(空表)：resolve 对 None 返回 Ok(None)，unwrap_or_default 得空表，
+///   代理整表换空 → 全未命中 → 直连，清空即时生效
+/// - 动了且非空 → Some(rules)
+async fn rules_after_patch(
+    source_changed: bool,
+    source: &HostsSource,
+) -> Result<Option<HostRules>, AppError> {
+    if !source_changed {
+        return Ok(None);
+    }
+    Ok(Some(resolver::resolve(source).await?.unwrap_or_default()))
+}
+
 fn parse_session_capture(s: Option<&str>) -> Result<crate::domain::environment::SessionCapture, AppError> {
     match s {
         None => Ok(crate::domain::environment::SessionCapture::FirstLogin),
@@ -583,10 +595,12 @@ mod tests {
         assert!(!changed, "文本原样重传不触发热更新");
     }
 
-    /// 清空 hosts（显式置空 → 终值 None）：changed=true 且 rules=None → handler 不调热更新。
-    /// 注意 create/update 的 resolve 对 None 返回 Ok(None)，不会报 HOSTS_EMPTY
+    /// 清空 hosts（显式置空 → 终值 None）：changed=true 且 rules=Some(空表)，
+    /// handler 用空表调 update_hosts_runtime → 代理整表换空 → 运行中实例直连（即时生效，
+    /// 不是「保留旧规则直至重启」——那是静默不一致，review 二轮打回点）。
+    /// resolve 对 None 返回 Ok(None)，不报 HOSTS_EMPTY
     #[tokio::test]
-    async fn patch_clearing_hosts_yields_none_rules() {
+    async fn patch_clearing_hosts_yields_empty_rules() {
         let (env, changed) = apply_patch(
             base_env(),
             patch_input(r#"{"hostsSourceUrl":null}"#),
@@ -594,7 +608,21 @@ mod tests {
         .unwrap();
         assert!(changed);
         assert_eq!(env.hosts_source(), HostsSource::None);
-        assert!(resolver::resolve(&env.hosts_source()).await.unwrap().is_none());
+        let rules = rules_after_patch(changed, &env.hosts_source()).await.unwrap();
+        assert!(rules.as_ref().is_some_and(|r| r.is_empty()), "清空 → Some(空表)而非 None");
+    }
+
+    /// hosts 未动 → None；动了且非空 → Some(非空表)：三态的另两态
+    #[tokio::test]
+    async fn rules_after_patch_three_states() {
+        let url = spawn_hosts_upstream("10.5.5.5 t.test\n").await;
+        let (_, source) = build_create(create_input(&format!(
+            r#"{{"name":"a","hostsSourceType":"remote","hostsSourceUrl":"{url}"}}"#
+        )))
+        .unwrap();
+        assert_eq!(rules_after_patch(false, &source).await.unwrap(), None, "未动 → None");
+        let some = rules_after_patch(true, &source).await.unwrap().expect("动了非空 → Some");
+        assert!(some.to_snapshot_json().contains("t.test"));
     }
 
     /// 非法 hostsSourceType / sessionCapture → 明确 400 码
