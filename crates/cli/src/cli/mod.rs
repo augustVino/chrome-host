@@ -99,7 +99,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: settings::SettingsCommands,
     },
-    /// 内核（Chrome for Testing）状态
+    /// 内核（系统 Google Chrome）定位状态
     Runtime {
         /// runtime 子命令（version/list）
         #[command(subcommand)]

@@ -27,9 +27,6 @@ pub enum AppError {
     #[error("JSON 错误: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("Zip 错误: {0}")]
-    Zip(#[from] zip::result::ZipError),
-
     #[error("连接池错误: {0}")]
     Pool(String),
 }

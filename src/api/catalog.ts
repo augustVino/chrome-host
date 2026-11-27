@@ -435,7 +435,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'PUT',
         path: '/settings',
         desc: '更新设置（部分更新）',
-        body: '{ "developerMode": true }',
+        body: '{ "developerMode": true, "chromePath": "/usr/bin/google-chrome" }',
       },
     ],
   },
@@ -453,9 +453,11 @@ export const API_CATALOG: CatalogGroup[] = [
   {
     group: 'Kernel',
     items: [
-      { method: 'GET', path: '/kernel/status', desc: '内核状态（pinned/本地版本/下载进度）' },
-      { method: 'POST', path: '/kernel/download', desc: '下载/升级内核' },
-      { method: 'POST', path: '/kernel/cancel', desc: '取消下载' },
+      {
+        method: 'GET',
+        path: '/kernel/status',
+        desc: '浏览器内核状态（系统 Google Chrome 定位结果：found/version/path/source）',
+      },
     ],
   },
   {

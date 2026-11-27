@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::AppHandle;
 use uuid::Uuid;
 
 use crate::domain::environment::Environment;
@@ -16,7 +15,7 @@ use crate::infrastructure::db::repositories::environment_repository::Environment
 use crate::infrastructure::db::repositories::extension_config_repository::ExtensionConfigRepository;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
 use crate::infrastructure::hosts;
-use crate::infrastructure::kernel::KernelManager;
+use crate::infrastructure::kernel::ChromeLocator;
 use crate::infrastructure::paths::AppPaths;
 use crate::infrastructure::platform;
 use crate::infrastructure::process::port_allocator;
@@ -58,7 +57,7 @@ pub struct InstanceView {
 pub struct InstanceService {
     envs: Arc<EnvironmentRepository>,
     instances: Arc<InstanceRepository>,
-    kernel: Arc<KernelManager>,
+    chrome: Arc<ChromeLocator>,
     process: Arc<dyn ProcessManager>,
     reconciler: Arc<Reconciler>,
     profiles: Arc<ProfileService>,
@@ -72,7 +71,6 @@ pub struct InstanceService {
     extension_configs: Arc<ExtensionConfigRepository>,
     settings: Arc<SettingsService>,
     paths: AppPaths,
-    app: AppHandle,
 }
 
 impl InstanceService {
@@ -80,7 +78,7 @@ impl InstanceService {
     pub fn new(
         envs: Arc<EnvironmentRepository>,
         instances: Arc<InstanceRepository>,
-        kernel: Arc<KernelManager>,
+        chrome: Arc<ChromeLocator>,
         process: Arc<dyn ProcessManager>,
         reconciler: Arc<Reconciler>,
         profiles: Arc<ProfileService>,
@@ -92,12 +90,11 @@ impl InstanceService {
         extension_configs: Arc<ExtensionConfigRepository>,
         settings: Arc<SettingsService>,
         paths: AppPaths,
-        app: AppHandle,
     ) -> Self {
         InstanceService {
             envs,
             instances,
-            kernel,
+            chrome,
             process,
             reconciler,
             profiles,
@@ -109,7 +106,6 @@ impl InstanceService {
             extension_configs,
             settings,
             paths,
-            app,
         }
     }
 
@@ -267,12 +263,12 @@ impl InstanceService {
             );
         }
 
-        // 2. 内核就绪（未装则下载，进度经 kernel-download 事件推送）
-        let executable = match self.kernel.ensure_ready(&self.app).await {
+        // 2. 内核定位（系统 Google Chrome；未找到 → KERNEL_NOT_READY，错误码不变）
+        let executable = match self.chrome.locate() {
             Ok(path) => path,
             Err(e) => {
                 self.mark_error(&ins.id);
-                return Err(AppError::business(500, "KERNEL_NOT_READY", e));
+                return Err(e);
             }
         };
 
