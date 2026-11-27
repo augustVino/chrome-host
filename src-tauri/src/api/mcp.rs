@@ -855,11 +855,15 @@ impl ChromeHostMcp {
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
             let (env, rules) = self.state.env_service.refresh_hosts(&a.environment_id).await?;
-            // TODO(lead): rebase P2 后调 instance_service.update_hosts_runtime 并填 updatedInstances
+            let updated = self
+                .state
+                .instance_service
+                .update_hosts_runtime(&a.environment_id, &rules)
+                .await;
             Ok(serde_json::json!({
                 "environmentId": env.id,
                 "rules": rules.len(),
-                "updatedInstances": Vec::<String>::new(),
+                "updatedInstances": updated,
             }))
         })
         .await
@@ -878,14 +882,20 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<SetKeepAliveArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
-            self.state.env_service.update(
-                &a.environment_id,
-                crate::domain::environment::UpdateEnvironmentInput {
-                    keep_alive: Some(a.keep_alive),
-                    ..Default::default()
-                },
-            )
+        // 只改 keepAlive，hosts 三字段不动 → rules 必为 None，不触发热更新，只取 env
+        run(|| async {
+            let (env, _) = self
+                .state
+                .env_service
+                .update(
+                    &a.environment_id,
+                    crate::domain::environment::UpdateEnvironmentInput {
+                        keep_alive: Some(a.keep_alive),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            Ok(env)
         })
         .await
     }
