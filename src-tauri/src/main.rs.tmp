@@ -36,6 +36,7 @@ use infrastructure::db::repositories::login_profile_repository::LoginProfileRepo
 use infrastructure::kernel::{ChromeLocator, prune_legacy_kernel_dir};
 use infrastructure::paths::AppPaths;
 use infrastructure::process::DefaultProcessManager;
+use infrastructure::proxy::ProxyRegistry;
 use infrastructure::settings;
 
 /// 本机集成自愈（仅 release）：应用升级换包后修复失效的自启 plist 与 PATH 符号链接。
@@ -104,6 +105,9 @@ fn main() {
             // 基础设施服务
             let process: Arc<dyn infrastructure::process::ProcessManager> =
                 Arc::new(DefaultProcessManager::new());
+            // 实例本地正向代理注册表（进程内态；启动对账后为存活实例重挂）
+            let proxies: Arc<dyn infrastructure::proxy::ProxyManager> =
+                Arc::new(ProxyRegistry::new());
             let settings_service = Arc::new(SettingsService::new(service_pool.clone()));
             // Chrome 定位器：覆盖路径读 Settings.chromePath（空 → None 自动探测）。
             // 须在 SettingsService 之后构造。覆盖路径为启动期一次读取：保存新 chromePath
@@ -209,6 +213,7 @@ fn main() {
                 ins_repo.clone(),
                 chrome.clone(),
                 process,
+                proxies,
                 reconciler.clone(),
                 profile_service.clone(),
                 session_service.clone(),
@@ -236,6 +241,8 @@ fn main() {
             }
             // 存活实例重挂常驻诊断 watcher（应用重启丢进程内 registry）
             instance_service.reattach_diagnostics_watchers();
+            // 存活实例重挂代理（Chrome 仍指向 --proxy-server 端口，代理不在则全部请求失败）
+            tauri::async_runtime::block_on(instance_service.reattach_proxies());
             // Capturing 卡死状态恢复（mark_capturing 与 mark_ready 之间崩溃遗留）
             profile_service.recover_stale_capturing();
 
