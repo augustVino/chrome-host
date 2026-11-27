@@ -7,6 +7,7 @@ use tauri::AppHandle;
 use uuid::Uuid;
 
 use crate::domain::environment::Environment;
+use crate::domain::hosts::HostRules;
 use crate::domain::instance::{self as instance_domain, Instance, InstanceStatus, RuntimeUpdate};
 use crate::domain::page_control::validate_http_url;
 use crate::error::AppError;
@@ -21,6 +22,7 @@ use crate::infrastructure::paths::AppPaths;
 use crate::infrastructure::platform;
 use crate::infrastructure::process::port_allocator;
 use crate::infrastructure::process::{LaunchSpec, ProcessManager};
+use crate::infrastructure::proxy::ProxyManager;
 use crate::infrastructure::session_vault;
 
 use super::activity::Activity;
@@ -60,6 +62,8 @@ pub struct InstanceService {
     instances: Arc<InstanceRepository>,
     kernel: Arc<KernelManager>,
     process: Arc<dyn ProcessManager>,
+    /// 实例本地正向代理（hosts 注入通道，规则热更新即刻生效）
+    proxies: Arc<dyn ProxyManager>,
     reconciler: Arc<Reconciler>,
     profiles: Arc<ProfileService>,
     sessions: Arc<SessionService>,
@@ -82,6 +86,7 @@ impl InstanceService {
         instances: Arc<InstanceRepository>,
         kernel: Arc<KernelManager>,
         process: Arc<dyn ProcessManager>,
+        proxies: Arc<dyn ProxyManager>,
         reconciler: Arc<Reconciler>,
         profiles: Arc<ProfileService>,
         sessions: Arc<SessionService>,
@@ -99,6 +104,7 @@ impl InstanceService {
             instances,
             kernel,
             process,
+            proxies,
             reconciler,
             profiles,
             sessions,
@@ -128,10 +134,13 @@ impl InstanceService {
             }
         }
 
-        // 1. 分配 ID 与 CDP 端口
+        // 1. 分配 ID 与 CDP 端口；代理端口同步分配（两段端口区间独立，重启复用）
         let id = format!("ins_{}", Uuid::new_v4());
         let used = self.instances.used_ports()?;
         let port = port_allocator::allocate(port_allocator::START_PORT, &used).await?;
+        let used_proxy = self.instances.used_proxy_ports()?;
+        let proxy_port =
+            port_allocator::allocate(port_allocator::PROXY_START_PORT, &used_proxy).await?;
 
         // 2. 实例独立 profile 目录+ 登录态克隆（端口分配后、hosts 解析前）。
         //    未配置/未就绪/降级 → None，实例照常创建。
@@ -149,6 +158,7 @@ impl InstanceService {
             profile_dir: profile_dir.to_string_lossy().to_string(),
             pid: None,
             cdp_port: Some(port),
+            proxy_port: Some(proxy_port),
             status: InstanceStatus::Starting,
             host_rules: None,
             browser_version: None,
@@ -175,33 +185,59 @@ impl InstanceService {
 
     /// start 前的端口预检：被占时先尝试清理本实例残留进程并等待释放（Chrome 退出异步），
     /// 仍被外部进程占用才报 409。
+    /// start 前的端口预检：被占时先尝试清理本实例残留进程/代理并等待释放（Chrome 退出、
+    /// listener drop 都是异步），仍被外部进程占用才报 409。
     async fn ensure_port_ready(&self, ins: &Instance) -> Result<(), AppError> {
         let port = ins
             .cdp_port
             .ok_or_else(|| AppError::internal("实例缺少 CDP 端口"))?;
-        if port_allocator::is_free(port).await {
-            return Ok(());
+        if !port_allocator::is_free(port).await {
+            // 可能是本实例旧进程未退透：终止并等待端口释放（≤3s）
+            if let Some(pid) = ins.pid {
+                if self
+                    .process
+                    .is_alive(pid, std::path::Path::new(&ins.profile_dir))?
+                {
+                    tracing::info!("[start] 端口 {port} 被本实例旧进程占用，先终止: pid={pid}");
+                    self.process.terminate(pid)?;
+                }
+            }
+            for _ in 0..30 {
+                if port_allocator::is_free(port).await {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            return Err(AppError::conflict(
+                "CDP_PORT_UNAVAILABLE",
+                format!("端口 {port} 已被占用，无法启动实例 {}", ins.id),
+            ));
         }
-        // 可能是本实例旧进程未退透：终止并等待端口释放（≤3s）
-        if let Some(pid) = ins.pid {
-            if self
-                .process
-                .is_alive(pid, std::path::Path::new(&ins.profile_dir))?
-            {
-                tracing::info!("[start] 端口 {port} 被本实例旧进程占用，先终止: pid={pid}");
-                self.process.terminate(pid)?;
+        // 代理端口预检同构：本实例上一代代理可能仍在注册表（stop 后残留），
+        // 先 shutdown 再等；被外部进程占用 → 409 PROXY_PORT_UNAVAILABLE。
+        // 无代理端口的实例（旧库存量行）跳过
+        if let Some(proxy_port) = ins.proxy_port {
+            if !port_allocator::is_free(proxy_port).await {
+                if self.proxies.is_running(&ins.id) {
+                    tracing::info!(
+                        "[start] 代理端口 {proxy_port} 被本实例旧代理占用，先关闭: ins={}",
+                        ins.id
+                    );
+                    self.proxies.shutdown(&ins.id).await;
+                }
+                for _ in 0..30 {
+                    if port_allocator::is_free(proxy_port).await {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                return Err(AppError::conflict(
+                    "PROXY_PORT_UNAVAILABLE",
+                    format!("代理端口 {proxy_port} 已被占用，无法启动实例 {}", ins.id),
+                ));
             }
         }
-        for _ in 0..30 {
-            if port_allocator::is_free(port).await {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        Err(AppError::conflict(
-            "CDP_PORT_UNAVAILABLE",
-            format!("端口 {port} 已被占用，无法启动实例 {}", ins.id),
-        ))
+        Ok(())
     }
 
     /// 启动已停止/失败实例：按原配置重新拉起，hosts 现拉最新。
@@ -265,26 +301,33 @@ impl InstanceService {
                 &ins.id,
                 &format!("{} 条映射", rules.len()),
             );
+            // 启实例本地代理（hosts 注入通道）。端口在创建时已定，这里只 bind；
+            // bind 失败即失败（不起「缺 hosts」的实例，与 hosts 解析失败同纪律）。
+            // 先于 spawn：Chrome 带 --proxy-server 启动，代理必须已在监听
+            let Some(proxy_port) = ins.proxy_port else {
+                self.mark_error(&ins.id);
+                return Err(AppError::internal(format!(
+                    "实例 {} 有 hosts 规则但缺少代理端口",
+                    ins.id
+                )));
+            };
+            if let Err(e) = self.proxies.start(&ins.id, proxy_port, rules.clone()).await {
+                self.mark_error(&ins.id);
+                return Err(e);
+            }
         }
 
         // 2. 内核就绪（未装则下载，进度经 kernel-download 事件推送）
         let executable = match self.kernel.ensure_ready(&self.app).await {
             Ok(path) => path,
             Err(e) => {
-                self.mark_error(&ins.id);
+                self.cleanup_failed_launch(&ins.id).await;
                 return Err(AppError::business(500, "KERNEL_NOT_READY", e));
             }
         };
 
-        // 3. 启动参数：DNS 注入与 no-proxy 成对出现
+        // 3. 启动参数：hosts 注入改走本地代理（LaunchSpec.proxy_port），此处只剩 startupArgs
         let mut extra_args: Vec<String> = Vec::new();
-        if let Some(rules) = &rules {
-            extra_args.push(format!(
-                "--host-resolver-rules={}",
-                rules.to_resolver_rules()
-            ));
-            extra_args.push("--no-proxy-server".to_string());
-        }
         if let Some(args) = &env.startup_args {
             extra_args.extend(args.split_whitespace().map(str::to_string));
         }
@@ -326,6 +369,8 @@ impl InstanceService {
             executable,
             user_data_dir: PathBuf::from(&ins.profile_dir),
             cdp_port: ins.cdp_port.unwrap_or_default(),
+            // 无 hosts 规则 → 不启代理、Chrome 不带 --proxy-server（按系统设置走）
+            proxy_port: if rules.is_some() { ins.proxy_port } else { None },
             extra_args,
         };
 
@@ -333,7 +378,7 @@ impl InstanceService {
         let pid = match self.process.launch(&spec) {
             Ok(pid) => pid,
             Err(e) => {
-                self.mark_error(&ins.id);
+                self.cleanup_failed_launch(&ins.id).await;
                 return Err(e);
             }
         };
@@ -392,9 +437,9 @@ impl InstanceService {
                 );
             }
             Err(_) => {
-                // 起了但 CDP 不可达：杀进程 + error
+                // 起了但 CDP 不可达：杀进程 + 停代理 + error
                 let _ = self.process.terminate(pid);
-                self.mark_error(&ins.id);
+                self.cleanup_failed_launch(&ins.id).await;
                 return Err(AppError::business(
                     500,
                     "INSTANCE_START_FAILED",
@@ -455,6 +500,9 @@ impl InstanceService {
             }
         }
 
+        // 停代理（停 accept；已建立连接不动，Chrome 退出自然断）。在 terminate 之前：
+        // stop 语义已定，无需再为将退出的 Chrome 接受新连接
+        self.proxies.shutdown(id).await;
         if let Some(pid) = ins.pid {
             // 身份层挂钩 A：terminate 前经 CDP 导出实例 Cookie（尽力而为，不阻塞停止）
             self.sessions.on_instance_stopping(&ins).await;
@@ -486,6 +534,7 @@ impl InstanceService {
                 continue;
             }
             self.keep_alive.cancel(&ins.id);
+            self.proxies.shutdown(&ins.id).await;
             // 身份层挂钩（同 stop：导出 → 停止 → 策略升级）；CAS 置位防与
             // 退出 watcher 双 promote（见 stop 的注释）
             self.sessions.on_instance_stopping(&ins).await;
@@ -720,6 +769,8 @@ impl InstanceService {
             ));
         }
         self.keep_alive.cancel(id);
+        // 代理随实例删除（停实例时已 shutdown；此处兼底 error/stopped 残留）
+        self.proxies.shutdown(id).await;
 
         let dir = std::path::Path::new(&ins.profile_dir);
         if let Err(e) = std::fs::remove_dir_all(dir) {
@@ -783,6 +834,74 @@ impl InstanceService {
         }
     }
 
+    /// 启动重挂实例代理：应用重启丢进程内 ProxyRegistry，对账确认存活且带 hosts 规则
+    /// 的实例重新起代理（Chrome 仍指向该端口的 --proxy-server，代理不在则全部
+    /// 请求失败）。规则重新 resolve（现拉），失败仅告警并跳过——这是恢复已运行
+    /// 实例的网络面而非启动实例，不改「拉取失败即失败」纪律。
+    /// main 启动编排（reconcile_all、reattach_diagnostics_watchers 之后）调用
+    pub async fn reattach_proxies(&self) {
+        let rows = match self.instances.list_all() {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("[proxy] 实例表读取失败，跳过代理重挂: {e}");
+                return;
+            }
+        };
+        let mut n = 0;
+        for ins in rows.iter().filter(|i| i.status.is_alive_status()) {
+            // 无 hosts 规则的实例从未启过代理（Chrome 不带 --proxy-server）
+            if ins.host_rules.is_none() {
+                continue;
+            }
+            let Some(port) = ins.proxy_port else {
+                tracing::warn!("[proxy] 实例 {} 有 hosts 规则但无代理端口，跳过重挂", ins.id);
+                continue;
+            };
+            let env = match self.envs.get(&ins.environment_id) {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!("[proxy] 实例 {} 的环境读取失败，跳过重挂: {e}", ins.id);
+                    continue;
+                }
+            };
+            let rules = match hosts::resolver::resolve(env.hosts_source_url.as_deref()).await {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!("[proxy] 实例 {} 的 hosts 规则重拉失败，跳过重挂: {e}", ins.id);
+                    continue;
+                }
+            };
+            match self.proxies.start(&ins.id, port, rules).await {
+                Ok(()) => n += 1,
+                Err(e) => tracing::warn!("[proxy] 实例 {} 代理重挂失败（端口 {port}）: {e}", ins.id),
+            }
+        }
+        if n > 0 {
+            tracing::info!("[proxy] 启动对账为 {} 个存活实例重挂代理", n);
+        }
+    }
+
+    /// hosts 热更新：对该环境所有存活实例的代理整表替换规则，返回更新的实例 id。
+    /// 新连接立即命中新规则（查表在代理内，不经 Chrome DNS 缓存）；未运行的实例
+    /// 不在返回内（下次 start 时现拉最新，本就是既有语义）。供 P4 的 hosts/refresh 调用——
+    /// 调用方在并行任务中，本任务按任务书只实现方法不加端点，合并前暂允许未使用
+    #[allow(dead_code)]
+    pub async fn update_hosts_runtime(&self, env_id: &str, rules: &HostRules) -> Vec<String> {
+        let list = match self.instances.list_by_env(env_id) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!("[proxy] 环境实例列表读取失败，跳过 hosts 热更新: {e}");
+                return Vec::new();
+            }
+        };
+        list.iter()
+            .filter(|i| i.status.is_alive_status())
+            .filter(|i| self.proxies.update_rules(&i.id, rules))
+            .map(|i| i.id.clone())
+            .collect()
+    }
+
     /// 进程退出监听：reaper 线程回收子进程（防僵尸）并事件化退出。
     /// 用户手动关闭 Chrome 窗口 → 此回调立即触发 → DB stopped + 事件 → UI 即时回正。
     /// pid 匹配防止旧实例的迟到回调污染 stop/restart 后的状态。
@@ -844,6 +963,15 @@ impl InstanceService {
             },
         );
         self.emit("instance-error", id);
+    }
+
+    /// 启动失败收尾：置 error + 停本实例代理。代理先于 spawn 启动，spawn 之前
+    /// （内核下载）与 CDP 未就绪两条路径都必须回收，否则监听端口残留到下次
+    /// start 被 ensure_port_ready 误判为「被占用」。同步等待：调用方就在 async
+    /// 上下文，返回前必须已释放端口
+    async fn cleanup_failed_launch(&self, id: &str) {
+        self.mark_error(id);
+        self.proxies.shutdown(id).await;
     }
 
     /// emit 与 Activity 落库同点：服务层禁止直接调 app.emit
@@ -920,6 +1048,7 @@ mod tests {
             profile_dir: "/tmp/x".into(),
             pid: None,
             cdp_port: Some(9333),
+            proxy_port: None,
             status: InstanceStatus::Stopped,
             host_rules: None,
             browser_version: None,

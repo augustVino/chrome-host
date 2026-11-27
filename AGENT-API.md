@@ -67,7 +67,7 @@
 ```json
 [
   {
-    "id": "env_d4285b49-...", "name": "Qapub",
+    "id": "env_d4285b49-...", "name": "Staging",
     "hostsSourceUrl": "http://cfg.example.com/hosts?env=qa",
     "icon": null, "startupArgs": null, "keepAlive": false,
     "createdAt": 1789298923396, "updatedAt": 1789298923396,

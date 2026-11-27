@@ -101,7 +101,7 @@ struct CreateInstanceArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct CreateEnvironmentArgs {
-    #[schemars(description = "环境名，如 qapub")]
+    #[schemars(description = "环境名，如 staging")]
     name: String,
     #[schemars(
         description = "可选 hosts 配置源地址（返回 hosts 格式文本的 http(s) URL）；不传则不做 hosts 注入"

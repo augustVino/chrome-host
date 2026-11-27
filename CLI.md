@@ -102,10 +102,10 @@ chrome-host env delete <env_id> --yes
 ```bash
 $ chrome-host env list                      # table：人读表格（CJK 对齐安全）
 ID                                       NAME    HOSTS-SOURCE        RUNNING  TOTAL
-env_d4285b49-...                         Qapub   http://...          0        1
+env_d4285b49-...                         Staging   http://...          0        1
 
 $ chrome-host env list --json               # json：完整结构，字段冻结
-[ { "id": "env_d4285b49-...", "name": "Qapub", "hostsSourceUrl": "http://...",
+[ { "id": "env_d4285b49-...", "name": "Staging", "hostsSourceUrl": "http://...",
     "runningInstances": 0, "totalInstances": 1, ... } ]
 
 $ chrome-host env list --quiet              # quiet：每行一个 id

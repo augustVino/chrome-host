@@ -34,6 +34,7 @@ fn setup_running() -> Arc<InstanceRepository> {
         profile_dir: "/tmp/x".into(),
         pid: None,
         cdp_port: Some(PORT),
+        proxy_port: None,
         status: InstanceStatus::Running,
         host_rules: None,
         browser_version: None,

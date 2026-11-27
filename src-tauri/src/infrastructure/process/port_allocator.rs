@@ -4,6 +4,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 use crate::error::AppError;
 
 pub const START_PORT: u16 = 9222;
+/// 实例本地代理起始端口：与 CDP 段（9222 起）分开，避免两类端口在同一区间
+/// 交错导致「分配互相跳号」难以排查；18222 起连续 200 个（与 allocate 上限一致）
+pub const PROXY_START_PORT: u16 = 18222;
 const MAX_ATTEMPTS: u16 = 200;
 
 /// 端口分配测试串行锁：测试真实绑定端口，并行会互相干扰
@@ -30,9 +33,11 @@ pub async fn is_free(port: u16) -> bool {
     socket.listen(1).is_ok()
 }
 
-/// 从 start 起找第一个可用 CDP 端口。
+/// 从 start 起找第一个可用端口（CDP 用 START_PORT，代理用 PROXY_START_PORT）。
 /// 可用 = 本机未监听 且 不在 used 集合（DB 已登记端口，含已停止实例）。
-/// 生产从 9222 起；测试传入高位端口避开真实环境占用。
+/// 生产从 start 起算；测试传入高位端口避开真实环境占用。
+/// 端口耗尽的错误码沿用 CDP_PORT_UNAVAILABLE（冻结契约码，CLI 已消费）；
+/// 代理端口在 start 阶段 bind 失败另由 PROXY_PORT_UNAVAILABLE 覆盖
 pub async fn allocate(start: u16, used: &BTreeSet<u16>) -> Result<u16, AppError> {
     for offset in 0..MAX_ATTEMPTS {
         let port = start.saturating_add(offset);
