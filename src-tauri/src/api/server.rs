@@ -192,6 +192,10 @@ fn routes(state: ApiState) -> Router {
             get(crate::api::instances::har),
         )
         .route(
+            "/api/v1/instances/{id}/metrics",
+            get(crate::api::instances::metrics),
+        )
+        .route(
             "/api/v1/instances/{id}/tabs",
             get(crate::api::instances::tabs).post(crate::api::instances::open_tab),
         )
