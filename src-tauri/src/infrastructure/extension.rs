@@ -108,12 +108,29 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), AppError> {
 }
 
 /// manifest.json 最小解析：只取展示元数据；name 缺失视为无效（无有效标识）。
+/// `permissions` 供启动期冲突检测（声明 `proxy` 的扩展会覆盖实例的 `--proxy-server`）。
 #[derive(Debug, Deserialize)]
 pub struct ExtensionManifest {
     pub name: String,
     pub description: Option<String>,
     pub version: Option<String>,
     pub manifest_version: Option<i64>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+}
+
+impl ExtensionManifest {
+    /// 是否声明了 `proxy` 权限（如 ZeroOmega / SwitchyOmega）：这类扩展经
+    /// `chrome.proxy.settings` 接管实例代理，优先级高于启动参数 `--proxy-server`，
+    /// 实例的 hosts 注入会被绕过（流量按扩展自己的代理设置走）。只检测不拦
+    pub fn declares_proxy(&self) -> bool {
+        self.permissions.iter().any(|p| p == "proxy")
+    }
+}
+
+/// 扩展目录是否声明 `proxy` 权限；manifest 读不到按否（加载阶段另有失败告警）
+pub fn declares_proxy_permission(dir: &Path) -> bool {
+    read_manifest(dir).map(|m| m.declares_proxy()).unwrap_or(false)
 }
 
 /// 读取扩展目录的 manifest.json。目录不存在 / 文件不可读 / JSON 解析失败 → Err。
@@ -137,6 +154,22 @@ pub fn read_manifest(dir: &Path) -> Result<ExtensionManifest, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// proxy 权限检测：声明即 true（ZeroOmega 形态），未声明 / 无 permissions 字段为 false
+    #[test]
+    fn detects_proxy_permission() {
+        let dir = std::env::temp_dir().join(format!("cem-ext-proxy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"name":"ZeroOmega","manifest_version":3,"permissions":["proxy","storage"]}"#,
+        )
+        .unwrap();
+        assert!(declares_proxy_permission(&dir));
+        std::fs::write(dir.join("manifest.json"), r#"{"name":"Label","manifest_version":3}"#).unwrap();
+        assert!(!declares_proxy_permission(&dir), "无 permissions 字段 → false");
+        assert!(!declares_proxy_permission(&dir.join("nope")), "manifest 读不到按否");
+    }
 
     fn write_template(dir: &Path) {
         std::fs::create_dir_all(dir.join("icons")).unwrap();

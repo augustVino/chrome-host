@@ -322,12 +322,13 @@ mod tests {
     }
 
     /// 有代理端口 → --proxy-server 指向本地代理 + bypass 回环，且位于 extra 之前；
-    /// extra 顺序保持且启动页仍在最后
+    /// extra 顺序原样保持（启动页已改经 CDP 打开，不再出现在命令行——这里的位置参数
+    /// 仅用于验证 extra 顺序）
     #[test]
     fn args_with_proxy_port_point_chrome_at_local_proxy() {
         let args = build_args(&spec(
             Some(18222),
-            vec!["--window-size=1280,800".into(), "https://staging.example.com".into()],
+            vec!["--window-size=1280,800".into(), "--lang=zh-CN".into()],
         ));
 
         assert!(args.contains(&"--user-data-dir=/tmp/env/env_a/instances/ins_1".to_string()));
@@ -347,7 +348,7 @@ mod tests {
         let proxy_at = args.iter().position(|a| a.starts_with("--proxy-server=")).unwrap();
         let extra_start = args.iter().position(|a| a == "--window-size=1280,800").unwrap();
         assert!(proxy_at < extra_start, "代理参数在 extra 之前");
-        assert_eq!(args.last().unwrap(), "https://staging.example.com", "启动页必须在最后");
+        assert_eq!(args.last().unwrap(), "--lang=zh-CN", "extra 顺序保持，位于标准参数之后");
     }
 
     /// 无代理端口（环境无 hosts 规则）→ 不带任何 proxy 参数，Chrome 按系统设置走；

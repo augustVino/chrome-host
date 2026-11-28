@@ -276,7 +276,9 @@ impl ExtensionService {
     }
 
     /// 物化管道唯一的 per-consumer 分派（配置组装；物化器本身是哑管道）：
-    /// - environment-label：文本 = `<环境名> · Chrome #N`，位置/颜色来自全局设置
+    /// - environment-label：文本 = `<环境名> · Chrome #N`，位置/颜色来自全局设置，
+    ///   `titlePrefix` = `[<环境名> #N] `（标签页标题前缀——标签栏/窗口菜单/Mission
+    ///   Control/Dock 窗口列表里直接看到环境名，多实例并行时按颜色分不出来时的窗口级区分）
     ///   （未声明 configFile → 不读配置表，也不可经 config API 写入）
     /// - 其他声明了 configFile 的物化扩展：表内原始配置原样透传
     ///   （net-rules 已退役：曾在此把表配置编译为 DNR 规则）
@@ -293,6 +295,7 @@ impl ExtensionService {
                 let settings = self.settings.get()?;
                 Ok(serde_json::json!({
                     "text": format!("{} · Chrome #{}", env.name, chrome_index),
+                    "titlePrefix": format!("[{} #{}] ", env.name, chrome_index),
                     "position": settings.env_label_position,
                     "color": settings.env_label_color,
                 }))
@@ -719,6 +722,7 @@ mod tests {
         let js = std::fs::read_to_string(label.join("config.js")).unwrap();
         assert!(js.contains("staging · Chrome #1"), "标签文本烘焙: {js}");
         assert!(js.contains("bottom-left"), "位置取全局设置默认: {js}");
+        assert!(js.contains("\"[staging #1] \""), "标题前缀与角标文本同源: {js}");
 
         // 统一管道：无专门组装逻辑的物化目录 → 表内原始配置透传（per-env 覆盖全局）
         let js = std::fs::read_to_string(copy.join("config.js")).unwrap();

@@ -174,8 +174,8 @@ export const API_CATALOG: CatalogGroup[] = [
       {
         method: 'GET',
         path: '/instances/:id/metrics',
-        desc: 'Performance 指标水位，按标签页分组（?tab=）',
-        note: '常驻订阅的 CDP Performance.metrics，按标签页分组 tabs[]（每项 targetId/targetUrl/metrics，整数 ms，白名单键 NavigationStart/DomContentLoaded/FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd）；接替已退役的 page-diagnostics LCP/FCP；tabs:[] = 尚无快照，meta.since/live 同 console；?tab= 只看指定页；存在无归属快照时 meta.tabFilterUnavailable=true',
+        desc: '绘制/导航里程碑水位（FCP/LCP/DCL/Load，整数 ms），按标签页分组（?tab=）',
+        note: '查询时经常驻连接对各 page 会话 Runtime.evaluate 页内 Performance API 现查，按标签页分组 tabs[]（每项 targetId/targetUrl/metrics，键 FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd，未发生的键不出现）；接替已退役的 page-diagnostics LCP/FCP；tabs:[] = 尚无 page 会话，meta.since/live 同 console；?tab= 只看指定页；读取失败的会话数以 meta.unreadable 标注',
       },
     ],
   },
@@ -291,7 +291,7 @@ export const API_CATALOG: CatalogGroup[] = [
         path: '/instances/:id/page/intercept',
         desc: 'Fetch 会话层拦截：规则集整表替换（mock/setHeaders/block）',
         body: '{ "rules": [{ "id": "r1", "match": { "urlPattern": "*://api.foo.com/v1/*" }, "action": { "type": "mock", "status": 200, "body": "{}" } }], "tab": null }',
-        note: '任务内动态规则（与 net-rules DNR 持久层互补）；本地决策不逐请求往返；连接重建自动失效；resourceTypes 合法集 Document/Stylesheet/Image/Media/Font/Script/XHR/Fetch/Ping/Other（大小写不敏感；WebSocket/Manifest 等被 CfT 131 拒）；未命中/失败一律放行',
+        note: '任务内动态规则（0.8.0 起唯一网络改写面，net-rules 已退役）；本地决策不逐请求往返；连接重建自动失效；resourceTypes 合法集 Document/Stylesheet/Image/Media/Font/Script/XHR/Fetch/Ping/Other（大小写不敏感；WebSocket/Manifest 等被 CfT 131 拒）；未命中/失败一律放行',
       },
       {
         method: 'GET',
@@ -440,7 +440,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'PUT',
         path: '/settings',
         desc: '更新设置（部分更新）',
-        body: '{ "developerMode": true, "chromePath": "/usr/bin/google-chrome" }',
+        body: '{ "developerMode": true, "chromePath": "/usr/bin/google-chrome", "upstreamProxy": "http://127.0.0.1:8899" }',
       },
     ],
   },
@@ -489,7 +489,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/extensions/:id/config',
         desc: '读扩展运行时配置（?environmentId=）',
-        note: '省略 query = 全局默认；未配置 → config: null；仅 configurable 扩展（如 net-rules）',
+        note: '省略 query = 全局默认；未配置 → config: null；仅 configurable 扩展（0.8.0 内置无，用户自注册物化扩展可声明 configFile）',
       },
       {
         method: 'PUT',

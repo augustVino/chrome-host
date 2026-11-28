@@ -24,7 +24,7 @@ function StatusBadge({ status }: { status: Extension['status'] }) {
   );
 }
 
-/** 可配置扩展（net-rules 等）的运行时配置编辑器：环境作用域切换 + JSON 文本域。
+/** 可配置扩展（声明了 configFile 的物化扩展）的运行时配置编辑器：环境作用域切换 + JSON 文本域。
  * 配置对新启动实例生效；未配置 → 空文本域（保存 '{}' 即清空）。 */
 function ConfigEditor({ ext, onClose }: { ext: Extension; onClose: () => void }) {
   const { envs, showToast } = useStore();
@@ -99,7 +99,7 @@ function ConfigEditor({ ext, onClose }: { ext: Extension; onClose: () => void })
       </div>
       <textarea
         className={`${inputCls} h-40 resize-y font-mono text-xs`}
-        placeholder='留空保存即写入 {}（如清空拦截规则）。net-rules 形如 {"block":["*.google-analytics.com"]}'
+        placeholder='留空保存即写入 {}。按扩展 configFile 声明的 JSON 形状填写'
         value={text}
         onChange={(e) => setText(e.target.value)}
         spellCheck={false}

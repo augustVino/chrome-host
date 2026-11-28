@@ -36,7 +36,7 @@ url = "2"
 r2d2 = "0.8"
 r2d2_sqlite = "0.25"
 
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
 socket2 = "0.5"
 tauri-plugin-clipboard-manager = "2.3.3"
 tauri-plugin-single-instance = "2"

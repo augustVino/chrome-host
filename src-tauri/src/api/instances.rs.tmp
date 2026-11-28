@@ -227,14 +227,15 @@ pub struct MetricsQuery {
     pub tab: Option<String>,
 }
 
-/// GET /api/v1/instances/{id}/metrics：Performance 指标水位（LCP/FCP 等，整数 ms）。
-/// 实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE（与 console/network 同门卫）
+/// GET /api/v1/instances/{id}/metrics：绘制/导航里程碑水位（FCP/LCP/DCL/Load，整数 ms，
+/// 查询时经页内 Performance API 现查）。实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE
+///（与 console/network 同门卫）
 pub async fn metrics(
     State(state): State<ApiState>,
     Path(id): Path<String>,
     Query(q): Query<MetricsQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let view = state.diagnostics.metrics(&id, q.tab.as_deref())?;
+    let view = state.diagnostics.metrics(&id, q.tab.as_deref()).await?;
     Ok(Json(view))
 }
 

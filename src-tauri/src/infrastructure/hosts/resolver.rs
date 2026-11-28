@@ -1,7 +1,15 @@
 //! hosts 拉取与合并。
-//! 关键决策：reqwest 强制 `no_proxy()`——hosts 源常为内网地址，
-//! 不能被终端代理环境变量劫持，并补齐双超时防挂起。
+//!
+//! 出口策略（Settings.upstreamProxy，进程级一项，由 InstanceService 在启动与保存
+//! 设置时写入 [`set_fetch_upstream`]）：
+//! - 非空 → 经该上游拉取（http / socks5，由上游解析域名）。为什么拉取也要走上游：
+//!   实例代理未命中流量走上游而拉取不走，在「本机解析器解不出内网域名、靠本机代理
+//!   工具出网」的机器上（VPN 分域 DNS + Whistle/Clash），配了上游实例照样起不来——
+//!   两处同一出口才自洽
+//! - 空 → 直连，且强制 `no_proxy()`（hosts 源常为内网地址，不能被终端代理环境变量劫持）
+//! 双超时防挂起。客户端按上游缓存复用（连接池不因每次拉取重建）。
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use once_cell::sync::Lazy;
@@ -9,15 +17,80 @@ use once_cell::sync::Lazy;
 use crate::domain::hosts::HostRules;
 use crate::domain::environment::HostsSource;
 use crate::error::AppError;
+use crate::infrastructure::proxy::parse_upstream;
 
-static CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
+/// 当前上游（设置原值；None/空 = 直连）
+static FETCH_UPSTREAM: Lazy<std::sync::RwLock<Option<String>>> =
+    Lazy::new(|| std::sync::RwLock::new(None));
+/// 按上游字符串缓存的客户端（"" = 直连）
+static CLIENTS: Lazy<std::sync::Mutex<HashMap<String, reqwest::Client>>> =
+    Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// 切换拉取出口（Settings 保存 / 启动期读取后调用）。None = 直连
+pub fn set_fetch_upstream(raw: Option<String>) {
+    *FETCH_UPSTREAM.write().unwrap() = raw.filter(|s| !s.trim().is_empty());
+}
+
+fn current_upstream() -> Option<String> {
+    FETCH_UPSTREAM.read().unwrap().clone()
+}
+
+/// 直连 / 经上游的客户端（按上游缓存）。上游值在保存时已校验，这里解析失败按内部错误
+fn client_for(upstream: Option<&str>) -> Result<reqwest::Client, AppError> {
+    let key = upstream.unwrap_or_default().to_string();
+    if let Some(c) = CLIENTS.lock().unwrap().get(&key) {
+        return Ok(c.clone());
+    }
+    let mut builder = reqwest::Client::builder()
+        // 显式上游之外不受环境变量/系统代理干扰：出口只由设置决定，可复现
         .no_proxy()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(30));
+    if let Some(parsed) = parse_upstream(&key).map_err(AppError::internal)? {
+        let proxy = reqwest::Proxy::all(parsed.to_url())
+            .map_err(|e| AppError::internal(format!("上游代理无效: {e}")))?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder
         .build()
-        .expect("构建 hosts HTTP 客户端失败")
-});
+        .map_err(|e| AppError::internal(format!("构建 hosts HTTP 客户端失败: {e}")))?;
+    CLIENTS.lock().unwrap().insert(key, client.clone());
+    Ok(client)
+}
+
+/// reqwest 错误链里是否是 DNS 解析失败（hyper-util 的 "dns error: failed to lookup
+/// address information" 等）。用于把 HOSTS_FETCH_FAILED 的 message 变成能自解释的：
+/// 用户看到 "error sending request" 根本想不到是解析器/VPN 的事
+fn is_dns_failure(err: &reqwest::Error) -> bool {
+    let mut cur: Option<&dyn std::error::Error> = Some(err);
+    while let Some(e) = cur {
+        let text = e.to_string().to_ascii_lowercase();
+        if text.contains("dns error")
+            || text.contains("failed to lookup address")
+            || text.contains("nodename nor servname")
+            || text.contains("failed to resolve")
+            || text.contains("getaddrinfo")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// HOSTS_FETCH_FAILED 的 message：基础原因 + 当前出口 + DNS 失败提示
+fn fetch_failed_message(url: &str, err: &reqwest::Error, upstream: Option<&str>) -> String {
+    let mut msg = format!("拉取 DNS 配置失败({url}): {err}");
+    if let Some(u) = upstream {
+        msg.push_str(&format!("（经上游代理 {u}）"));
+    }
+    if is_dns_failure(err) {
+        msg.push_str(
+            "。域名解析失败：系统解析器无法解析该主机——VPN/分域 DNS 未覆盖此域名时，请在设置页配置上游代理（或修正 VPN 的 DNS 配置）",
+        );
+    }
+    msg
+}
 
 const LOCAL_HOSTS_PATH: &str = "/etc/hosts";
 
@@ -28,12 +101,21 @@ pub fn read_local_hosts() -> HostRules {
         .unwrap_or_default()
 }
 
-/// 拉取远程 hosts；非 2xx 显式报错
+/// 拉取远程 hosts；非 2xx 显式报错。出口 = 当前设置的上游（见模块文档）
 pub async fn fetch_remote(url: &str) -> Result<HostRules, AppError> {
-    let resp = CLIENT
+    fetch_remote_via(url, current_upstream().as_deref()).await
+}
+
+/// [`fetch_remote`] 的参数化形态（测试直接指定出口，不动进程级设置）
+pub async fn fetch_remote_via(url: &str, upstream: Option<&str>) -> Result<HostRules, AppError> {
+    let client = client_for(upstream)?;
+    let resp = client
         .get(url)
         .send()
-        .await?
+        .await
+        .map_err(|e| {
+            AppError::business(500, "HOSTS_FETCH_FAILED", fetch_failed_message(url, &e, upstream))
+        })?
         .error_for_status()
         .map_err(|e| {
             AppError::business(500, "HOSTS_FETCH_FAILED", format!("HTTP 请求失败: {e}"))
@@ -59,16 +141,7 @@ pub async fn resolve(source: &HostsSource) -> Result<Option<HostRules>, AppError
     let source_rules = match source {
         HostsSource::None => return Ok(None),
         HostsSource::Local(text) => HostRules::parse(text),
-        HostsSource::Remote(url) => match fetch_remote(url).await {
-            Ok(r) => r,
-            Err(e) => {
-                return Err(AppError::business(
-                    500,
-                    "HOSTS_FETCH_FAILED",
-                    format!("拉取 DNS 配置失败({url}): {e}"),
-                ))
-            }
-        },
+        HostsSource::Remote(url) => fetch_remote(url).await?,
     };
 
     merge_or_empty(&read_local_hosts(), &source_rules, source)
@@ -189,6 +262,63 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "HOSTS_FETCH_FAILED");
+    }
+
+    /// DNS 解析失败（.invalid 顶级域保证无记录）→ HOSTS_FETCH_FAILED，message 点名
+    /// 「域名解析失败」并指向上游代理设置；用户不必再猜 "error sending request" 是什么
+    #[tokio::test]
+    async fn dns_failure_message_explains_resolver_and_upstream() {
+        let err = fetch_remote_via("http://no-such-host.invalid/hosts", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "HOSTS_FETCH_FAILED");
+        let msg = err.to_string();
+        assert!(msg.contains("域名解析失败"), "{msg}");
+        assert!(msg.contains("上游代理"), "{msg}");
+        assert!(!msg.contains("经上游代理"), "直连不标注上游: {msg}");
+    }
+
+    /// 配置了 http 上游 → 拉取经上游：假上游不解析目标，直接按 absolute-form 回 hosts 文本
+    /// （目标主机名故意不可解析，证明域名交给了上游）；失败时 message 标注出口
+    #[tokio::test]
+    async fn fetch_via_http_upstream_delegates_resolution() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: std::sync::Arc<std::sync::Mutex<String>> = Default::default();
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap();
+            *seen2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = "10.5.5.6 via-upstream.test\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+        });
+        let upstream = format!("http://{addr}");
+        let rules = fetch_remote_via("http://intranet-only.test/hosts", Some(&upstream))
+            .await
+            .unwrap();
+        assert!(rules.to_snapshot_json().contains("via-upstream.test"));
+        let got = seen.lock().unwrap().clone();
+        assert!(
+            got.starts_with("GET http://intranet-only.test/hosts HTTP/1.1\r\n"),
+            "absolute-form 交上游: {got:?}"
+        );
+        // 上游连不上 → 失败 message 标注出口
+        let dead_port = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dead = format!("http://127.0.0.1:{dead_port}");
+        let err = fetch_remote_via("http://x.test/hosts", Some(&dead))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "HOSTS_FETCH_FAILED");
+        assert!(err.to_string().contains(&dead), "标注上游: {err}");
     }
 
     /// Remote 正常路径：本地 TcpListener 假上游回 hosts 文本 → 合并结果含其条目

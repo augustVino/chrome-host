@@ -43,6 +43,19 @@ pub struct ChromeLocator {
 /// 排查提示：CLI 用户看到 message 即知道怎么办，无需查文档
 const NOT_FOUND_HINT: &str = "未找到 Google Chrome；请安装 Google Chrome，或在设置页 chromePath 指定可执行文件路径";
 
+/// chromePath 失效的原因文案（设置保存 400 与启动定位 500 共用）。
+/// 目录单独点名：macOS 用户最常填 `/Applications/Google Chrome.app`（它是目录，
+/// 「文件不存在」会让人反驳"明明在"），直接给出包内二进制路径
+pub fn describe_invalid_path(path: &Path) -> String {
+    if path.is_dir() {
+        let name = path.display().to_string();
+        return format!(
+            "chromePath 指向的是目录而非可执行文件：{name}；macOS 请填 .app 包内的 Contents/MacOS/Google Chrome"
+        );
+    }
+    format!("chromePath 指向的文件不存在：{}", path.display())
+}
+
 /// 平台默认安装路径（不含用户级安装与 snap/flatpak 沙箱路径，
 /// 这类环境由 chromePath 覆盖或 which 兜底承接）。
 /// linux 只认 google-chrome*：chromium 不是 Chrome（扩展/品牌行为有差异），
@@ -127,7 +140,7 @@ impl ChromeLocator {
             return Err(AppError::business(
                 500,
                 "KERNEL_NOT_READY",
-                format!("chromePath 指向的文件不存在：{}", p.display()),
+                describe_invalid_path(p),
             ));
         }
         // 2. 平台默认路径
@@ -300,13 +313,17 @@ mod tests {
         assert!(!locator.status().found);
     }
 
-    /// 覆盖路径是目录（is_file=false）同样视为失效：目录不是可执行文件
+    /// 覆盖路径是目录（is_file=false）同样视为失效：目录不是可执行文件；
+    /// 文案点名「目录」并给出 .app 包内路径提示（不误导成「文件不存在」）
     #[test]
     fn override_pointing_to_directory_is_rejected() {
         let dir = temp_dir("dir-override");
         let locator = ChromeLocator::new(Some(dir.clone()));
         let err = locator.locate().unwrap_err();
         assert_eq!(err.code(), "KERNEL_NOT_READY");
+        let msg = err.to_string();
+        assert!(msg.contains("目录"), "目录与不存在必须可区分: {msg}");
+        assert!(msg.contains("Contents/MacOS/Google Chrome"), "给出 macOS 正确填法: {msg}");
     }
 
     /// 候选全空 → KERNEL_NOT_READY + 排查提示含 chromePath

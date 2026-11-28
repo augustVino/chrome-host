@@ -308,26 +308,32 @@ pub enum ApplyOutcome {
 }
 
 /// attach 登记的 session 归属：tab 的 targetId + attach 时的页面 URL
-/// （**已脱敏**——record_session 冲口统一处理，所有派生消费面免信任）
+/// （**已脱敏**——record_session 冲口统一处理，所有派生消费面免信任）。
+/// pub：metrics 查询以 [`DiagBuffer::page_sessions`] 快照带出锁外，由服务层现查 CDP
 #[derive(Debug, Clone)]
-struct SessionInfo {
-    target_id: String,
-    target_url: String,
+pub struct SessionInfo {
+    pub target_id: String,
+    pub target_url: String,
+    /// 目标类型（`targetInfo.type`）：metrics 只采 `page`——browser 级 autoAttach
+    /// 还会挂上 service_worker（各扩展 SW）/browser_ui（omnibox popup）等目标，
+    /// 它们没有页面绘制里程碑，混入会让 `tabs[]` 出现非页面项
+    pub target_type: String,
     /// attach 序号（单调递增）：metrics 的 tabs 数组按此排序（"先打开的在前"），
     /// sessions 是 HashMap 无插入序，必须显式记序
-    seq: u64,
+    pub seq: u64,
 }
 
-/// metrics 查询投影的一项：一个有指标快照的 session（页面/iframe）
+/// metrics 查询投影的一项：一个 page session 的当前指标水位
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TabMetrics {
-    /// 归属 tab 的 targetId；None = 无归属（未 attach/已 detach 的迟到帧）——
-    /// 不脑造 id，由调用方以 meta.tabFilterUnavailable 一并解读
-    pub target_id: Option<String>,
+    /// 归属 tab 的 targetId
+    pub target_id: String,
     /// attach 时的页面 URL（已脱敏）
-    pub target_url: Option<String>,
-    /// 白名单指标（整数 ms）
+    pub target_url: String,
+    /// 绘制/导航里程碑（整数 ms，相对导航起点）：FirstContentfulPaint /
+    /// LargestContentfulPaint / DomContentLoadedEventEnd / LoadEventEnd；
+    /// 尚未发生的键不出现（不脑补 0）
     pub metrics: serde_json::Map<String, Value>,
 }
 
@@ -346,24 +352,7 @@ pub struct DiagBuffer {
     pending: HashMap<(String, String), PendingRequest>,
     /// 环内已保留 body 的字节总量（分层驱逐的预算账本）
     body_bytes: usize,
-    /// session_id → 该页面最新的 Performance 指标快照（白名单键，整数 ms）。
-    /// 只存最新一次覆盖、不累积：指标是「当前水位」而非事件流，历史值无消费场景；
-    /// 进程内态，随实例重启清空。归属经 session → targetId 映射，与 console 同源
-    metrics: HashMap<String, serde_json::Map<String, Value>>,
 }
-
-/// Performance 白名单指标（CDP `Performance.metrics` 共回数百项，只保留这组
-/// 导航/绘制里程碑）。宁少勿多：JSHistoryLength、Nodes、LayoutCount 等是 Chrome
-/// 内部实现细节，暴露出去会把浏览器内部指标固化成对外契约，Chrome 升级增删
-/// 即 BREAKING——真有需要再逐个显式加入（同步 AGENT-API）。
-const METRIC_WHITELIST: [&str; 6] = [
-    "NavigationStart",
-    "DomContentLoaded",
-    "FirstContentfulPaint",
-    "LargestContentfulPaint",
-    "DomContentLoadedEventEnd",
-    "LoadEventEnd",
-];
 
 #[derive(Debug)]
 struct PendingRequest {
@@ -374,12 +363,19 @@ struct PendingRequest {
 }
 
 impl DiagBuffer {
-    pub fn record_session(&mut self, session_id: &str, target_id: &str, target_url: &str) {
+    pub fn record_session(
+        &mut self,
+        session_id: &str,
+        target_id: &str,
+        target_url: &str,
+        target_type: &str,
+    ) {
         self.attach_seq += 1;
         self.sessions.insert(
             session_id.to_string(),
             SessionInfo {
                 target_id: target_id.to_string(),
+                target_type: target_type.to_string(),
                 seq: self.attach_seq,
                 // 落环前脱敏（与 requestWillBeSent 同一契约）：attach 时刻的
                 // 页面/OOPIF iframe URL 常带 SSO token、OAuth code——session
@@ -393,9 +389,6 @@ impl DiagBuffer {
     pub fn drop_session(&mut self, session_id: &str) {
         self.sessions.remove(session_id);
         self.pending.retain(|(sid, _), _| sid != session_id);
-        // 指标快照随 session 一同回收：归属（targetId）只在 session 登记里，
-        // 留下无归属的快照会让 metrics 的 tab 过滤永远降级
-        self.metrics.remove(session_id);
     }
 
     fn session_of(&self, session_id: &str) -> Option<&SessionInfo> {
@@ -440,10 +433,15 @@ impl DiagBuffer {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                let target_type = info
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
                 if sid.is_empty() {
                     return ApplyOutcome::None;
                 }
-                self.record_session(&sid, &tid, &url);
+                self.record_session(&sid, &tid, &url, &target_type);
                 ApplyOutcome::Attach(sid)
             }
             "Target.detachedFromTarget" => {
@@ -826,75 +824,22 @@ impl DiagBuffer {
         self.network.iter().cloned().collect()
     }
 
-    /// 记录一帧 `Performance.metrics`（`params.metrics` = `[{name, value}]`）：
-    /// 白名单键落入该 session 的快照（覆盖式，最新一次为准）。CDP 的 value 单位是
-    /// **秒**（含 NavigationStart 这种单调时钟原点——恒为 0，乘 1000 无副作用），
-    /// 统一转整数 ms：对外只暴露一种单位，调用方不必按指标名区分「时长」还是
-    /// 「时间点」。非数字/非白名单条目丢弃（Chrome 升级新增的指标名不进契约）。
-    /// 未登记 session（迟到/已 detach）的帧同样记录——归属查询时现查 sessions，
-    /// 与 console 的「无归属条目入环 + 过滤时降级标注」同一纪律。
-    pub fn record_metrics(&mut self, session_id: &str, metrics: &[Value]) {
-        let mut snapshot = serde_json::Map::new();
-        for m in metrics {
-            let Some(name) = m.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if !METRIC_WHITELIST.contains(&name) {
-                continue;
-            }
-            let Some(value) = m.get("value").and_then(Value::as_f64) else {
-                continue;
-            };
-            snapshot.insert(name.to_string(), json!((value * 1000.0).round() as i64));
-        }
-        // 整帧无白名单命中（如 Chrome 移除了全部指标名）不覆盖旧快照：
-        // 旧值仍是该页面最近一次有效水位，清空反而制造「数据消失」的假象
-        if !snapshot.is_empty() {
-            self.metrics.insert(session_id.to_string(), snapshot);
-        }
-    }
-
-    /// metrics 查询投影：tab 过滤与 console 同款归属逻辑（session → targetId）。
-    /// 响应为**单对象**（契约 `{指标名: ms}`），而快照是 per-session 水位，所以必须
-    /// 选出唯一 session：带 tab → 该 tab 的快照；不带 tab → 恰有一个快照时就是它，
-    /// 多于一个则**无法判定「当前页面」**（sessions 为 HashMap 无 attach 序，
-    /// 挑任一都是臆造）→ 标注 tabFilterUnavailable 提示调用方带 tab 精确读。
-    /// 无归属快照（迟到/已 detach 的帧）同 console：请求了 tab 也无法按归属挑选，
-    /// 同样降级标注。无任何快照 → `Value::Null`（调用方据此 `metrics: null`，
-    /// 而非空对象——空对象会被误读为「采到了但全为 0」）。
-    /// metrics 查询投影：按 tab 分组，每个有快照的 session 一项（attach 序，
-    /// "先打开的在前"）。返回 `(Vec<TabMetrics>, tab_filter_unavailable)`：
-    /// - `tab_filter_unavailable` = 存在无归属 session（未 attach / detach 后的
-    ///   迟到帧）——与 console/network 的归属降级同款诚实证据：标注而非臆造
-    ///   归属，无归属项以 `target_id: None` 入列
-    /// - 带 `tab`：只保留归属命中项（无命中 → 空集，绝不回其他 tab 的快照）
-    /// - 不带 `tab`：全部返回，调用方自行选择——多页面时"当前页面"无法判定，
-    ///   任取一个是臆造，分组返回让调用方拿到全部事实
-    pub fn metrics_view(&self, tab: Option<&str>) -> (Vec<TabMetrics>, bool) {
-        let mut rows: Vec<(u64, TabMetrics)> = self
-            .metrics
+    /// metrics 查询的 session 快照：只取 `page` 目标（attach 序，"先打开的在前"），
+    /// 带 `tab` 只保留归属命中项（无命中 → 空集，绝不回其他 tab）。返回
+    /// `(session_id, 归属信息)`：指标值由调用方持快照在锁外经 CDP 现查——
+    /// 真机 Chrome 158 的 `Performance.enable` 不上报 `Performance.metrics` 事件，
+    /// 且 `Performance.getMetrics` 不含 FCP/LCP，事件驱动采集拿不到数据，
+    /// 改为查询时对各页面 session `Runtime.evaluate` 页内 Performance API
+    pub fn page_sessions(&self, tab: Option<&str>) -> Vec<(String, SessionInfo)> {
+        let mut rows: Vec<(u64, String, SessionInfo)> = self
+            .sessions
             .iter()
-            .filter_map(|(sid, snapshot)| {
-                let info = self.session_of(sid);
-                if let Some(t) = tab {
-                    if info.map(|i| i.target_id.as_str()) != Some(t) {
-                        return None;
-                    }
-                }
-                Some((
-                    info.map(|i| i.seq).unwrap_or(u64::MAX),
-                    TabMetrics {
-                        target_id: info.map(|i| i.target_id.clone()),
-                        target_url: info.map(|i| i.target_url.clone()),
-                        metrics: snapshot.clone(),
-                    },
-                ))
-            })
+            .filter(|(_, info)| info.target_type == "page")
+            .filter(|(_, info)| tab.map_or(true, |t| info.target_id == t))
+            .map(|(sid, info)| (info.seq, sid.clone(), info.clone()))
             .collect();
-        // attach 序升序；无归属项排最后（seq 缺失 → u64::MAX）
-        rows.sort_by_key(|(seq, _)| *seq);
-        let unattributed = rows.iter().any(|(_, r)| r.target_id.is_none());
-        (rows.into_iter().map(|(_, r)| r).collect(), unattributed)
+        rows.sort_by_key(|(seq, _, _)| *seq);
+        rows.into_iter().map(|(_, sid, info)| (sid, info)).collect()
     }
 }
 
@@ -1968,150 +1913,36 @@ mod tests {
         );
     }
 
-    // ---------- Performance metrics（LCP/FCP 接替 page-diagnostics） ----------
+    // ---------- Performance metrics：page session 快照（值由服务层经 CDP 现查） ----------
 
-    /// 一帧 Performance.metrics 的 params.metrics（真实 CDP 形态：秒、含白名单外指标）
-    fn metrics_frame(sess: &str, fcp: f64, lcp: f64) -> Value {
-        json!({
-            "method": "Performance.metrics", "sessionId": sess,
-            "params": { "metrics": [
-                { "name": "NavigationStart", "value": 0 },
-                { "name": "DomContentLoaded", "value": 0.3124 },
-                { "name": "FirstContentfulPaint", "value": fcp },
-                { "name": "LargestContentfulPaint", "value": lcp },
-                { "name": "DomContentLoadedEventEnd", "value": 0.32 },
-                { "name": "LoadEventEnd", "value": 0.5 },
-                { "name": "JSHistoryLength", "value": 3 },
-                { "name": "Nodes", "value": 1234 },
-                { "name": "Documents", "value": 1 },
-                { "name": "Timestamp", "value": 99.5 },
-                { "name": "BrokenNoValue" },
-                { "name": "BrokenNotNumber", "value": "x" }
-            ] }
-        })
-    }
-
-    fn frame_params_metrics(frame: &Value) -> Vec<Value> {
-        frame["params"]["metrics"].as_array().unwrap().clone()
-    }
-
-    /// 事件解析：秒 → 整数 ms（四舍五入）；白名单外（JSHistoryLength/Nodes/…）
-    /// 与残缺条目丢弃；最新一帧覆盖旧快照（不累积）；整帧无白名单命中不清空旧值
+    /// page_sessions：只取 page 目标（service_worker / iframe 等不入列），按 attach 序；
+    /// 带 tab 只留命中项；detach 后移除
     #[test]
-    fn record_metrics_converts_seconds_and_filters_whitelist() {
+    fn page_sessions_filters_pages_sorts_by_attach_and_tracks_detach() {
         let mut buf = DiagBuffer::default();
-        buf.apply(&attached_as(SESS, "tab-a", "https://a/"), 0);
-        buf.record_metrics(SESS, &frame_params_metrics(&metrics_frame(SESS, 0.1204, 0.7316)));
-
-        let (rows, unavailable) = buf.metrics_view(None);
-        assert!(!unavailable);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].target_id.as_deref(), Some("tab-a"));
-        assert_eq!(rows[0].target_url.as_deref(), Some("https://a/"));
-        let m = &rows[0].metrics;
-        assert_eq!(m.len(), 6, "只保留白名单 6 项: {m:?}");
-        assert_eq!(m["NavigationStart"], 0, "单调时钟原点恒 0，×1000 无副作用");
-        assert_eq!(m["DomContentLoaded"], 312, "0.3124s → 312ms");
-        assert_eq!(m["FirstContentfulPaint"], 120, "0.1204s → 120ms");
-        assert_eq!(m["LargestContentfulPaint"], 732, "0.7316s → 732ms（四舍五入）");
-        assert_eq!(m["DomContentLoadedEventEnd"], 320);
-        assert_eq!(m["LoadEventEnd"], 500);
-        for (k, v) in m {
-            assert!(METRIC_WHITELIST.contains(&k.as_str()), "非白名单键不得外泄: {k}");
-            assert!(v.is_i64(), "对外统一整数 ms: {k}={v}");
-        }
-        // 序列化契约：camelCase + tabs 数组元素形状
-        let json = serde_json::to_value(&rows[0]).unwrap();
-        assert!(json.get("targetId").is_some() && json.get("target_id").is_none());
-        assert!(json["metrics"].is_object());
-    }
-
-    /// 同一 session 多次 Performance.metrics：最新快照覆盖（不累积）
-    #[test]
-    fn metrics_view_keeps_latest_snapshot_per_session() {
-        let mut buf = DiagBuffer::default();
-        buf.apply(&attached_as(SESS, TAB, "https://a/"), 0);
-        buf.record_metrics(SESS, &frame_params_metrics(&metrics_frame(SESS, 0.1, 0.2)));
-        buf.record_metrics(SESS, &frame_params_metrics(&metrics_frame(SESS, 0.3, 0.5)));
-        let (rows, _) = buf.metrics_view(None);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].metrics["FirstContentfulPaint"], 300);
-        assert_eq!(rows[0].metrics["LargestContentfulPaint"], 500);
-    }
-
-    /// 无快照 → 空集；detach 后快照随 session 回收（不留孤儿）
-    #[test]
-    fn metrics_view_empty_without_snapshots() {
-        let buf = DiagBuffer::default();
-        assert_eq!(buf.metrics_view(None), (Vec::new(), false));
-        assert_eq!(buf.metrics_view(Some("tab-x")), (Vec::new(), false));
-
-        let mut buf = DiagBuffer::default();
-        buf.apply(&attached_as(SESS, TAB, "https://a/"), 0);
-        buf.record_metrics(SESS, &frame_params_metrics(&metrics_frame(SESS, 0.1, 0.2)));
-        assert_eq!(buf.metrics_view(None).0.len(), 1);
         buf.apply(
-            &json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": SESS } }),
-            1,
+            &json!({ "method": "Target.attachedToTarget",
+                "params": { "sessionId": "s_sw", "targetInfo": { "targetId": "sw-1", "type": "service_worker", "url": "chrome-extension://x/sw.js" } } }),
+            0,
         );
-        assert_eq!(
-            buf.metrics_view(None),
-            (Vec::new(), false),
-            "detach 后快照随 session 回收"
+        buf.apply(&attached_as("s2", "tab-b", "https://b/"), 0);
+        buf.apply(&attached_as("s1", "tab-a", "https://a/"), 0);
+        buf.apply(
+            &json!({ "method": "Target.attachedToTarget",
+                "params": { "sessionId": "s_frame", "targetInfo": { "targetId": "f-1", "type": "iframe", "url": "https://a/frame" } } }),
+            0,
         );
-    }
-
-    /// 多页面：不带 tab 全部返回（attach 序）；带 tab 精确过滤、无命中空集；
-    /// 无归属 session（未 attach 的迟到帧）入列且标注 tabFilterUnavailable
-    #[test]
-    fn metrics_view_groups_by_tab_in_attach_order() {
-        let mut buf = DiagBuffer::default();
-        buf.apply(&attached_as("sess-b", "tab-b", "https://b/"), 0);
-        buf.apply(&attached_as("sess-a", "tab-a", "https://a/"), 1);
-        buf.record_metrics("sess-a", &frame_params_metrics(&metrics_frame("sess-a", 0.1, 0.4)));
-        buf.record_metrics("sess-b", &frame_params_metrics(&metrics_frame("sess-b", 0.2, 0.9)));
-
-        // 不带 tab：两页面都返回，attach 序（b 先 attach → 在前），不臆造"当前页面"
-        let (rows, unavailable) = buf.metrics_view(None);
-        assert!(!unavailable);
-        let ids: Vec<&str> = rows.iter().map(|r| r.target_id.as_deref().unwrap()).collect();
-        assert_eq!(ids, vec!["tab-b", "tab-a"], "attach 序，非字典序");
-        assert_eq!(rows[0].metrics["LargestContentfulPaint"], 900);
-
-        // 带 tab 精确过滤
-        let (rows, unavailable) = buf.metrics_view(Some("tab-a"));
-        assert!(!unavailable);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].metrics["FirstContentfulPaint"], 100);
-        assert_eq!(rows[0].metrics["LargestContentfulPaint"], 400, "tab-a 的值，未被 tab-b 覆盖");
-        // 请求的 tab 没有快照 → 空集，绝不张冠李戴
-        assert_eq!(buf.metrics_view(Some("tab-zzz")), (Vec::new(), false));
-
-        // 未 attach 的 session 帧：入快但无归属 → 入列（target_id None）+ 标注
-        buf.record_metrics("ghost", &frame_params_metrics(&metrics_frame("ghost", 0.05, 0.3)));
-        let (filtered, unavailable) = buf.metrics_view(Some("tab-a"));
-        assert!(!unavailable, "带 tab 时 ghost 不匹配被过滤掉，不标注");
-        assert_eq!(filtered.len(), 1, "ghost 不出现在 tab-a 的过滤结果里");
-        let (rows, unavailable) = buf.metrics_view(None);
-        assert!(unavailable, "存在无归属快照必须标注");
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[2].target_id, None, "无归属项排最后");
-        assert!(rows[2].target_url.is_none());
-    }
-
-    /// 白名单外指标丢弃；空快照（全是非白名单/坏帧）不入表
-    #[test]
-    fn record_metrics_ignores_garbage_frames() {
-        let mut buf = DiagBuffer::default();
-        buf.apply(&attached_as(SESS, TAB, "https://a/"), 0);
-        buf.record_metrics(SESS, &frame_params_metrics(&json!({
-            "method": "Performance.metrics", "sessionId": SESS,
-            "params": { "metrics": [
-                { "name": "JSHistoryLength", "value": 3 },
-                { "name": "Nodes" },
-                { "name": "Documents", "value": "x" }
-            ] }
-        })));
-        assert_eq!(buf.metrics_view(None), (Vec::new(), false), "无白名单命中不入表");
+        let all: Vec<(String, String)> =
+            buf.page_sessions(None).into_iter().map(|(sid, i)| (sid, i.target_id)).collect();
+        assert_eq!(all, vec![("s2".into(), "tab-b".into()), ("s1".into(), "tab-a".into())],
+            "只取 page，attach 序（先打开的在前）");
+        assert_eq!(buf.page_sessions(Some("tab-a"))[0].0, "s1", "带 tab 只留命中项");
+        assert!(buf.page_sessions(Some("tab-zzz")).is_empty(), "无命中 → 空集，不张冠李戴");
+        buf.apply(
+            &json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": "s2" } }),
+            0,
+        );
+        let ids: Vec<String> = buf.page_sessions(None).into_iter().map(|(sid, _)| sid).collect();
+        assert_eq!(ids, vec!["s1".to_string()], "detach 后不再出现");
     }
 }

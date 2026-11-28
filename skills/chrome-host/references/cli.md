@@ -28,7 +28,7 @@ chrome-host doctor     逐项诊断 + 修复建议（存在失败项 → exit 1�
 chrome-host env list                        列表（含运行摘要）
 chrome-host env get <id>                    详情
 chrome-host env create <name> [--hosts-source-type local|remote] [--hosts-url URL | --hosts-text TEXT | --hosts-file PATH] [--icon PATH] [--session-capture off|first-login|always]
-chrome-host env update <id> [--name N] [--hosts-source-type T] [--hosts-url URL | --hosts-text TEXT | --hosts-file PATH] [--startup-args ARGS] [--keep-alive BOOL] [--session-capture ...]
+chrome-host env update <id> [--name N] [--hosts-source-type T] [--hosts-url URL | --hosts-text TEXT | --hosts-file PATH] [--icon PATH] [--startup-args ARGS] [--keep-alive BOOL] [--session-capture ...]
                                             只更新传入的 flag；值为空串 = 显式置空
 chrome-host env session <id>                会话身份层状态（当前代/Cookie 数/历史代）
 chrome-host env session-restore <id> <gen>  回滚 Cookie 保险库到历史代（仅 Cookie 层）
@@ -56,7 +56,7 @@ chrome-host instance network <id> [--failed-only] [--tab T]               请求
 chrome-host instance network-body <id> <requestId> [--offset N] [--limit N]  读响应体（已脱敏；UTF-16 单位分页，truncated=true 时续读；404=不在环 409=不可读含归因）
 chrome-host instance screenshot <id> [--out F]  当前页 png（缺省 <id>.png）
 chrome-host instance har <id> [--out F]         请求环生成 HAR 1.2（缺省 <id>.har；body 可用条目含脱敏后 text）
-chrome-host instance metrics <id> [--tab T]    Performance 水位（LCP/FCP/DCL/Load，ms），按标签页分组
+chrome-host instance metrics <id> [--tab T]    绘制里程碑（LCP/FCP/DCL/Load，ms，查询时现查），按标签页分组
 chrome-host env hosts refresh <envId>           重拉 remote hosts 并热更新运行中实例
 chrome-host instance delete <id> --yes      删除（运行中自动 stop→delete）
 ```
@@ -147,7 +147,7 @@ chrome-host extension add <path>            注册本地目录（须含 manifest
 chrome-host extension enable|disable <id>   启停（system 扩展锁定 → exit 6）
 chrome-host extension remove <id> --yes     移除注册项（不删源文件）
 chrome-host settings get                    应用设置
-chrome-host settings update [--developer-mode BOOL] [--env-label-position P] [--env-label-color C] [--start-url URL]
+chrome-host settings update [--developer-mode BOOL] [--env-label-position P] [--env-label-color C] [--start-url URL] [--chrome-path PATH] [--upstream-proxy URL]   # upstream-proxy: 未命中 hosts 的流量/hosts 拉取的上游（http/socks5），空=直连
 chrome-host runtime version                 内核定位结果（found/version/path/source；系统 Google Chrome，无需下载）
 chrome-host runtime list                    同上列表渲染
 ```
@@ -183,8 +183,9 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 | `INSTANCE_START_FAILED` | Chrome 启动失败或 CDP 超时（进程已回收） | `env activity <id>` 看原因，重试一次；连续失败告知用户 |
 | `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY` | hosts 源拉取失败/内容为空，实例拒绝启动（创建/更新时也会校验） | 检查 `--hosts-url` 可达性或本地文本有有效行，`env update` 修正后重试 |
 | `PROXY_PORT_UNAVAILABLE` | 实例本地代理端口被占 | `instance status` 看状态，重试 start（会预检清理旧代理） |
+| `CHROME_PATH_INVALID` | 保存设置时 `chromePath` 指向的路径不存在或是目录（400） | macOS 填 `.app` 包内的 `Contents/MacOS/Google Chrome`，不是 .app 目录本身 |
 | `CDP_CONNECTION_FAILED` / `CDP_NOT_READY` | 实例 CDP 不可达（可能刚崩溃） | `instance status` 查看，必要时 `restart` |
-| `KERNEL_NOT_READY` | 未找到 Google Chrome（或 chromePath 指向的文件不存在） | `runtime version` 看定位结果；安装 Chrome 或在设置页指定 chromePath（需重启应用） |
+| `KERNEL_NOT_READY` | 未找到 Google Chrome（或 chromePath 指向的文件不存在/是目录） | `runtime version` 看定位结果；安装 Chrome 或在设置页指定 chromePath（需重启应用） |
 
 补充：应用启动时若 17890 被占，Agent API 降级禁用——表现为健康检查持续 exit 8，提示用户重启应用。错误为「响应格式异常」时，典型原因是**运行中的应用是旧版本**（缺 CLI 依赖的新端点），业务命令通常仍正常，请用户更新应用即可，勿误判为 API 故障。
 
@@ -236,7 +237,7 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 
 ## MCP 入口
 
-应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，53 个 tools，能力为 CLI 子集——无 settings / 内核下载）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
+应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，70 个 tools，能力为 CLI 子集——无 settings）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
 
 ## 安全与边界
 

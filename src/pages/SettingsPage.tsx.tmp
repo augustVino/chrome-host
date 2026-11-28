@@ -43,6 +43,9 @@ export default function SettingsPage() {
   /** chromePath 本地草稿：加载后从 settings 同步；空串合法（= 自动探测） */
   const [chromePath, setChromePath] = useState<string | null>(null);
   const [savingChromePath, setSavingChromePath] = useState(false);
+  /** 上游代理本地草稿：空串合法（= 未命中 hosts 直连） */
+  const [upstreamProxy, setUpstreamProxy] = useState<string | null>(null);
+  const [savingUpstream, setSavingUpstream] = useState(false);
   /** CLI 工具状态：null=读取中（invoke 失败也保持 null，仅灰显） */
   const [cliTool, setCliTool] = useState<CliToolStatus | null>(null);
   const [cliBusy, setCliBusy] = useState(false);
@@ -59,6 +62,10 @@ export default function SettingsPage() {
   useEffect(() => {
     if (settings && chromePath === null) setChromePath(settings.chromePath);
   }, [settings, chromePath]);
+
+  useEffect(() => {
+    if (settings && upstreamProxy === null) setUpstreamProxy(settings.upstreamProxy);
+  }, [settings, upstreamProxy]);
 
   useEffect(() => {
     if (settings && remoteTarget === null) setRemoteTarget(settings.remoteAccessSshTarget);
@@ -102,6 +109,14 @@ export default function SettingsPage() {
     setSavingChromePath(false);
     // 错误（如路径不存在 400 CHROME_PATH_INVALID）由 store.updateSettings 统一 Toast
   }, [chromePath, updateSettings]);
+
+  const saveUpstreamProxy = useCallback(async () => {
+    if (upstreamProxy === null) return;
+    setSavingUpstream(true);
+    await updateSettings({ upstreamProxy: upstreamProxy.trim() });
+    setSavingUpstream(false);
+    // 错误（非法 scheme / 带认证 400 UPSTREAM_PROXY_INVALID）由 store.updateSettings 统一 Toast
+  }, [upstreamProxy, updateSettings]);
 
   const toggleAutoStart = useCallback(async () => {
     const next = !(autoStart ?? false);
@@ -295,6 +310,40 @@ export default function SettingsPage() {
           须为已存在的可执行文件；修改后重启应用生效。
         </p>
         {chromePath === null && (
+          <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent API 未连接）</p>
+        )}
+      </section>
+
+      {/* 上游代理卡：未命中 hosts 的流量 + hosts 源拉取的出口 */}
+      <section className="gcard row-in mb-4 p-5">
+        <h2 className="text-sm font-medium text-ink">上游代理</h2>
+        <p className="mt-0.5 text-xs text-ink-3">
+          实例内<b>未命中 hosts</b> 的流量和 hosts 源拉取经这台代理出去（命中 hosts 的流量永远直连映射 IP）。
+          本机用 Whistle / Clash 等代理工具、或 VPN 分域 DNS 导致系统解析器解不出内网域名时配置它；留空 = 直连。
+          保存即生效，运行中实例无需重启。
+        </p>
+        <div className="mt-3 flex gap-2">
+          <input
+            className={`${inputCls} flex-1`}
+            value={upstreamProxy ?? ''}
+            onChange={(e) => setUpstreamProxy(e.target.value)}
+            placeholder="http://127.0.0.1:8899（留空 = 直连；支持 http:// 与 socks5://）"
+            disabled={upstreamProxy === null}
+            spellCheck={false}
+          />
+          <button
+            className={btnPrimary}
+            disabled={
+              upstreamProxy === null ||
+              savingUpstream ||
+              upstreamProxy.trim() === (settings?.upstreamProxy ?? '')
+            }
+            onClick={saveUpstreamProxy}
+          >
+            {savingUpstream ? '保存中…' : '保存'}
+          </button>
+        </div>
+        {upstreamProxy === null && (
           <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent API 未连接）</p>
         )}
       </section>
