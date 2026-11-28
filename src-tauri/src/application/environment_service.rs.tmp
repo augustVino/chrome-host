@@ -399,14 +399,6 @@ mod tests {
         serde_json::from_str(json).expect("测试输入应为合法 JSON")
     }
 
-    fn remote_env(url: &str) -> Environment {
-        let (env, _) = build_create(create_input(&format!(
-            r#"{{"name":"r","hostsSourceType":"remote","hostsSourceUrl":"{url}"}}"#
-        )))
-        .unwrap();
-        env
-    }
-
     /// 本地 TcpListener 假上游：回固定 hosts 文本（用于前移校验的「能过」路径）
     async fn spawn_hosts_upstream(body: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
