@@ -25,7 +25,7 @@ features:
     details: 母本浏览器登录一次、捕获快照，之后创建的每个实例自动克隆登录态；快照可刷新、可重置。
   - icon: 🌐
     title: hosts 注入
-    details: 实例启动时从 hosts 配置源现拉最新配置，经 --host-resolver-rules 进程级注入，不改系统 hosts。
+    details: 实例启动时从 hosts 配置源现拉最新配置，由实例本地正向代理（--proxy-server）查表映射，支持热更新，不改系统 hosts。
   - icon: 🤖
     title: 四入口同契约
     details: GUI / Agent API（REST）/ MCP / CLI 共享同一服务层与错误码体系，为 AI Agent 与自动化而设计。
@@ -33,8 +33,8 @@ features:
     title: keepAlive
     details: 实例异常退出自动重启；60 秒窗口内连续崩溃 3 次自动熔断，防重启风暴。
   - icon: 🧩
-    title: 内核自管理
-    details: 首次启动自动下载 pinned 版 Chrome for Testing（双镜像），随应用管理，无需手工维护浏览器。
+    title: 复用系统 Chrome
+    details: 直接定位本机已安装的 Google Chrome（自动探测或设置页 chromePath 指定），无需下载、随 Chrome 自动升级。
   - icon: 🖱️
     title: 页面操控（page 命令族）
     details: snap 可访问性树快照（@eN 引用 durable、[hover] 提示）→ 点击/双击/右键、hover/滚动/拖拽/下拉/勾选/触摸、fill/press/wait 全输入面，跨域 iframe 直达；元素遮挡/可见性前置校验，对话框自动接管。

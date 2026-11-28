@@ -14,7 +14,9 @@ chrome-host doctor    # 可选：数据库 / 内核 / 目录 / 扩展全量体�
 环境 = hosts 配置源 + 一组隔离实例的容器。hosts 源可选（不填则不注入）：
 
 ```bash
-chrome-host env create staging --hosts-source-url https://example.com/hosts.txt
+chrome-host env create staging --hosts-source-type remote --hosts-url https://example.com/hosts.txt
+
+> hosts 源在内网、而本机要用代理工具/VPN 才能访问时，先 `chrome-host settings update --upstream-proxy http://127.0.0.1:<本机代理端口>`——hosts 拉取与实例内未命中 hosts 的流量都经它出去。
 ENV_ID=$(chrome-host env list --json | jq -r '.[] | select(.name=="staging") | .id')
 ```
 
@@ -41,8 +43,8 @@ chrome-host env session "$ENV_ID"              # 当前代 / Cookie 数 / 历史
 INS_ID=$(chrome-host instance create "$ENV_ID" --quiet)    # 创建即启动
 ```
 
-- 首次运行会阻塞于内核下载（Chrome for Testing 约 150MB），属正常现象；
-- 弹出的 Chrome 窗口即隔离实例：独立 Profile + hosts 注入 + 登录态克隆 + 环境标签角标（内置扩展渲染，一眼区分环境）。
+- 内核即本机已安装的 Google Chrome（自动探测，无需下载）；未找到时按提示安装或在设置页 `chromePath` 指定；
+- 弹出的 Chrome 窗口即隔离实例：独立 Profile + hosts 注入 + 登录态克隆 + 环境标签角标（内置扩展渲染，一眼区分环境）；标签页标题同时带 `[staging #1] ` 前缀，标签栏/窗口菜单/Mission Control 直接看到环境名。
 
 > GUI 等价：环境详情 → 新建实例。
 
@@ -130,7 +132,7 @@ chrome-host env delete "$ENV_ID" --yes         # 环境仍有运行实例时会�
 |---|---|
 | `exit 8` | 应用未运行，先启动 chrome-host |
 | `exit 5` + `INSTANCE_ALREADY_RUNNING` 等 409 族 | 状态冲突不是错误：按状态机处理（先 stop 或直接复用运行中实例），不要盲目重试 |
-| `instance create` 卡住 | 首次内核下载属正常；CI 里为 create/start/restart 设置作业级超时 |
+| `instance create` 卡住 | 首次拉起 Chrome 较慢属正常；CI 里为 create/start/restart 设置作业级超时 |
 | 快照登录态失效 | session cookie 类站点重启即失效（Chrome 标准语义），实例里重新登录并关闭即保存新代 |
 
 同一闭环在云桌面 / CI 上远程驱动本地浏览器的方式，见[远程接入](./remote-access)。

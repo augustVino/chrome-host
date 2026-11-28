@@ -31,7 +31,7 @@ src-tauri/src/
   api/                axum 路由薄壳（REST / MCP 挂载）+ 统一错误形状
   application/        服务层（环境/实例/快照/扩展/健康/活动/对账/keepAlive…）
   domain/             领域模型
-  infrastructure/     db / 进程管理 / CDP 客户端 / 内核下载 / 路径 / 平台
+  infrastructure/     db / 进程管理 / CDP 客户端 / 内核定位 / 实例本地代理 / 路径 / 平台
 crates/cli/           chrome-host CLI（独立 bin，纯 HTTP 薄客户端）
 skills/               AI Agent 技能包（见用户文档）
 docs/                 本文档站（VitePress）
