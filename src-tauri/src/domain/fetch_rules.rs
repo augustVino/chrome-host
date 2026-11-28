@@ -1,8 +1,7 @@
 //! CDP Fetch 会话层拦截规则（domain 纯函数层）。
 //!
-//! 与 net-rules 扩展（DNR 持久层）的分工：
-//! net-rules 管**跨任务持久**的 block/redirect/headers；本模块管 **agent
-//! 任务内动态**规则——mock 响应、修改请求头、按需 block。规则一次性下发
+//! 0.8.0 起唯一的内置网络改写面（原 net-rules 扩展的 DNR 持久层已随 hosts 改走
+//! 本地代理退役）。本模块管 **agent 任务内动态**规则——mock 响应、修改请求头、按需 block。规则一次性下发
 //! （`POST /instances/{id}/page/intercept` 整表替换），应用层本地决策
 //! （requestPaused 事件流内匹配 + 执行，不逐请求往返调用方），生命周期
 //! 绑定 page 控制连接（重建即失效）。

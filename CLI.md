@@ -57,13 +57,14 @@ chrome-host --version
 
 ```bash
 # 1. 创建环境（环境 = hosts 配置源 + 一组隔离 Chrome 实例的容器）
-chrome-host env create staging --hosts-source-url https://example.com/hosts.txt
+chrome-host env create staging --hosts-source-type remote --hosts-url https://example.com/hosts.txt
+#    或本地源：--hosts-source-type local --hosts-text "10.0.0.1  api.example.com"
 
 # 2. 创建并启动一个完全隔离的 Chrome 实例（独立 profile + hosts 注入 + 登录态克隆）
 chrome-host instance create <env_id> --quiet        # 输出实例 id；创建即启动
 chrome-host instance create <env_id> --name e2e-checkout --quiet   # 可选命名：同环境唯一，
 #    之后命令可用 name 代替 id（如 instance stop e2e-checkout）
-#    ⚠ 首次运行会阻塞于内核下载（Chrome for Testing ~150MB），属正常现象
+#    内核 = 本机 Google Chrome（自动探测；未找到时在设置页 chromePath 指定，无需下载）
 
 # 3. 拿到 CDP 端点，即可用任意 CDP 客户端做页面自动化
 chrome-host instance cdp <ins_id> --json | jq .webSocketUrl
@@ -129,7 +130,7 @@ env_d4285b49-...
 | 6 | 权限拒绝 | `EXTENSION_SYSTEM_LOCKED`（内置扩展锁定） |
 | 7 | 请求校验失败 | 400 族（`INVALID_REQUEST`、`HOSTS_SOURCE_INVALID` 等）与 422 族（page 族 `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_TARGET_NOT_FILLABLE`） |
 | 8 | 服务不可达 | Agent API 连接拒绝 / 连接超时（桌面应用未运行） |
-| 9 | CLI 侧等待超时（`runtime install --timeout` 轮询超时） | 下载未在 `--timeout`（缺省 900s，0 = 无限等待）内完成；CLI 停止等待，服务端下载仍在后台进行，可用 `runtime install --cancel` 中止 |
+| 9 | CLI 侧等待超时 | 预留契约值（0.8.0 起无命令使用；原 `runtime install --timeout` 已随内核下载体系移除tall --cancel` 中止 |
 | 10 | 未授权（401 `UNAUTHORIZED`） | 远程访问令牌缺失/错误。**隧道与桌面应用均在线**（仅凭证问题）——与 exit 8（不可达）构成三态诊断；0–9 冻结契约的追加项 |
 
 ## 错误格式
@@ -162,25 +163,27 @@ Error: [EXTENSION_SYSTEM_LOCKED] 系统扩展不可禁用（HTTP 403）
 |---|---|
 | `env list` | 全部环境（含对账后的 running/total 计数） |
 | `env get <ID>` | 环境详情 |
-| `env create <NAME> [--hosts-source-url <URL>] [--icon <PATH>] [--session-capture <off\|first-login\|always>]` | 创建环境；session-capture 身份层回写策略（默认 first-login：首个实例退出时保存登录态） |
-| `env update <ID> [--name] [--hosts-source-url] [--icon] [--startup-args] [--keep-alive <true\|false>] [--session-capture <off\|first-login\|always>]` | 部分更新：只更新传入的 flag；可空字段的**空串 = 显式置空**（如 `--hosts-source-url ""`） |
+| `env create <NAME> [--hosts-source-type <local\|remote>] [--hosts-url <URL>] [--hosts-text <TEXT>\|--hosts-file <PATH>] [--icon <PATH>] [--session-capture <off\|first-login\|always>]` | 创建环境（**创建即校验** hosts 源：remote 拉一次、local 解析一次，不合法拒绝）。`--hosts-url`（0.8.0 改名，原 `--hosts-source-url`）；local 源二选一 `--hosts-text`/`--hosts-file`；session-capture 身份层回写策略（默认 first-login：首个实例退出时保存登录态） |
+| `env update <ID> [--name] [--hosts-source-type] [--hosts-url] [--hosts-text\|--hosts-file] [--icon] [--startup-args] [--keep-alive <true\|false>] [--session-capture <off\|first-login\|always>]` | 部分更新：只更新传入的 flag；可空字段的**空串 = 显式置空**（如 `--hosts-source-url ""`） |
 | `env delete <ID> [--yes]` | 删除环境。有运行中实例时自动 stop-all 后删除（`--yes` 直接执行；交互模式会二次确认） |
 | `env activity <ID> [--limit <N>]` | 环境活动事件流（TIME/LEVEL/EVENT/TARGET/MESSAGE；`--limit` 1–200，越界由服务端 clamp） |
 | `env status <ID>` | 环境实例状态计数（total/running/starting/stopped/error） |
 | `env session <ID>` | 会话身份层状态：策略/当前代/来源实例/Cookie 数/历史代（回滚现测面） |
 | `env session-restore <ID> <GEN>` | 回滚 Cookie 保险库到指定历史代（代号用 `env session` 查；仅回滚 Cookie 层，文件快照保留当前） |
+| `env hosts refresh <ENV_ID>` | 重拉 remote 源 hosts 并热更新运行中实例（返回 rules 数与 updatedInstances）；local 源 → 400 exit 7 |
 
 ```bash
-chrome-host env create qa --hosts-source-url https://cfg.example.com/hosts?env=qa
+chrome-host env create qa --hosts-source-type remote --hosts-url "https://cfg.example.com/hosts?env=qa"
+chrome-host env create dev --hosts-source-type local --hosts-file ./my-hosts.txt   # 或 --hosts-text "..."
 chrome-host env update <id> --name "QA 新名称" --keep-alive true
 chrome-host env delete <id> --yes
 ```
 
-> `hosts-source-url` 指向返回 **hosts 格式纯文本**的 http(s) 地址，实例每次启动时拉取最新内容注入。`keep-alive` 开启后实例意外退出会自动重启（60s 窗口 3 次熔断）。
+> hosts 源两种：**remote**（`--hosts-url`，返回 hosts 格式纯文本的 http(s) 地址，实例每次启动现拉，失败即失败）/ **local**（`--hosts-text`/`--hosts-file`，hosts 格式文本）。改 hosts 字段会同步校验并**热更新**运行中实例的代理（刷新页面即生效）。`env hosts refresh <ENV_ID>` 可对 remote 源手动重拉。`keep-alive` 开启后实例意外退出会自动重启（60s 窗口 3 次熔断）。
 
 ### instance — 实例管理
 
-实例 = 独立 profile + 独立 CDP 端口的 Chrome for Testing 进程。**`create` 是「创建即启动」的复合语义**（无独立的"创建不启动"模式），首次调用可能阻塞于内核下载。
+实例 = 独立 profile + 独立 CDP 端口 + 独立本地代理端口（有 hosts 规则时）的系统 Google Chrome 进程。**`create` 是「创建即启动」的复合语义**（无独立的"创建不启动"模式），首次调用可能阻塞于内核下载。
 
 实例可命名（`create --name`，1-64 字符、同环境唯一，重名 → 409 exit 5）；**ID 参数支持 name 引用**：`ins_` 前缀按 id 直达；否则拉全量列表按 name 精确匹配——唯一命中即解析，零命中 → 404 exit 3，同名存在于多个环境 → exit 2 列出候选（改用 id 消歧）。未命名实例 name 为 null（表格显示 `-`）。
 
@@ -189,7 +192,7 @@ chrome-host env delete <id> --yes
 | `instance list [--env <ENV_ID>]` | 实例列表。缺省全量（含 `environmentName` 列，需 v0.1.5+ 应用）；`--env` 只看指定环境。列：ID NAME ENVIRONMENT STATUS PID CDP（NAME 列需 v0.6+ 应用，未命名显示 `-`） |
 | `instance get <ID\|NAME>` | 实例详情（name/status/pid/cdpPort/browserVersion/profileDir） |
 | `instance status <ID\|NAME>` | 轻量轮询视图（id/status/pid/cdpPort/browserVersion）；全量详情（含 profileDir）用 `get` |
-| `instance diagnostics <ID\|NAME>` | 页面诊断快照摘要（targetUrl / errors / badResources / lcp / fcp；`--json` 完整透传）。未运行或无 http 页 → 409 exit 5 |
+| `instance metrics <ID\|NAME> [--tab <TAB_ID>]` | Performance 指标水位（LCP/FCP/DomContentLoaded/Load 等，整数 ms），按标签页分组（多页面每行 `[tabId]` 前缀）；`--json` 含 `tabs[]` 与 meta.since/live/tabFilterUnavailable。`tabs: []` 按 live 区分「尚无快照」与「诊断未就绪」；未运行 → 409 exit 5 |
 | `instance console <ID\|NAME> [--level error] [--limit 50]` | 常驻 console 环（500 条，进程内态）；table 列 LEVEL/SOURCE/TEXT。`--json` 含 meta 证据边界（dropped/capacity/since/live） |
 | `instance network <ID\|NAME> [--failed-only] [--limit 50]` | 常驻请求环（1000 条，完成/失败才入环，进行中不可见）；`--failed-only` 只看失败/HTTP≥400；`--json` 含 meta（另含 `scope:"completed"`）。table 列 METHOD/STATUS/URL/BODY（BODY = bodyState，unavailable 附归因）；`--quiet` 每行 `status\turl\trequestId`（requestId 供 network-body） |
 | `instance network-body <ID\|NAME> <REQUEST_ID> [--offset N] [--limit N]` | 分页读响应体（脱敏后；UTF-16 单位计量，不劈代理对；缺省 8192/上限 65536）。仅 bodyState available/partial 可读：404（不在环）exit 3、409（不可读，message 含 bodyState/bodyReason）exit 5；`--quiet` 输出 body 原文；`truncated=true` 时续读 `--offset += returned` |
@@ -323,15 +326,12 @@ chrome-host page extract ins_xxx @e3 --out orders.json   # 全量 payload 落文
 | `extension enable <ID>` / `extension disable <ID>` | 启停。仅 user 扩展可用；system 扩展 → exit 6 |
 | `extension remove <ID> [--yes]` | 移除注册项（**不删除源目录文件**） |
 | `extension config get <ID> [--env <ENV_ID>]` | 读运行时配置（未配置 → `config: null`；省略 `--env` = 全局默认） |
-| `extension config set <ID> <JSON> [--env <ENV_ID>]` | 写运行时配置（JSON 对象，整体覆盖；仅 net-rules 等 `configurable: true` 的内置扩展；非法 → 400 exit 7）。**对新启动实例生效** |
+| `extension config set <ID> <JSON> [--env <ENV_ID>]` | 写运行时配置（JSON 对象，整体覆盖；仅 `configurable: true` 的扩展（0.8.0 内置扩展均不可配置）；非法 → 400 exit 7）。**对新启动实例生效** |
 
 ```bash
 chrome-host extension add ~/projects/my-dev-helper
 chrome-host extension disable <ext_id>     # 只影响之后启动的实例
-# net-rules：全局屏蔽埋点域，个别环境再覆盖
-chrome-host extension config set <net_rules_id> '{"block":["*.google-analytics.com"]}'
-chrome-host extension config set <net_rules_id> --env <env_id> '{"block":[],"redirect":[{"from":"https://api.foo.com/*","to":"http://localhost:3000/$1"}]}'
-chrome-host extension config get <net_rules_id> --env <env_id>
+# 0.8.0：内置扩展只剩 environment-label（不可配置）；config 命令为用户自注册的物化型扩展预留
 ```
 
 ### login-profile — 登录态生命周期
@@ -354,17 +354,16 @@ chrome-host extension config get <net_rules_id> --env <env_id>
 | `settings get` | 查看全局设置（developerMode / envLabelPosition / envLabelColor / defaultStartUrl / remoteAccessEnabled / remoteAccessSshTarget / remoteAccessToken） |
 | `settings update [--developer-mode <BOOL>] [--env-label-position <POSITION>] [--env-label-color <COLOR>] [--start-url <URL>]` | 部分更新：只更新传入的 flag（至少传一个） |
 
-### runtime — 内核管理
+### runtime — 内核定位
 
-内核 = Chrome for Testing，**pinned 单版本策略**（升级 = 应用发新版），不支持自定义路径/系统 Chrome。
+内核 = 本机已安装的 **Google Chrome**（自动探测默认安装路径 + `which`；Settings `chromePath` 可指定）。`runtime install` 已移除（无需下载）。
 
 | 命令 | 说明 |
 |---|---|
-| `runtime version` | 当前内核状态：pinnedVersion / 已装 version / downloading / binaryPath |
-| `runtime list` | 同数据源的列表渲染（单版本策略下的兼容命令） |
-| `runtime install [--timeout <SEC>]` | 安装内核：触发服务端下载并轮询至完成（`--timeout` 缺省 900s，0 = 无限等待）；**已装则幂等短路**直接输出当前状态。轮询超时 → exit 9（服务端下载继续，可 `--cancel` 中止）；观测到下载中止且未装 → exit 5（**失败或被取消两可语义**，`runtime version` 可复核）。`runtime install --cancel [--yes]` 中止进行中的下载（无下载时服务端返回 ok=false，仍 exit 0） |
+| `runtime version` | 定位结果：found / version / path / source（`settings` = chromePath 指定，`detected` = 自动探测） |
+| `runtime list` | 同数据源的列表渲染（兼容命令） |
 
-内核未安装时**首次 `instance create` 会自动触发下载**（GUI 设置页或 CLI `runtime install` 亦可手动触发）。
+未找到 Chrome 时 `instance create` 返回 `KERNEL_NOT_READY`（exit 5），`doctor` 的 kernel 项附排查建议。
 
 ### status / doctor — 诊断
 
@@ -376,7 +375,7 @@ chrome-host extension config get <net_rules_id> --env <env_id>
 ```bash
 $ chrome-host doctor
 ✓ database — SQLite 完整性校验通过（integrity_check: ok）
-✓ kernel — Chrome for Testing 131.0.6778.204 就绪: ~/Library/Application Support/com.chromehost.dev/kernel/.../chrome
+✓ kernel — Chrome 142.0.7444.60 就绪: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
 ✓ directories — 3 个数据目录均存在且可写
 ✗ extensions — 共 4 个扩展注册，1 个状态非 ready
   suggestion: 运行 chrome-host extension list 查看状态异常的扩展
@@ -440,6 +439,6 @@ chrome-host instance delete "$INS_ID" --yes || true
 ## 兼容性承诺
 
 - **JSON 输出字段只增不删、不改名**（camelCase 稳定契约）。新增字段属于兼容变更；破坏性变更会伴随主版本升级并在本文件与 Release Notes 中公告。
-- **Exit Code 表只增不改义**。预留的 4（Already Exists）启用时不会改变既有映射；9（Timeout）已由 `runtime install --timeout` 轮询超时启用。
+- **Exit Code 表只增不改义**。预留的 4（Already Exists）启用时不会改变既有映射；9（Timeout）为预留契约值（原 `runtime install` 轮询超时启用，0.8.0 起该命令移除）。
 - 服务端错误码新增时 CLI 同步映射表（有契约测试护栏）；未知错误码按兜底规则归类（未知 4xx → 7、未知 5xx → 1），不会出现未定义退出码。
 - CLI 版本与桌面应用版本独立演进；接入方建议锁定 CLI 版本并跟进 Release Notes。

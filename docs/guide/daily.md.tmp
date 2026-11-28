@@ -10,7 +10,7 @@
 
 | 卡片 | 说明 |
 |---|---|
-| 内核 | Chrome for Testing 状态、版本、下载/重装 |
+| 内核 | 系统 Google Chrome 定位结果（版本/路径/来源）与 `chromePath` 覆盖 |
 | 默认起始页 | 实例与登录浏览器打开的初始页面；留空 = `about:blank`；须 `http(s)://` |
 | Developer Mode | 开发者模式开关 |
 | 环境标签 | 环境标识角标的位置（四角）与颜色，叠加显示在实例窗口上，多环境并行时一眼区分 |
@@ -66,6 +66,6 @@ environments/<envId>/
 
 - **session cookie 登录态重启即失效**：Chrome 标准语义（session cookie 不落盘）。此类系统的免登录路径 = 登录浏览器登录 → 捕获快照 → 新建实例。
 - **单 session 互踢**：内部系统若为单 session 策略，多个实例共用同一快照可能互相踢下线。
-- **CfT 蓝条**：「仅适用于自动测试」提示为 Chrome for Testing 构建硬编码，无官方开关。
+- **「正受自动测试软件控制」提示条**：正式版 Chrome 对 `--remote-debugging-port` 可能显示；`--test-type` 可抑制「不受支持的命令行标记」条，前者无法完全隐藏。
 - **CLI 全部命令 exit 8**：桌面应用未运行。先启动应用（含托盘常驻），再 `chrome-host status` 探活。
 - **旧数据迁移**：`node scripts/migrate-legacy.js <旧 chrome-host.db>`（按 name 幂等；hosts 映射 JSON 不迁移，实例启动时现拉）。
