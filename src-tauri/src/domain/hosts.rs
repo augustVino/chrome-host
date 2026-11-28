@@ -69,7 +69,8 @@ impl HostRules {
     }
 
     /// 直接以映射构造（不经 parse 的回环/系统条目过滤）：代理单测需要把
-    /// host 指向 127.0.0.1 的本地假上游，生产路径不得使用。
+    /// host 指向 127.0.0.1 的本地假上游，生产路径不得使用（cfg(test) 防误用）
+    #[cfg(test)]
     pub fn from_map(map: BTreeMap<String, String>) -> Self {
         HostRules(map)
     }

@@ -212,7 +212,7 @@ struct MetricsArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
     #[schemars(
-        description = "按标签页选快照（targetId，由 tabs 获得）；多页面实例不带 tab 无法确定读哪个页面，将以 meta.tabFilterUnavailable 标注"
+        description = "按标签页过滤（targetId，由 tabs 获得）；多页面实例不带 tab 返回全部页面的 tabs[]（不臆造当前页），带 tab 只看指定页"
     )]
     tab: Option<String>,
 }
@@ -1132,13 +1132,13 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "读取页面 Performance 指标水位（接替已退役的 page-diagnostics LCP/FCP）：按标签页分组返回 tabs[]，每项 {targetId, targetUrl, metrics}，metrics 为白名单键 NavigationStart/DomContentLoaded/FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd 的整数 ms。多页面时全部返回（不臆造当前页），可用 tab 参数（targetId，由 list_tabs 获得）只看指定页；存在无归属快照时 meta.tabFilterUnavailable=true；尚无快照 → tabs:[]。实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE"
+        description = "读取页面绘制/导航里程碑水位（接替已退役的 page-diagnostics LCP/FCP）：按标签页分组返回 tabs[]，每项 {targetId, targetUrl, metrics}，metrics 为 FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd 的整数 ms（相对导航起点，尚未发生的键不出现）。多页面时全部返回（不臆造当前页），可用 tab 参数（targetId，由 list_tabs 获得）只看指定页；无 page 会话 → tabs:[]；读不到的会话数以 meta.unreadable 标注。实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE"
     )]
     async fn get_metrics(
         &self,
         Parameters(a): Parameters<MetricsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| self.state.diagnostics.metrics(&a.instance_id, a.tab.as_deref()))
+        run(|| self.state.diagnostics.metrics(&a.instance_id, a.tab.as_deref())).await
     }
 
     // ── 登录态 ──────────────────────────────────────────────────────────

@@ -179,7 +179,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 
 | 端点 | 说明 |
 |---|---|
-| `POST /api/v1/environments/{envId}/instances` | **创建并启动**（非幂等）。流程：校验 name（可选）→ 分配 CDP 端口 → 克隆登录态 → hosts 拉取注入 → spawn → 等 CDP 就绪（≤10s）。首次运行可能阻塞于内核下载。`201` 返回实例。可选 body `{ "name": "..." }`（1-64 字符、同环境唯一，重名 → `409 INSTANCE_NAME_CONFLICT`；NULL 不参与唯一约束） |
+| `POST /api/v1/environments/{envId}/instances` | **创建并启动**（非幂等）。流程：校验 name（可选）→ 分配 CDP/代理端口 → 克隆登录态 → hosts 现拉 → 起实例本地代理 → spawn → 等 CDP 就绪（≤10s）→ 扩展 loadUnpacked → 开启动页。内核即本机 Google Chrome，无下载。`201` 返回实例。可选 body `{ "name": "..." }`（1-64 字符、同环境唯一，重名 → `409 INSTANCE_NAME_CONFLICT`；NULL 不参与唯一约束） |
 | `POST /api/v1/environments/{envId}/instances` + `GET` | 同路径 GET = 按环境列实例 |
 | `GET /api/v1/instances` | **全量实例列表**（v0.1.5+）：`Instance` 平铺 + `environmentName` |
 | `GET /api/v1/instances/{id}` | 详情 |
@@ -223,7 +223,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 | `GET /api/v1/instances/{id}/console?level=&limit=` | 常驻订阅 console 环（500 条）：console API + 页面日志。level 精确匹配，limit 缺省 100。响应 meta 恒带证据边界（见[证据边界契约](#证据边界契约evidence-bounds)） |
 | `GET /api/v1/instances/{id}/network?failedOnly=&limit=&tab=` | 常驻订阅请求环（1000 条，请求完成/失败时入环，进行中不可见——meta `scope:"completed"` 声明）。failedOnly = 失败或 HTTP≥400；条目携带 `bodyState`/`bodyReason`（见[证据边界契约](#证据边界契约evidence-bounds)） |
 | `GET /api/v1/instances/{id}/network/{requestId}/body?offset=&limit=` | **分页读响应体**（脱敏后；UTF-16 code unit 计量）。仅 `bodyState` available/partial 可读；404 `NETWORK_BODY_NOT_FOUND` = requestId 不在环；409 `NETWORK_BODY_UNAVAILABLE` = 状态不可读（message 携带归因） |
-| `GET /api/v1/instances/{id}/metrics?tab=` | **Performance 指标水位**（LCP/FCP/DomContentLoaded/Load 等，整数 ms），按标签页分组 `tabs[]`（每项 `targetId/targetUrl/metrics`，attach 序）；多页面全部返回，`?tab=` 只看指定页。尚无快照 → `tabs: []`；未运行 → 409 |
+| `GET /api/v1/instances/{id}/metrics?tab=` | **绘制/导航里程碑水位**（`FirstContentfulPaint` / `LargestContentfulPaint` / `DomContentLoadedEventEnd` / `LoadEventEnd`，整数 ms，相对导航起点），按标签页分组 `tabs[]`（每项 `targetId/targetUrl/metrics`，attach 序，仅 page 目标）；多页面全部返回，`?tab=` 只看指定页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；未运行 → 409 |
 | `GET /api/v1/instances/{id}/screenshot` | 当前页面 png 截图（base64，复用常驻连接）。未运行/连接未就绪/无 http 页 → 409 |
 | `GET /api/v1/instances/{id}/har` | 请求环生成 HAR 1.2 文档（未采集字段按规范 -1/空集占位，语义见顶层 `_meta.uncollected`；`_targetUrl` 标注归属页面；body 可用条目的 `response.content.text` 嵫脱敏后内容，含非 ASCII 时 base64+encoding） |
 | `GET /api/v1/instances/{id}/tabs` | 页面标签列表（仅 `type: "page"`） |
@@ -243,13 +243,13 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 { "instanceId": "ins_...", 
   "tabs": [
     { "targetId": "ABC123", "targetUrl": "https://app.example.com/home",
-      "metrics": { "NavigationStart": 0, "DomContentLoaded": 312, "FirstContentfulPaint": 120,
-                   "LargestContentfulPaint": 732, "DomContentLoadedEventEnd": 320, "LoadEventEnd": 500 } }
+      "metrics": { "FirstContentfulPaint": 120, "LargestContentfulPaint": 732,
+                   "DomContentLoadedEventEnd": 320, "LoadEventEnd": 500 } }
   ],
   "meta": { "since": 1710000000000, "live": true } }
 ```
 
-metrics 来自 `Performance.enable` 后 Chrome 周期上报的 `Performance.metrics`（白名单 6 键，秒→整数 ms）；`tabs: []` + `live: false` = 常驻诊断未就绪，`tabs: []` + `live: true` = 页面刚打开尚未上报。存在无归属 session（detach 后迟到帧）时带 `?tab=` 的响应 `meta.tabFilterUnavailable: true`。
+metrics 在**查询时**经常驻连接对各 page session `Runtime.evaluate` 页内 Performance API 现查（paint entries 取 FCP、`PerformanceObserver` buffered 取 LCP、Navigation Timing 取 DCL/Load）；尚未发生的里程碑不出键（不脑补 0）。`tabs: []` + `live: false` = 常驻诊断未就绪，`tabs: []` + `live: true` = 尚无 page 会话。某个会话读取失败（已 detach / 页面无响应）不计入 tabs，数量以 `meta.unreadable` 标注。
 
 **常驻诊断（console/network/screenshot/har/metrics）**：实例启动后 chrome-host 保持一条 browser 级
 CDP 连接（`Target.setAutoAttach` flatten），**只订阅不操作**，与外部 agent 自建的 CDP 会话
@@ -547,9 +547,7 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 
 ## Extensions — 扩展
 
-**加载方式（0.8.0）**：正式版 Chrome 已移除 `--load-extension`。实例带 `--enable-unsafe-extension-debugging` 启动，CDP 就绪后经 `Extensions.loadUnpacked` 逐个加载已启用扩展，再经 `Target.createTarget` 打开启动页（content script 对首屏生效）。单扩展失败仅 Activity `extension-load-failed` 告警，不阻断启动。内置扩展现仅 `environment-label`（`net-rules` / `page-diagnostics` 已退役；需要跨任务持久的 block/redirect/headers 可经 `startupArgs` 自行加载扩展）。
-
-**加载方式（0.8.0）**：正式版 Chrome 已移除 `--load-extension`。实例带 `--enable-unsafe-extension-debugging` 启动，CDP 就绪后经 `Extensions.loadUnpacked` 逐个加载已启用扩展，再经 `Target.createTarget` 打开启动页（content script 对首屏生效）。单扩展失败仅 Activity `extension-load-failed` 告警，不阻断启动。内置扩展现仅 `environment-label`（`net-rules` / `page-diagnostics` 已退役）。
+**加载方式（0.8.0）**：正式版 Chrome 已移除 `--load-extension`。实例带 `--enable-unsafe-extension-debugging` 启动，CDP 就绪后经 `Extensions.loadUnpacked` 逐个加载已启用扩展，再经 `Target.createTarget` 打开启动页（content script 对首屏生效）。单扩展失败仅 Activity `extension-load-failed` 告警，不阻断启动。**冲突告警**：扩展 manifest 声明了 `proxy` 权限（ZeroOmega / SwitchyOmega 等）时记 Activity `warn` 级 `extension-proxy-conflict`——这类扩展经 `chrome.proxy.settings` 接管实例代理，优先级高于 `--proxy-server`，实例的 hosts 注入对它失效、流量按扩展自己的代理设置走（旧 profile 还会保留 0.7.x 时期在实例内配好的代理模式）；只告警不拦。内置扩展现仅 `environment-label`（页面角标 + 标签页标题前缀 `[环境名 #N] `，窗口级直接看到环境名；`net-rules` / `page-diagnostics` 已退役；需要跨任务持久的 block/redirect/headers 可经 `startupArgs` 自行加载扩展）。
 
 全局资源，不属于环境/实例。**启停/注册只影响之后启动的实例**，不热加载。两类：`system`（内置，锁定）与 `user`（注册本地目录，Direct Mode 只引用路径）。
 
@@ -569,7 +567,7 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
   "enabled": true, "status": "ready", "configurable": false, "createdAt": ..., "updatedAt": ... }
 ```
 
-`status` 是读取时按文件系统现状惰性计算的展示值：`ready` / `missing`（目录没了）/ `invalid`（manifest 损坏）；`configurable: true` 仅限声明了 configFile 的内置物化扩展（当前为 net-rules），这类扩展可经 config 端点按环境写入运行时配置。
+`status` 是读取时按文件系统现状惰性计算的展示值：`ready` / `missing`（目录没了）/ `invalid`（manifest 损坏）；`configurable: true` 仅限声明了 configFile 的内置物化扩展（0.8.0 起内置仅 `environment-label`，无内置可配置扩展；原 net-rules 已退役），这类扩展可经 config 端点按环境写入运行时配置。
 
 配置形状由扩展自身定义（声明 `configFile` 的物化型扩展把 body 原样写入其 config 文件）；非法 JSON / 非对象 / >64KB → `400 EXTENSION_CONFIG_INVALID`。
 
@@ -577,14 +575,17 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 
 | 端点 | 说明 |
 |---|---|
-| `GET /api/v1/settings` | 读取。0.8.0 新增 `chromePath`（空 = 自动探测；非空须为已存在的文件，改后需重启应用生效） |
+| `GET /api/v1/settings` | 读取。0.8.0 新增 `chromePath`（空 = 自动探测；非空须为已存在的文件，改后需重启应用生效）与 `upstreamProxy`（上游代理，见下） |
 | `PUT /api/v1/settings` | 部分更新（只更新传入字段） |
 
 ```json
 { "developerMode": true, "envLabelPosition": "top-right",
   "envLabelColor": "#FF4D4F", "defaultStartUrl": "https://example.com",
-  "remoteAccessEnabled": false, "remoteAccessSshTarget": "", "remoteAccessToken": "" }
+  "remoteAccessEnabled": false, "remoteAccessSshTarget": "", "remoteAccessToken": "",
+  "chromePath": "", "upstreamProxy": "http://127.0.0.1:8899" }
 ```
+
+**`upstreamProxy`（0.8.0，上游代理）**：实例带 hosts 规则启动时 Chrome 以 `--proxy-server` 接入实例本地代理，**未命中 hosts 的流量**与 **hosts 源拉取**经该上游出去（`http://host[:port]` / `socks5://host[:port]`，由上游解析域名）；**命中 hosts 的流量永远直连映射 IP，不经上游**。为空 = 直连（系统代理设置不自动跟随——带 hosts 的实例不再使用系统代理，这是与无 hosts 实例的行为差异；本机靠代理工具/VPN 分域 DNS 出网时配置此项）。PUT 保存即生效：运行中实例的新连接与之后的 hosts 拉取立即切换，无需重启。非法值 → `400 UPSTREAM_PROXY_INVALID`。
 
 远程接入三字段（v0.2+）：`remoteAccessEnabled` 开关（开启 ⇒ `remoteAccessSshTarget` 恒非空，服务端校验）；`remoteAccessToken` 只读呈现（首次开启自动生成，轮换走 `POST /api/v1/remote-access/token`，不接受 PUT 写入）。
 
@@ -702,7 +703,8 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 400 | `HOSTS_SOURCE_INVALID` | hosts 配置源 URL 非法 |
 | 400 | `REMOTE_ACCESS_TARGET_INVALID` | 开启远程接入时 SSH 目标缺失/非法（含空白、`-` 开头、超长；已开启时置空） |
 | 400 | `EXTENSION_CONFIG_INVALID` | 扩展配置写入非法（非 configFile 扩展 / 非 JSON 对象 / >64KB） |
-| 400 | `CHROME_PATH_INVALID` | Settings `chromePath` 指向的文件不存在 |
+| 400 | `CHROME_PATH_INVALID` | Settings `chromePath` 指向的文件不存在或是目录 |
+| 400 | `UPSTREAM_PROXY_INVALID` | Settings `upstreamProxy` 非 http/socks5、缺主机或带账号密码 |
 | 500 / 409 | `PROXY_PORT_UNAVAILABLE` | 实例本地代理端口 bind 失败（500）/ 启动预检被外部占用（409） |
 | 401 | `UNAUTHORIZED` | 17891 访问缺少/错误 Bearer token（隧道与应用均在线的信号） |
 | 404 | `SESSION_NOT_FOUND` | CDP 会话不存在或已过期（30 分钟），或实例与会话不匹配 |
@@ -712,7 +714,7 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 409 | `INSTANCE_NAME_CONFLICT` | 创建实例时 `name` 与同环境既有实例重名（NULL 不参与唯一约束） |
 | 409 | `INSTANCE_ALREADY_RUNNING` | 重复 start；删除运行中实例 |
 | 409 | `INSTANCE_NOT_RUNNING` | 对停止实例 open/stop/焦点操作 |
-| 409 | `DIAGNOSTICS_UNAVAILABLE` | 诊断查询（快照/console/network/screenshot/har）：实例未运行、常驻连接未就绪，或无 http(s) 页面目标 |
+| 409 | `DIAGNOSTICS_UNAVAILABLE` | 诊断查询（console/network/network-body/screenshot/har/metrics）：实例未运行、常驻连接未就绪，或无 http(s) 页面目标 |
 | 404 | `NETWORK_BODY_NOT_FOUND` | body 分页读：requestId 不在诊断环内（可能被环容量挤出，或实例/应用重启；环为进程内态） |
 | 409 | `NETWORK_BODY_UNAVAILABLE` | body 分页读：条目在环内但 bodyState 不可读（mime/timeout/no-data/not-text/not-finished/redact-failed/evicted） |
 | 409 | `PROFILE_IN_USE` | 快照操作进行中，或遗留登录浏览器（旧版本 launch 遗留）运行中 |
@@ -743,7 +745,7 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 504 | `PAGE_TOOL_TIMEOUT` | page 工具超出预算（常规 30s；wait = 用户 timeout + 5s） |
 | 409 | `CDP_PORT_UNAVAILABLE` | 实例 start 时 CDP 端口被外部进程占用 |
 | 500 | `CDP_PORT_UNAVAILABLE` | 创建实例时端口窗口耗尽（9222–9421 全部不可用） |
-| 500 | `KERNEL_NOT_READY` | 内核未就绪（未安装/下载中） |
+| 500 | `KERNEL_NOT_READY` | 未找到系统 Google Chrome（默认路径与 `which` 均未命中），或 `chromePath` 指向的路径不存在/是目录 |
 | 500 | `INSTANCE_START_FAILED` / `CDP_CONNECTION_FAILED` / `HOSTS_FETCH_FAILED` | 启动/CDP/hosts 拉取失败 |
 | 500 | `INTERNAL_ERROR` | 未分类（附 message） |
 
@@ -752,6 +754,6 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 1. **依赖 `code` 不解析 `message`**——message 是给人看的，措辞可能调整；code 与 HTTP 状态码是稳定契约。
 2. **`POST .../instances` 非幂等**——重试前先 `GET /instances/{id}` 或按环境列表判重，否则会堆积实例。
 3. **409 是状态机信号**——按语义处理（先 stop 再删、先关浏览器再 capture），不是可盲目重试的错误。
-4. **创建实例可能长阻塞**——内核下载（首次约 150MB）+ CDP 就绪等待（≤10s）；集成方设置作业级超时。
+4. **创建实例可能长阻塞**——首次拉起 Chrome + CDP 就绪等待（≤10s）；集成方设置作业级超时。
 5. **CORS 为 Origin 白名单**（仅 GUI webview 与本地 dev vite 源）——本机网页不再能跨源读此 API；无 Origin 头的客户端（curl/CLI/MCP）不受影响。仍请勿将 17890/17891 端口做端口转发/容器映射暴露到本机之外；远程接入只经应用自身守护的 SSH 隧道（目标机器回环 ≡ 本机回环，与手工隧道同语义）。
 6. **前端即第一接入方**——chrome-host GUI 自身全部走这套 API（Tauri IPC 只做窗口/托盘壳），遇到行为疑问可直接参照前端 `src/api/` 的调用方式。

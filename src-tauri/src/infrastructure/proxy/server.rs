@@ -1,11 +1,22 @@
 //! 单条代理连接的协议处理：读首块 → 分流 CONNECT / 普通 HTTP → 建隧道。
 //!
-//! 协议范围对齐参考项目 <internal-app>，刻意不做（首版取舍，理由留痕）：
+//! 协议范围刻意收窄（首版取舍，理由留痕）：
 //! - mock / MITM：CONNECT 只做 TCP 隧道不解密，改写 https 内容需根证书注入，
 //!   超出「hosts 注入」目标；页面级拦截已由 fetch_mock.rs（CDP agent）承担
-//! - 上游代理 / SOCKS：未命中规则直接走系统 DNS 直连；内网经上游出口的场景
-//!   由环境 startupArgs 覆盖 `--proxy-server`（逃生口已存在，不重复造）
 //! - 规则语法：规则是上游已解析好的 HostRules，本层只做查表
+//! - 上游代理（可选，全局）：命中规则的流量直连映射 IP、**永不经上游**；未命中的
+//!   经上游（http CONNECT 隧道 / socks5 / 普通 HTTP 以 absolute-form 原样交 http
+//!   上游）或直连（系统解析）。协议细节见 [`super::upstream`]
+//!
+//! 一条客户端连接只服务一个请求：Chrome 对同一目标主机会复用代理连接（keep-alive），
+//! 复用连接上的后续请求是 absolute-form 且带 `Proxy-Connection`——本层只改写首个
+//! 请求，后续请求若原样透传，Vite/Express 等按 `req.url` 路由的 Node 服务会 404
+//! （真机实测：首个请求 origin-form、同连接后续请求 absolute-form）。处理：转发时
+//! 以 `Connection: close` 请求上游，**并把上游响应头改写为 `Connection: close`**
+//! 再交给 Chrome——后者才是决定 Chrome 不复用的依据，不能指望上游遵守请求侧声明
+//! （真机实测：Node 服务显式回 keep-alive 时 Chrome 照样复用，后续请求撞到已关闭的
+//! 上游得 400）。每个请求都经完整的改写路径；响应体帧（Content-Length/chunked）
+//! 不解析，头之后原样双向透传
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +27,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::domain::hosts::HostRules;
+
+use super::upstream::{connect_tcp, dial_via_upstream, Upstream, UpstreamScheme};
 
 /// 读首块的目标大小：足以覆盖「请求行 + 头」的常见形态
 const FIRST_CHUNK: usize = 8 * 1024;
@@ -42,9 +55,11 @@ struct Head {
 /// 规则表：std 同步锁——查表是微秒级且从不跨 await 持有（lookup 结果在 await 前
 /// 已 clone 成 String），同步锁避免 blocking_write 在 async 上下文的隐患
 type Rules = Arc<RwLock<HostRules>>;
+/// 上游引用：全局一项，所有实例代理共享；建连时现读，set_upstream 即时生效
+type UpstreamRef = Arc<RwLock<Option<Upstream>>>;
 
 /// 处理一条入站连接。所有错误只记日志（连接级故障不应影响 accept loop）。
-pub(super) async fn handle(mut client: TcpStream, rules: Rules) {
+pub(super) async fn handle(mut client: TcpStream, rules: Rules, upstream: UpstreamRef) {
     let head = match read_head(&mut client).await {
         Ok(Some(h)) => h,
         Ok(None) => return, // 对端在发任何字节前关闭
@@ -55,14 +70,14 @@ pub(super) async fn handle(mut client: TcpStream, rules: Rules) {
     };
 
     if head.method.eq_ignore_ascii_case("CONNECT") {
-        if let Err(e) = tunnel_connect(&mut client, &head.target, rules).await {
+        if let Err(e) = tunnel_connect(&mut client, &head.target, rules, upstream).await {
             tracing::debug!("[proxy] CONNECT {} 失败: {e}", head.target);
         }
         return;
     }
 
     // 普通 HTTP（absolute-form 或 origin-form + Host 头）
-    if let Err(e) = plain_http(&mut client, &head, rules).await {
+    if let Err(e) = plain_http(&mut client, &head, rules, upstream).await {
         tracing::debug!("[proxy] {} {} 转发失败: {e}", head.method, head.target);
     }
 }
@@ -135,30 +150,46 @@ fn parse_head(raw: Vec<u8>, body_prefix: Vec<u8>) -> std::io::Result<Head> {
     })
 }
 
+/// 上游建连失败的应答：标准 502 让 Chrome 显示明确的代理/网关错误页。
+/// 不写直接关连接时 Chrome 只报 `ERR_EMPTY_RESPONSE`（"目标未发送任何数据"），
+/// 把「映射 IP 连不上 / 域名不存在」误显成「服务器挂了」，排查 hosts 时误导方向
+const BAD_GATEWAY: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 /// `CONNECT host:port`：查表 → 连映射 IP:port（未命中直连）→ 回 200 → 双向透传。
 /// 先写 200 再 copy：Chrome 收到 200 才开始 TLS ClientHello，顺序不能反。
+/// 建连失败回 502（Chrome 显示 ERR_TUNNEL_CONNECTION_FAILED 类错误，而非空响应）
 async fn tunnel_connect(
     client: &mut TcpStream,
     target: &str,
     rules: Rules,
+    upstream: UpstreamRef,
 ) -> std::io::Result<()> {
     let (host, port) = split_host_port(target).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "CONNECT 目标缺端口")
     })?;
-    let upstream = connect_upstream(&host, port, &rules).await?;
+    let remote = match connect_upstream(&host, port, &rules, &upstream, Dial::Tunnel).await {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = client.write_all(BAD_GATEWAY).await;
+            return Err(e);
+        }
+    };
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
-    copy(client, upstream).await
+    copy(client, remote.stream).await
 }
 
 /// 非 CONNECT：目标来自 absolute-form 请求行（`http://host[:port]/path`）或
-/// `Host:` 头（origin-form）。请求行改 origin-form、去 `Proxy-Connection`，
-/// 转发已读首块后进入双向 copy。
+/// `Host:` 头（origin-form）。去逐跳头并以 `Connection: close` 转发：直连 / socks5
+/// 上游 / 命中映射时请求行改 origin-form；经 http 上游时保持 absolute-form
+/// （上游按目标主机路由，改写反而不合法）。上游响应头同样改写为 `Connection: close`
+/// （Chrome 据此不复用本连接），之后进入双向 copy。
 async fn plain_http(
     client: &mut TcpStream,
     head: &Head,
     rules: Rules,
+    upstream: UpstreamRef,
 ) -> std::io::Result<()> {
     let authority = authority_of(head).ok_or_else(|| {
         std::io::Error::new(
@@ -171,12 +202,107 @@ async fn plain_http(
         .ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP 请求目标无法解析")
         })?;
-    let mut upstream = connect_upstream(&host, port, &rules).await?;
-    upstream.write_all(&rewrite_request(head)).await?;
-    if !head.body_prefix.is_empty() {
-        upstream.write_all(&head.body_prefix).await?;
+    let remote = match connect_upstream(&host, port, &rules, &upstream, Dial::PlainHttp).await {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = client.write_all(BAD_GATEWAY).await;
+            return Err(e);
+        }
+    };
+    let via_http_upstream = remote.via_http_upstream;
+    let mut remote = remote.stream;
+    // 头 + 已读到的 body 前缀一次写出（少一个 TCP 段，也避免对端只读到半截）
+    let mut request = rewrite_request(head, via_http_upstream);
+    request.extend_from_slice(&head.body_prefix);
+    remote.write_all(&request).await?;
+    // 响应头改写后再透传：1xx 过渡响应原样透传，最终响应头换 Connection: close
+    let body_prefix = forward_response_head(&mut remote, client).await?;
+    if !body_prefix.is_empty() {
+        client.write_all(&body_prefix).await?;
     }
-    copy(client, upstream).await
+    copy(client, remote).await
+}
+
+/// 读上游响应头直到 `\r\n\r\n`（上限同 MAX_HEAD），返回 (头部原始字节含结尾, 之后的 body 前缀)
+async fn read_upstream_head(upstream: &mut TcpStream) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(FIRST_CHUNK);
+    let mut chunk = [0u8; FIRST_CHUNK];
+    loop {
+        let n = upstream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "上游在响应头结束前关闭连接",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(head_len) = find_head_end(&buf) {
+            let body_prefix = buf.split_off(head_len);
+            return Ok((buf, body_prefix));
+        }
+        if buf.len() >= MAX_HEAD {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "响应头超过 64KiB 仍未结束",
+            ));
+        }
+    }
+}
+
+/// 上游响应头 → 客户端：1xx（除 101）过渡响应原样透传并继续读；最终响应头改写为
+/// `Connection: close`（去 Connection/Keep-Alive/Proxy-Connection）。返回 body 前缀。
+/// 这是「一条连接一个请求」的落点：Chrome 只认响应头的 Connection 决定是否复用
+async fn forward_response_head(
+    upstream: &mut TcpStream,
+    client: &mut TcpStream,
+) -> std::io::Result<Vec<u8>> {
+    loop {
+        let (raw, body_prefix) = read_upstream_head(upstream).await?;
+        let status = response_status(&raw);
+        if (100..200).contains(&status) && status != 101 {
+            client.write_all(&raw).await?;
+            continue;
+        }
+        client.write_all(&rewrite_response_head(&raw)).await?;
+        return Ok(body_prefix);
+    }
+}
+
+/// 状态行第二段（`HTTP/1.1 200 OK` → 200）；畸形 → 0
+fn response_status(raw: &[u8]) -> u16 {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+/// 响应头改写：状态行与其余头原样，逐跳头（Connection/Keep-Alive/Proxy-Connection）
+/// 剔除，追加 `Connection: close`，结尾恰好一个空行
+fn rewrite_response_head(raw: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    out.extend_from_slice(status_line.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let name = line.split(':').next().unwrap_or("").trim();
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "proxy-connection" | "connection" | "keep-alive"
+        ) {
+            continue;
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out
 }
 
 /// 请求目标 authority（`host[:port]`）：absolute-form 取请求行，否则取 Host 头
@@ -191,19 +317,64 @@ fn authority_of(head: &Head) -> Option<String> {
     (!head.host_header.is_empty()).then(|| head.host_header.clone())
 }
 
-/// 规则查表 → 连映射 IP（未命中则按原 host 走系统 DNS）。建连整体限时 15s。
-async fn connect_upstream(host: &str, port: u16, rules: &Rules) -> std::io::Result<TcpStream> {
+/// 建连方式：CONNECT 隧道（HTTPS）/ 普通 HTTP 请求
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dial {
+    Tunnel,
+    PlainHttp,
+}
+
+/// 建连结果：裸 TCP + 是否"直连到 http 上游"（普通 HTTP 请求行须保持 absolute-form）
+struct Connected {
+    stream: TcpStream,
+    via_http_upstream: bool,
+}
+
+/// 规则查表 → 命中：直连映射 IP（永不经上游）；未命中：有上游则经上游（由上游
+/// 解析域名——这正是上游存在的意义：本机解析器解不出 VPN 内网域名时仍可达），
+/// 无上游按原 host 走系统 DNS 直连。建连整体限时 15s。
+/// 普通 HTTP 经 http 上游不走 CONNECT 而是直接连上游、以 absolute-form 发请求
+/// （标准 HTTP 代理转发；也兼容只放行 443 CONNECT 的代理）
+async fn connect_upstream(
+    host: &str,
+    port: u16,
+    rules: &Rules,
+    upstream: &UpstreamRef,
+    dial: Dial,
+) -> std::io::Result<Connected> {
     let mapped = rules.read().unwrap().lookup(host).map(str::to_string);
-    let target = mapped.as_deref().unwrap_or(host);
+    if let Some(ip) = mapped {
+        return tcp_connect(&ip, port)
+            .await
+            .map(|stream| Connected { stream, via_http_upstream: false });
+    }
+    let current = upstream.read().unwrap().clone();
+    match current {
+        Some(u) if dial == Dial::PlainHttp && u.scheme == UpstreamScheme::Http => {
+            connect_tcp(&u, CONNECT_TIMEOUT)
+                .await
+                .map(|stream| Connected { stream, via_http_upstream: true })
+        }
+        Some(u) => dial_via_upstream(&u, host, port, CONNECT_TIMEOUT)
+            .await
+            .map(|stream| Connected { stream, via_http_upstream: false }),
+        None => tcp_connect(host, port)
+            .await
+            .map(|stream| Connected { stream, via_http_upstream: false }),
+    }
+}
+
+/// 直连 `target:port`（IP 字面量或走系统 DNS 的主机名），整体限时 15s
+async fn tcp_connect(target: &str, port: u16) -> std::io::Result<TcpStream> {
     match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((target, port))).await {
         Ok(Ok(s)) => Ok(s),
         Ok(Err(e)) => Err(std::io::Error::new(
             e.kind(),
-            format!("连接 {host}:{port}（→ {target}）失败: {e}"),
+            format!("连接 {target}:{port} 失败: {e}"),
         )),
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            format!("连接 {host}:{port}（→ {target}）超时"),
+            format!("连接 {target}:{port} 超时"),
         )),
     }
 }
@@ -216,19 +387,23 @@ async fn copy(client: &mut TcpStream, upstream: TcpStream) -> std::io::Result<()
     Ok(())
 }
 
-/// 改写后的请求：请求行换 origin-form（保留 method/version），去逐跳头
-/// `Proxy-Connection`（上游收到会误以为本代理与它之间还有一跳），其余原样
-fn rewrite_request(head: &Head) -> Vec<u8> {
+/// 改写后的请求：请求行换 origin-form（保留 method/version；`absolute=true` 时
+/// 保持 Chrome 发来的 absolute-form 目标——经 http 上游时上游按它路由），去逐跳头
+/// `Proxy-Connection` / `Connection` / `Keep-Alive`（上游收到会误以为本代理与它
+/// 之间还有一跳），统一以 `Connection: close` 收尾——上游响应随之 `Connection: close`，
+/// Chrome 不复用本代理连接，每个请求都走完整的改写路径（见模块文档）；
+/// 响应体不受影响（Content-Length/chunked 帧由上游照常产出）
+fn rewrite_request(head: &Head, absolute: bool) -> Vec<u8> {
     let text = String::from_utf8_lossy(&head.raw);
     let mut lines = text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     let method = parts.first().copied().unwrap_or("");
     let version = parts.get(2).copied().unwrap_or("HTTP/1.1");
-    let path = request_path(&head.target);
+    let target = if absolute { head.target.as_str() } else { request_path(&head.target) };
 
     let mut out = Vec::with_capacity(head.raw.len());
-    out.extend_from_slice(format!("{method} {path} {version}\r\n").as_bytes());
+    out.extend_from_slice(format!("{method} {target} {version}\r\n").as_bytes());
     for line in lines {
         // raw 以 `\r\n\r\n` 结尾，split 后尾部有两个空串（两个分隔符各产一个）：
         // 全部跳过，结束空行由循环后统一补一个——否则上游收到多余空行会当作
@@ -237,13 +412,16 @@ fn rewrite_request(head: &Head) -> Vec<u8> {
             continue;
         }
         let name = line.split(':').next().unwrap_or("").trim();
-        if name.eq_ignore_ascii_case("proxy-connection") {
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "proxy-connection" | "connection" | "keep-alive"
+        ) {
             continue;
         }
         out.extend_from_slice(line.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
     out
 }
 
@@ -333,26 +511,37 @@ mod tests {
         assert!(split_host_port("a.test:abc").is_none());
     }
 
-    /// 改写：absolute-form → origin-form（path+query 保留），Proxy-Connection 剔除，
-    /// 其余头原样，结尾恰好一个空行（raw 尾部的两个空串必须跳过，再多补一行
-    /// 上游就会把空行当 body 首字节）
+    /// 改写：absolute-form → origin-form（path+query 保留），逐跳头
+    /// Proxy-Connection/Connection/Keep-Alive 剔除并以 Connection: close 收尾
+    /// （Chrome 不复用代理连接 → 每个请求都经改写），其余头原样，结尾恰好一个空行
+    ///（raw 尾部的两个空串必须跳过，再多补一行上游就会把空行当 body 首字节）
     #[test]
-    fn rewrite_to_origin_form_and_drop_hop_by_hop() {
+    fn rewrite_to_origin_form_drop_hop_by_hop_and_force_close() {
         let h = head(
-            "GET http://a.test/p?q=1 HTTP/1.1\r\nHost: a.test\r\nProxy-Connection: keep-alive\r\nX-K: v\r\n\r\n",
+            "GET http://a.test/p?q=1 HTTP/1.1\r\nHost: a.test\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nX-K: v\r\n\r\n",
         );
-        let out = String::from_utf8(rewrite_request(&h)).unwrap();
+        let out = String::from_utf8(rewrite_request(&h, false)).unwrap();
         assert_eq!(
             out,
-            "GET /p?q=1 HTTP/1.1\r\nHost: a.test\r\nX-K: v\r\n\r\n",
-            "origin-form + 剔除 Proxy-Connection + 单空行结尾"
+            "GET /p?q=1 HTTP/1.1\r\nHost: a.test\r\nX-K: v\r\nConnection: close\r\n\r\n",
+            "origin-form + 剔除逐跳头 + Connection: close + 单空行结尾"
         );
+        // 经 http 上游：请求行保持 absolute-form（上游按目标主机路由），其余处理相同
+        let abs = String::from_utf8(rewrite_request(&h, true)).unwrap();
+        assert!(abs.starts_with("GET http://a.test/p?q=1 HTTP/1.1\r\n"), "{abs:?}");
+        // 响应头改写：状态行/其余头原样，逐跳头剔除并追加 Connection: close；1xx 识别
+        assert_eq!(
+            String::from_utf8(rewrite_response_head(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n")).unwrap(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(response_status(b"HTTP/1.1 103 Early Hints\r\n\r\n"), 103);
+        assert_eq!(response_status(b"garbage\r\n\r\n"), 0);
         // origin-form 原样
         let o = head("POST /api HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\n\r\n");
-        assert!(String::from_utf8(rewrite_request(&o)).unwrap().starts_with("POST /api HTTP/1.1\r\n"));
+        assert!(String::from_utf8(rewrite_request(&o, false)).unwrap().starts_with("POST /api HTTP/1.1\r\n"));
         // absolute-form 无 path → "/"
         let bare = head("GET http://a.test HTTP/1.1\r\nHost: a.test\r\n\r\n");
-        assert!(String::from_utf8(rewrite_request(&bare)).unwrap().starts_with("GET / HTTP/1.1\r\n"));
+        assert!(String::from_utf8(rewrite_request(&bare, false)).unwrap().starts_with("GET / HTTP/1.1\r\n"));
         assert_eq!(request_path("/x"), "/x");
     }
 }

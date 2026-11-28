@@ -99,6 +99,9 @@ pub struct Instance {
     pub profile_dir: String,
     pub pid: Option<u32>,
     pub cdp_port: Option<u16>,
+    /// 实例本地代理端口（hosts 注入通道，0.8.0）；环境无 hosts / 旧服务端 → None
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
     pub status: InstanceStatus,
     /// 启动时固化的 hosts 映射快照 JSON（服务端原样字符串，CLI 不解析）
     pub host_rules: Option<String>,
@@ -299,6 +302,10 @@ pub struct AppSettingsView {
     /// 0.8.0 新增，旧版应用无此字段 → serde default 保证 CLI 兼容不破
     #[serde(default)]
     pub chrome_path: String,
+    /// 上游代理（空 = 直连；`http://host[:port]` / `socks5://host[:port]`，未命中 hosts
+    /// 的流量与 hosts 源拉取经它）。0.8.0 新增，serde default 保证旧版应用兼容
+    #[serde(default)]
+    pub upstream_proxy: String,
 }
 
 /// 来源：POST /api/v1/instances/{id}/cdp/sessions（v2 远程接入）。

@@ -113,6 +113,9 @@ fn main() {
             // 须在 SettingsService 之后构造。覆盖路径为启动期一次读取：保存新 chromePath
             // 后需重启应用才生效（定位器无状态通知机制；Settings 页已明示）
             let chrome_path = settings_service.get()?.chrome_path;
+            // 上游代理（启动期一次读取；保存时 api handler 即时切换）：须早于 reattach_proxies
+            // 生效，后者会拉 hosts
+            let initial_upstream = settings_service.get()?.upstream_proxy;
             let chrome = Arc::new(ChromeLocator::new(
                 (!chrome_path.is_empty()).then(|| std::path::PathBuf::from(chrome_path)),
             ));
@@ -228,6 +231,9 @@ fn main() {
 
             // 打破 Arc 循环：watcher 通过 Weak 回引服务执行重启
             keep_alive.set_service(Arc::downgrade(&instance_service));
+            if let Err(e) = instance_service.apply_upstream_proxy(&initial_upstream) {
+                tracing::warn!("应用上游代理设置失败（按直连继续）: {e}");
+            }
 
             // 启动全量对账
             // 登录浏览器不在 instances 表，单独 reattach

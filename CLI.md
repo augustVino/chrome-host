@@ -20,7 +20,7 @@
   - [extension — 扩展管理](#extension--扩展管理)
   - [login-profile — 登录态生命周期](#login-profile--登录态生命周期)
   - [settings — 全局设置](#settings--全局设置)
-  - [runtime — 内核管理](#runtime--内核管理)
+  - [runtime — 内核定位](#runtime--内核定位)
   - [status / doctor — 诊断](#status--doctor--诊断)
 - [AI Agent / CI 接入](#ai-agent--ci-接入)
 - [安全边界](#安全边界)
@@ -87,7 +87,7 @@ chrome-host env delete <env_id> --yes
 | `--quiet` | 安静模式：变更类命令仅输出主实体 id（每行一个），供 `$(...)` 捕获 |
 | `--verbose` | 向 stderr 追加请求诊断行（`→ GET /api/v1/... (23ms)`）。不含 query 与 body，不落任何敏感数据 |
 | `--no-color` | 禁用 ANSI 颜色。当前版本本就不输出颜色（纯文本 + 表格），管道/重定向下天然无转义符 |
-| `--yes` | 跳过危险操作确认。适用范围：`env/instance/extension delete(remove)`、`login-profile capture/reset`（覆盖已有快照/不可逆）、`runtime install --cancel` 等危险或覆盖性操作；非 TTY 环境（CI/脚本）执行此类操作时缺失则 exit 2，绝不静默执行。子命令级 `--yes` 与全局 `--yes` 等效，任一放行即跳过确认流 |
+| `--yes` | 跳过危险操作确认。适用范围：`env/instance/extension delete(remove)`、`login-profile capture/reset`（覆盖已有快照/不可逆）等危险或覆盖性操作；非 TTY 环境（CI/脚本）执行此类操作时缺失则 exit 2，绝不静默执行。子命令级 `--yes` 与全局 `--yes` 等效，任一放行即跳过确认流 |
 | `--api-url <URL>` | Agent API 基地址（隐藏参数）；环境变量 `CHROME_HOST_API_URL` 是其回退，优先级低于 flag |
 | `--token <TOKEN>` | 远程访问令牌（隐藏参数）：经 SSH 隧道接入（目标机 127.0.0.1:17890 → 本机 17891 鉴权监听器）时必需；环境变量 `CHROME_HOST_TOKEN` 是其回退。本地直连无需 |
 
@@ -126,11 +126,11 @@ env_d4285b49-...
 | 2 | 参数错误 | clap 解析失败、`--json --quiet` 互斥、非 TTY 危险操作缺 `--yes`、本地校验失败（如 `instance open` 的 URL 缺协议） |
 | 3 | 资源不存在 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` 等 404 族（含 page 族 `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND`） |
 | 4 | 资源已存在 | 预留（服务端当前无此码，映射规则先行） |
-| 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_NAV_FAILED`） |
+| 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`PROXY_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_NAV_FAILED`） |
 | 6 | 权限拒绝 | `EXTENSION_SYSTEM_LOCKED`（内置扩展锁定） |
-| 7 | 请求校验失败 | 400 族（`INVALID_REQUEST`、`HOSTS_SOURCE_INVALID` 等）与 422 族（page 族 `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_TARGET_NOT_FILLABLE`） |
+| 7 | 请求校验失败 | 400 族（`INVALID_REQUEST`、`HOSTS_SOURCE_INVALID`、`CHROME_PATH_INVALID`、`UPSTREAM_PROXY_INVALID` 等）与 422 族（page 族 `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_TARGET_NOT_FILLABLE`） |
 | 8 | 服务不可达 | Agent API 连接拒绝 / 连接超时（桌面应用未运行） |
-| 9 | CLI 侧等待超时 | 预留契约值（0.8.0 起无命令使用；原 `runtime install --timeout` 已随内核下载体系移除tall --cancel` 中止 |
+| 9 | CLI 侧等待超时 | 预留契约值（0.8.0 起无命令使用；原 `runtime install --timeout` 已随内核下载体系移除） |
 | 10 | 未授权（401 `UNAUTHORIZED`） | 远程访问令牌缺失/错误。**隧道与桌面应用均在线**（仅凭证问题）——与 exit 8（不可达）构成三态诊断；0–9 冻结契约的追加项 |
 
 ## 错误格式
@@ -164,7 +164,7 @@ Error: [EXTENSION_SYSTEM_LOCKED] 系统扩展不可禁用（HTTP 403）
 | `env list` | 全部环境（含对账后的 running/total 计数） |
 | `env get <ID>` | 环境详情 |
 | `env create <NAME> [--hosts-source-type <local\|remote>] [--hosts-url <URL>] [--hosts-text <TEXT>\|--hosts-file <PATH>] [--icon <PATH>] [--session-capture <off\|first-login\|always>]` | 创建环境（**创建即校验** hosts 源：remote 拉一次、local 解析一次，不合法拒绝）。`--hosts-url`（0.8.0 改名，原 `--hosts-source-url`）；local 源二选一 `--hosts-text`/`--hosts-file`；session-capture 身份层回写策略（默认 first-login：首个实例退出时保存登录态） |
-| `env update <ID> [--name] [--hosts-source-type] [--hosts-url] [--hosts-text\|--hosts-file] [--icon] [--startup-args] [--keep-alive <true\|false>] [--session-capture <off\|first-login\|always>]` | 部分更新：只更新传入的 flag；可空字段的**空串 = 显式置空**（如 `--hosts-source-url ""`） |
+| `env update <ID> [--name] [--hosts-source-type] [--hosts-url] [--hosts-text\|--hosts-file] [--icon] [--startup-args] [--keep-alive <true\|false>] [--session-capture <off\|first-login\|always>]` | 部分更新：只更新传入的 flag；可空字段的**空串 = 显式置空**（如 `--hosts-url ""`） |
 | `env delete <ID> [--yes]` | 删除环境。有运行中实例时自动 stop-all 后删除（`--yes` 直接执行；交互模式会二次确认） |
 | `env activity <ID> [--limit <N>]` | 环境活动事件流（TIME/LEVEL/EVENT/TARGET/MESSAGE；`--limit` 1–200，越界由服务端 clamp） |
 | `env status <ID>` | 环境实例状态计数（total/running/starting/stopped/error） |
@@ -183,7 +183,7 @@ chrome-host env delete <id> --yes
 
 ### instance — 实例管理
 
-实例 = 独立 profile + 独立 CDP 端口 + 独立本地代理端口（有 hosts 规则时）的系统 Google Chrome 进程。**`create` 是「创建即启动」的复合语义**（无独立的"创建不启动"模式），首次调用可能阻塞于内核下载。
+实例 = 独立 profile + 独立 CDP 端口 + 独立本地代理端口（有 hosts 规则时）的系统 Google Chrome 进程。**`create` 是「创建即启动」的复合语义**（无独立的"创建不启动"模式），首次调用需拉起本机 Google Chrome，稍慢属正常（无下载）。
 
 实例可命名（`create --name`，1-64 字符、同环境唯一，重名 → 409 exit 5）；**ID 参数支持 name 引用**：`ins_` 前缀按 id 直达；否则拉全量列表按 name 精确匹配——唯一命中即解析，零命中 → 404 exit 3，同名存在于多个环境 → exit 2 列出候选（改用 id 消歧）。未命名实例 name 为 null（表格显示 `-`）。
 
@@ -192,13 +192,13 @@ chrome-host env delete <id> --yes
 | `instance list [--env <ENV_ID>]` | 实例列表。缺省全量（含 `environmentName` 列，需 v0.1.5+ 应用）；`--env` 只看指定环境。列：ID NAME ENVIRONMENT STATUS PID CDP（NAME 列需 v0.6+ 应用，未命名显示 `-`） |
 | `instance get <ID\|NAME>` | 实例详情（name/status/pid/cdpPort/browserVersion/profileDir） |
 | `instance status <ID\|NAME>` | 轻量轮询视图（id/status/pid/cdpPort/browserVersion）；全量详情（含 profileDir）用 `get` |
-| `instance metrics <ID\|NAME> [--tab <TAB_ID>]` | Performance 指标水位（LCP/FCP/DomContentLoaded/Load 等，整数 ms），按标签页分组（多页面每行 `[tabId]` 前缀）；`--json` 含 `tabs[]` 与 meta.since/live/tabFilterUnavailable。`tabs: []` 按 live 区分「尚无快照」与「诊断未就绪」；未运行 → 409 exit 5 |
+| `instance metrics <ID\|NAME> [--tab <TAB_ID>]` | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，未发生的键不出现），按标签页分组（多页面每行 `[tabId]` 前缀）；`--json` 含 `tabs[]` 与 meta.since/live/unreadable。`tabs: []` 按 live 区分「尚无 page 会话」与「诊断未就绪」；未运行 → 409 exit 5 |
 | `instance console <ID\|NAME> [--level error] [--limit 50]` | 常驻 console 环（500 条，进程内态）；table 列 LEVEL/SOURCE/TEXT。`--json` 含 meta 证据边界（dropped/capacity/since/live） |
 | `instance network <ID\|NAME> [--failed-only] [--limit 50]` | 常驻请求环（1000 条，完成/失败才入环，进行中不可见）；`--failed-only` 只看失败/HTTP≥400；`--json` 含 meta（另含 `scope:"completed"`）。table 列 METHOD/STATUS/URL/BODY（BODY = bodyState，unavailable 附归因）；`--quiet` 每行 `status\turl\trequestId`（requestId 供 network-body） |
 | `instance network-body <ID\|NAME> <REQUEST_ID> [--offset N] [--limit N]` | 分页读响应体（脱敏后；UTF-16 单位计量，不劈代理对；缺省 8192/上限 65536）。仅 bodyState available/partial 可读：404（不在环）exit 3、409（不可读，message 含 bodyState/bodyReason）exit 5；`--quiet` 输出 body 原文；`truncated=true` 时续读 `--offset += returned` |
 | `instance screenshot <ID\|NAME> [--out <path>]` | 当前页面 png（base64 解码 + PNG 魔数校验后写文件，缺省 `<id>.png`；`--json` 输出响应原样） |
 | `instance har <ID\|NAME> [--out <path>]` | 请求环生成 HAR 1.2（缺省写 `<id>.har`；`--json` 输出文档原样） |
-| `instance create <ENV_ID> [--name <NAME>]` | 创建并启动；`--name` 可选（1-64 字符，同环境唯一，重名 → 409 exit 5）。读操作族用 30s 超时，本命令**无总超时**（容忍内核下载） |
+| `instance create <ENV_ID> [--name <NAME>]` | 创建并启动；`--name` 可选（1-64 字符，同环境唯一，重名 → 409 exit 5）。读操作族用 30s 超时，本命令**无总超时**（容忍首次拉起 Chrome） |
 | `instance start <ID\|NAME>` / `instance stop <ID\|NAME>` | 启动已停止实例 / 优雅停止。`start`/`restart` 同样无总超时 |
 | `instance restart <ID\|NAME>` | 停止再启动（hosts 重新拉取最新） |
 | `instance open <ID\|NAME> <URL>` | 新开标签页导航到 URL。**仅 http/https**，缺协议在本地即拒绝（exit 2，不发请求） |
@@ -351,8 +351,8 @@ chrome-host extension disable <ext_id>     # 只影响之后启动的实例
 
 | 命令 | 说明 |
 |---|---|
-| `settings get` | 查看全局设置（developerMode / envLabelPosition / envLabelColor / defaultStartUrl / remoteAccessEnabled / remoteAccessSshTarget / remoteAccessToken） |
-| `settings update [--developer-mode <BOOL>] [--env-label-position <POSITION>] [--env-label-color <COLOR>] [--start-url <URL>]` | 部分更新：只更新传入的 flag（至少传一个） |
+| `settings get` | 查看全局设置（developerMode / envLabelPosition / envLabelColor / defaultStartUrl / remoteAccessEnabled / remoteAccessSshTarget / remoteAccessToken / chromePath / upstreamProxy） |
+| `settings update [--developer-mode <BOOL>] [--env-label-position <POSITION>] [--env-label-color <COLOR>] [--start-url <URL>] [--chrome-path <PATH>] [--upstream-proxy <URL>]` | 部分更新：只更新传入的 flag（至少传一个）。`--upstream-proxy`：实例内未命中 hosts 的流量与 hosts 源拉取经该上游（`http://host[:port]` / `socks5://host[:port]`），命中 hosts 的永远直连映射 IP；空串 = 直连；保存即生效（非法 → 400 `UPSTREAM_PROXY_INVALID` exit 7） |
 
 ### runtime — 内核定位
 
@@ -393,7 +393,7 @@ chrome-host status --json >/dev/null 2>&1 || { echo "chrome-host 未运行"; exi
 # 1. 找环境：按名取 id（--quiet 输出稳定可解析）
 ENV_ID=$(chrome-host env list --json | jq -r '.[] | select(.name=="staging") | .id')
 
-# 2. 创建实例并取 CDP（创建即启动；首次可能阻塞内核下载）
+# 2. 创建实例并取 CDP（创建即启动；首次拉起 Chrome 稍慢）
 INS_ID=$(chrome-host instance create "$ENV_ID" --quiet)
 WS=$(chrome-host instance cdp "$INS_ID" --json | jq -r .webSocketUrl)
 
@@ -415,7 +415,7 @@ chrome-host instance delete "$INS_ID" --yes || true
 2. **危险操作必带 `--yes`**——CI/管道（非 TTY）缺 `--yes` 一律 exit 2，不会意外挂起等输入。
 3. **`create` 不是幂等操作**——每次调用新增一个实例；重试逻辑需先 `instance list` / `get` 判重，或接受清理兜底。
 4. **409 是状态冲突信号，不是错误**——`INSTANCE_ALREADY_RUNNING`（对运行中实例 start）、`INSTANCE_NOT_RUNNING`（对停止实例 open/stop）都应按状态机处理而非盲目重试。
-5. **`instance create/start/restart` 不设总超时**——首次运行可能阻塞于内核下载（约 150MB，视网络分钟级）；CI 中请为这几条命令设置作业级超时，而非依赖 CLI 超时。
+5. **`instance create/start/restart` 不设总超时**——首次拉起本机 Google Chrome 可能稍慢；CI 中请为这几条命令设置作业级超时，而非依赖 CLI 超时。
 6. **不要解析表格输出**——脚本一律 `--json`（结构稳定）或 `--quiet`（单列 id）。
 
 ## 安全边界
@@ -434,7 +434,7 @@ chrome-host instance delete "$INS_ID" --yes || true
 | `系统扩展不可禁用/移除` | 6 | 内置扩展是应用功能的一部分，设计上锁定；如确需调整请用 GUI 意见反馈渠道 |
 | `端口 xxx 已被占用，无法启动实例` | 5 | 该实例 CDP 端口被外部进程占用；释放端口或重启应用后重试 |
 | `响应不是合法 JSON` / 响应格式异常 | 1 | 应用版本与 CLI 版本差异过大（如对旧版应用用 `status`）；升级应用后重试 |
-| doctor 报内核未安装 | 1 | 执行任意 `instance create` 触发自动下载，或在 GUI 设置页手动下载 |
+| doctor 报内核未找到 Chrome（`KERNEL_NOT_READY`） | 1 | 安装 Google Chrome；非默认安装位置在 GUI 设置页 `chromePath` 填可执行文件路径（macOS 为 `.app` 内 `Contents/MacOS/Google Chrome`，不是 .app 目录本身），改后重启应用 |
 
 ## 兼容性承诺
 

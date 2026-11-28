@@ -97,6 +97,7 @@ fn canned_instance() -> serde_json::Value {
         "profileDir": "/tmp/chrome-host/env_1/ins_1",
         "pid": 4321,
         "cdpPort": 9333,
+        "proxyPort": 18222,
         "status": "running",
         "hostRules": null,
         "browserVersion": "131.0.6778.204",
@@ -561,7 +562,7 @@ fn fixture_router() -> Router {
                 ] } }))
             }),
         )
-        // Performance 指标水位（P5a）：白名单键 → 整数 ms；meta 证据边界同 console
+        // 绘制/导航里程碑水位（接替 page-diagnostics LCP/FCP）：整数 ms；meta 证据边界同 console
         .route(
             "/api/v1/instances/ins_x/metrics",
             get(|| async {
@@ -572,8 +573,6 @@ fn fixture_router() -> Router {
                             "targetId": "tab_a",
                             "targetUrl": "https://a.example/",
                             "metrics": {
-                                "NavigationStart": 0,
-                                "DomContentLoaded": 312,
                                 "FirstContentfulPaint": 120,
                                 "LargestContentfulPaint": 732,
                                 "DomContentLoadedEventEnd": 320,
@@ -584,13 +583,12 @@ fn fixture_router() -> Router {
                             "targetId": "tab_b",
                             "targetUrl": "https://b.example/",
                             "metrics": {
-                                "NavigationStart": 0,
                                 "FirstContentfulPaint": 200,
                                 "LargestContentfulPaint": 900
                             }
                         }
                     ],
-                    "meta": { "since": 1700000000000i64, "live": true }
+                    "meta": { "since": 1700000000000i64, "live": true, "unreadable": 1 }
                 }))
             }),
         )
@@ -604,8 +602,7 @@ fn fixture_router() -> Router {
                     "meta": {
                         "since": null,
                         "live": false,
-                        "filteredByTab": q.get("tab").cloned().unwrap_or_default(),
-                        "tabFilterUnavailable": false
+                        "filteredByTab": q.get("tab").cloned().unwrap_or_default()
                     }
                 }))
             }),
@@ -1098,6 +1095,7 @@ fn instance_endpoints_full_surface() {
     );
     assert_eq!(views[0].instance.status, InstanceStatus::Running);
     assert_eq!(views[0].instance.cdp_port, Some(9333));
+    assert_eq!(views[0].instance.proxy_port, Some(18222), "proxyPort 解码（0.8.0 代理端口）");
     assert_eq!(views[0].instance.pid, Some(4321));
 
     let by_env = client.instance_list_by_env("env_1").expect("应成功");
@@ -1358,8 +1356,8 @@ fn resident_diagnostics_endpoints() {
     assert_eq!(exit::from_cli_error(&err).as_u8(), 5);
 }
 
-/// Performance 指标水位（P5a，接替 page-diagnostics 的 LCP/FCP）：响应形状解码
-/// （白名单键 → 整数 ms + meta 证据边界）、无快照 = metrics null 且 meta.live 如实、
+/// 绘制/导航里程碑水位（接替 page-diagnostics 的 LCP/FCP）：响应形状解码
+/// （整数 ms 键 + meta 证据边界含 unreadable）、无 page 会话 = tabs 空数组且 meta.live 如实、
 /// tab 透传（echo 路由验证服务端确实收到 tab）、409 DIAGNOSTICS_UNAVAILABLE → exit 5
 #[test]
 fn performance_metrics_endpoint() {
@@ -1376,14 +1374,16 @@ fn performance_metrics_endpoint() {
     let m = &tabs[0]["metrics"];
     assert_eq!(m["FirstContentfulPaint"], 120);
     assert_eq!(m["LargestContentfulPaint"], 732);
-    assert_eq!(m["NavigationStart"], 0);
+    assert_eq!(m["DomContentLoadedEventEnd"], 320);
+    assert_eq!(m["LoadEventEnd"], 500);
     assert_eq!(tabs[1]["targetId"], "tab_b");
     assert_eq!(tabs[1]["metrics"]["LargestContentfulPaint"], 900, "tab 间不串值");
     assert!(
-        tabs[1]["metrics"].get("DomContentLoaded").is_none(),
-        "未上报的键不脑补"
+        tabs[1]["metrics"].get("DomContentLoadedEventEnd").is_none(),
+        "未发生的键不脑补"
     );
     assert_eq!(resp["meta"]["live"], true);
+    assert_eq!(resp["meta"]["unreadable"], 1, "读取失败的会话数诚实透出");
     assert!(resp["meta"]["since"].as_i64().is_some());
 
     // tab 由 client 原样拼入 query（echo 回显为 meta.filteredByTab）
@@ -1536,6 +1536,7 @@ fn settings_get_and_update_contract() {
     assert_eq!(view.default_start_url, "https://example.com/");
     // 0.8.0 新增字段：服务端未返回时 serde default 兑底为空（不破 decode）
     assert_eq!(view.chrome_path, "");
+    assert_eq!(view.upstream_proxy, "");
 
     // PUT body 由命令层组装，client 层只透传（fixture 是 canned 契约，不回显 body）
     let updated = client

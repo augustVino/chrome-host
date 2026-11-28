@@ -3,7 +3,7 @@
 # 版本前提：chrome-host 桌面应用【新版】已运行（Agent API on 127.0.0.1:17890，且含
 #   GET /api/v1/instances 与 GET /api/v1/health 端点）。
 #   旧版 GUI（无这两个端点）会在前置检查被拒绝，与 smoke.sh 的「应用已运行」前提对齐。
-# 长操作提示：instance create 为创建即启动，首次运行可能阻塞于内核下载（~150MB，无总超时）。
+# 长操作提示：instance create 为创建即启动，首次拉起本机 Google Chrome 可能稍慢（无总超时）。
 # 覆盖：CLI_BIN（如 CLI_BIN=target/debug/chrome-host bash scripts/smoke-cli.sh）
 set -euo pipefail
 
@@ -48,12 +48,12 @@ echo "[2/12] env update：改名 / 置空 hosts 源 / 非法 URL"
 cli env update "$ENV_ID" --name smoke-cli-renamed >/dev/null 2>&1
 NEW_NAME=$(cli env get "$ENV_ID" --json | jqpy "d['name']")
 check "$NEW_NAME" "smoke-cli-renamed" "--name 改名生效"
-NULL_URL=$(cli env update "$ENV_ID" --hosts-source-url "" --json | jqpy "1 if d['hostsSourceUrl'] is None else 0")
-check "$NULL_URL" "1" "--hosts-source-url 置空 → json null"
-set +e; cli env update "$ENV_ID" --hosts-source-url notaurl >/dev/null 2>&1; code=$?; set -e
+NULL_URL=$(cli env update "$ENV_ID" --hosts-url "" --json | jqpy "1 if d['hostsSourceUrl'] is None else 0")
+check "$NULL_URL" "1" "--hosts-url 置空 → json null"
+set +e; cli env update "$ENV_ID" --hosts-url notaurl >/dev/null 2>&1; code=$?; set -e
 check "$code" "7" "非法 hosts 源 URL（notaurl）→ exit 7"
 
-echo "[3/12] instance create --quiet 捕获 id（长操作：可能阻塞内核下载）"
+echo "[3/12] instance create --quiet 捕获 id（长操作：首次拉起 Chrome 稍慢）"
 set +e; INS_ID=$(cli instance create "$ENV_ID" --quiet 2>/dev/null); code=$?; set -e
 check "$code" "0" "instance create --quiet → exit 0"
 if [ -z "$INS_ID" ]; then
@@ -102,8 +102,8 @@ set +e; cli extension remove "$SYS_ID" </dev/null >/dev/null 2>&1; code=$?; set 
 check "$code" "2" "非 TTY remove 无 --yes → exit 2"
 
 echo "[8/12] runtime version + status"
-PIN=$(cli runtime version --json | jqpy "1 if d.get('pinnedVersion') else 0")
-check "$PIN" "1" "runtime version --json pinnedVersion 非空"
+PIN=$(cli runtime version --json | jqpy "1 if d.get('path') and d.get('version') else 0")
+check "$PIN" "1" "runtime version --json path/version 非空"
 CNT=$(cli status --json | jqpy "1 if d.get('counts') else 0")
 check "$CNT" "1" "status --json 含 counts 字段"
 
@@ -175,11 +175,11 @@ if [ -n "$ENV2_ID" ]; then
   check "$code" "3" "段内自清：env get 已删环境 → exit 3"
 fi
 
-echo "[12/12] 登录态与内核安装（只读收尾）：login-profile list/get + runtime install 幂等/取消"
+echo "[12/12] 登录态（只读收尾）：login-profile list/get"
 ISARR=$(cli login-profile list --json | jqpy "1 if isinstance(d, list) else 0")
 check "$ISARR" "1" "login-profile list --json 为数组"
-LP_ENV=$(cli login-profile list --json | jqpy "d[0]['environmentId'] if d else ''")
-[ -z "$LP_ENV" ] && LP_ENV=$(cli env list --json | jqpy "d[0]['id'] if d else ''")
+LP_ENV=$(cli login-profile list --json | jqpy "d[0]['environmentId']" 2>/dev/null || echo "")
+[ -z "$LP_ENV" ] && LP_ENV=$(cli env list --json | jqpy "d[0]['id']" 2>/dev/null || echo "")
 LP_TMP_ENV=""
 if [ -z "$LP_ENV" ]; then
   # 全新安装无任何环境：段内自建一次性 fixture（不碰实例，用完即删）
@@ -197,15 +197,9 @@ if [ -n "$LP_ENV" ]; then
 else
   bad "无既有环境且自建 fixture 失败，无法验证 login-profile get"
 fi
-KINST=$(cli runtime version --json | jqpy "1 if d.get('installed') else 0")
-if [ "$KINST" = "1" ]; then
-  set +e; cli runtime install >/dev/null 2>&1; code=$?; set -e
-  check "$code" "0" "runtime install（已装内核）幂等短路 → exit 0"
-else
-  echo "  - 内核未安装，跳过 runtime install 幂等短路（冒烟禁止触发真实下载）"
-fi
-set +e; cli runtime install --cancel --yes >/dev/null 2>&1; code=$?; set -e
-check "$code" "0" "runtime install --cancel --yes（无下载 → ok=false）→ exit 0"
+# 内核定位（0.8.0 无下载）：runtime version 的 found/path/source 三字段
+KFOUND=$(cli runtime version --json | jqpy "1 if d.get('found') and d.get('path') and d.get('source') in ('settings','detected') else 0")
+check "$KFOUND" "1" "runtime version --json：found/path/source（系统 Chrome 定位）"
 
 echo
 echo "结果: PASS=$PASS FAIL=$FAIL"

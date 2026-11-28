@@ -87,7 +87,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 查询浏览器内核状态（**无参数**）。
 
 返回 `{ found, path, version, source }`（系统 Google Chrome 定位结果：`source` 为 `"settings"`（chromePath 指定）或 `"detected"`；未找到时各字段 `null/false`）。
-`create_instance` 前置判断：`installed: false && downloading: false` 时创建会先触发下载（长阻塞）。
+`create_instance` 前置判断：`found: false` 时创建会返回 `KERNEL_NOT_READY`（未找到 Google Chrome 或 chromePath 失效；无下载流程）。
 
 ## 环境
 
@@ -98,14 +98,14 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `delete_environment` | `environmentId` | 删除环境（有运行中实例 → 409，可先 `stop_all_for_environment`） |
 | `set_keep_alive` | `environmentId`, `keepAlive: bool` | 实例意外退出自动重启（60s 窗口 3 次熔断） |
 | `stop_all_for_environment` | `environmentId` | 停止环境全部运行中实例（删除环境前置操作），返回停止的 id 列表 |
-| `refresh_hosts` | `environmentId` | 重拉 remote 源 hosts 并**热更新**该环境全部运行中实例的代理（刷新页面即生效，无需重启）；返回 `{rules, updatedInstances}`。local 源 → 400 `HOSTS_SOURCE_INVALID`；拉取失败 → `HOSTS_FETCH_FAILED`，运行中实例保持旧规则 |
+| `refresh_hosts` | `environmentId` | 重拉 remote 源 hosts 并**热更新**该环境全部运行中实例的代理（刷新页面即生效，无需重启）；返回 `{environmentId, rules, updatedInstances}`。local 源 → 400 `HOSTS_SOURCE_INVALID`；拉取失败 → `HOSTS_FETCH_FAILED`，运行中实例保持旧规则 |
 | `activity` | `environmentId`；可选 `limit`（默认 50） | 环境最近事件流（创建/启动/停止/hosts 解析/快照等审计记录） |
 
 ## 实例
 
 | 工具 | 输入 | 说明 |
 |---|---|---|
-| `create_instance` | `environmentId`；可选 `name`（1-64 字符、非纯空白；同环境唯一，重名 → 409 `INSTANCE_NAME_CONFLICT`） | 创建并启动完全隔离的 Chrome 实例（独立 profile + hosts 注入 + 登录态克隆）。**首次可能阻塞于内核下载**；出错先查 `kernel_status`。多任务并行时建议命名，便于按任务锚定（返回体与 list 均携带 name） |
+| `create_instance` | `environmentId`；可选 `name`（1-64 字符、非纯空白；同环境唯一，重名 → 409 `INSTANCE_NAME_CONFLICT`） | 创建并启动完全隔离的 Chrome 实例（独立 profile + hosts 注入 + 登录态克隆）。内核即本机 Google Chrome（首次拉起稍慢属正常）；出错先查 `kernel_status`。多任务并行时建议命名，便于按任务锚定（返回体与 list 均携带 name） |
 | `list_instances` | `environmentId` | 环境下全部实例（name/状态/端口/pid） |
 | `get_instance` | `instanceId` | 单实例详情（name/状态/pid/CDP 端口/profile 目录） |
 | `start_instance` | `instanceId` | 启动已停止实例（重复 start → 409 INSTANCE_ALREADY_RUNNING） |
@@ -119,7 +119,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `get_network_body` | `instanceId`, `requestId`；可选 `offset`、`limit` | 分页读响应体（脱敏后；UTF-16 单位计量不劈代理对，limit 缺省 8192/上限 65536，truncated=true 时 offset+=returned 续读）。仅 bodyState available/partial 可读：404 = requestId 不在环（进程内态重启即清）；409 = 状态不可读（message 携带 bodyState/bodyReason，如 mime/timeout/no-data/not-text/not-finished/redact-failed/evicted） |
 | `get_screenshot` | `instanceId` | 当前页面 png 截图（base64，复用常驻连接；未运行/未就绪/无 http 页 → 409） |
 | `get_har` | `instanceId` | 请求环生成 HAR 1.2 文档（`_targetUrl` 标注归属页面；未采集字段按规范占位，语义见顶层 `_meta.uncollected`） |
-| `get_metrics` | `instanceId`；可选 `tab`（targetId） | Performance 指标水位（LCP/FCP/DomContentLoaded/Load 等，整数 ms），按标签页分组返回 `tabs[]`（每项 `targetId/targetUrl/metrics`）；多页面全部返回，不臆造当前页。尚无快照 → `tabs: []`；未运行 → 409 `DIAGNOSTICS_UNAVAILABLE` |
+| `get_metrics` | `instanceId`；可选 `tab`（targetId） | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，相对导航起点，未发生的键不出现；查询时经页内 Performance API 现查），按标签页分组返回 `tabs[]`（每项 `targetId/targetUrl/metrics`）；多页面全部返回，不臆造当前页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；未运行 → 409 `DIAGNOSTICS_UNAVAILABLE` |
 
 ## 标签页
 
