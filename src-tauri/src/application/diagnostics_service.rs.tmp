@@ -162,20 +162,21 @@ impl DiagnosticsService {
         Ok(query_response(ins_id, result, &stats, since, live, None))
     }
 
-    /// GET metrics?tab=：CDP Performance 指标水位（接替已退役的 page-diagnostics
-    /// LCP/FCP）：白名单键 + 整数 ms（NavigationStart/DomContentLoaded/FCP/LCP/
-    /// DomContentLoadedEventEnd/LoadEventEnd）。tab 按 targetId 归属选快照；多页面
-    /// 且未指定 tab 时无法判定「当前页面」→ meta.tabFilterUnavailable（带 tab 精确读）。
-    /// 无 watcher / 尚无快照 → `metrics: null`，meta 如实声明 live（诚实证据契约）
+    /// GET metrics?tab=：Performance 域指标（LCP/FCP/DCL/Load 等，整数 ms），
+    /// 按 tab 分组——每个有快照的 page session 一项（attach 序）。多页面不带 tab
+    /// 时「当前页面」无法判定，任取一个是臆造，故全部返回由调用方选择。
+    /// meta.tabFilterUnavailable：存在无归属 session（detach 后迟到帧）时 true
+    /// （与 console/network 的归属降级同款诚实证据）。无 watcher / 尚无快照 →
+    /// `tabs: []`，meta 如实声明 live。
     pub fn metrics(&self, ins_id: &str, tab: Option<&str>) -> Result<Value, AppError> {
         let watched = self.require(ins_id)?;
-        let (metrics, tab_filter_unavailable, since, live) = match watched {
+        let (tabs, tab_filter_unavailable, since, live) = match watched {
             Some(w) => {
-                let (m, u) = w.buffer.lock().unwrap().metrics_view(tab);
-                (m, u, Some(w.since_ms), true)
+                let (t, u) = w.buffer.lock().unwrap().metrics_view(tab);
+                (t, u, Some(w.since_ms), true)
             }
-            // 无 watcher = 无采集：metrics null + since null + live false（与 console 同款）
-            None => (Value::Null, false, None, false),
+            // 无 watcher = 无采集：tabs 空 + since null + live false（与 console 同款）
+            None => (Vec::new(), false, None, false),
         };
         let mut meta = json!({ "since": since, "live": live });
         if let Some(tab) = tab {
@@ -183,7 +184,7 @@ impl DiagnosticsService {
             meta["filteredByTab"] = json!(tab);
             meta["tabFilterUnavailable"] = json!(tab_filter_unavailable);
         }
-        Ok(json!({ "instanceId": ins_id, "metrics": metrics, "meta": meta }))
+        Ok(json!({ "instanceId": ins_id, "tabs": tabs, "meta": meta }))
     }
 
     /// GET network?failedOnly=&limit=&tab=：failedOnly = 失败请求或 HTTP ≥400;
@@ -1062,15 +1063,15 @@ mod tests {
 
     // ---------- Performance metrics（P5a） ----------
 
-    /// 无 watcher：实例运行中但 watcher 未起 → metrics null + live false（诚实证据，
-    /// 与 console 同款，而非空对象/0 伪装成「采到了」）；实例停止 → 409 同门卫
+    /// 无 watcher：实例运行中但 watcher 未起 → tabs 空数组 + live false（诚实证据，
+    /// 与 console 同款，而非伪装成「采到了」）；实例停止 → 409 同门卫
     #[test]
-    fn metrics_null_without_watcher_and_gated_on_liveness() {
+    fn metrics_empty_without_watcher_and_gated_on_liveness() {
         let (repo, ins) = setup();
         let svc = DiagnosticsService::new(repo.clone(), "0.8.0".into());
         let resp = svc.metrics(&ins.id, None).unwrap();
         assert_eq!(resp["instanceId"], "ins_diag");
-        assert_eq!(resp["metrics"], Value::Null, "无 watcher = null 非空对象");
+        assert_eq!(resp["tabs"].as_array().unwrap().len(), 0, "无 watcher = 空数组");
         assert_eq!(resp["meta"]["since"], Value::Null);
         assert_eq!(resp["meta"]["live"], false);
         assert!(
@@ -1085,7 +1086,7 @@ mod tests {
             .unwrap()
             .insert(ins.id.clone(), Arc::clone(&watched));
         let resp = svc.metrics(&ins.id, Some("tab-1")).unwrap();
-        assert_eq!(resp["metrics"], Value::Null, "尚无快照仍为 null");
+        assert_eq!(resp["tabs"].as_array().unwrap().len(), 0, "尚无快照仍为空数组");
         assert_eq!(resp["meta"]["live"], true, "watcher 在 = 活采集");
         assert!(resp["meta"]["since"].as_i64().is_some());
         assert_eq!(resp["meta"]["filteredByTab"], "tab-1", "请求了 tab 则回显");
@@ -1183,19 +1184,35 @@ mod tests {
         // watcher 经 tauri 全局 runtime 跑，与测试 runtime 不同：轮询等待而非固定 sleep
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let resp = loop {
-            let resp = svc.metrics(&ins.id, Some("tab-1")).unwrap();
-            if !resp["metrics"].is_null() || std::time::Instant::now() > deadline {
+            let resp = svc.metrics(&ins.id, None).unwrap();
+            if !resp["tabs"].as_array().unwrap().is_empty() || std::time::Instant::now() > deadline {
                 break resp;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         assert_eq!(resp["meta"]["live"], true);
-        assert_eq!(resp["metrics"]["FirstContentfulPaint"], 120);
-        assert_eq!(resp["metrics"]["LargestContentfulPaint"], 732);
-        assert_eq!(resp["metrics"]["NavigationStart"], 0);
+        let tabs = resp["tabs"].as_array().unwrap();
+        assert_eq!(tabs.len(), 1, "按 tab 分组：一个 page session 一项");
+        assert_eq!(tabs[0]["targetId"], "tab-1");
+        assert_eq!(tabs[0]["targetUrl"], "https://a/");
+        assert_eq!(tabs[0]["metrics"]["FirstContentfulPaint"], 120);
+        assert_eq!(tabs[0]["metrics"]["LargestContentfulPaint"], 732);
+        assert_eq!(tabs[0]["metrics"]["NavigationStart"], 0);
         assert!(
-            resp["metrics"].get("Nodes").is_none(),
+            tabs[0]["metrics"].get("Nodes").is_none(),
             "白名单外不得外泄"
+        );
+        // 带 tab 过滤形状一致
+        let filtered = svc.metrics(&ins.id, Some("tab-1")).unwrap();
+        assert_eq!(filtered["tabs"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["meta"]["filteredByTab"], "tab-1");
+        assert_eq!(
+            svc.metrics(&ins.id, Some("tab-zzz")).unwrap()["tabs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0,
+            "无命中 tab → 空集，不张冠李戴"
         );
         let methods = seen.lock().unwrap().clone();
         assert!(

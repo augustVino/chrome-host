@@ -180,8 +180,8 @@ export const API_CATALOG: CatalogGroup[] = [
       {
         method: 'GET',
         path: '/instances/:id/metrics',
-        desc: 'Performance 指标水位（?tab=）',
-        note: '常驻订阅的 CDP Performance.metrics（整数 ms，白名单键 NavigationStart/DomContentLoaded/FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd）；接替已退役的 page-diagnostics LCP/FCP；metrics:null = 尚无快照，meta.since/live 同 console；多页面需带 tab（否则 meta.tabFilterUnavailable=true）',
+        desc: 'Performance 指标水位，按标签页分组（?tab=）',
+        note: '常驻订阅的 CDP Performance.metrics，按标签页分组 tabs[]（每项 targetId/targetUrl/metrics，整数 ms，白名单键 NavigationStart/DomContentLoaded/FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd）；接替已退役的 page-diagnostics LCP/FCP；tabs:[] = 尚无快照，meta.since/live 同 console；?tab= 只看指定页；存在无归属快照时 meta.tabFilterUnavailable=true',
       },
     ],
   },
