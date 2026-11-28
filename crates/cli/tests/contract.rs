@@ -561,6 +561,64 @@ fn fixture_router() -> Router {
                 ] } }))
             }),
         )
+        // Performance 指标水位（P5a）：白名单键 → 整数 ms；meta 证据边界同 console
+        .route(
+            "/api/v1/instances/ins_x/metrics",
+            get(|| async {
+                Json(json!({
+                    "instanceId": "ins_x",
+                    "tabs": [
+                        {
+                            "targetId": "tab_a",
+                            "targetUrl": "https://a.example/",
+                            "metrics": {
+                                "NavigationStart": 0,
+                                "DomContentLoaded": 312,
+                                "FirstContentfulPaint": 120,
+                                "LargestContentfulPaint": 732,
+                                "DomContentLoadedEventEnd": 320,
+                                "LoadEventEnd": 500
+                            }
+                        },
+                        {
+                            "targetId": "tab_b",
+                            "targetUrl": "https://b.example/",
+                            "metrics": {
+                                "NavigationStart": 0,
+                                "FirstContentfulPaint": 200,
+                                "LargestContentfulPaint": 900
+                            }
+                        }
+                    ],
+                    "meta": { "since": 1700000000000i64, "live": true }
+                }))
+            }),
+        )
+        // tab 透传 echo（同 console/network 的 ins_tab 先例）；无快照样本：tabs 空数组 + live 区分原因
+        .route(
+            "/api/v1/instances/ins_tab/metrics",
+            get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                Json(json!({
+                    "instanceId": "ins_tab",
+                    "tabs": [],
+                    "meta": {
+                        "since": null,
+                        "live": false,
+                        "filteredByTab": q.get("tab").cloned().unwrap_or_default(),
+                        "tabFilterUnavailable": false
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/err_409_diag/metrics",
+            get(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(error_body("DIAGNOSTICS_UNAVAILABLE")),
+                )
+            }),
+        )
         .route(
             "/api/v1/instances/err_409_diag/console",
             get(|| async {
@@ -1298,6 +1356,61 @@ fn resident_diagnostics_endpoints() {
         other => panic!("应为 Api 变体: {other:?}"),
     }
     assert_eq!(exit::from_cli_error(&err).as_u8(), 5);
+}
+
+/// Performance 指标水位（P5a，接替 page-diagnostics 的 LCP/FCP）：响应形状解码
+/// （白名单键 → 整数 ms + meta 证据边界）、无快照 = metrics null 且 meta.live 如实、
+/// tab 透传（echo 路由验证服务端确实收到 tab）、409 DIAGNOSTICS_UNAVAILABLE → exit 5
+#[test]
+fn performance_metrics_endpoint() {
+    let client = test_client();
+
+    let resp = client
+        .instance_metrics("ins_x", None)
+        .expect("metrics 应成功");
+    // 按 tab 分组：tabs 数组，每项 targetId/targetUrl/metrics
+    let tabs = resp["tabs"].as_array().expect("tabs 应为数组");
+    assert_eq!(tabs.len(), 2, "两个页面 session 各一项");
+    assert_eq!(tabs[0]["targetId"], "tab_a");
+    assert_eq!(tabs[0]["targetUrl"], "https://a.example/");
+    let m = &tabs[0]["metrics"];
+    assert_eq!(m["FirstContentfulPaint"], 120);
+    assert_eq!(m["LargestContentfulPaint"], 732);
+    assert_eq!(m["NavigationStart"], 0);
+    assert_eq!(tabs[1]["targetId"], "tab_b");
+    assert_eq!(tabs[1]["metrics"]["LargestContentfulPaint"], 900, "tab 间不串值");
+    assert!(
+        tabs[1]["metrics"].get("DomContentLoaded").is_none(),
+        "未上报的键不脑补"
+    );
+    assert_eq!(resp["meta"]["live"], true);
+    assert!(resp["meta"]["since"].as_i64().is_some());
+
+    // tab 由 client 原样拼入 query（echo 回显为 meta.filteredByTab）
+    let resp = client
+        .instance_metrics("ins_tab", Some("tab-9f"))
+        .expect("metrics tab 透传应成功");
+    assert_eq!(resp["meta"]["filteredByTab"], "tab-9f");
+    assert!(
+        resp["tabs"].as_array().map(|a| a.is_empty()).unwrap_or(false),
+        "无快照 = 空数组而非缺键/空对象（防误读为全 0）"
+    );
+    assert_eq!(resp["meta"]["live"], false, "非活采集必须如实声明");
+
+    // 不带 tab：无 query 串（URL 不带尾 ?）
+    let resp = client
+        .instance_metrics("ins_tab", None)
+        .expect("无 tab 应成功");
+    assert_eq!(resp["meta"]["filteredByTab"], "", "未请求 tab 则 echo 为空");
+
+    let err = client.instance_metrics("err_409_diag", None).unwrap_err();
+    match &err {
+        CliError::Api { status, code, .. } => {
+            assert_eq!((*status, code.as_str()), (409, "DIAGNOSTICS_UNAVAILABLE"));
+        }
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
+    assert_eq!(exit::from_cli_error(&err).as_u8(), 5, "409 → RUNTIME exit 5");
 }
 
 /// runtime + health：KernelStatus（系统 Chrome 定位结果四键）/ HealthReport（checks + counts）
