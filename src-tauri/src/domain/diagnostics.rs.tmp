@@ -871,7 +871,7 @@ impl DiagBuffer {
     /// - 不带 `tab`：全部返回，调用方自行选择——多页面时"当前页面"无法判定，
     ///   任取一个是臆造，分组返回让调用方拿到全部事实
     pub fn metrics_view(&self, tab: Option<&str>) -> (Vec<TabMetrics>, bool) {
-        let mut rows: Vec<TabMetrics> = self
+        let mut rows: Vec<(u64, TabMetrics)> = self
             .metrics
             .iter()
             .filter_map(|(sid, snapshot)| {
@@ -893,7 +893,7 @@ impl DiagBuffer {
             .collect();
         // attach 序升序；无归属项排最后（seq 缺失 → u64::MAX）
         rows.sort_by_key(|(seq, _)| *seq);
-        let unattributed = rows.iter().any(|r| r.target_id.is_none());
+        let unattributed = rows.iter().any(|(_, r)| r.target_id.is_none());
         (rows.into_iter().map(|(_, r)| r).collect(), unattributed)
     }
 }
@@ -2089,8 +2089,9 @@ mod tests {
 
         // 未 attach 的 session 帧：入快但无归属 → 入列（target_id None）+ 标注
         buf.record_metrics("ghost", &frame_params_metrics(&metrics_frame("ghost", 0.05, 0.3)));
-        let (rows, unavailable) = buf.metrics_view(Some("tab-a"));
+        let (filtered, unavailable) = buf.metrics_view(Some("tab-a"));
         assert!(!unavailable, "带 tab 时 ghost 不匹配被过滤掉，不标注");
+        assert_eq!(filtered.len(), 1, "ghost 不出现在 tab-a 的过滤结果里");
         let (rows, unavailable) = buf.metrics_view(None);
         assert!(unavailable, "存在无归属快照必须标注");
         assert_eq!(rows.len(), 3);
@@ -2113,4 +2114,4 @@ mod tests {
         })));
         assert_eq!(buf.metrics_view(None), (Vec::new(), false), "无白名单命中不入表");
     }
-
+}

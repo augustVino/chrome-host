@@ -835,6 +835,7 @@ fn metrics_pairs(resp: &serde_json::Value) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// 构造测试用 InstanceView（仅 name / id / 环境名参与匹配与提示）
     fn view(id: &str, env: &str, name: Option<&str>) -> InstanceView {
