@@ -27,8 +27,8 @@ chrome-host doctor     逐项诊断 + 修复建议（存在失败项 → exit 1�
 ```text
 chrome-host env list                        列表（含运行摘要）
 chrome-host env get <id>                    详情
-chrome-host env create <name> [--hosts-source-url URL] [--icon PATH] [--session-capture off|first-login|always]
-chrome-host env update <id> [--name N] [--hosts-source-url URL] [--startup-args ARGS] [--keep-alive BOOL] [--session-capture ...]
+chrome-host env create <name> [--hosts-source-type local|remote] [--hosts-url URL | --hosts-text TEXT | --hosts-file PATH] [--icon PATH] [--session-capture off|first-login|always]
+chrome-host env update <id> [--name N] [--hosts-source-type T] [--hosts-url URL | --hosts-text TEXT | --hosts-file PATH] [--icon PATH] [--startup-args ARGS] [--keep-alive BOOL] [--session-capture ...]
                                             只更新传入的 flag；值为空串 = 显式置空
 chrome-host env session <id>                会话身份层状态（当前代/Cookie 数/历史代）
 chrome-host env session-restore <id> <gen>  回滚 Cookie 保险库到历史代（仅 Cookie 层）
@@ -56,7 +56,8 @@ chrome-host instance network <id> [--failed-only] [--tab T]               请求
 chrome-host instance network-body <id> <requestId> [--offset N] [--limit N]  读响应体（已脱敏；UTF-16 单位分页，truncated=true 时续读；404=不在环 409=不可读含归因）
 chrome-host instance screenshot <id> [--out F]  当前页 png（缺省 <id>.png）
 chrome-host instance har <id> [--out F]         请求环生成 HAR 1.2（缺省 <id>.har；body 可用条目含脱敏后 text）
-chrome-host instance diagnostics <id>          页面诊断快照（错误/失败资源/LCP/FCP）
+chrome-host instance metrics <id> [--tab T]    绘制里程碑（LCP/FCP/DCL/Load，ms，查询时现查），按标签页分组
+chrome-host env hosts refresh <envId>           重拉 remote hosts 并热更新运行中实例
 chrome-host instance delete <id> --yes      删除（运行中自动 stop→delete）
 ```
 
@@ -146,10 +147,9 @@ chrome-host extension add <path>            注册本地目录（须含 manifest
 chrome-host extension enable|disable <id>   启停（system 扩展锁定 → exit 6）
 chrome-host extension remove <id> --yes     移除注册项（不删源文件）
 chrome-host settings get                    应用设置
-chrome-host settings update [--developer-mode BOOL] [--env-label-position P] [--env-label-color C] [--start-url URL]
-chrome-host runtime version                 内核版本状态（pinned/已装/下载中）
-chrome-host runtime list                    版本列表（单 pinned 策略）
-chrome-host runtime install [--timeout SEC] [--cancel]   安装（轮询到完成，超时 exit 9）；--cancel 中止下载
+chrome-host settings update [--developer-mode BOOL] [--env-label-position P] [--env-label-color C] [--start-url URL] [--chrome-path PATH] [--upstream-proxy URL]   # upstream-proxy: 未命中 hosts 的流量/hosts 拉取的上游（http/socks5），空=直连
+chrome-host runtime version                 内核定位结果（found/version/path/source；系统 Google Chrome，无需下载）
+chrome-host runtime list                    同上列表渲染
 ```
 
 ## 退出码契约（0–10 冻结）
@@ -167,7 +167,7 @@ chrome-host runtime install [--timeout SEC] [--cancel]   安装（轮询到完�
 | 6 | 权限拒绝（`EXTENSION_SYSTEM_LOCKED`） | 无解，告知用户 |
 | 7 | 请求校验失败（400 族） | 修正参数后重试 |
 | 8 | 服务不可达（应用未运行） | 提示用户启动应用，勿猜端口 |
-| 9 | CLI 侧等待超时（`runtime install` 轮询超时） | `runtime version` 查进度，必要时继续等或 `--cancel` |
+| 9 | CLI 侧等待超时（预留契约值，0.8.0 起无命令使用） | — |
 | 10 | 未授权（401，远程令牌缺失/错误） | 核对 `CHROME_HOST_TOKEN`；隧道与应用均在线，勿按 exit 8 处置 |
 
 ## 错误码细分决策表（exit 5/7 时看 `[CODE]`）
@@ -181,9 +181,12 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 | `PROFILE_IN_USE` | 捕获时登录浏览器未关（或捕获进行中） | 请用户关闭登录浏览器后重试 |
 | `CDP_PORT_UNAVAILABLE` | 实例启动时 CDP 端口被占 | 直接重试 start（会重新分配端口） |
 | `INSTANCE_START_FAILED` | Chrome 启动失败或 CDP 超时（进程已回收） | `env activity <id>` 看原因，重试一次；连续失败告知用户 |
-| `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY` | hosts 源拉取失败/内容为空，实例拒绝启动 | 检查 `hostsSourceUrl` 可达性，必要时 `env update --hosts-source-url` |
+| `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY` | hosts 源拉取失败/内容为空，实例拒绝启动（创建/更新时也会校验） | 检查 `--hosts-url` 可达性或本地文本有有效行，`env update` 修正后重试；报错提到「域名解析失败」且本机用代理工具/VPN 出网时，`settings update --upstream-proxy http://127.0.0.1:<端口>` 让 hosts 拉取走该上游（`env activity` 的 `instance-error` 带原因） |
+| `UPSTREAM_PROXY_INVALID` | 上游代理值非法（400）：非 http/socks5、缺主机、端口 0、带路径或账号密码，或回环上游指向了运行中实例的代理端口 | 按提示修正 `--upstream-proxy`（`instance get` 的 proxyPort 不能当上游端口） |
+| `PROXY_PORT_UNAVAILABLE` | 实例本地代理端口 bind 失败 / 与上游代理端口冲突 | `instance status` 看状态，重试 start（预检被占时已自动换端口；与上游冲突时改上游端口） |
+| `CHROME_PATH_INVALID` | 保存设置时 `chromePath` 指向的路径不存在或是目录（400） | macOS 填 `.app` 包内的 `Contents/MacOS/Google Chrome`，不是 .app 目录本身 |
 | `CDP_CONNECTION_FAILED` / `CDP_NOT_READY` | 实例 CDP 不可达（可能刚崩溃） | `instance status` 查看，必要时 `restart` |
-| `KERNEL_NOT_READY` | 内核未下载 | `runtime install`，等待后重试 |
+| `KERNEL_NOT_READY` | 未找到 Google Chrome（或 chromePath 指向的文件不存在/是目录） | `runtime version` 看定位结果；安装 Chrome 或在设置页指定 chromePath（需重启应用） |
 
 补充：应用启动时若 17890 被占，Agent API 降级禁用——表现为健康检查持续 exit 8，提示用户重启应用。错误为「响应格式异常」时，典型原因是**运行中的应用是旧版本**（缺 CLI 依赖的新端点），业务命令通常仍正常，请用户更新应用即可，勿误判为 API 故障。
 
@@ -235,10 +238,10 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 
 ## MCP 入口
 
-应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，53 个 tools，能力为 CLI 子集——无 settings / 内核下载）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
+应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，70 个 tools，能力为 CLI 子集——无 settings）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
 
 ## 安全与边界
 
 - **扩展只引用已注册资源**：`extension add` 需显式注册（服务端校验 manifest），没有"按任意路径加载扩展"的入口——这是有意设计的安全边界（任意路径 = 任意代码执行），不要尝试绕过。
-- hosts 注入仅影响实例进程（`--host-resolver-rules`），永不修改系统 hosts。
+- hosts 注入走实例本地代理（`--proxy-server`，仅绑回环），永不修改系统 hosts；`env hosts refresh` 热更新运行中实例。
 - API 仅绑定 127.0.0.1；不要把端口暴露到网络。

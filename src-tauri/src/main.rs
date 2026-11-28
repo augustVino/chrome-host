@@ -33,9 +33,10 @@ use infrastructure::db::repositories::extension_config_repository::ExtensionConf
 use infrastructure::db::repositories::extension_repository::ExtensionRepository;
 use infrastructure::db::repositories::instance_repository::InstanceRepository;
 use infrastructure::db::repositories::login_profile_repository::LoginProfileRepository;
-use infrastructure::kernel::KernelManager;
+use infrastructure::kernel::{ChromeLocator, prune_legacy_kernel_dir};
 use infrastructure::paths::AppPaths;
 use infrastructure::process::DefaultProcessManager;
+use infrastructure::proxy::ProxyRegistry;
 use infrastructure::settings;
 
 /// 本机集成自愈（仅 release）：应用升级换包后修复失效的自启 plist 与 PATH 符号链接。
@@ -102,10 +103,22 @@ fn main() {
             let service_pool = pool.clone(); // Activity / SettingsService 共用
 
             // 基础设施服务
-            let kernel = Arc::new(KernelManager::new(paths.kernel_root()));
             let process: Arc<dyn infrastructure::process::ProcessManager> =
                 Arc::new(DefaultProcessManager::new());
+            // 实例本地正向代理注册表（进程内态；启动对账后为存活实例重挂）
+            let proxies: Arc<dyn infrastructure::proxy::ProxyManager> =
+                Arc::new(ProxyRegistry::new());
             let settings_service = Arc::new(SettingsService::new(service_pool.clone()));
+            // Chrome 定位器：覆盖路径读 Settings.chromePath（空 → None 自动探测）。
+            // 须在 SettingsService 之后构造。覆盖路径为启动期一次读取：保存新 chromePath
+            // 后需重启应用才生效（定位器无状态通知机制；Settings 页已明示）
+            let chrome_path = settings_service.get()?.chrome_path;
+            // 上游代理（启动期一次读取；保存时 api handler 即时切换）：须早于 reattach_proxies
+            // 生效，后者在后台刷新 hosts 时要用它做出口
+            let initial_upstream = settings_service.get()?.upstream_proxy;
+            let chrome = Arc::new(ChromeLocator::new(
+                (!chrome_path.is_empty()).then(|| std::path::PathBuf::from(chrome_path)),
+            ));
 
             // 应用服务（reconciler 先行，env/instance 服务共享）
             let activity = Arc::new(Activity::new(handle.clone(), service_pool.clone()));
@@ -180,7 +193,7 @@ fn main() {
             let page = Arc::new(PageService::new(ins_repo.clone()));
             let health = Arc::new(HealthService::new(
                 pool.clone(),
-                kernel.clone(),
+                chrome.clone(),
                 paths.clone(),
                 env_repo.clone(),
                 ins_repo.clone(),
@@ -201,8 +214,9 @@ fn main() {
             let instance_service = Arc::new(InstanceService::new(
                 env_repo,
                 ins_repo.clone(),
-                kernel.clone(),
+                chrome.clone(),
                 process,
+                proxies,
                 reconciler.clone(),
                 profile_service.clone(),
                 session_service.clone(),
@@ -213,11 +227,13 @@ fn main() {
                 Arc::new(ExtensionConfigRepository::new(service_pool.clone())),
                 settings_service.clone(),
                 paths.clone(),
-                handle.clone(),
             ));
 
             // 打破 Arc 循环：watcher 通过 Weak 回引服务执行重启
             keep_alive.set_service(Arc::downgrade(&instance_service));
+            if let Err(e) = instance_service.apply_upstream_proxy(&initial_upstream) {
+                tracing::warn!("应用上游代理设置失败（按直连继续）: {e}");
+            }
 
             // 启动全量对账
             // 登录浏览器不在 instances 表，单独 reattach
@@ -225,8 +241,18 @@ fn main() {
             keep_alive.scan_register();
             // 孤儿物化目录对账（删除编排补齐前的历史残留，一次清）
             instance_service.prune_orphan_generated_extensions();
+            // 旧版 CfT 内核目录（~150MB+）清理：0.8.0 起内核换系统 Chrome，不再需要
+            // 升级瞬间若还有 0.7.x 内核实例在跑，这次不删（见 prune_legacy_kernel_dir）
+            let legacy_alive = instance_service.legacy_kernel_instances_alive(&paths.root.join("kernel"));
+            if prune_legacy_kernel_dir(&paths.root, legacy_alive) {
+                tracing::info!("已清理旧版 Chrome for Testing 内核目录");
+            }
             // 存活实例重挂常驻诊断 watcher（应用重启丢进程内 registry）
             instance_service.reattach_diagnostics_watchers();
+            // 存活实例重挂代理（Chrome 仍指向 --proxy-server 端口，代理不在则全部请求失败）。
+            // 按 DB 快照起代理、不做网络 I/O（窗口/托盘/API 的出现不依赖 hosts 源可达），
+            // 最新规则由它在后台刷新 + 热更新收敛
+            tauri::async_runtime::block_on(Arc::clone(&instance_service).reattach_proxies());
             // Capturing 卡死状态恢复（mark_capturing 与 mark_ready 之间崩溃遗留）
             profile_service.recover_stale_capturing();
 
@@ -326,7 +352,7 @@ fn main() {
                 page,
                 activity,
                 health,
-                kernel,
+                chrome,
                 tunnel: tunnel.clone(),
                 sessions: sessions.clone(),
                 app: handle.clone(),

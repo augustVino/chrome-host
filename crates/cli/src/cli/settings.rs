@@ -6,10 +6,12 @@
 //! id」契约在此退化为固定字面量（见 update 的 quiet 分支注释）。
 //!
 //! 校验边界：`--env-label-position` /
-//! `--env-label-color` / `--start-url` 一律透传，CLI 不做本地校验。服务端是
-//! 唯一校验源（src-tauri/src/application/settings_service.rs：position / color
-//! 白名单 + start URL 空值合法、非空须 http(s) 前缀），非法 → 400
-//! INVALID_REQUEST → exit 7。理由：CLI 重复实现校验会形成双源规则漂移 ——
+//! `--env-label-color` / `--start-url` / `--chrome-path` / `--upstream-proxy` 一律透传，
+//! CLI 不做本地校验。服务端是唯一校验源（src-tauri/src/application/
+//! settings_service.rs：position / color 白名单 + start URL 空值合法、非空须 http(s)
+//! 前缀 + chromePath 须为已存在文件 + upstreamProxy 须 http/socks5 且不指向运行中
+//! 实例的代理端口），非法 → 400（INVALID_REQUEST / CHROME_PATH_INVALID /
+//! UPSTREAM_PROXY_INVALID）→ exit 7。理由：CLI 重复实现校验会形成双源规则漂移 ——
 //! 服务端调整白名单后，旧 CLI 会误拦本已合法的请求；透传则天然跟随服务端
 //! 演进，无需发版同步。
 //!
@@ -48,6 +50,13 @@ pub enum SettingsCommands {
         /// 全局默认起始页；空串合法（= 未配置，启动打开 about:blank）
         #[arg(long, value_name = "URL")]
         start_url: Option<String>,
+        /// 系统 Google Chrome 可执行文件路径；空串 = 自动探测（改后需重启应用生效）
+        #[arg(long, value_name = "PATH")]
+        chrome_path: Option<String>,
+        /// 上游代理（http://host[:port] 或 socks5://host[:port]）；空串 = 直连。未命中 hosts 的
+        /// 实例流量与 hosts 源拉取经它，命中 hosts 的流量永远直连映射 IP；保存即生效
+        #[arg(long, value_name = "URL")]
+        upstream_proxy: Option<String>,
     },
 }
 
@@ -64,6 +73,8 @@ pub fn run(
             env_label_position,
             env_label_color,
             start_url,
+            chrome_path,
+            upstream_proxy,
         } => update(
             globals,
             client,
@@ -71,6 +82,8 @@ pub fn run(
             env_label_position.as_deref(),
             env_label_color.as_deref(),
             start_url.as_deref(),
+            chrome_path.as_deref(),
+            upstream_proxy.as_deref(),
         ),
     }
 }
@@ -86,6 +99,8 @@ fn settings_kv_pairs(s: &AppSettingsView) -> Vec<(String, String)> {
         ("remoteAccessEnabled".into(), s.remote_access_enabled.to_string()),
         ("remoteAccessSshTarget".into(), s.remote_access_ssh_target.clone()),
         ("remoteAccessToken".into(), s.remote_access_token.clone()),
+        ("chromePath".into(), s.chrome_path.clone()),
+        ("upstreamProxy".into(), s.upstream_proxy.clone()),
     ]
 }
 
@@ -113,47 +128,20 @@ fn update(
     env_label_position: Option<&str>,
     env_label_color: Option<&str>,
     start_url: Option<&str>,
+    chrome_path: Option<&str>,
+    upstream_proxy: Option<&str>,
 ) -> Result<(), CliError> {
-    if developer_mode.is_none()
-        && env_label_position.is_none()
-        && env_label_color.is_none()
-        && start_url.is_none()
-    {
-        return Err(CliError::Local(
-            "至少提供一个要更新的字段：--developer-mode / --env-label-position / \
-             --env-label-color / --start-url"
-                .into(),
-        ));
-    }
-
     let out = OutputCtx::from(globals);
-    let mut body = serde_json::Map::new();
-    if let Some(v) = developer_mode {
-        body.insert("developerMode".into(), serde_json::Value::Bool(v));
-    }
-    if let Some(v) = env_label_position {
-        body.insert(
-            "envLabelPosition".into(),
-            serde_json::Value::String(v.to_string()),
-        );
-    }
-    if let Some(v) = env_label_color {
-        body.insert(
-            "envLabelColor".into(),
-            serde_json::Value::String(v.to_string()),
-        );
-    }
-    if let Some(v) = start_url {
-        // 空串原样透传（服务端语义「空 = 未配置，打开 about:blank」）：与 env
-        // update 的 nullable() 置空映射不同——AppSettings 字段是非 Option String，
-        // 空串本身即合法值，无需 null 中转
-        body.insert(
-            "defaultStartUrl".into(),
-            serde_json::Value::String(v.to_string()),
-        );
-    }
+    let body = build_update_body(
+        developer_mode,
+        env_label_position,
+        env_label_color,
+        start_url,
+        chrome_path,
+        upstream_proxy,
+    )?;
 
-    // 透传不校验，非法值由服务端 400 INVALID_REQUEST → exit 7
+    // 透传不校验，非法值由服务端 400（INVALID_REQUEST / CHROME_PATH_INVALID / UPSTREAM_PROXY_INVALID）→ exit 7
     let settings = client.settings_update(serde_json::Value::Object(body))?;
     if out.quiet {
         // quiet 契约「变更类命令输出主实体 id」在无 id 资源上的退化：settings
@@ -168,4 +156,83 @@ fn update(
         serde_json::to_value(&settings).expect("纯数据 DTO 的序列化不会失败"),
     );
     Ok(())
+}
+
+/// PUT body 组装（纯函数，便于单测）：只放传入的 flag；空串原样透传
+/// （服务端语义「空 = 未配置/直连/自动探测」：AppSettings 字段是非 Option String，
+/// 空串本身即合法值，无需 null 中转）。一个 flag 都没传 → 本地拦截（见 update 注释）
+fn build_update_body(
+    developer_mode: Option<bool>,
+    env_label_position: Option<&str>,
+    env_label_color: Option<&str>,
+    start_url: Option<&str>,
+    chrome_path: Option<&str>,
+    upstream_proxy: Option<&str>,
+) -> Result<serde_json::Map<String, serde_json::Value>, CliError> {
+    if developer_mode.is_none()
+        && env_label_position.is_none()
+        && env_label_color.is_none()
+        && start_url.is_none()
+        && chrome_path.is_none()
+        && upstream_proxy.is_none()
+    {
+        return Err(CliError::Local(
+            "至少提供一个要更新的字段：--developer-mode / --env-label-position / \
+             --env-label-color / --start-url / --chrome-path / --upstream-proxy"
+                .into(),
+        ));
+    }
+    let str = |v: &str| serde_json::Value::String(v.to_string());
+    let mut body = serde_json::Map::new();
+    if let Some(v) = developer_mode {
+        body.insert("developerMode".into(), serde_json::Value::Bool(v));
+    }
+    if let Some(v) = env_label_position {
+        body.insert("envLabelPosition".into(), str(v));
+    }
+    if let Some(v) = env_label_color {
+        body.insert("envLabelColor".into(), str(v));
+    }
+    if let Some(v) = start_url {
+        body.insert("defaultStartUrl".into(), str(v));
+    }
+    if let Some(v) = chrome_path {
+        body.insert("chromePath".into(), str(v));
+    }
+    if let Some(v) = upstream_proxy {
+        body.insert("upstreamProxy".into(), str(v));
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一个 flag 都没传 → 本地 exit 2；传了的 flag 以 camelCase 键落位、没传的不出现；
+    /// `--upstream-proxy ""` 是「清空 = 直连」的合法路径，键必须在且为空串
+    #[test]
+    fn update_body_only_contains_passed_flags() {
+        assert!(build_update_body(None, None, None, None, None, None).is_err(), "空更新本地拦截");
+
+        let body = build_update_body(None, None, None, None, None, Some("")).unwrap();
+        assert_eq!(body.len(), 1, "只含传入字段: {body:?}");
+        assert_eq!(body["upstreamProxy"], serde_json::json!(""), "空串 = 清空为直连，原样透传");
+
+        let body = build_update_body(
+            Some(true),
+            Some("top-right"),
+            Some("red"),
+            None,
+            Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Some("socks5://127.0.0.1:1080"),
+        )
+        .unwrap();
+        assert_eq!(body["developerMode"], serde_json::json!(true));
+        assert_eq!(body["envLabelPosition"], serde_json::json!("top-right"));
+        assert_eq!(body["envLabelColor"], serde_json::json!("red"));
+        assert!(!body.contains_key("defaultStartUrl"), "未传的 flag 不出现");
+        assert_eq!(body["chromePath"], serde_json::json!("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+        assert_eq!(body["upstreamProxy"], serde_json::json!("socks5://127.0.0.1:1080"));
+    }
 }

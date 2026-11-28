@@ -46,15 +46,6 @@ pub enum InstanceCommands {
         id: String,
     },
 
-    /// 页面诊断快照（JS 错误/失败资源/LCP/FCP；仅运行中实例）
-    #[command(
-        about = "页面诊断快照：JS 错误/失败资源/LCP/FCP（仅运行中实例，409 = 未运行或无 http 页面）"
-    )]
-    Diagnostics {
-        /// 实例 id 或 name（name 全局唯一命中时自动解析）
-        id: String,
-    },
-
     /// 常驻订阅的 console 环（进程内态重启即清）
     #[command(
         about = "console 环形缓冲（500 条）：--level 过滤、--tab 按标签页过滤、--limit 尾部 N 条"
@@ -109,6 +100,18 @@ pub enum InstanceCommands {
         /// 输出文件路径
         #[arg(long = "out")]
         out: Option<String>,
+    },
+
+    /// 页面 Performance 指标（LCP/FCP 等，整数 ms；接替 page-diagnostics）
+    #[command(
+        about = "Performance 指标水位（FCP/LCP/DomContentLoaded/Load 等，ms），按标签页分组；--tab 只看指定页"
+    )]
+    Metrics {
+        /// 实例 id 或 name（name 全局唯一命中时自动解析）
+        id: String,
+        /// 只看指定标签页（tab id，由 tabs 命令获得）；缺省全部页面分组输出
+        #[arg(long, value_name = "TAB_ID")]
+        tab: Option<String>,
     },
 
     /// 读网络请求的响应体（脱敏后，分页）
@@ -228,7 +231,6 @@ pub fn run(
         InstanceCommands::List { env } => list(globals, client, env.as_deref()),
         InstanceCommands::Get { id } => get(globals, client, id),
         InstanceCommands::Status { id } => status(globals, client, id),
-        InstanceCommands::Diagnostics { id } => diagnostics(globals, client, id),
         InstanceCommands::Console {
             id,
             level,
@@ -250,6 +252,7 @@ pub fn run(
         } => network(globals, client, id, *failed_only, tab.as_deref(), *limit),
         InstanceCommands::Screenshot { id, out } => screenshot(globals, client, id, out.as_deref()),
         InstanceCommands::Har { id, out } => har(globals, client, id, out.as_deref()),
+        InstanceCommands::Metrics { id, tab } => metrics(globals, client, id, tab.as_deref()),
         InstanceCommands::NetworkBody {
             id,
             request_id,
@@ -414,6 +417,7 @@ fn instance_kv_pairs(instance: &Instance) -> Vec<(String, String)> {
         ("status".into(), status_label(&instance.status)),
         ("pid".into(), option_cell(instance.pid)),
         ("cdpPort".into(), option_cell(instance.cdp_port)),
+        ("proxyPort".into(), option_cell(instance.proxy_port)),
         (
             "browserVersion".into(),
             instance
@@ -745,59 +749,85 @@ fn truncate(s: &str, max: usize) -> String {
         format!("{cut}…")
     }
 }
-/// `chrome-host instance diagnostics <ID>`：页面诊断快照（短连接透传）。
-/// 响应是服务端透传的自由形状 JSON（页面扩展挂载的快照），不建 DTO ——
-/// 诊断面随扩展演进，CLI 只做摘要提取 + 原样透传（json 模式完整保留）。
-/// quiet：输出 targetUrl（供脚本捕获定位被诊断页面）。
-fn diagnostics(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), CliError> {
+/// `chrome-host instance metrics <ID> [--tab T]`：Performance 指标水位。
+/// 响应为自由形状 JSON（白名单键 → 整数 ms），不建 DTO（同 diagnostics 先例）。
+/// table：kv 列出全部已发生的里程碑（`Nms`）；无 page 会话时明示原因而非输出空；
+/// quiet：每行 `name\tms`（供管道）；json：响应原样（含 meta.since/live/unreadable）。
+fn metrics(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    id: &str,
+    tab: Option<&str>,
+) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
     let id = resolve_instance_ref(client, id)?;
-    let resp = client.instance_diagnostics(&id)?;
+    let resp = client.instance_metrics(&id, tab)?;
     if out.quiet {
-        out.print_id(resp.get("targetUrl").and_then(|v| v.as_str()).unwrap_or(""));
+        for (k, v) in metrics_pairs(&resp) {
+            out.print_id(&format!("{k}\t{v}"));
+        }
         return Ok(());
     }
-    out.render_kv(&diagnostics_kv_pairs(&resp), resp);
+    out.render_kv(&metrics_pairs(&resp), resp);
     Ok(())
 }
 
-/// 诊断摘要 kv：目标页 + 两类计数 + 性能指标；diagnostics 为 null 时明示未注入
-/// （旧实例/非 content script 页），而不是把空对象渲染成误导性的 0）。
-fn diagnostics_kv_pairs(resp: &serde_json::Value) -> Vec<(String, String)> {
-    let mut pairs = vec![(
-        "targetUrl".into(),
-        resp.get("targetUrl")
-            .and_then(|v| v.as_str())
-            .unwrap_or("-")
-            .to_string(),
-    )];
-    match resp.get("diagnostics") {
-        Some(d) if d.is_object() => {
-            let count = |key: &str| {
-                d.get(key)
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0)
-                    .to_string()
-            };
-            let ms = |key: &str| {
-                d.get(key)
-                    .and_then(|v| v.as_i64())
-                    .map(|v| format!("{v}ms"))
-                    .unwrap_or_else(|| "-".into())
-            };
-            pairs.push(("errors".into(), count("errors")));
-            pairs.push(("badResources".into(), count("resources")));
-            pairs.push(("lcp".into(), ms("lcp")));
-            pairs.push(("fcp".into(), ms("fcp")));
+/// metrics 渲染：按 tab 分组，每个页面一组 kv（固定键序，table 输出稳定可 diff）。
+/// 多页面时行键前缀 `[tabId]`；单页面不加前缀（常见场景输出简洁）。
+/// 尚未发生的里程碑不渲染（不脑补 0）；无 page 会话明示原因（live=false = 诊断未就绪）；
+/// 读不到的会话数（meta.unreadable）在 table 里可见。
+fn metrics_pairs(resp: &serde_json::Value) -> Vec<(String, String)> {
+    const ORDER: [&str; 4] = [
+        "FirstContentfulPaint",
+        "LargestContentfulPaint",
+        "DomContentLoadedEventEnd",
+        "LoadEventEnd",
+    ];
+    let Some(tabs) = resp.get("tabs").and_then(|t| t.as_array()) else {
+        return vec![("tabs".into(), "null（旧服务端无此端点）".into())];
+    };
+    if tabs.is_empty() {
+        let live = resp
+            .pointer("/meta/live")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let why = if live {
+            "尚无 page 会话（实例刚启动，页面尚未 attach）"
+        } else {
+            "常驻诊断未就绪（实例刚启动或已重启）"
+        };
+        return vec![("tabs".into(), format!("[]：{why}"))];
+    }
+    let single = tabs.len() == 1;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (i, tab) in tabs.iter().enumerate() {
+        let label: String = match tab.get("targetId").and_then(|v| v.as_str()) {
+            Some(_) if single => String::new(),
+            Some(id) => format!("[{id}] "),
+            // 服务端契约 targetId 恒有值；缺键兜底用序号，不脑造 id
+            None => format!("[tab#{}] ", i + 1),
+        };
+        if let Some(url) = tab.get("targetUrl").and_then(|v| v.as_str()) {
+            pairs.push((format!("{label}url"), url.to_string()));
         }
-        _ => pairs.push((
-            "diagnostics".into(),
-            "null（页面未注入：实例早于扩展启动，或目标页不运行 content script）".into(),
-        )),
+        if let Some(m) = tab.get("metrics").and_then(|v| v.as_object()) {
+            for name in ORDER {
+                // 0 = 尚未发生（服务端不出键；旧服务端若回 0 同样不脑补成「0ms 绘制完成」）
+                if let Some(v) = m.get(name).and_then(|v| v.as_i64()).filter(|v| *v > 0) {
+                    pairs.push((format!("{label}{name}"), format!("{v}ms")));
+                }
+            }
+        }
+    }
+    if let Some(n) = resp.pointer("/meta/unreadable").and_then(|v| v.as_u64()) {
+        pairs.push((
+            "meta.unreadable".into(),
+            format!("{n}（读取失败的 page 会话数：已 detach 或页面无响应）"),
+        ));
     }
     pairs
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -815,6 +845,7 @@ mod tests {
                 profile_dir: String::new(),
                 pid: None,
                 cdp_port: None,
+                proxy_port: None,
                 status: crate::model::InstanceStatus::Stopped,
                 host_rules: None,
                 browser_version: None,
@@ -845,52 +876,54 @@ mod tests {
         assert!(match_by_name(&views, "").is_empty(), "空串不匹配任何（含未命名）");
     }
 
-    /// 摘要提取：对象快照 → 计数/指标；null/缺失 → 明示未注入而非伪 0
+    /// metrics 渲染：单页面不加前缀、固定键序（服务端键序不保证，输出需可 diff）；
+    /// 多页面每行加 [tabId] 前缀；已退役键（NavigationStart）不渲染；未发生键不脑补；
+    /// tabs 空按 meta.live 区分原因；meta.unreadable 在 table 里可见
     #[test]
-    fn diagnostics_kv_summarizes_object_and_flags_null() {
+    fn metrics_pairs_grouped_by_tab_with_stable_order() {
         let resp = json!({
             "instanceId": "ins_1",
-            "targetId": "t1",
-            "targetUrl": "https://app.example.com/home",
-            "diagnostics": {
-                "startedAt": 1,
-                "url": "https://app.example.com/home",
-                "errors": [{ "type": "error", "message": "a" }, { "type": "unhandledrejection", "message": "b" }],
-                "resources": [{ "url": "https://x/404", "status": 404 }],
-                "lcp": 731,
-                "fcp": 120
-            }
+            "tabs": [
+                { "targetId": "tab-a", "targetUrl": "https://a/",
+                  "metrics": { "LargestContentfulPaint": 732, "FirstContentfulPaint": 120,
+                               "DomContentLoadedEventEnd": 312, "LoadEventEnd": 0 } }
+            ],
+            "meta": { "since": 1, "live": true }
         });
-        let pairs = diagnostics_kv_pairs(&resp);
-        assert_eq!(
-            pairs[0],
-            ("targetUrl".into(), "https://app.example.com/home".into())
-        );
-        assert!(
-            pairs.iter().any(|(k, v)| k == "errors" && v == "2"),
-            "{pairs:?}"
-        );
-        assert!(
-            pairs.iter().any(|(k, v)| k == "badResources" && v == "1"),
-            "{pairs:?}"
-        );
-        assert!(
-            pairs.iter().any(|(k, v)| k == "lcp" && v == "731ms"),
-            "{pairs:?}"
-        );
-        assert!(
-            pairs.iter().any(|(k, v)| k == "fcp" && v == "120ms"),
-            "{pairs:?}"
-        );
+        let pairs = metrics_pairs(&resp);
+        // 单页面：无前缀；固定序 FCP → LCP → DCL；LoadEventEnd 0 = 未发生不渲染；url 行在前
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["url", "FirstContentfulPaint", "LargestContentfulPaint", "DomContentLoadedEventEnd"]);
+        assert_eq!(pairs[0].1, "https://a/");
+        assert_eq!(pairs[1].1, "120ms");
+        assert_eq!(pairs[2].1, "732ms");
+        assert_eq!(pairs[3].1, "312ms");
 
-        let null_resp = json!({ "targetUrl": "https://a.com", "diagnostics": null });
-        let pairs = diagnostics_kv_pairs(&null_resp);
-        assert!(
-            pairs
-                .iter()
-                .any(|(k, v)| k == "diagnostics" && v.contains("未注入")),
-            "null 明示原因: {pairs:?}"
+        // 多页面：[tabId] 前缀区分；targetId 缺键兜底序号；unreadable 可见
+        let multi = json!({
+            "tabs": [
+                { "targetId": "tab-b", "targetUrl": "https://b/", "metrics": { "FirstContentfulPaint": 200 } },
+                { "targetId": null, "targetUrl": null, "metrics": { "FirstContentfulPaint": 50 } }
+            ],
+            "meta": { "live": true, "unreadable": 2 }
+        });
+        let pairs = metrics_pairs(&multi);
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["[tab-b] url", "[tab-b] FirstContentfulPaint", "[tab#2] FirstContentfulPaint", "meta.unreadable"]
         );
+        assert_eq!(pairs[1].1, "200ms");
+        assert!(pairs[3].1.starts_with("2"), "{:?}", pairs[3]);
+
+        // tabs 空 + live：页面尚未上报（可重试）；非 live：watcher 未起
+        let live_empty = json!({ "tabs": [], "meta": { "live": true } });
+        assert!(metrics_pairs(&live_empty)[0].1.contains("尚无 page 会话"));
+        let dead_empty = json!({ "tabs": [], "meta": { "live": false } });
+        assert!(metrics_pairs(&dead_empty)[0].1.contains("未就绪"));
+        // 旧服务端（无 tabs 键）
+        let legacy = json!({ "instanceId": "x" });
+        assert!(metrics_pairs(&legacy)[0].1.contains("旧服务端"));
     }
 }
 
@@ -911,9 +944,9 @@ fn status_kv_pairs(view: &InstanceStatusView) -> Vec<(String, String)> {
 }
 
 /// `chrome-host instance create <env_id> [--name <name>]`：创建即启动 —— 服务端内部走完
-/// 内核就绪 → hosts → spawn → CDP 等待全链路后才返回；首次运行可能阻塞于
-/// Chrome for Testing 内核下载（~150MB，本调用在 client.rs 走无总超时客户端，
-/// Ctrl-C 安全：下载槽服务端幂等）。quiet 输出新实例 id，table 模式
+/// 内核定位 → hosts → spawn → CDP 等待全链路后才返回；hosts 现拉与浏览器启动耗时
+/// 随环境而变（本调用在 client.rs 走无总超时客户端）。未找到 Google Chrome →
+/// KERNEL_NOT_READY exit 5。quiet 输出新实例 id，table 模式
 /// 输出创建后快照 kv。name 可选：同环境唯一，重名 → 409 exit 5。
 fn create(
     globals: &GlobalArgs,

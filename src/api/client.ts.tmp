@@ -1,0 +1,145 @@
+import type { ApiError, Environment, ExtensionConfigView, HostsRefreshResult, HostsSourceType } from './types';
+
+const BASE = 'http://127.0.0.1:17890/api/v1';
+
+/** 后端统一错误→ 前端错误对象；UI 依赖 code 做文案映射 */
+export class RequestError extends Error {
+  readonly code: string;
+  constructor(err: ApiError) {
+    super(err.message);
+    this.code = err.code;
+  }
+}
+
+const ERROR_TEXT: Record<string, string> = {
+  HOSTS_SOURCE_INVALID: 'hosts 配置源须为 http(s):// 开头的合法 URL',
+  HOSTS_FETCH_FAILED: 'hosts 配置拉取失败（源不可达或服务异常）',
+  HOSTS_EMPTY: 'hosts 配置为空（源无有效记录）',
+  KERNEL_NOT_READY: '未找到 Google Chrome（或 chromePath 失效）',
+  INSTANCE_START_FAILED: '浏览器启动失败（CDP 未就绪）',
+  INSTANCE_ALREADY_RUNNING: '实例已在运行',
+  INSTANCE_NOT_RUNNING: '实例未在运行',
+  ENVIRONMENT_HAS_RUNNING_INSTANCES: '环境仍有运行中的实例，请先停止',
+  PROFILE_IN_USE: '登录浏览器运行中，请先关闭再操作',
+  PROFILE_SNAPSHOT_FAILED: '快照捕获失败',
+  EXTENSION_SYSTEM_LOCKED: '系统扩展不可修改',
+  EXTENSION_NOT_FOUND: '扩展不存在',
+  EXTENSION_CONFIG_INVALID: '扩展配置不合法（仅声明 configFile 的内置扩展可配置；体 ≤64KB；须为 JSON 对象）',
+  INVALID_REQUEST: '请求参数不合法',
+  UNAUTHORIZED: '远程访问令牌缺失或不正确（Bearer token）',
+  REMOTE_ACCESS_TARGET_INVALID: 'SSH 目标不能为空，且不能以 - 开头或包含空白字符',
+};
+
+export function errorText(e: unknown): string {
+  if (e instanceof RequestError) {
+    return ERROR_TEXT[e.code] ?? e.message;
+  }
+  if (e instanceof Error) return e.message;
+  return String(e);
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(`${BASE}${path}`, {
+    headers: { 'content-type': 'application/json' },
+    ...init,
+  });
+  const body = await resp.json().catch((): null => null);
+  if (!resp.ok) {
+    const err = (body as { error?: ApiError })?.error;
+    throw new RequestError(err ?? { code: 'INTERNAL_ERROR', message: `HTTP ${resp.status}` });
+  }
+  return body as T;
+}
+
+export const api = {
+  // environments
+  listEnvironments: () => request('/environments'),
+  createEnvironment: (body: {
+    name: string;
+    hostsSourceType?: HostsSourceType;
+    hostsSourceUrl?: string | null;
+    hostsLocalText?: string | null;
+  }) => request<Environment>('/environments', { method: 'POST', body: JSON.stringify(body) }),
+  updateEnvironment: (
+    id: string,
+    body: Partial<{
+      name: string;
+      hostsSourceType: HostsSourceType | null;
+      hostsSourceUrl: string | null;
+      hostsLocalText: string | null;
+      startupArgs: string | null;
+    }>,
+  ) => request<Environment>(`/environments/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteEnvironment: (id: string) => request(`/environments/${id}`, { method: 'DELETE' }),
+  envStatus: (id: string) => request(`/environments/${id}/status`),
+  stopAll: (id: string) => request<{ environmentId: string; stopped: string[] }>(`/environments/${id}/stop-all`, { method: 'POST' }),
+  /** 重拉 remote hosts（local 源 → 400 HOSTS_SOURCE_INVALID） */
+  refreshHosts: (id: string) => request<HostsRefreshResult>(`/environments/${id}/hosts/refresh`, { method: 'POST' }),
+
+  // instances
+  listInstances: (envId: string) => request(`/environments/${envId}/instances`),
+  createInstance: (envId: string) => request(`/environments/${envId}/instances`, { method: 'POST' }),
+  getInstance: (id: string) => request(`/instances/${id}`),
+  startInstance: (id: string) => request(`/instances/${id}/start`, { method: 'POST' }),
+  stopInstance: (id: string) => request(`/instances/${id}/stop`, { method: 'POST' }),
+  restartInstance: (id: string) => request(`/instances/${id}/restart`, { method: 'POST' }),
+  focusInstance: (id: string) => request(`/instances/${id}/focus`, { method: 'POST' }),
+  cdpEndpoint: (id: string) => request(`/instances/${id}/cdp`),
+  deleteInstance: (id: string) => request(`/instances/${id}`, { method: 'DELETE' }),
+
+  // login profile
+  getLoginProfile: (envId: string) => request(`/environments/${envId}/login-profile`),
+  captureLoginProfile: (envId: string) =>
+    request(`/environments/${envId}/login-profile/capture`, { method: 'POST' }),
+  resetLoginProfile: (envId: string) =>
+    request(`/environments/${envId}/login-profile/reset`, { method: 'POST' }),
+
+  // login profiles
+  listLoginProfiles: () => request('/login-profiles'),
+
+  // settings
+  getSettings: () => request('/settings'),
+  updateSettings: (body: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string; upstreamProxy?: string }) =>
+    request('/settings', { method: 'PUT', body: JSON.stringify(body) }),
+
+  // remote access
+  getRemoteStatus: () => request('/remote-access/status'),
+  rotateRemoteToken: () => request<{ token: string }>('/remote-access/token', { method: 'POST' }),
+
+  // activity
+  getActivity: (envId: string, limit = 50) =>
+    request(`/environments/${envId}/activity?limit=${limit}`),
+
+  // kernel（系统 Google Chrome 定位；0.8.0 起无下载/取消）
+  kernelStatus: () => request('/kernel/status'),
+
+  // extensions
+  listExtensions: () => request('/extensions'),
+  registerExtension: (path: string) =>
+    request('/extensions', { method: 'POST', body: JSON.stringify({ path }) }),
+  updateExtension: (id: string, enabled: boolean) =>
+    request(`/extensions/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) }),
+  deleteExtension: (id: string) => request(`/extensions/${id}`, { method: 'DELETE' }),
+  getExtensionConfig: (id: string, envId?: string) =>
+    request<ExtensionConfigView>(`/extensions/${id}/config${envId ? `?environmentId=${envId}` : ''}`),
+  setExtensionConfig: (id: string, config: unknown, envId?: string) =>
+    request(`/extensions/${id}/config${envId ? `?environmentId=${envId}` : ''}`, {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
+  // 常驻诊断（M6，GUI 消费面 0.3.0 起）
+  getInstanceConsole: (id: string, level?: string, limit?: number) => {
+    const q = [level && `level=${level}`, limit && `limit=${limit}`].filter(Boolean).join('&');
+    return request<{ entries: { ts: number; level: string; text: string; source: string; targetUrl: string }[] }>(
+      `/instances/${id}/console${q ? `?${q}` : ''}`,
+    );
+  },
+  getInstanceNetwork: (id: string, failedOnly?: boolean, limit?: number) => {
+    const q = [failedOnly && 'failedOnly=true', limit && `limit=${limit}`].filter(Boolean).join('&');
+    return request<
+      { entries: { ts: number; method: string; url: string; status: number | null; error: string | null; durationMs: number | null; targetUrl: string }[] }
+    >(`/instances/${id}/network${q ? `?${q}` : ''}`);
+  },
+  getInstanceScreenshot: (id: string) =>
+    request<{ instanceId: string; format: string; data: string }>(`/instances/${id}/screenshot`),
+};

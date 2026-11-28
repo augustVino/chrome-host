@@ -13,7 +13,7 @@ pub async fn create(
     State(state): State<ApiState>,
     Json(input): Json<CreateEnvironmentInput>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
-    let env = state.env_service.create(input)?;
+    let env = state.env_service.create(input).await?;
     Ok((StatusCode::CREATED, Json(json!(env))))
 }
 
@@ -31,13 +31,39 @@ pub async fn get(
     Ok(Json(json!(state.env_service.get(&id)?)))
 }
 
-/// PATCH /api/v1/environments/{id}
+/// PATCH /api/v1/environments/{id}。hosts 三字段变化时热更新运行中实例的代理规则表
+///（清空 hosts → 空表 → 全未命中直连，同样即时生效；编排点在此：EnvironmentService 不持有
+/// InstanceService，与 settings::put 调 tunnel.apply 同款）。
+/// 响应直接返回 env（简洁优先）：热更新了几个实例不另加字段（hosts/refresh 端点有）；
+/// 「启动时无 hosts、没有代理」的运行中实例对新规则不生效——这种情况记 Activity
+/// warn 级 `hosts-update-skipped`（三条路径都能从 activity 看到）。
 pub async fn patch(
     State(state): State<ApiState>,
     Path(id): Path<String>,
     Json(input): Json<UpdateEnvironmentInput>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    Ok(Json(json!(state.env_service.update(&id, input)?)))
+    let (env, rules) = state.env_service.update(&id, input).await?;
+    if let Some(rules) = rules {
+        state.instance_service.update_hosts_runtime(&id, &rules).await;
+    }
+    Ok(Json(json!(env)))
+}
+
+/// POST /api/v1/environments/{id}/hosts/refresh：重拉 remote hosts 并热更新运行中实例。
+/// `updatedInstances` 为本次规则表被替换的存活实例 id（未运行的不在内，下次 start 现拉）；
+/// `skippedInstances` 为存活但没有代理的实例（启动时环境没有 hosts）——新规则对它们不生效，需重启。
+pub async fn refresh_hosts(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (env, rules) = state.env_service.refresh_hosts(&id).await?;
+    let rt = state.instance_service.update_hosts_runtime(&id, &rules).await;
+    Ok(Json(json!({
+        "environmentId": env.id,
+        "rules": rules.len(),
+        "updatedInstances": rt.updated,
+        "skippedInstances": rt.skipped,
+    })))
 }
 
 /// GET /api/v1/environments/{id}/status

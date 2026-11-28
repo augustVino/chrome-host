@@ -12,9 +12,9 @@ use clap::Subcommand;
 use super::confirm_or_yes;
 use super::output::{OutputCtx, TableRow};
 use super::GlobalArgs;
-use crate::client::AgentClient;
+use crate::client::{AgentClient, EnvHostsInput};
 use crate::error::CliError;
-use crate::model::{AppEvent, EnvStatus, Environment, EnvironmentSummary};
+use crate::model::{AppEvent, EnvStatus, Environment, EnvironmentSummary, HostsSourceType};
 
 /// env 子命令树。
 #[derive(Debug, Subcommand)]
@@ -35,9 +35,18 @@ pub enum EnvCommands {
     Create {
         /// 环境名称
         name: String,
-        /// 动态 hosts 配置源 URL（可省略）
+        /// hosts 源类型（local / remote；缺省推导：传了 --hosts-url → remote，否则 local）
+        #[arg(long, value_name = "local|remote")]
+        hosts_source_type: Option<String>,
+        /// remote 源：hosts 格式文本的 http(s) URL（创建时拉一次校验；实例启动时现拉）
         #[arg(long, value_name = "URL")]
-        hosts_source_url: Option<String>,
+        hosts_url: Option<String>,
+        /// local 源：hosts 文本（与 --hosts-file 二选一）
+        #[arg(long, value_name = "TEXT")]
+        hosts_text: Option<String>,
+        /// local 源：从文件读 hosts 文本（与 --hosts-text 二选一）
+        #[arg(long, value_name = "PATH")]
+        hosts_file: Option<String>,
         /// 图标路径（可省略）
         #[arg(long, value_name = "PATH")]
         icon: Option<String>,
@@ -54,9 +63,18 @@ pub enum EnvCommands {
         /// 新名称
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// hosts 配置源 URL；空串显式置空
+        /// hosts 源类型（local / remote）；空串 → 回退缺省 remote
+        #[arg(long, value_name = "local|remote")]
+        hosts_source_type: Option<String>,
+        /// remote 源 URL；空串显式置空
         #[arg(long, value_name = "URL")]
-        hosts_source_url: Option<String>,
+        hosts_url: Option<String>,
+        /// local 源 hosts 文本；空串显式置空（与 --hosts-file 二选一）
+        #[arg(long, value_name = "TEXT")]
+        hosts_text: Option<String>,
+        /// local 源：从文件读 hosts 文本；空串显式置空（与 --hosts-text 二选一）
+        #[arg(long, value_name = "PATH")]
+        hosts_file: Option<String>,
         /// 图标路径；空串显式置空
         #[arg(long, value_name = "PATH")]
         icon: Option<String>,
@@ -69,6 +87,13 @@ pub enum EnvCommands {
         /// 登录态回写策略：off / first-login / always
         #[arg(long, value_name = "POLICY")]
         session_capture: Option<String>,
+    },
+
+    /// hosts 源操作
+    #[command(about = "hosts 源操作")]
+    Hosts {
+        #[command(subcommand)]
+        command: HostsCommands,
     },
 
     /// 删除环境（同时删除其实例数据；有运行中实例时先停止）
@@ -115,6 +140,17 @@ pub enum EnvCommands {
     },
 }
 
+/// `env hosts` 子命令树。
+#[derive(Debug, Subcommand)]
+pub enum HostsCommands {
+    /// 重拉 remote hosts 并热更新运行中实例（local 源 → 400）
+    #[command(about = "重拉 remote hosts 并热更新运行中实例（local 源 → 400）")]
+    Refresh {
+        /// 环境 id（或唯一前缀/名称）
+        id: String,
+    },
+}
+
 /// env 组分发入口（main.rs dispatch 的唯一调用点）。
 pub fn run(cmd: &EnvCommands, globals: &GlobalArgs, client: &AgentClient) -> Result<(), CliError> {
     match cmd {
@@ -122,21 +158,30 @@ pub fn run(cmd: &EnvCommands, globals: &GlobalArgs, client: &AgentClient) -> Res
         EnvCommands::Get { id } => get(globals, client, id),
         EnvCommands::Create {
             name,
-            hosts_source_url,
+            hosts_source_type,
+            hosts_url,
+            hosts_text,
+            hosts_file,
             icon,
             session_capture,
         } => create(
             globals,
             client,
             name,
-            hosts_source_url.as_deref(),
+            hosts_source_type.as_deref(),
+            hosts_url.as_deref(),
+            hosts_text.as_deref(),
+            hosts_file.as_deref(),
             icon.as_deref(),
             session_capture.as_deref(),
         ),
         EnvCommands::Update {
             id,
             name,
-            hosts_source_url,
+            hosts_source_type,
+            hosts_url,
+            hosts_text,
+            hosts_file,
             icon,
             startup_args,
             keep_alive,
@@ -146,12 +191,18 @@ pub fn run(cmd: &EnvCommands, globals: &GlobalArgs, client: &AgentClient) -> Res
             client,
             id,
             name.as_deref(),
-            hosts_source_url.as_deref(),
+            hosts_source_type.as_deref(),
+            hosts_url.as_deref(),
+            hosts_text.as_deref(),
+            hosts_file.as_deref(),
             icon.as_deref(),
             startup_args.as_deref(),
             *keep_alive,
             session_capture.as_deref(),
         ),
+        EnvCommands::Hosts { command } => match command {
+            HostsCommands::Refresh { id } => hosts_refresh(globals, client, id),
+        },
         EnvCommands::Delete { id, yes } => delete(globals, client, id, *yes),
         EnvCommands::Activity { id, limit } => activity(globals, client, id, *limit),
         EnvCommands::Status { id } => status(globals, client, id),
@@ -227,7 +278,7 @@ fn status(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), Cl
 }
 
 /// `chrome-host env list`。table 列集冻结：
-/// ID NAME HOSTS-SOURCE RUNNING TOTAL（hosts-source 空值显示 `-`）；
+/// ID NAME HOSTS-SOURCE RUNNING TOTAL（HOSTS-SOURCE：local / remote / `-`）；
 /// json 模式输出 EnvironmentSummary 数组原样；quiet 模式每行一个 id。
 fn list(globals: &GlobalArgs, client: &AgentClient) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
@@ -240,10 +291,7 @@ fn list(globals: &GlobalArgs, client: &AgentClient) -> Result<(), CliError> {
                 s.environment.id.clone(),
                 s.environment.name.clone(),
                 // `-` 仅是 table 模式的占位显示；json 原样保留 null（两模式无信息差）
-                s.environment
-                    .hosts_source_url
-                    .clone()
-                    .unwrap_or_else(|| "-".into()),
+                hosts_source_label(&s.environment),
                 s.running_instances.to_string(),
                 s.total_instances.to_string(),
             ],
@@ -272,10 +320,20 @@ fn get(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), CliEr
 /// （两模式无信息差）。
 /// 时间戳输出原始 epoch 毫秒：chrono 不在依赖清单（不为本地格式化加依赖），
 /// 且服务端 created_at/updated_at 本就是毫秒值（domain/environment.rs）。
+/// hostsLocalText 是多行文本：kv 一行一个值，换行会破坏 table 对齐，显示为
+/// `<N 行>` 摘要（完整内容 json 模式原样）。
 fn env_kv_pairs(env: &Environment) -> Vec<(String, String)> {
     vec![
         ("id".into(), env.id.clone()),
         ("name".into(), env.name.clone()),
+        ("hostsSourceType".into(), hosts_source_type_label(env).to_string()),
+        (
+            "hostsLocalText".into(),
+            env.hosts_local_text
+                .as_ref()
+                .map(|t| format!("<{} 行>", t.lines().count()))
+                .unwrap_or_else(|| "-".into()),
+        ),
         (
             "hostsSourceUrl".into(),
             env.hosts_source_url.clone().unwrap_or_else(|| "-".into()),
@@ -291,17 +349,65 @@ fn env_kv_pairs(env: &Environment) -> Vec<(String, String)> {
     ]
 }
 
+/// list 列的 HOSTS-SOURCE 单元格：配置了有效源 → 类型（local/remote），否则 `-`。
+/// 「有效源」按服务端派生规则（Environment::hosts_source）同款判断：类型对应字段非空。
+/// 行为放命令层不放 model.rs（该文件零方法铁律）。
+fn hosts_source_label(env: &Environment) -> String {
+    let kind = hosts_source_type(env);
+    let configured = match kind {
+        HostsSourceType::Local => env.hosts_local_text.as_deref().is_some_and(|t| !t.trim().is_empty()),
+        HostsSourceType::Remote => env.hosts_source_url.as_deref().is_some_and(|t| !t.trim().is_empty()),
+        HostsSourceType::Unknown => false,
+    };
+    if configured { hosts_source_type_label_inner(kind).to_string() } else { "-".into() }
+}
+
+/// kv 行的类型标签（不判断是否配置了源，原样展示类型）
+fn hosts_source_type_label(env: &Environment) -> &'static str {
+    hosts_source_type_label_inner(hosts_source_type(env))
+}
+
+/// 服务端类型缺省（旧服务端无 hostsSourceType 字段）时按 url 有无推导，
+/// 与 Create 的兼容推导（传了 url → remote，否则 local）同一规则，两处不漂移。
+fn hosts_source_type(env: &Environment) -> HostsSourceType {
+    env.hosts_source_type.unwrap_or(if env.hosts_source_url.is_some() {
+        HostsSourceType::Remote
+    } else {
+        HostsSourceType::Local
+    })
+}
+
+fn hosts_source_type_label_inner(kind: HostsSourceType) -> &'static str {
+    match kind {
+        HostsSourceType::Local => "local",
+        HostsSourceType::Remote => "remote",
+        HostsSourceType::Unknown => "unknown",
+    }
+}
+
 /// `chrome-host env create <name>`：POST /environments；quiet 只输出新 env_id。
+#[allow(clippy::too_many_arguments)] // 参数与 clap flag 一一对应；为消参数再造 struct 会引入第二份字段表（漂移面）
 fn create(
     globals: &GlobalArgs,
     client: &AgentClient,
     name: &str,
-    hosts_source_url: Option<&str>,
+    hosts_source_type: Option<&str>,
+    hosts_url: Option<&str>,
+    hosts_text: Option<&str>,
+    hosts_file: Option<&str>,
     icon: Option<&str>,
     session_capture: Option<&str>,
 ) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
-    let env = client.env_create(name, hosts_source_url, icon, session_capture)?;
+    let hosts_text = resolve_local_text(hosts_text, hosts_file)?;
+    let env = client.env_create(EnvHostsInput {
+        kind: hosts_source_type,
+        url: hosts_url,
+        text: hosts_text.as_deref(),
+        icon,
+        session_capture,
+        name,
+    })?;
     if out.quiet {
         out.print_id(&env.id);
         return Ok(());
@@ -327,7 +433,10 @@ fn update(
     client: &AgentClient,
     id: &str,
     name: Option<&str>,
-    hosts_source_url: Option<&str>,
+    hosts_source_type: Option<&str>,
+    hosts_url: Option<&str>,
+    hosts_text: Option<&str>,
+    hosts_file: Option<&str>,
     icon: Option<&str>,
     startup_args: Option<&str>,
     keep_alive: Option<bool>,
@@ -338,8 +447,14 @@ fn update(
     if let Some(v) = name {
         body.insert("name".into(), serde_json::Value::String(v.to_string()));
     }
-    if let Some(v) = hosts_source_url {
+    if let Some(v) = hosts_source_type {
+        body.insert("hostsSourceType".into(), nullable(v));
+    }
+    if let Some(v) = hosts_url {
         body.insert("hostsSourceUrl".into(), nullable(v));
+    }
+    if let Some(v) = resolve_local_text(hosts_text, hosts_file)? {
+        body.insert("hostsLocalText".into(), nullable(&v));
     }
     if let Some(v) = icon {
         body.insert("icon".into(), nullable(v));
@@ -375,6 +490,63 @@ fn nullable(v: &str) -> serde_json::Value {
     } else {
         serde_json::Value::String(v.to_string())
     }
+}
+
+/// `--hosts-text` / `--hosts-file` 二选一：两个都传 → exit 2（不精测哪个优先，
+/// 多行文本从 shell 传与从文件传同时出现几乎必是误操作）；都没传 → None。
+/// `--hosts-file ""` 与 `--hosts-text ""` 语义对齐：空串 = 显式置空（Some("")）
+/// 走 nullable → null，而不是「去读空路径」报一个难懂的 NotFound。
+fn resolve_local_text(
+    text: Option<&str>,
+    file: Option<&str>,
+) -> Result<Option<String>, CliError> {
+    match (text, file) {
+        (Some(_), Some(_)) => Err(CliError::Local(
+            "--hosts-text 与 --hosts-file 只能传一个".into(),
+        )),
+        (Some(t), None) => Ok(Some(t.to_string())),
+        (None, Some("")) => Ok(Some(String::new())),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| CliError::Local(format!("读取 hosts 文件失败 {path}: {e}"))),
+        (None, None) => Ok(None),
+    }
+}
+
+/// `chrome-host env hosts refresh <id>`：POST /environments/{id}/hosts/refresh。
+/// 服务端对 local 源返回 400 HOSTS_SOURCE_INVALID（原样透传为 exit 7 + 错误体）。
+/// quiet 输出 environmentId（变更类命令主实体 id 约定）。
+fn hosts_refresh(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), CliError> {
+    let out = OutputCtx::from(globals);
+    let r = client.env_hosts_refresh(id)?;
+    if out.quiet {
+        out.print_id(&r.environment_id);
+        return Ok(());
+    }
+    out.render_kv(
+        &[
+            ("environmentId".into(), r.environment_id.clone()),
+            ("rules".into(), r.rules.to_string()),
+            (
+                "updatedInstances".into(),
+                if r.updated_instances.is_empty() {
+                    "-".into()
+                } else {
+                    r.updated_instances.join(",")
+                },
+            ),
+            (
+                "skippedInstances".into(),
+                if r.skipped_instances.is_empty() {
+                    "-".into()
+                } else {
+                    format!("{}（启动时无 hosts，需 instance restart）", r.skipped_instances.join(","))
+                },
+            ),
+        ],
+        serde_json::to_value(&r).expect("纯数据 DTO 的序列化不会失败"),
+    );
+    Ok(())
 }
 
 /// `chrome-host env delete <id> [--yes]`：确认流 + 409 复合编排。

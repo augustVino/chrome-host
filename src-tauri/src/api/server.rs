@@ -38,7 +38,7 @@ use crate::application::profile_service::ProfileService;
 use crate::application::session_service::SessionService;
 use crate::application::settings_service::SettingsService;
 use crate::application::tunnel::TunnelService;
-use crate::infrastructure::kernel::KernelManager;
+use crate::infrastructure::kernel::ChromeLocator;
 
 pub const API_PORT: u16 = 17890;
 /// 隧道落地监听端口（ssh -R 的本地目标，与应用层 FORWARD_SPEC 一致）
@@ -59,7 +59,8 @@ pub struct ApiState {
     pub page: Arc<PageService>,
     pub activity: Arc<Activity>,
     pub health: Arc<HealthService>,
-    pub kernel: Arc<KernelManager>,
+    /// 系统 Chrome 定位器（实例启动前 locate；设置页/health 读 status）
+    pub chrome: Arc<ChromeLocator>,
     pub tunnel: Arc<TunnelService>,
     pub sessions: Arc<CdpSessionService>,
     pub app: AppHandle,
@@ -100,6 +101,10 @@ fn routes(state: ApiState) -> Router {
         .route(
             "/api/v1/environments/{id}/status",
             get(crate::api::environments::status),
+        )
+        .route(
+            "/api/v1/environments/{id}/hosts/refresh",
+            post(crate::api::environments::refresh_hosts),
         )
         .route(
             "/api/v1/environments/{id}/login-profile",
@@ -163,10 +168,6 @@ fn routes(state: ApiState) -> Router {
             get(crate::api::instances::cdp),
         )
         .route(
-            "/api/v1/instances/{id}/diagnostics",
-            get(crate::api::instances::diagnostics),
-        )
-        .route(
             "/api/v1/instances/{id}/console",
             get(crate::api::instances::console),
         )
@@ -185,6 +186,10 @@ fn routes(state: ApiState) -> Router {
         .route(
             "/api/v1/instances/{id}/har",
             get(crate::api::instances::har),
+        )
+        .route(
+            "/api/v1/instances/{id}/metrics",
+            get(crate::api::instances::metrics),
         )
         .route(
             "/api/v1/instances/{id}/tabs",
@@ -381,11 +386,6 @@ fn routes(state: ApiState) -> Router {
             get(crate::api::environments::activity),
         )
         .route("/api/v1/kernel/status", get(crate::api::kernel::status))
-        .route(
-            "/api/v1/kernel/download",
-            post(crate::api::kernel::download),
-        )
-        .route("/api/v1/kernel/cancel", post(crate::api::kernel::cancel))
         // 远程接入：隧道状态与令牌轮换（17891 上受 token 中间件保护）
         .route(
             "/api/v1/remote-access/status",

@@ -26,19 +26,24 @@ export const API_CATALOG: CatalogGroup[] = [
       {
         method: 'POST',
         path: '/environments',
-        desc: '创建环境（起始页缺省走 Settings 默认起始页，再退回 about:blank）',
-        body: '{ "name": "Staging", "hostsSourceUrl": null }',
+        desc: '创建环境（hosts 源 local 文本 / remote URL，创建时前移校验一次，失败即 400/500；起始页缺省走 Settings 默认起始页）',
+        body: '{ "name": "Staging", "hostsSourceType": "remote", "hostsSourceUrl": "https://example.com/hosts.txt" }',
       },
       { method: 'GET', path: '/environments/:id', desc: '环境详情' },
       {
         method: 'PATCH',
         path: '/environments/:id',
-        desc: '部分更新环境',
-        body: '{ "name": "新名称", "keepAlive": true }',
+        desc: '部分更新环境（hostsSourceType / hostsLocalText / hostsSourceUrl 变化时对终值前移校验；null 为显式置空）',
+        body: '{ "name": "新名称", "hostsSourceType": "local", "hostsLocalText": "10.0.0.1  api.example.com", "keepAlive": true }',
       },
       { method: 'DELETE', path: '/environments/:id', desc: '删除环境（运行中 → 409）' },
       { method: 'GET', path: '/environments/:id/status', desc: '运行时摘要' },
       { method: 'GET', path: '/environments/:id/activity', desc: 'Activity 流（?limit=50）' },
+      {
+        method: 'POST',
+        path: '/environments/:id/hosts/refresh',
+        desc: '重拉 remote hosts 并热更新运行中实例（local 源 → 400 HOSTS_SOURCE_INVALID）',
+      },
       {
         method: 'POST',
         path: '/environments/:id/instances',
@@ -138,12 +143,6 @@ export const API_CATALOG: CatalogGroup[] = [
       },
       {
         method: 'GET',
-        path: '/instances/:id/diagnostics',
-        desc: '页面诊断快照',
-        note: '页面扩展采集的即时快照（JS 错误/失败资源/LCP/FCP）；对第一个 http(s) 页短连接求值，与常驻诊断互补',
-      },
-      {
-        method: 'GET',
         path: '/instances/:id/console',
         desc: 'console 环（?level=&limit=&tab=）',
         note: '常驻订阅的环形缓冲（500 条，重启即清），非 Chrome 查询接口；level 精确匹配，tab 按 targetId 归属过滤；响应 meta 恒带 dropped/capacity/since/live（证据边界契约：溢出与采集窗口显式可见）',
@@ -171,6 +170,12 @@ export const API_CATALOG: CatalogGroup[] = [
         path: '/instances/:id/har',
         desc: '请求环生成 HAR 1.2',
         note: '未采集字段按规范 -1/空集占位（无请求/响应头、分阶段耗时）；_targetUrl 标注归属页面；顶层 _meta 扩展键声明占位语义与证据边界（dropped/capacity/since/live/scope）',
+      },
+      {
+        method: 'GET',
+        path: '/instances/:id/metrics',
+        desc: '绘制/导航里程碑水位（FCP/LCP/DCL/Load，整数 ms），按标签页分组（?tab=）',
+        note: '查询时经常驻连接对各 page 会话 Runtime.evaluate 页内 Performance API 现查，按标签页分组 tabs[]（每项 targetId/targetUrl/metrics，键 FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd，未发生的键不出现）；接替已退役的 page-diagnostics LCP/FCP；tabs:[] = 尚无 page 会话，meta.since/live 同 console；?tab= 只看指定页；读取失败的会话数以 meta.unreadable 标注',
       },
     ],
   },
@@ -286,7 +291,7 @@ export const API_CATALOG: CatalogGroup[] = [
         path: '/instances/:id/page/intercept',
         desc: 'Fetch 会话层拦截：规则集整表替换（mock/setHeaders/block）',
         body: '{ "rules": [{ "id": "r1", "match": { "urlPattern": "*://api.foo.com/v1/*" }, "action": { "type": "mock", "status": 200, "body": "{}" } }], "tab": null }',
-        note: '任务内动态规则（与 net-rules DNR 持久层互补）；本地决策不逐请求往返；连接重建自动失效；resourceTypes 合法集 Document/Stylesheet/Image/Media/Font/Script/XHR/Fetch/Ping/Other（大小写不敏感；WebSocket/Manifest 等被 CfT 131 拒）；未命中/失败一律放行',
+        note: '任务内动态规则（0.8.0 起唯一网络改写面，net-rules 已退役）；本地决策不逐请求往返；连接重建自动失效；resourceTypes 合法集 Document/Stylesheet/Image/Media/Font/Script/XHR/Fetch/Ping/Other（大小写不敏感；WebSocket/Manifest 等在 0.7.x 内核真机被拒、系统 Chrome 未复核）；未命中/失败一律放行',
       },
       {
         method: 'GET',
@@ -435,7 +440,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'PUT',
         path: '/settings',
         desc: '更新设置（部分更新）',
-        body: '{ "developerMode": true }',
+        body: '{ "developerMode": true, "chromePath": "/usr/bin/google-chrome", "upstreamProxy": "http://127.0.0.1:8899" }',
       },
     ],
   },
@@ -453,9 +458,11 @@ export const API_CATALOG: CatalogGroup[] = [
   {
     group: 'Kernel',
     items: [
-      { method: 'GET', path: '/kernel/status', desc: '内核状态（pinned/本地版本/下载进度）' },
-      { method: 'POST', path: '/kernel/download', desc: '下载/升级内核' },
-      { method: 'POST', path: '/kernel/cancel', desc: '取消下载' },
+      {
+        method: 'GET',
+        path: '/kernel/status',
+        desc: '浏览器内核状态（系统 Google Chrome 定位结果：found/version/path/source）',
+      },
     ],
   },
   {
@@ -482,7 +489,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/extensions/:id/config',
         desc: '读扩展运行时配置（?environmentId=）',
-        note: '省略 query = 全局默认；未配置 → config: null；仅 configurable 扩展（如 net-rules）',
+        note: '省略 query = 全局默认；未配置 → config: null；仅 configurable 扩展（0.8.0 内置无，用户自注册物化扩展可声明 configFile）',
       },
       {
         method: 'PUT',

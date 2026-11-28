@@ -7,9 +7,8 @@
 //!   ① 错误渲染（[`OutputCtx::print_error`] 非 json 分支，eprintln!，本文件）；
 //!   ② 危险操作确认提示（cli/mod.rs `confirm_with_reader`，eprint!）；
 //!   ③ verbose 请求摘要（client.rs `send`，eprintln!，只含
-//!     method/path/耗时，不含 query 与 body）；
-//!   ④ runtime install 轮询进度与终态提示（cli/runtime.rs，eprintln!；--json 模式
-//!     stderr 静默，stdout 只输出最终 CftStatus）。
+//!     method/path/耗时，不含 query 与 body）。
+//!     （0.8.0 起出口 ④「runtime install 轮询进度」随该命令移除而注销）
 //!
 //! # 可测性取舍（纯函数 + 薄壳，why）
 //! 所有渲染逻辑收敛为「输入 → String」的纯函数（`*_string` 后缀），单测直接断言

@@ -10,13 +10,31 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 来源：src-tauri/src/domain/environment.rs `HostsSourceType`（lowercase 两变体）。
+/// `Unknown` 兜底（与 InstanceStatus 同理）：服务端未来新增类型时旧 CLI 反序列化为 Unknown
+/// 而不是报错；命令层显示为 "unknown"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostsSourceType {
+    Local,
+    Remote,
+    #[serde(other)]
+    Unknown,
+}
+
 /// 来源：src-tauri/src/domain/environment.rs `Environment`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Environment {
     pub id: String,
     pub name: String,
-    /// 动态 hosts 配置源 URL，可空
+    /// hosts 源类型；旧服务端无此字段 → None（命令层回退按 hostsSourceUrl 推导显示）
+    #[serde(default)]
+    pub hosts_source_type: Option<HostsSourceType>,
+    /// local 源 hosts 文本，可空
+    #[serde(default)]
+    pub hosts_local_text: Option<String>,
+    /// remote 源 URL，可空
     pub hosts_source_url: Option<String>,
     pub icon: Option<String>,
     /// 附加启动参数（高级逃生口）
@@ -27,6 +45,19 @@ pub struct Environment {
     pub session_capture: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// 来源：POST /api/v1/environments/{id}/hosts/refresh 响应（api/environments.rs refresh_hosts）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsRefreshResult {
+    pub environment_id: String,
+    pub rules: usize,
+    pub updated_instances: Vec<String>,
+    /// 存活但没有代理的实例（启动时环境没有 hosts）：新规则对它们不生效，需 restart。
+    /// 旧服务端不返回该键 → 空
+    #[serde(default)]
+    pub skipped_instances: Vec<String>,
 }
 
 /// 来源：src-tauri/src/application/environment_service.rs `EnvironmentSummary`。
@@ -72,6 +103,10 @@ pub struct Instance {
     pub profile_dir: String,
     pub pid: Option<u32>,
     pub cdp_port: Option<u16>,
+    /// 实例本地代理端口（hosts 注入通道，0.8.0）；旧服务端 → None。序列化保留 null 键：
+    /// `--json` 形态与服务端一致（jq `has()` 与 `== null` 语义不分叉）
+    #[serde(default)]
+    pub proxy_port: Option<u16>,
     pub status: InstanceStatus,
     /// 启动时固化的 hosts 映射快照 JSON（服务端原样字符串，CLI 不解析）
     pub host_rules: Option<String>,
@@ -154,7 +189,8 @@ pub struct Extension {
     pub source_path: String,
     pub enabled: bool,
     pub status: ExtensionStatus,
-    /// 仅声明 configFile 的内置物化扩展为 true（如 net-rules；其余不可经 config API 写入）
+    /// 仅声明 configFile 的内置物化扩展为 true（其余不可经 config API 写入；
+    /// net-rules 已退役，当前无内置扩展声明 configFile）
     pub configurable: bool,
     /// 配置语法参考外链（chrome-host.json 的 configDocsUrl；仅 configurable 扩展非空）
     #[serde(default)]
@@ -163,17 +199,16 @@ pub struct Extension {
     pub updated_at: i64,
 }
 
-/// 来源：src-tauri/src/infrastructure/kernel/manager.rs `CftStatus`（GET /api/v1/kernel/status）。
-/// pinned 单版本策略：`version` 是本地已装版本，`pinned_version` 是期望锁定版本。
+/// 来源：src-tauri/src/infrastructure/kernel/locator.rs `ChromeStatus`（GET /api/v1/kernel/status）。
+/// 系统 Google Chrome 定位结果：`version` 由 `<binary> --version` 解析，探测失败为 null。
+/// `source`："settings"（chromePath 覆盖）| "detected"（默认路径或 which）；未找到时全空。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CftStatus {
-    pub installed: bool,
+pub struct KernelStatus {
+    pub found: bool,
+    pub path: Option<String>,
     pub version: Option<String>,
-    pub pinned_version: String,
-    pub upgrade_available: bool,
-    pub downloading: bool,
-    pub binary_path: Option<String>,
+    pub source: Option<String>,
 }
 
 /// 来源：src-tauri/src/application/health_service.rs `HealthCheck`。
@@ -268,6 +303,14 @@ pub struct AppSettingsView {
     pub remote_access_ssh_target: String,
     #[serde(default)]
     pub remote_access_token: String,
+    /// 系统 Google Chrome 可执行文件路径（空 = 自动探测；非空须为已存在的文件）。
+    /// 0.8.0 新增，旧版应用无此字段 → serde default 保证 CLI 兼容不破
+    #[serde(default)]
+    pub chrome_path: String,
+    /// 上游代理（空 = 直连；`http://host[:port]` / `socks5://host[:port]`，未命中 hosts
+    /// 的流量与 hosts 源拉取经它）。0.8.0 新增，serde default 保证旧版应用兼容
+    #[serde(default)]
+    pub upstream_proxy: String,
 }
 
 /// 来源：POST /api/v1/instances/{id}/cdp/sessions（v2 远程接入）。
@@ -336,25 +379,6 @@ pub struct InstanceStatusView {
     pub pid: Option<u32>,
     pub cdp_port: Option<u16>,
     pub browser_version: Option<String>,
-}
-
-/// 来源：src-tauri/src/api/kernel.rs `download` handler：`{"ok": bool, "downloading": true}`。
-/// `ok=false` 表示服务端已在下载中（单飞语义，非错误）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KernelDownloadResult {
-    pub ok: bool,
-    pub downloading: bool,
-}
-
-/// 来源：src-tauri/src/api/kernel.rs `cancel` handler：**只有 `{"ok": bool}` 一个字段**。
-/// 刻意不复用 [`KernelDownloadResult`]：cancel 响应没有 downloading 字段，误用联合 DTO
-/// 会在 decode 层报缺字段 → Protocol(exit 1)；tests/contract.rs 的
-/// kernel_download_and_cancel_decode 用例锁死此形状契约。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KernelCancelResult {
-    pub ok: bool,
 }
 
 // ===== Session 身份层（实例即登录源）=====

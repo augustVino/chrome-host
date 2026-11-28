@@ -48,7 +48,9 @@ impl HostRules {
                 continue;
             }
             for host in &parts[1..] {
-                let host = host.to_lowercase();
+                // 写入侧与查询侧（lookup）同款归一化：/etc/hosts 里 `host.` 这种
+                // 绝对名写法合法，不归一化会导致 lookup 永远查不到
+                let host = normalize_host(host);
                 if !host.is_empty() && !SYSTEM_HOSTNAMES.contains(&host.as_str()) {
                     map.insert(host, ip.to_string()); // 同名后者覆盖
                 }
@@ -66,28 +68,53 @@ impl HostRules {
         HostRules(map)
     }
 
-    /// 拼 --host-resolver-rules 参数值：`MAP host ip, MAP host ip, ...`
-    pub fn to_resolver_rules(&self) -> String {
-        self.0
-            .iter()
-            .map(|(host, ip)| format!("MAP {host} {ip}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+    /// 直接以映射构造（不经 parse 的回环/系统条目过滤）：代理单测需要把
+    /// host 指向 127.0.0.1 的本地假上游，生产路径不得使用（cfg(test) 防误用）
+    #[cfg(test)]
+    pub fn from_map(map: BTreeMap<String, String>) -> Self {
+        HostRules(map)
+    }
+
+    /// 代理查表：host 归一化（trim、去 `[]`、去尾 `.`、小写）后精确匹配。
+    /// 归一化放在查表侧而非写入侧：规则表由 parse 保证已是小写，但请求行里
+    /// 的 host 来自浏览器（`[v6.test]:443`、`Example.COM.`），形态不受控。
+    pub fn lookup(&self, host: &str) -> Option<&str> {
+        let host = normalize_host(host);
+        self.0.get(host.as_str()).map(String::as_str)
     }
 
     /// 固化快照 JSON（落库 instances.host_rules）
     pub fn to_snapshot_json(&self) -> String {
         serde_json::to_string(&self.0).unwrap_or_else(|_| "{}".to_string())
     }
+
+    /// 快照反序列化（启动重挂代理直接用它，不碰网络）。损坏 → 空表：
+    /// 代理照常起来（未命中直连/上游），后台刷新会把它换掉
+    pub fn from_snapshot_json(json: &str) -> Self {
+        serde_json::from_str::<BTreeMap<String, String>>(json)
+            .map(HostRules)
+            .unwrap_or_else(|e| {
+                tracing::warn!("[hosts] 实例规则快照损坏，按空表处理: {e}");
+                HostRules::default()
+            })
+    }
 }
 
-/// IP 校验：IPv4 点分格式；含 `:` 视为 IPv6 放行（不做 8 位段强校验）
+/// host 归一化：去首尾空白、去 IPv6 字面量方括号、去绝对名尾点、转小写。
+/// ASCII 小写即可：DNS 名字里非 ASCII 只可能是 punycode 后的 ASCII。
+fn normalize_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host.strip_prefix('[').unwrap_or(host);
+    let host = host.strip_suffix(']').unwrap_or(host);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.to_ascii_lowercase()
+}
+
+/// IP 校验：严格按 std 解析（IPv4 点分 / IPv6）。之前 IPv4 段只判 u16 范围会放行
+/// `10.0.0.256`，含 `:` 一律放行会把任意串当地址——两者都通过创建校验、运行时代理 502，
+/// 与前移校验的目标相悖
 pub fn is_valid_ip(value: &str) -> bool {
-    if value.contains(':') {
-        return true;
-    }
-    let parts: Vec<&str> = value.split('.').collect();
-    parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.parse::<u16>().is_ok())
+    value.parse::<std::net::Ipv4Addr>().is_ok() || value.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 /// 剔除系统/回环地址：注入会把实例内 localhost 等劫持到错误地址
@@ -137,13 +164,29 @@ bad_ip     x.com
         assert!(!json.contains("x.com"));
     }
 
+    /// 查表归一化：大小写、IPv6 方括号、绝对名尾点均命中同一条；未命中 None。
+    /// 这是代理热更新的查询面——规则键由 parse 小写化，而 host 来自浏览器请求行。
     #[test]
-    fn resolver_rules_format() {
-        let rules = HostRules::parse("10.0.0.1 alpha.test\n10.0.0.2 beta.test\n");
-        assert_eq!(
-            rules.to_resolver_rules(),
-            "MAP alpha.test 10.0.0.1, MAP beta.test 10.0.0.2"
-        );
+    fn lookup_normalizes_host() {
+        let rules = HostRules::parse("10.0.0.1 Alpha.test\n2600:cb00::1 v6.test\n");
+        assert_eq!(rules.lookup("alpha.test"), Some("10.0.0.1"));
+        assert_eq!(rules.lookup("ALPHA.TEST"), Some("10.0.0.1"), "大小写不敏感");
+        assert_eq!(rules.lookup(" alpha.test. "), Some("10.0.0.1"), "尾点与空白");
+        assert_eq!(rules.lookup("[v6.test]"), Some("2600:cb00::1"), "IPv6 字面量方括号");
+        assert_eq!(rules.lookup("beta.test"), None, "未命中");
+        // 写入侧同款归一化：/etc/hosts 的绝对名写法 `host.` 必须能被 lookup 命中
+        let dotted = HostRules::parse("10.0.0.9  dotted.test.\n");
+        assert_eq!(dotted.lookup("dotted.test"), Some("10.0.0.9"), "尾点写入侧归一化");
+    }
+
+    /// from_map 绕过 parse 的回环过滤：代理单测把 host 指向本地假上游的前提
+    #[test]
+    fn from_map_keeps_loopback() {
+        let mut map = BTreeMap::new();
+        map.insert("api.test".to_string(), "127.0.0.1".to_string());
+        let rules = HostRules::from_map(map);
+        assert_eq!(rules.lookup("api.test"), Some("127.0.0.1"));
+        assert!(HostRules::parse("127.0.0.1 api.test").lookup("api.test").is_none(), "parse 路径仍剔除回环");
     }
 
     #[test]
@@ -163,6 +206,17 @@ bad_ip     x.com
         assert!(rules.to_snapshot_json().contains("v6.local"), "全球单播 IPv6 放行");
         assert!(!rules.to_snapshot_json().contains("link.local"), "链路本地 fe80:: 剧除");
         assert!(!rules.to_snapshot_json().contains("loop.v6"), "回环 ::1 剧除");
+    }
+
+    /// 快照往返：启动重挂代理只靠快照、不碰网络，反序列化必须无损；损坏按空表不 panic
+    #[test]
+    fn snapshot_json_roundtrip() {
+        let rules = HostRules::parse("10.1.1.1 a.internal.com\n10.1.1.2 b.internal.com\n");
+        let back = HostRules::from_snapshot_json(&rules.to_snapshot_json());
+        assert_eq!(back, rules);
+        assert_eq!(back.lookup("a.internal.com"), Some("10.1.1.1"));
+        assert_eq!(HostRules::from_snapshot_json("not json"), HostRules::default());
+        assert_eq!(HostRules::from_snapshot_json("{}"), HostRules::default());
     }
 
     /// 任意 http(s) URL 合法（响应体按 hosts 文本解析）；其他协议/非 URL 拒绝

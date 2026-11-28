@@ -40,9 +40,12 @@ use axum::{Json, Router};
 use serde_json::json;
 
 use crate::cli::page::SnapFlags;
-use crate::client::AgentClient;
+use crate::client::{AgentClient, EnvHostsInput};
 use crate::error::CliError;
-use crate::model::{ExtensionStatus, ExtensionType, InstanceStatus, LoginProfileStatus};
+use crate::model::{
+    ExtensionStatus, ExtensionType, HostsSourceType, InstanceStatus, KernelStatus,
+    LoginProfileStatus,
+};
 
 // ---------------------------------------------------------------------------
 // canned 数据：与 src-tauri 服务端真实 serde 线上形态逐字段对齐（含 CJK、null、flatten）
@@ -56,6 +59,8 @@ fn canned_env() -> serde_json::Value {
     json!({
         "id": "env_1",
         "name": "测试环境",
+        "hostsSourceType": "remote",
+        "hostsLocalText": null,
         "hostsSourceUrl": "https://example.com/hosts.txt",
         "icon": null,
         "startupArgs": "--lang=zh-CN",
@@ -63,6 +68,16 @@ fn canned_env() -> serde_json::Value {
         "createdAt": 1,
         "updatedAt": 2
     })
+}
+
+/// local 源环境的 canned（hostsLocalText 多行 + url 为 null）
+fn canned_env_local() -> serde_json::Value {
+    let mut v = canned_env();
+    v["id"] = json!("env_local");
+    v["hostsSourceType"] = json!("local");
+    v["hostsLocalText"] = json!("10.0.0.1  api.example.com\n10.0.0.2  web.example.com");
+    v["hostsSourceUrl"] = json!(null);
+    v
 }
 
 fn canned_env_summary() -> serde_json::Value {
@@ -82,6 +97,7 @@ fn canned_instance() -> serde_json::Value {
         "profileDir": "/tmp/chrome-host/env_1/ins_1",
         "pid": 4321,
         "cdpPort": 9333,
+        "proxyPort": 18222,
         "status": "running",
         "hostRules": null,
         "browserVersion": "131.0.6778.204",
@@ -138,12 +154,10 @@ fn canned_extension() -> serde_json::Value {
 
 fn canned_kernel_status() -> serde_json::Value {
     json!({
-        "installed": true,
-        "version": "131.0.6778.204",
-        "pinnedVersion": "131.0.6778.204",
-        "upgradeAvailable": false,
-        "downloading": false,
-        "binaryPath": "/tmp/kernel/chrome"
+        "found": true,
+        "path": "/usr/bin/google-chrome",
+        "version": "142.0.7444.60",
+        "source": "detected"
     })
 }
 
@@ -152,7 +166,7 @@ fn canned_health() -> serde_json::Value {
         "version": "0.0.0-test",
         "ok": true,
         "checks": [
-            { "name": "kernel", "ok": true, "detail": "Chrome for Testing 就绪", "suggestion": null },
+            { "name": "kernel", "ok": true, "detail": "Google Chrome 142.0.7444.60 就绪: /usr/bin/google-chrome（来源：detected）", "suggestion": null },
             { "name": "database", "ok": true, "detail": "SQLite 完整性校验通过（integrity_check: ok）", "suggestion": null }
         ],
         "counts": { "environments": 1, "instances": 2, "running": 1, "extensions": 1 }
@@ -269,8 +283,32 @@ fn fixture_router() -> Router {
         // —— env ——
         .route(
             "/api/v1/environments",
+            // POST 形状锁：三 hosts 字段恒发（None → null 不是缺键）且 name 原样 → 回 canned；
+            // 否则 400 ECHO_SHAPE_MISMATCH，验证 client 恒发 {hostsSourceType, hostsSourceUrl, hostsLocalText}
             get(|| async { Json(json!([canned_env_summary()])) })
-                .post(|| async { (StatusCode::CREATED, Json(canned_env())) }),
+                .post(|body: Option<Json<serde_json::Value>>| async move {
+                    let Some(Json(v)) = body.as_ref() else {
+                        return axum::response::IntoResponse::into_response((
+                            StatusCode::BAD_REQUEST,
+                            Json(error_body("ECHO_SHAPE_MISMATCH")),
+                        ));
+                    };
+                    let ok = v.get("hostsSourceType").is_some()
+                        && v.get("hostsSourceUrl").is_some()
+                        && v.get("hostsLocalText").is_some()
+                        && v.get("name").and_then(|n| n.as_str()).is_some();
+                    if ok {
+                        axum::response::IntoResponse::into_response((
+                            StatusCode::CREATED,
+                            Json(canned_env()),
+                        ))
+                    } else {
+                        axum::response::IntoResponse::into_response((
+                            StatusCode::BAD_REQUEST,
+                            Json(error_body("ECHO_SHAPE_MISMATCH")),
+                        ))
+                    }
+                }),
         )
         .route(
             "/api/v1/environments/env_1",
@@ -291,6 +329,30 @@ fn fixture_router() -> Router {
             "/api/v1/environments/env_1/stop-all",
             post(|| async {
                 Json(json!({ "environmentId": "env_1", "stopped": ["ins_1", "ins_2"] }))
+            }),
+        )
+        .route(
+            "/api/v1/environments/env_local",
+            get(|| async { Json(canned_env_local()) }),
+        )
+        // hosts refresh：remote 环境回结果体；local 环境回 400（服务端语义：仅 remote 支持刷新）
+        .route(
+            "/api/v1/environments/env_1/hosts/refresh",
+            post(|| async {
+                Json(json!({
+                    "environmentId": "env_1",
+                    "rules": 3,
+                    "updatedInstances": ["ins_1"]
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/environments/env_local/hosts/refresh",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(error_body("HOSTS_SOURCE_INVALID")),
+                )
             }),
         )
         .route(
@@ -403,25 +465,6 @@ fn fixture_router() -> Router {
             "/api/v1/instances/ins_x/status",
             get(|| async { Json(canned_instance_status()) }),
         )
-        // 页面诊断快照（透传自由形状 JSON）+ 409 不可用路径
-        .route(
-            "/api/v1/instances/ins_x/diagnostics",
-            get(|| async {
-                Json(json!({
-                    "instanceId": "ins_x",
-                    "targetId": "t1",
-                    "targetUrl": "https://app.example.com/home",
-                    "diagnostics": {
-                        "startedAt": 1,
-                        "url": "https://app.example.com/home",
-                        "errors": [{ "type": "error", "message": "boom" }],
-                        "resources": [],
-                        "lcp": 731,
-                        "fcp": 120
-                    }
-                }))
-            }),
-        )
         // —— 常驻诊断（M6）：console/network 环 + screenshot + har ——
         // console/network 的 tab 透传验证用 echo 路由（ins_tab，见下）
         .route(
@@ -519,8 +562,53 @@ fn fixture_router() -> Router {
                 ] } }))
             }),
         )
+        // 绘制/导航里程碑水位（接替 page-diagnostics LCP/FCP）：整数 ms；meta 证据边界同 console
         .route(
-            "/api/v1/instances/err_409_diag/console",
+            "/api/v1/instances/ins_x/metrics",
+            get(|| async {
+                Json(json!({
+                    "instanceId": "ins_x",
+                    "tabs": [
+                        {
+                            "targetId": "tab_a",
+                            "targetUrl": "https://a.example/",
+                            "metrics": {
+                                "FirstContentfulPaint": 120,
+                                "LargestContentfulPaint": 732,
+                                "DomContentLoadedEventEnd": 320,
+                                "LoadEventEnd": 500
+                            }
+                        },
+                        {
+                            "targetId": "tab_b",
+                            "targetUrl": "https://b.example/",
+                            "metrics": {
+                                "FirstContentfulPaint": 200,
+                                "LargestContentfulPaint": 900
+                            }
+                        }
+                    ],
+                    "meta": { "since": 1700000000000i64, "live": true, "unreadable": 1 }
+                }))
+            }),
+        )
+        // tab 透传 echo（同 console/network 的 ins_tab 先例）；无快照样本：tabs 空数组 + live 区分原因
+        .route(
+            "/api/v1/instances/ins_tab/metrics",
+            get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                Json(json!({
+                    "instanceId": "ins_tab",
+                    "tabs": [],
+                    "meta": {
+                        "since": null,
+                        "live": false,
+                        "filteredByTab": q.get("tab").cloned().unwrap_or_default()
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/err_409_diag/metrics",
             get(|| async {
                 (
                     StatusCode::CONFLICT,
@@ -529,7 +617,7 @@ fn fixture_router() -> Router {
             }),
         )
         .route(
-            "/api/v1/instances/err_409_diag/diagnostics",
+            "/api/v1/instances/err_409_diag/console",
             get(|| async {
                 (
                     StatusCode::CONFLICT,
@@ -608,15 +696,6 @@ fn fixture_router() -> Router {
         .route(
             "/api/v1/environments/env_2/login-profile/reset",
             post(|| async { Json(canned_login_profile_view()) }),
-        )
-        // kernel 下载控制：cancel 只回 {"ok"}（无 downloading 字段）—— 形状契约锁的靶点
-        .route(
-            "/api/v1/kernel/download",
-            post(|| async { Json(json!({ "ok": true, "downloading": true })) }),
-        )
-        .route(
-            "/api/v1/kernel/cancel",
-            post(|| async { Json(json!({ "ok": true })) }),
         )
         // —— page 控制命令族（P2-C）：正常响应 + 参数透传 echo + 错误样本 ——
         .route(
@@ -924,22 +1003,26 @@ fn env_list_decodes_cjk_summary_and_flatten() {
     assert_eq!(summary.total_instances, 2);
 }
 
-/// env CRUD 面：create / get / patch / stop-all / delete
+/// env CRUD 面：create / get / patch / stop-all / delete / hosts refresh
 #[test]
 fn env_crud_and_stop_all_contract() {
     let client = test_client();
     let env = client
-        .env_create(
-            "测试环境",
-            Some("https://example.com/hosts"),
-            None,
-            Some("first-login"),
-        )
+        .env_create(EnvHostsInput {
+            name: "测试环境",
+            kind: Some("remote"),
+            url: Some("https://example.com/hosts"),
+            text: None,
+            icon: None,
+            session_capture: Some("first-login"),
+        })
         .expect("env_create 应成功");
     // fixture 是 canned 契约（不回显 body）：断言点在 DTO 的 Some/null 双向解码，
     // 即 Option<String> 对字符串值与 null 各自正确落位
     assert_eq!(env.id, "env_1");
     assert_eq!(env.name, "测试环境");
+    assert_eq!(env.hosts_source_type, Some(HostsSourceType::Remote));
+    assert!(env.hosts_local_text.is_none(), "null hostsLocalText → None");
     assert_eq!(
         env.hosts_source_url.as_deref(),
         Some("https://example.com/hosts.txt")
@@ -947,13 +1030,46 @@ fn env_crud_and_stop_all_contract() {
     assert_eq!(env.startup_args.as_deref(), Some("--lang=zh-CN"));
     assert!(env.icon.is_none(), "null 应解码为 None");
 
+    // create body 形状锁：三 hosts 字段恒发（None → null 不是缺键），fixture 对缺键返回 400
+    client
+        .env_create(EnvHostsInput {
+            name: "echo",
+            kind: None,
+            url: None,
+            text: None,
+            icon: None,
+            session_capture: None,
+        })
+        .expect("三 hosts 字段恒发为 null，fixture 应放行");
+
     let got = client.env_get("env_1").expect("env_get 应成功");
     assert_eq!(got.id, "env_1");
+
+    // local 源 DTO：多行文本原样解码（含换行）、url 为 null、类型 local
+    let local = client.env_get("env_local").expect("env_get local 应成功");
+    assert_eq!(local.hosts_source_type, Some(HostsSourceType::Local));
+    assert_eq!(
+        local.hosts_local_text.as_deref(),
+        Some("10.0.0.1  api.example.com\n10.0.0.2  web.example.com")
+    );
+    assert!(local.hosts_source_url.is_none());
 
     let patched = client
         .env_patch("env_1", json!({ "name": "改名" }))
         .expect("env_patch 应成功");
     assert_eq!(patched.id, "env_1");
+
+    // hosts refresh：remote → 结果体三字段；local → 400 HOSTS_SOURCE_INVALID（Api 变体透传）
+    let refreshed = client.env_hosts_refresh("env_1").expect("refresh 应成功");
+    assert_eq!(refreshed.environment_id, "env_1");
+    assert_eq!(refreshed.rules, 3);
+    assert_eq!(refreshed.updated_instances, vec!["ins_1".to_string()]);
+    match client.env_hosts_refresh("env_local").unwrap_err() {
+        CliError::Api { status, code, .. } => {
+            assert_eq!((status, code.as_str()), (400, "HOSTS_SOURCE_INVALID"));
+        }
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
 
     let stopped = client.env_stop_all("env_1").expect("env_stop_all 应成功");
     assert_eq!(stopped, vec!["ins_1".to_string(), "ins_2".to_string()]);
@@ -979,6 +1095,7 @@ fn instance_endpoints_full_surface() {
     );
     assert_eq!(views[0].instance.status, InstanceStatus::Running);
     assert_eq!(views[0].instance.cdp_port, Some(9333));
+    assert_eq!(views[0].instance.proxy_port, Some(18222), "proxyPort 解码（0.8.0 代理端口）");
     assert_eq!(views[0].instance.pid, Some(4321));
 
     let by_env = client.instance_list_by_env("env_1").expect("应成功");
@@ -1132,32 +1249,6 @@ fn extension_config_endpoints_roundtrip_and_error() {
     );
 }
 
-/// instance diagnostics：透传快照解包 + 409 DIAGNOSTICS_UNAVAILABLE 的
-/// code/exit 映射（409 泛化 → RUNTIME exit 5，无特判码）
-#[test]
-fn instance_diagnostics_passthrough_and_unavailable() {
-    let client = test_client();
-
-    let resp = client.instance_diagnostics("ins_x").expect("应成功");
-    assert_eq!(resp["targetUrl"], "https://app.example.com/home");
-    assert_eq!(resp["diagnostics"]["errors"][0]["message"], "boom");
-    assert_eq!(resp["diagnostics"]["lcp"], 731);
-
-    let err = client.instance_diagnostics("err_409_diag").unwrap_err();
-    match &err {
-        CliError::Api { status, code, .. } => {
-            assert_eq!(*status, 409);
-            assert_eq!(code, "DIAGNOSTICS_UNAVAILABLE");
-        }
-        other => panic!("应为 Api 变体: {other:?}"),
-    }
-    assert_eq!(
-        exit::from_cli_error(&err).as_u8(),
-        5,
-        "409 → RUNTIME exit 5"
-    );
-}
-
 /// network 面：bodyState/bodyReason 字段解码（v0.6+ 契约）+ body 分页读端点
 /// （query 透传 echo）+ 两类错误码的 exit 映射（404→3 / 409→5）
 #[test]
@@ -1265,17 +1356,73 @@ fn resident_diagnostics_endpoints() {
     assert_eq!(exit::from_cli_error(&err).as_u8(), 5);
 }
 
-/// runtime + health：CftStatus / HealthReport（checks + counts）
+/// 绘制/导航里程碑水位（接替 page-diagnostics 的 LCP/FCP）：响应形状解码
+/// （整数 ms 键 + meta 证据边界含 unreadable）、无 page 会话 = tabs 空数组且 meta.live 如实、
+/// tab 透传（echo 路由验证服务端确实收到 tab）、409 DIAGNOSTICS_UNAVAILABLE → exit 5
+#[test]
+fn performance_metrics_endpoint() {
+    let client = test_client();
+
+    let resp = client
+        .instance_metrics("ins_x", None)
+        .expect("metrics 应成功");
+    // 按 tab 分组：tabs 数组，每项 targetId/targetUrl/metrics
+    let tabs = resp["tabs"].as_array().expect("tabs 应为数组");
+    assert_eq!(tabs.len(), 2, "两个页面 session 各一项");
+    assert_eq!(tabs[0]["targetId"], "tab_a");
+    assert_eq!(tabs[0]["targetUrl"], "https://a.example/");
+    let m = &tabs[0]["metrics"];
+    assert_eq!(m["FirstContentfulPaint"], 120);
+    assert_eq!(m["LargestContentfulPaint"], 732);
+    assert_eq!(m["DomContentLoadedEventEnd"], 320);
+    assert_eq!(m["LoadEventEnd"], 500);
+    assert_eq!(tabs[1]["targetId"], "tab_b");
+    assert_eq!(tabs[1]["metrics"]["LargestContentfulPaint"], 900, "tab 间不串值");
+    assert!(
+        tabs[1]["metrics"].get("DomContentLoadedEventEnd").is_none(),
+        "未发生的键不脑补"
+    );
+    assert_eq!(resp["meta"]["live"], true);
+    assert_eq!(resp["meta"]["unreadable"], 1, "读取失败的会话数诚实透出");
+    assert!(resp["meta"]["since"].as_i64().is_some());
+
+    // tab 由 client 原样拼入 query（echo 回显为 meta.filteredByTab）
+    let resp = client
+        .instance_metrics("ins_tab", Some("tab-9f"))
+        .expect("metrics tab 透传应成功");
+    assert_eq!(resp["meta"]["filteredByTab"], "tab-9f");
+    assert!(
+        resp["tabs"].as_array().map(|a| a.is_empty()).unwrap_or(false),
+        "无快照 = 空数组而非缺键/空对象（防误读为全 0）"
+    );
+    assert_eq!(resp["meta"]["live"], false, "非活采集必须如实声明");
+
+    // 不带 tab：无 query 串（URL 不带尾 ?）
+    let resp = client
+        .instance_metrics("ins_tab", None)
+        .expect("无 tab 应成功");
+    assert_eq!(resp["meta"]["filteredByTab"], "", "未请求 tab 则 echo 为空");
+
+    let err = client.instance_metrics("err_409_diag", None).unwrap_err();
+    match &err {
+        CliError::Api { status, code, .. } => {
+            assert_eq!((*status, code.as_str()), (409, "DIAGNOSTICS_UNAVAILABLE"));
+        }
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
+    assert_eq!(exit::from_cli_error(&err).as_u8(), 5, "409 → RUNTIME exit 5");
+}
+
+/// runtime + health：KernelStatus（系统 Chrome 定位结果四键）/ HealthReport（checks + counts）
 #[test]
 fn kernel_status_and_health_decode() {
     let client = test_client();
 
     let kernel = client.kernel_status().expect("kernel_status 应成功");
-    assert!(kernel.installed);
-    assert_eq!(kernel.pinned_version, "131.0.6778.204");
-    assert_eq!(kernel.version.as_deref(), Some("131.0.6778.204"));
-    assert!(!kernel.downloading);
-    assert!(kernel.binary_path.is_some());
+    assert!(kernel.found);
+    assert_eq!(kernel.version.as_deref(), Some("142.0.7444.60"));
+    assert_eq!(kernel.path.as_deref(), Some("/usr/bin/google-chrome"));
+    assert_eq!(kernel.source.as_deref(), Some("detected"));
 
     let report = client.health().expect("health 应成功");
     assert!(report.ok);
@@ -1291,7 +1438,7 @@ fn kernel_status_and_health_decode() {
 
 // ---------------------------------------------------------------------------
 // 扩展方法面：instance 轻量轮询/标签页自动化/activity/env status/
-// settings/login-profile/kernel 下载控制
+// settings/login-profile
 // ---------------------------------------------------------------------------
 
 /// instance 扩展面：status 精简视图 / tabs（正常 + 空数组）/ navigate / focus + 409
@@ -1387,6 +1534,9 @@ fn settings_get_and_update_contract() {
     assert_eq!(view.env_label_position, "top-left");
     assert_eq!(view.env_label_color, "red");
     assert_eq!(view.default_start_url, "https://example.com/");
+    // 0.8.0 新增字段：服务端未返回时 serde default 兑底为空（不破 decode）
+    assert_eq!(view.chrome_path, "");
+    assert_eq!(view.upstream_proxy, "");
 
     // PUT body 由命令层组装，client 层只透传（fixture 是 canned 契约，不回显 body）
     let updated = client
@@ -1494,19 +1644,16 @@ fn login_profile_status_snake_case_and_unknown_fallback() {
     assert_eq!(unknown, LoginProfileStatus::Unknown);
 }
 
-/// kernel download + cancel —— cancel 响应**只回 {"ok"}（无 downloading 字段）**，
-/// 这是形状契约锁：若误用带 downloading 的联合 DTO，缺字段 decode → Protocol，本测试必红
+/// kernel/status 未找到形态：path/version/source 三键 null 必须可解码（Option 契约），
+/// found=false 不是进程错误
 #[test]
-fn kernel_download_and_cancel_decode() {
-    let client = test_client();
-
-    let download = client.kernel_download().expect("kernel_download 应成功");
-    assert!(download.ok);
-    assert!(download.downloading);
-
-    // 只含 ok 的响应体能正常解码（联合 DTO 假设下此行必炸 Protocol）
-    let cancelled = client.kernel_cancel().expect("kernel_cancel 应成功");
-    assert!(cancelled.ok);
+fn kernel_status_not_found_decodes_with_nulls() {
+    let kernel: KernelStatus = serde_json::from_value(json!({
+        "found": false, "path": null, "version": null, "source": null
+    }))
+    .expect("未找到形态应可解码");
+    assert!(!kernel.found);
+    assert!(kernel.path.is_none() && kernel.version.is_none() && kernel.source.is_none());
 }
 
 /// page 控制命令族（P2-C）全方法面：正常响应解包、请求体/query 透传
