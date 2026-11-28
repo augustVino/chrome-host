@@ -586,25 +586,40 @@ fn fixture_router() -> Router {
             get(|| async {
                 Json(json!({
                     "instanceId": "ins_x",
-                    "metrics": {
-                        "NavigationStart": 0,
-                        "DomContentLoaded": 312,
-                        "FirstContentfulPaint": 120,
-                        "LargestContentfulPaint": 732,
-                        "DomContentLoadedEventEnd": 320,
-                        "LoadEventEnd": 500
-                    },
+                    "tabs": [
+                        {
+                            "targetId": "tab_a",
+                            "targetUrl": "https://a.example/",
+                            "metrics": {
+                                "NavigationStart": 0,
+                                "DomContentLoaded": 312,
+                                "FirstContentfulPaint": 120,
+                                "LargestContentfulPaint": 732,
+                                "DomContentLoadedEventEnd": 320,
+                                "LoadEventEnd": 500
+                            }
+                        },
+                        {
+                            "targetId": "tab_b",
+                            "targetUrl": "https://b.example/",
+                            "metrics": {
+                                "NavigationStart": 0,
+                                "FirstContentfulPaint": 200,
+                                "LargestContentfulPaint": 900
+                            }
+                        }
+                    ],
                     "meta": { "since": 1700000000000i64, "live": true }
                 }))
             }),
         )
-        // tab 透传 echo（同 console/network 的 ins_tab 先例）；无快照样本：metrics null + live 区分原因
+        // tab 透传 echo（同 console/network 的 ins_tab 先例）；无快照样本：tabs 空数组 + live 区分原因
         .route(
             "/api/v1/instances/ins_tab/metrics",
             get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
                 Json(json!({
                     "instanceId": "ins_tab",
-                    "metrics": null,
+                    "tabs": [],
                     "meta": {
                         "since": null,
                         "live": false,
@@ -1407,11 +1422,21 @@ fn performance_metrics_endpoint() {
     let resp = client
         .instance_metrics("ins_x", None)
         .expect("metrics 应成功");
-    let m = &resp["metrics"];
-    assert!(m.is_object(), "有快照应为对象: {m}");
+    // 按 tab 分组：tabs 数组，每项 targetId/targetUrl/metrics
+    let tabs = resp["tabs"].as_array().expect("tabs 应为数组");
+    assert_eq!(tabs.len(), 2, "两个页面 session 各一项");
+    assert_eq!(tabs[0]["targetId"], "tab_a");
+    assert_eq!(tabs[0]["targetUrl"], "https://a.example/");
+    let m = &tabs[0]["metrics"];
     assert_eq!(m["FirstContentfulPaint"], 120);
     assert_eq!(m["LargestContentfulPaint"], 732);
     assert_eq!(m["NavigationStart"], 0);
+    assert_eq!(tabs[1]["targetId"], "tab_b");
+    assert_eq!(tabs[1]["metrics"]["LargestContentfulPaint"], 900, "tab 间不串值");
+    assert!(
+        tabs[1]["metrics"].get("DomContentLoaded").is_none(),
+        "未上报的键不脑补"
+    );
     assert_eq!(resp["meta"]["live"], true);
     assert!(resp["meta"]["since"].as_i64().is_some());
 
@@ -1421,8 +1446,8 @@ fn performance_metrics_endpoint() {
         .expect("metrics tab 透传应成功");
     assert_eq!(resp["meta"]["filteredByTab"], "tab-9f");
     assert!(
-        resp["metrics"].is_null(),
-        "无快照 = null 而非空对象（防误读为全 0）"
+        resp["tabs"].as_array().map(|a| a.is_empty()).unwrap_or(false),
+        "无快照 = 空数组而非缺键/空对象（防误读为全 0）"
     );
     assert_eq!(resp["meta"]["live"], false, "非活采集必须如实声明");
 

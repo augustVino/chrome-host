@@ -1142,7 +1142,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "读取页面的 Performance 指标水位（接替已退役的 page-diagnostics LCP/FCP）：白名单键 NavigationStart/DomContentLoaded/FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd，整数 ms。多页面时带 tab（targetId，由 tabs 获得）才能确定读哪个页面，否则 meta.tabFilterUnavailable=true；尚无快照 → metrics:null。实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE"
+        description = "读取页面 Performance 指标水位（接替已退役的 page-diagnostics LCP/FCP）：按标签页分组返回 tabs[]，每项 {targetId, targetUrl, metrics}，metrics 为白名单键 NavigationStart/DomContentLoaded/FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd 的整数 ms。多页面时全部返回（不臆造当前页），可用 tab 参数（targetId，由 list_tabs 获得）只看指定页；存在无归属快照时 meta.tabFilterUnavailable=true；尚无快照 → tabs:[]。实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE"
     )]
     async fn get_metrics(
         &self,
