@@ -125,16 +125,16 @@ curl -s "$API/instances/$INS/page/intercept" -H 'content-type: application/json'
     "action": { "type": "block" }, "times": 0 }]}'
 ```
 
-要点：`times` 为命中次数上限（缺省 1 次即失效，`0` = 不限）；`urlPattern` 是 `*` 通配 glob（须带 scheme 或 `*://` 开头）；匹配 XHR/fetch 时**省略 `match.resourceTypes`**（Fetch 域枚举坑：合法集 Document/Stylesheet/Image/Media/Font/Script/XHR/Fetch/Ping/Other，WebSocket/Manifest 等会被 CfT 131 拒绝）；`GET` 同路径查规则命中计数与干预记录环（200 条，url 已脱敏）。
+要点：`times` 为命中次数上限（缺省 1 次即失效，`0` = 不限）；`urlPattern` 是 `*` 通配 glob（须带 scheme 或 `*://` 开头）；匹配 XHR/fetch 时**省略 `match.resourceTypes`**（Fetch 域枚举坑：合法集 Document/Stylesheet/Image/Media/Font/Script/XHR/Fetch/Ping/Other，WebSocket/Manifest 等在 0.7.x 内核真机被拒，系统 Chrome 未复核）；`GET` 同路径查规则命中计数与干预记录环（200 条，url 已脱敏）。
 
-与 **net-rules 扩展（持久层）**构成两层模型，按场景选层：
+0.8.0 起会话层是唯一的网络改写面（原 net-rules 持久层扩展已随 hosts 改走本地代理退役）：
 
-| | net-rules 扩展（持久层） | page/intercept（会话层） |
-|---|---|---|
-| 生效时机 | 对**新启动**的实例（配置不热加载） | 即时（当前运行实例） |
-| 生命周期 | 环境级配置，跨会话存活 | 任务内；连接重建自动失效 |
-| 能力 | block / redirect / headers（浏览器层 DNR） | mock（改响应）/ setHeaders / block（Fetch 域） |
-| 配置入口 | `extension config set`（CLI / MCP / GUI，全局或 per-env） | REST `POST /instances/{id}/page/intercept` |
-| 典型场景 | 长期屏蔽埋点、api 指到本地 mock 服务 | 测一次异常分支、注入调试头、临时屏蔽 |
+| | page/intercept（会话层） |
+|---|---|
+| 生效时机 | 即时（当前运行实例） |
+| 生命周期 | 任务内；连接重建自动失效 |
+| 能力 | mock（改响应）/ setHeaders / block（Fetch 域） |
+| 配置入口 | REST `POST /instances/{id}/page/intercept` |
+| 典型场景 | 测一次异常分支、注入调试头、临时屏蔽 |
 
-响应体改写（mock）是会话层独有能力——DNR 层做不了 body 改写；两层可叠加使用。
+需要跨任务持久的域名映射用环境 hosts（实例本地代理，支持热更新）；mock（响应体改写）只有会话层能做。
