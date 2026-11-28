@@ -168,10 +168,6 @@ fn routes(state: ApiState) -> Router {
             get(crate::api::instances::cdp),
         )
         .route(
-            "/api/v1/instances/{id}/diagnostics",
-            get(crate::api::instances::diagnostics),
-        )
-        .route(
             "/api/v1/instances/{id}/console",
             get(crate::api::instances::console),
         )

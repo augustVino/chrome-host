@@ -17,7 +17,6 @@ use std::sync::Arc;
 use crate::domain::environment::Environment;
 use crate::domain::extension::{Extension, ExtensionStatus, ExtensionType};
 use crate::domain::instance::Instance;
-use crate::domain::net_rules;
 use crate::error::AppError;
 use crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository;
 use crate::infrastructure::db::repositories::extension_config_repository::{
@@ -28,7 +27,7 @@ use crate::infrastructure::extension;
 
 use super::settings_service::SettingsService;
 
-/// 扩展配置体大小上限（防滥用；net-rules 实际场景几 KB 足够）
+/// 扩展配置体大小上限（防滥用；扩展运行时配置实际场景几 KB 足够）
 const CONFIG_MAX_BYTES: usize = 64 * 1024;
 
 pub struct ExtensionService {
@@ -212,8 +211,8 @@ impl ExtensionService {
     /// （调用方查 extension_configs 表装配，读失败按空 map 不阻断启动）。
     /// 加载方式按目录元数据分派：static（缺省）直引；materialize 统一走
     /// config.js 哑管道（物化器无 per-consumer 分支，配置组装的少量分派见
-    /// [`Self::assemble_config`]）。返回目录路径列表，调用方以逗号拼接为
-    /// `--load-extension`；个别扩展失败不阻断启动（仅告警跳过）。
+    /// [`Self::assemble_config`]）。返回目录路径列表，调用方决定加载方式
+    /// （经 CDP Extensions.loadUnpacked 逐个加载）；个别扩展失败不阻断启动（仅告警跳过）。
     pub fn resolve_for_runtime(
         &self,
         env: &Environment,
@@ -279,8 +278,8 @@ impl ExtensionService {
     /// 物化管道唯一的 per-consumer 分派（配置组装；物化器本身是哑管道）：
     /// - environment-label：文本 = `<环境名> · Chrome #N`，位置/颜色来自全局设置
     ///   （未声明 configFile → 不读配置表，也不可经 config API 写入）
-    /// - net-rules：配置表原始配置编译为 DNR 规则（background.js 哑应用 cfg.rules）
     /// - 其他声明了 configFile 的物化扩展：表内原始配置原样透传
+    ///   （net-rules 已退役：曾在此把表配置编译为 DNR 规则）
     fn assemble_config(
         &self,
         leaf: &str,
@@ -297,22 +296,6 @@ impl ExtensionService {
                     "position": settings.env_label_position,
                     "color": settings.env_label_color,
                 }))
-            }
-            "net-rules" => {
-                let config = configs
-                    .get(extension_id)
-                    .map(|s| serde_json::from_str::<serde_json::Value>(s))
-                    .transpose()
-                    .map_err(|e| {
-                        AppError::business(
-                            400,
-                            "EXTENSION_CONFIG_INVALID",
-                            format!("net-rules 配置非法 JSON: {e}"),
-                        )
-                    })?
-                    .unwrap_or_else(|| serde_json::json!({}));
-                let rules = net_rules::compile(&config)?;
-                Ok(serde_json::json!({ "rules": rules }))
             }
             other => {
                 let config = configs
@@ -350,8 +333,8 @@ impl ExtensionService {
     }
 
     /// 写入扩展运行时配置（整体覆盖；environmentId 缺省 = 全局默认行）。
-    /// 校验：仅声明了 configFile 的 system 物化扩展可配置；体 ≤64KB；合法 JSON 对象；
-    /// net-rules 额外做编译校验（写入即反馈，不留到启动时才告警）。对新启动实例生效。
+    /// 校验：仅声明了 configFile 的 system 物化扩展可配置；体 ≤64KB；合法 JSON 对象。
+    /// 对新启动实例生效。
     pub fn set_config(
         &self,
         extension_id: &str,
@@ -378,10 +361,6 @@ impl ExtensionService {
                 "EXTENSION_CONFIG_INVALID",
                 "配置必须是 JSON 对象",
             ));
-        }
-        let dir = PathBuf::from(self.repo.get(extension_id)?.source_path);
-        if dir.file_name().map(|n| n == "net-rules").unwrap_or(false) {
-            net_rules::compile(&config)?; // 写入即校验可编译
         }
         self.config_repo.put(&env_key, extension_id, &config.to_string())?;
         tracing::info!(
@@ -451,16 +430,14 @@ mod tests {
     use crate::infrastructure::db::schema::init_schema;
     use std::path::Path;
 
-    /// 测试清单：setup 造的三个模板目录（sample-static 仅存在于测试资源树，
+    /// 测试清单：setup 造的两个模板目录（sample-static 仅存在于测试资源树，
     /// 不在编译期 BUILTIN_EXTENSION_DIRS——由 _with 注入才可见）
-    const TPL_LIST: &[&str] = &["environment-label", "net-rules", "sample-static"];
+    const TPL_LIST: &[&str] = &["environment-label", "sample-static"];
 
     struct Ctx {
         svc: ExtensionService,
         settings: Arc<SettingsService>,
         templates: PathBuf,
-        /// net-rules 模板目录（声明 configFile，可配置）
-        net_rules_dir: PathBuf,
         config_repo: Arc<ExtensionConfigRepository>,
     }
 
@@ -481,19 +458,6 @@ mod tests {
         std::fs::write(templates.join("content.js"), "// reads self.__CHROME_HOST_CONFIG__").unwrap();
         // env-label 声明为物化型且不声明 configFile（配置由全局设置组装，不可经 API 写入）
         std::fs::write(templates.join("chrome-host.json"), r#"{"mode":"materialize"}"#).unwrap();
-        let net_rules_dir = dir.join("templates").join("extensions").join("net-rules");
-        std::fs::create_dir_all(&net_rules_dir).unwrap();
-        std::fs::write(
-            net_rules_dir.join("manifest.json"),
-            r#"{"name":"Net Rules","manifest_version":3}"#,
-        )
-        .unwrap();
-        std::fs::write(net_rules_dir.join("background.js"), "// applies cfg.rules").unwrap();
-        std::fs::write(
-            net_rules_dir.join("chrome-host.json"),
-            r#"{"mode":"materialize","configFile":"config.js","configDocsUrl":["https://dev.example/dnr"]}"#,
-        )
-        .unwrap();
         let static_ext = dir.join("templates").join("extensions").join("sample-static");
         std::fs::create_dir_all(&static_ext).unwrap();
         std::fs::write(
@@ -502,6 +466,13 @@ mod tests {
         )
         .unwrap();
         std::fs::write(static_ext.join("content.js"), "// static").unwrap();
+        // sample-static 承担「可配置物化扩展」角色（net-rules 退役后唯一的
+        // configFile 声明者）：config API 面的校验矩阵全落在它身上
+        std::fs::write(
+            static_ext.join("chrome-host.json"),
+            r#"{"mode":"materialize","configFile":"config.js","configDocsUrl":["https://dev.example/config"]}"#,
+        )
+        .unwrap();
         // set_config 的 envId 校验需要一条真实环境
         crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository::new(
             pool.clone(),
@@ -519,7 +490,7 @@ mod tests {
             dir.clone(),
             dir.join("templates"),
         );
-        Ctx { svc, settings, templates, net_rules_dir, config_repo }
+        Ctx { svc, settings, templates, config_repo }
     }
 
     fn sample_ins(env_id: &str) -> Instance {
@@ -575,7 +546,7 @@ mod tests {
         ctx.svc.sync_system_extensions_with(TPL_LIST).unwrap();
         ctx.svc.sync_system_extensions_with(TPL_LIST).unwrap(); // 二次幂等
         let list = ctx.svc.list().unwrap();
-        assert_eq!(list.len(), 3, "目录自动发现三个内置 system 扩展");
+        assert_eq!(list.len(), 2, "目录自动发现两个内置 system 扩展");
         assert!(list.iter().all(|e| e.extension_type == ExtensionType::System));
         assert!(list.iter().all(|e| e.status == ExtensionStatus::Ready));
 
@@ -637,7 +608,7 @@ mod tests {
         ctx.svc.sync_system_extensions_with(TPL_LIST).unwrap();
         let names: Vec<String> = ctx.svc.list().unwrap().into_iter().map(|e| e.name).collect();
         assert!(!names.contains(&"Devtools Unlock".to_string()), "幽灵行被 prune: {names:?}");
-        assert_eq!(names.len(), 3, "清单内三个不受影响: {names:?}");
+        assert_eq!(names.len(), 2, "清单内两个不受影响: {names:?}");
     }
 
     #[test]
@@ -688,18 +659,18 @@ mod tests {
 
     /// 加载方式按目录元数据分派：static 直引 / materialize 统一哑管道；
     /// user 扩展恒为直引（误配元数据不生效）；禁用/manifest 损坏均跳过不阻断。
-    /// 物化配置按 consumer 组装：env-label = 设置公式；net-rules = 表配置编译 DNR
-    /// （per-env 覆盖全局）；其他声明 configFile 的目录 = 表内原始配置透传
+    /// 物化配置按 consumer 组装：env-label = 设置公式；声明 configFile 的目录 =
+    /// 表内原始配置透传（per-env 覆盖全局）
     #[test]
     fn resolve_dispatches_by_metadata() {
         let ctx = setup();
         ctx.svc.sync_system_extensions_with(TPL_LIST).unwrap();
-        let net_rules_id = ctx
+        let static_id = ctx
             .svc
             .list()
             .unwrap()
             .into_iter()
-            .find(|e| e.name == "Net Rules")
+            .find(|e| e.name == "Sample Static")
             .unwrap()
             .id;
 
@@ -719,9 +690,9 @@ mod tests {
         // 注册后源目录损坏（manifest 被删）：resolve 时应跳过而非阻断启动
         std::fs::remove_file(broken.join("manifest.json")).unwrap();
 
-        // net-rules 配置：全局默认 + per-env 覆盖（写入路径同时被编译校验）
-        ctx.svc.set_config(&net_rules_id, None, r#"{"block":["*.google-analytics.com"]}"#).unwrap();
-        ctx.svc.set_config(&net_rules_id, Some("env_test"), r#"{"block":["example.com"]}"#).unwrap();
+        // 可配置扩展：全局默认 + per-env 覆盖
+        ctx.svc.set_config(&static_id, None, r#"{"k":"global"}"#).unwrap();
+        ctx.svc.set_config(&static_id, Some("env_test"), r#"{"k":"v"}"#).unwrap();
 
         let env = sample_env();
         let ins = sample_ins(&env.id);
@@ -734,56 +705,26 @@ mod tests {
             .iter()
             .find(|p| p.to_string_lossy().contains("environment-label"))
             .expect("env-label 按元数据物化");
-        let net = paths
+        let copy = paths
             .iter()
-            .find(|p| p.to_string_lossy().contains("net-rules"))
-            .expect("net-rules 按元数据物化");
-        assert!(
-            strs.iter().any(|p| p.ends_with("extensions/sample-static")),
-            "静态 system 直引: {strs:?}"
-        );
+            .find(|p| p.to_string_lossy().contains("sample-static"))
+            .expect("声明 configFile 的物化扩展按元数据物化");
         assert!(
             strs.iter().any(|p| p.ends_with("ext-on")),
             "user 直引（meta 对 user 不生效）: {strs:?}"
         );
-        assert_eq!(paths.len(), 4, "off（禁用）/broken（损坏）排除: {strs:?}");
+        assert_eq!(paths.len(), 3, "off（禁用）/broken（损坏）排除: {strs:?}");
 
         // env-label 配置 = 设置公式烘入 config.js
         let js = std::fs::read_to_string(label.join("config.js")).unwrap();
         assert!(js.contains("staging · Chrome #1"), "标签文本烘焙: {js}");
         assert!(js.contains("bottom-left"), "位置取全局设置默认: {js}");
 
-        // net-rules 配置 = 表内原始配置编译为 DNR 规则（per-env 覆盖全局）
-        let js = std::fs::read_to_string(net.join("config.js")).unwrap();
-        assert!(js.contains("||example.com"), "per-env 覆盖生效: {js}");
-        assert!(!js.contains("google-analytics"), "全局默认被覆盖: {js}");
-        assert!(js.contains("\"block\""), "DNR 规则已编译: {js}");
-        assert!(net.join("background.js").exists(), "模板文件随目录拷贝");
-
-        // 统一管道：无专门组装逻辑的物化目录 → 表内原始配置透传（不再有未知物化器跳过）
-        let static_dir = ctx.templates.parent().unwrap().join("sample-static");
-        std::fs::write(
-            static_dir.join("chrome-host.json"),
-            r#"{"mode":"materialize","configFile":"config.js"}"#,
-        )
-        .unwrap();
-        let static_id = ctx
-            .svc
-            .list()
-            .unwrap()
-            .into_iter()
-            .find(|e| e.name == "Sample Static")
-            .unwrap()
-            .id;
-        ctx.svc.set_config(&static_id, Some("env_test"), r#"{"k":"v"}"#).unwrap();
-        let configs = ctx.config_repo.resolve_map_for_env(&env.id).unwrap();
-        let paths = ctx.svc.resolve_for_runtime(&env, &ins, 1, &configs);
-        let copy = paths
-            .iter()
-            .find(|p| p.to_string_lossy().contains("sample-static"))
-            .expect("物化声明即物化（哑管道无未知分支）");
+        // 统一管道：无专门组装逻辑的物化目录 → 表内原始配置透传（per-env 覆盖全局）
         let js = std::fs::read_to_string(copy.join("config.js")).unwrap();
-        assert!(js.contains("\"k\":\"v\""), "原始配置透传: {js}");
+        assert!(js.contains("\"k\":\"v\""), "per-env 配置透传: {js}");
+        assert!(!js.contains("global"), "全局默认被 per-env 覆盖: {js}");
+        assert!(copy.join("content.js").exists(), "模板文件随目录拷贝");
     }
 
     /// config API 面：get/set 往返、可配置标记、校验拒绝矩阵
@@ -793,56 +734,55 @@ mod tests {
         ctx.svc.sync_system_extensions_with(TPL_LIST).unwrap();
         let list = ctx.svc.list().unwrap();
         let by_name = |n: &str| list.iter().find(|e| e.name == n).unwrap().clone();
-        let net_rules_id = by_name("Net Rules").id;
-        let env_label_id = by_name("Environment Label").id;
         let static_id = by_name("Sample Static").id;
+        let env_label_id = by_name("Environment Label").id;
 
         // configurable 惰性标记：仅声明 configFile 的物化 system 扩展为 true
-        assert!(by_name("Net Rules").configurable);
+        assert!(by_name("Sample Static").configurable);
         assert_eq!(
-            by_name("Net Rules").config_docs_url.as_deref(),
-            Some(["https://dev.example/dnr".to_string()].as_slice()),
+            by_name("Sample Static").config_docs_url.as_deref(),
+            Some(["https://dev.example/config".to_string()].as_slice()),
             "configDocsUrl 惰性透出（仅 configurable 扩展）"
         );
         assert!(!by_name("Environment Label").configurable, "未声明 configFile 不可配置");
-        assert!(!by_name("Sample Static").configurable);
-        assert_eq!(by_name("Sample Static").config_docs_url, None, "非 configurable 无文档链接");
+        assert_eq!(by_name("Environment Label").config_docs_url, None, "非 configurable 无文档链接");
 
         // 未配置 → null；set/get 往返（全局 + per-env）
         assert_eq!(
-            ctx.svc.get_config(&net_rules_id, None).unwrap()["config"],
+            ctx.svc.get_config(&static_id, None).unwrap()["config"],
             serde_json::json!(null)
         );
-        ctx.svc.set_config(&net_rules_id, None, r#"{"block":["a.com"]}"#).unwrap();
+        ctx.svc.set_config(&static_id, None, r#"{"k":"a"}"#).unwrap();
         assert_eq!(
-            ctx.svc.get_config(&net_rules_id, None).unwrap()["config"],
-            serde_json::json!({"block":["a.com"]})
+            ctx.svc.get_config(&static_id, None).unwrap()["config"],
+            serde_json::json!({"k":"a"})
         );
-        ctx.svc.set_config(&net_rules_id, Some("env_test"), r#"{"block":["b.com"]}"#).unwrap();
+        ctx.svc.set_config(&static_id, Some("env_test"), r#"{"k":"b"}"#).unwrap();
         assert_eq!(
-            ctx.svc.get_config(&net_rules_id, Some("env_test")).unwrap()["config"],
-            serde_json::json!({"block":["b.com"]})
+            ctx.svc.get_config(&static_id, Some("env_test")).unwrap()["config"],
+            serde_json::json!({"k":"b"})
         );
         assert_eq!(
-            ctx.svc.get_config(&net_rules_id, None).unwrap()["config"],
-            serde_json::json!({"block":["a.com"]}),
+            ctx.svc.get_config(&static_id, None).unwrap()["config"],
+            serde_json::json!({"k":"a"}),
             "全局行不被 per-env 写入影响"
         );
 
         // 拒绝矩阵：均 400 EXTENSION_CONFIG_INVALID
-        let rejects: [(&String, Option<&str>, &str, u16); 6] = [
-            (&net_rules_id, None, "[1,2]", 400),
-            (&net_rules_id, None, "{bad", 400),
-            (&net_rules_id, None, &"x".repeat(64 * 1024 + 1), 400),
-            (&net_rules_id, None, r#"{"block":[42]}"#, 400),
-            (&env_label_id, None, "{}", 400),
-            (&static_id, None, "{}", 400),
+        let rejects: [(&String, Option<&str>, &str, u16); 3] = [
+            (&static_id, None, "[1,2]", 400),
+            (&static_id, None, "{bad", 400),
+            (&static_id, None, &"x".repeat(64 * 1024 + 1), 400),
         ];
         for (id, env, body, status) in rejects {
             let err = ctx.svc.set_config(id, env, body).unwrap_err();
             assert_eq!(err.status(), status, "拒绝 body={:.20}...", body);
             assert_eq!(err.code(), "EXTENSION_CONFIG_INVALID");
         }
+        // 未声明 configFile 的物化扩展不可配置
+        let err = ctx.svc.set_config(&env_label_id, None, "{}").unwrap_err();
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "EXTENSION_CONFIG_INVALID");
         // user 扩展不可配置
         let good = ctx.templates.parent().unwrap().join("good-ext");
         write_user_ext(&good, "My Ext");
@@ -850,7 +790,7 @@ mod tests {
         let err = ctx.svc.set_config(&user_ext.id, None, "{}").unwrap_err();
         assert_eq!(err.status(), 400);
         // 未知环境：防拼写错误静默落库
-        let err = ctx.svc.set_config(&net_rules_id, Some("env_missing"), "{}").unwrap_err();
+        let err = ctx.svc.set_config(&static_id, Some("env_missing"), "{}").unwrap_err();
         assert_eq!(err.status(), 404);
         assert_eq!(err.code(), "ENVIRONMENT_NOT_FOUND");
         // 拒绝后表内无脏数据

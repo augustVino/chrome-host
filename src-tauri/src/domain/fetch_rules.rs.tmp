@@ -11,9 +11,9 @@
 //! pattern 展开。IO（Fetch.enable/continueRequest、mock 上游）归
 //! application 层（page_service + fetch_mock）。
 //!
-//! glob 语义（对外契约，AGENT-API.md 同步）：与 net-rules 同源的 `*`
+//! glob 语义（对外契约，AGENT-API.md 同步）：与 net-rules（已退役）同源的 `*`
 //! 通配（`*` = 任意字符序列含空），但独立实现（两层的匹配目标不同：
-//! net-rules 生成 DNR urlFilter，这里直接字符串匹配 + 透传 CDP
+//! net-rules 曾生成 DNR urlFilter，这里直接字符串匹配 + 透传 CDP
 //! Fetch urlPattern——真机实测 CDP pattern 同为 `*` 通配）。
 //! 连续 `*` 在编译期折叠为单个（`**` ≡ `*`，对齐上游参考实现
 //! `collapse_wildcards`——CDP urlPattern 收到 `**` 的行为未定义，折叠后
