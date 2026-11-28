@@ -101,10 +101,14 @@ check "$CODE" "400" "非法 URL → 400"
 curl -s -X POST "$BASE/instances/$INS_ID/navigate" -H 'content-type: application/json' -d "{\"tabId\":\"$NTID\",\"url\":\"https://example.org\"}" > /dev/null
 CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/instances/$INS_ID/tabs")
 check "$CODE" "200" "GET tabs 可用"
-LOAD=$(ps -p $(curl -s "$BASE/instances/$INS_ID" | jqpy "d['pid']") -o command= | grep -c "load-extension" || true)
-check "$LOAD" "1" "实例加载扩展（--load-extension）"
-CMD=$(ps -p $(curl -s "$BASE/instances/$INS_ID" | jqpy "d['pid']") -o command=)
-echo "${CMD}" | grep -q -- "--load-extension" && echo "${CMD}" | grep -q "${EXT_DIR}" && ok "实例加载 user 扩展（--load-extension 含注册路径）" || bad "--load-extension 未含 user 扩展路径"
+# 0.8.0：正式版 Chrome 已移除 --load-extension，扩展经 CDP Extensions.loadUnpacked 加载——
+# 断言启动开关在、且 Activity 无 extension-load-failed
+LOAD=$(ps -p $(curl -s "$BASE/instances/$INS_ID" | jqpy "d['pid']") -o command= | grep -c "enable-unsafe-extension-debugging" || true)
+check "$LOAD" "1" "实例带扩展调试开关（loadUnpacked 前置）"
+EXTFAIL=$(curl -s "$BASE/environments/$ENV_ID/activity?limit=200" | jqpy "len([e for e in d if e.get('event')=='extension-load-failed' and e.get('targetId')=='$INS_ID'])")
+check "$EXTFAIL" "0" "扩展加载无失败（Activity 无 extension-load-failed）"
+PPORT=$(curl -s "$BASE/instances/$INS_ID" | jqpy "d.get('proxyPort')")
+[ -n "$PPORT" ] && [ "$PPORT" != "None" ] && ok "实例有代理端口 proxyPort=$PPORT" || bad "proxyPort 缺失"
 
 echo "[5/10] 环境运行时摘要"
 SUMMARY=$(curl -s "$BASE/environments/$ENV_ID/status" | jqpy "d['instances']['running']")

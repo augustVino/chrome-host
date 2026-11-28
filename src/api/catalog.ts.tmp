@@ -291,7 +291,7 @@ export const API_CATALOG: CatalogGroup[] = [
         path: '/instances/:id/page/intercept',
         desc: 'Fetch 会话层拦截：规则集整表替换（mock/setHeaders/block）',
         body: '{ "rules": [{ "id": "r1", "match": { "urlPattern": "*://api.foo.com/v1/*" }, "action": { "type": "mock", "status": 200, "body": "{}" } }], "tab": null }',
-        note: '任务内动态规则（0.8.0 起唯一网络改写面，net-rules 已退役）；本地决策不逐请求往返；连接重建自动失效；resourceTypes 合法集 Document/Stylesheet/Image/Media/Font/Script/XHR/Fetch/Ping/Other（大小写不敏感；WebSocket/Manifest 等被 CfT 131 拒）；未命中/失败一律放行',
+        note: '任务内动态规则（0.8.0 起唯一网络改写面，net-rules 已退役）；本地决策不逐请求往返；连接重建自动失效；resourceTypes 合法集 Document/Stylesheet/Image/Media/Font/Script/XHR/Fetch/Ping/Other（大小写不敏感；WebSocket/Manifest 等在 0.7.x 内核真机被拒、系统 Chrome 未复核）；未命中/失败一律放行',
       },
       {
         method: 'GET',

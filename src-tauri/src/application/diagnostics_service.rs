@@ -217,11 +217,16 @@ impl DiagnosticsService {
                 let conn = w.conn.lock().unwrap().clone();
                 let mut tabs = Vec::with_capacity(sessions.len());
                 let mut unreadable = 0usize;
-                for (session_id, info) in sessions {
-                    let metrics = match &conn {
-                        Some(conn) => fetch_paint_metrics(conn, &session_id, METRICS_TIMEOUT).await,
+                // 并发求值：页内脚本有 setTimeout，隐藏标签页被节流到 1s，串行 N 页 ≈ N 秒
+                let results = futures_util::future::join_all(sessions.iter().map(|(session_id, _)| async {
+                    match &conn {
+                        Some(conn) => fetch_paint_metrics(conn, session_id, METRICS_TIMEOUT).await,
                         None => None,
-                    };
+                    }
+                }))
+                .await;
+                for ((session_id, info), metrics) in sessions.into_iter().zip(results) {
+                    let _ = session_id;
                     match metrics {
                         Some(metrics) => tabs.push(TabMetrics {
                             target_id: info.target_id,

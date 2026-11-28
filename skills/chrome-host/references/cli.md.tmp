@@ -181,8 +181,9 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 | `PROFILE_IN_USE` | 捕获时登录浏览器未关（或捕获进行中） | 请用户关闭登录浏览器后重试 |
 | `CDP_PORT_UNAVAILABLE` | 实例启动时 CDP 端口被占 | 直接重试 start（会重新分配端口） |
 | `INSTANCE_START_FAILED` | Chrome 启动失败或 CDP 超时（进程已回收） | `env activity <id>` 看原因，重试一次；连续失败告知用户 |
-| `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY` | hosts 源拉取失败/内容为空，实例拒绝启动（创建/更新时也会校验） | 检查 `--hosts-url` 可达性或本地文本有有效行，`env update` 修正后重试 |
-| `PROXY_PORT_UNAVAILABLE` | 实例本地代理端口被占 | `instance status` 看状态，重试 start（会预检清理旧代理） |
+| `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY` | hosts 源拉取失败/内容为空，实例拒绝启动（创建/更新时也会校验） | 检查 `--hosts-url` 可达性或本地文本有有效行，`env update` 修正后重试；报错提到「域名解析失败」且本机用代理工具/VPN 出网时，`settings update --upstream-proxy http://127.0.0.1:<端口>` 让 hosts 拉取走该上游（`env activity` 的 `instance-error` 带原因） |
+| `UPSTREAM_PROXY_INVALID` | 上游代理值非法（400）：非 http/socks5、缺主机、端口 0、带路径或账号密码，或回环上游指向了运行中实例的代理端口 | 按提示修正 `--upstream-proxy`（`instance get` 的 proxyPort 不能当上游端口） |
+| `PROXY_PORT_UNAVAILABLE` | 实例本地代理端口 bind 失败 / 与上游代理端口冲突 | `instance status` 看状态，重试 start（预检被占时已自动换端口；与上游冲突时改上游端口） |
 | `CHROME_PATH_INVALID` | 保存设置时 `chromePath` 指向的路径不存在或是目录（400） | macOS 填 `.app` 包内的 `Contents/MacOS/Google Chrome`，不是 .app 目录本身 |
 | `CDP_CONNECTION_FAILED` / `CDP_NOT_READY` | 实例 CDP 不可达（可能刚崩溃） | `instance status` 查看，必要时 `restart` |
 | `KERNEL_NOT_READY` | 未找到 Google Chrome（或 chromePath 指向的文件不存在/是目录） | `runtime version` 看定位结果；安装 Chrome 或在设置页指定 chromePath（需重启应用） |

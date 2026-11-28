@@ -514,7 +514,7 @@ fn resolve_local_text(
 }
 
 /// `chrome-host env hosts refresh <id>`：POST /environments/{id}/hosts/refresh。
-/// 服务端对 local 源返回 400 HOSTS_SOURCE_INVALID（原样透传为 exit 1 + 错误体）。
+/// 服务端对 local 源返回 400 HOSTS_SOURCE_INVALID（原样透传为 exit 7 + 错误体）。
 /// quiet 输出 environmentId（变更类命令主实体 id 约定）。
 fn hosts_refresh(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
@@ -533,6 +533,14 @@ fn hosts_refresh(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result
                     "-".into()
                 } else {
                     r.updated_instances.join(",")
+                },
+            ),
+            (
+                "skippedInstances".into(),
+                if r.skipped_instances.is_empty() {
+                    "-".into()
+                } else {
+                    format!("{}（启动时无 hosts，需 instance restart）", r.skipped_instances.join(","))
                 },
             ),
         ],

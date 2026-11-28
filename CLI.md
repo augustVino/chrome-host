@@ -126,7 +126,7 @@ env_d4285b49-...
 | 2 | 参数错误 | clap 解析失败、`--json --quiet` 互斥、非 TTY 危险操作缺 `--yes`、本地校验失败（如 `instance open` 的 URL 缺协议） |
 | 3 | 资源不存在 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` 等 404 族（含 page 族 `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND`） |
 | 4 | 资源已存在 | 预留（服务端当前无此码，映射规则先行） |
-| 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`PROXY_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_NAV_FAILED`） |
+| 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、`PROXY_PORT_UNAVAILABLE`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_NAV_FAILED`） |
 | 6 | 权限拒绝 | `EXTENSION_SYSTEM_LOCKED`（内置扩展锁定） |
 | 7 | 请求校验失败 | 400 族（`INVALID_REQUEST`、`HOSTS_SOURCE_INVALID`、`CHROME_PATH_INVALID`、`UPSTREAM_PROXY_INVALID` 等）与 422 族（page 族 `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_TARGET_NOT_FILLABLE`） |
 | 8 | 服务不可达 | Agent API 连接拒绝 / 连接超时（桌面应用未运行） |
@@ -170,7 +170,7 @@ Error: [EXTENSION_SYSTEM_LOCKED] 系统扩展不可禁用（HTTP 403）
 | `env status <ID>` | 环境实例状态计数（total/running/starting/stopped/error） |
 | `env session <ID>` | 会话身份层状态：策略/当前代/来源实例/Cookie 数/历史代（回滚现测面） |
 | `env session-restore <ID> <GEN>` | 回滚 Cookie 保险库到指定历史代（代号用 `env session` 查；仅回滚 Cookie 层，文件快照保留当前） |
-| `env hosts refresh <ENV_ID>` | 重拉 remote 源 hosts 并热更新运行中实例（返回 rules 数与 updatedInstances）；local 源 → 400 exit 7 |
+| `env hosts refresh <ENV_ID>` | 重拉 remote 源 hosts 并热更新带代理的运行中实例（返回 rules 数、updatedInstances、skippedInstances——后者是启动时无 hosts、需 `instance restart` 的实例）；local 源 → 400 exit 7 |
 
 ```bash
 chrome-host env create qa --hosts-source-type remote --hosts-url "https://cfg.example.com/hosts?env=qa"
@@ -179,19 +179,19 @@ chrome-host env update <id> --name "QA 新名称" --keep-alive true
 chrome-host env delete <id> --yes
 ```
 
-> hosts 源两种：**remote**（`--hosts-url`，返回 hosts 格式纯文本的 http(s) 地址，实例每次启动现拉，失败即失败）/ **local**（`--hosts-text`/`--hosts-file`，hosts 格式文本）。改 hosts 字段会同步校验并**热更新**运行中实例的代理（刷新页面即生效）。`env hosts refresh <ENV_ID>` 可对 remote 源手动重拉。`keep-alive` 开启后实例意外退出会自动重启（60s 窗口 3 次熔断）。
+> hosts 源两种：**remote**（`--hosts-url`，返回 hosts 格式纯文本的 http(s) 地址，实例每次启动现拉，失败即失败）/ **local**（`--hosts-text`/`--hosts-file`，hosts 格式文本）。改 hosts 字段会同步校验并**热更新**带代理的运行中实例（刷新页面即生效；启动时环境无 hosts 的实例没有代理，需 `instance restart`）。`env hosts refresh <ENV_ID>` 可对 remote 源手动重拉。`keep-alive` 开启后实例意外退出会自动重启（60s 窗口 3 次熔断）。
 
 ### instance — 实例管理
 
-实例 = 独立 profile + 独立 CDP 端口 + 独立本地代理端口（有 hosts 规则时）的系统 Google Chrome 进程。**`create` 是「创建即启动」的复合语义**（无独立的"创建不启动"模式），首次调用需拉起本机 Google Chrome，稍慢属正常（无下载）。
+实例 = 独立 profile + 独立 CDP 端口 + 独立本地代理端口（始终分配；仅环境有 hosts 时监听）的系统 Google Chrome 进程。**`create` 是「创建即启动」的复合语义**（无独立的"创建不启动"模式），首次调用需拉起本机 Google Chrome，稍慢属正常（无下载）。
 
 实例可命名（`create --name`，1-64 字符、同环境唯一，重名 → 409 exit 5）；**ID 参数支持 name 引用**：`ins_` 前缀按 id 直达；否则拉全量列表按 name 精确匹配——唯一命中即解析，零命中 → 404 exit 3，同名存在于多个环境 → exit 2 列出候选（改用 id 消歧）。未命名实例 name 为 null（表格显示 `-`）。
 
 | 命令 | 说明 |
 |---|---|
 | `instance list [--env <ENV_ID>]` | 实例列表。缺省全量（含 `environmentName` 列，需 v0.1.5+ 应用）；`--env` 只看指定环境。列：ID NAME ENVIRONMENT STATUS PID CDP（NAME 列需 v0.6+ 应用，未命名显示 `-`） |
-| `instance get <ID\|NAME>` | 实例详情（name/status/pid/cdpPort/browserVersion/profileDir） |
-| `instance status <ID\|NAME>` | 轻量轮询视图（id/status/pid/cdpPort/browserVersion）；全量详情（含 profileDir）用 `get` |
+| `instance get <ID\|NAME>` | 实例详情（name/status/pid/cdpPort/proxyPort/browserVersion/profileDir；`proxyPort` 无代理时为 `-`/null） |
+| `instance status <ID\|NAME>` | 轻量轮询视图（id/status/pid/cdpPort/browserVersion）；全量详情（含 proxyPort/profileDir）用 `get` |
 | `instance metrics <ID\|NAME> [--tab <TAB_ID>]` | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，未发生的键不出现），按标签页分组（多页面每行 `[tabId]` 前缀）；`--json` 含 `tabs[]` 与 meta.since/live/unreadable。`tabs: []` 按 live 区分「尚无 page 会话」与「诊断未就绪」；未运行 → 409 exit 5 |
 | `instance console <ID\|NAME> [--level error] [--limit 50]` | 常驻 console 环（500 条，进程内态）；table 列 LEVEL/SOURCE/TEXT。`--json` 含 meta 证据边界（dropped/capacity/since/live） |
 | `instance network <ID\|NAME> [--failed-only] [--limit 50]` | 常驻请求环（1000 条，完成/失败才入环，进行中不可见）；`--failed-only` 只看失败/HTTP≥400；`--json` 含 meta（另含 `scope:"completed"`）。table 列 METHOD/STATUS/URL/BODY（BODY = bodyState，unavailable 附归因）；`--quiet` 每行 `status\turl\trequestId`（requestId 供 network-body） |

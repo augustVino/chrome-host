@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use std::sync::RwLock;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::domain::hosts::HostRules;
@@ -59,26 +59,30 @@ type Rules = Arc<RwLock<HostRules>>;
 type UpstreamRef = Arc<RwLock<Option<Upstream>>>;
 
 /// 处理一条入站连接。所有错误只记日志（连接级故障不应影响 accept loop）。
-pub(super) async fn handle(mut client: TcpStream, rules: Rules, upstream: UpstreamRef) {
+/// `self_port`：本代理监听端口，用于拒绝「回环上游指向自己」的回环建连（见 connect_upstream）。
+pub(super) async fn handle(mut client: TcpStream, rules: Rules, upstream: UpstreamRef, self_port: u16) {
     let head = match read_head(&mut client).await {
         Ok(Some(h)) => h,
         Ok(None) => return, // 对端在发任何字节前关闭
         Err(e) => {
-            tracing::debug!("[proxy] 读首块失败，关闭连接: {e}");
+            // 头超限 / 对端中途断开：对端在讲 HTTP，给 502 让 Chrome 显示明确的错误页
+            tracing::debug!("[proxy] 读请求头失败: {e}");
+            let _ = client.write_all(BAD_GATEWAY).await;
             return;
         }
     };
 
     if head.method.eq_ignore_ascii_case("CONNECT") {
-        if let Err(e) = tunnel_connect(&mut client, &head.target, rules, upstream).await {
-            tracing::debug!("[proxy] CONNECT {} 失败: {e}", head.target);
+        if let Err(e) = tunnel_connect(&mut client, &head.target, rules, upstream, self_port).await {
+            tracing::warn!("[proxy] CONNECT {} 失败: {e}", head.target);
         }
         return;
     }
 
-    // 普通 HTTP（absolute-form 或 origin-form + Host 头）
-    if let Err(e) = plain_http(&mut client, &head, rules, upstream).await {
-        tracing::debug!("[proxy] {} {} 转发失败: {e}", head.method, head.target);
+    // 普通 HTTP（absolute-form 或 origin-form + Host 头）；日志只记 method + authority，不记 path/query
+    let authority = authority_of(&head).unwrap_or_default();
+    if let Err(e) = plain_http(client, &head, rules, upstream, self_port).await {
+        tracing::warn!("[proxy] {} {authority} 转发失败: {e}", head.method);
     }
 }
 
@@ -163,11 +167,19 @@ async fn tunnel_connect(
     target: &str,
     rules: Rules,
     upstream: UpstreamRef,
+    self_port: u16,
 ) -> std::io::Result<()> {
-    let (host, port) = split_host_port(target).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "CONNECT 目标缺端口")
-    })?;
-    let remote = match connect_upstream(&host, port, &rules, &upstream, Dial::Tunnel).await {
+    let (host, port) = match split_host_port(target) {
+        Some(hp) => hp,
+        None => {
+            let _ = client.write_all(BAD_GATEWAY).await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CONNECT 目标缺端口",
+            ));
+        }
+    };
+    let remote = match connect_upstream(&host, port, &rules, &upstream, Dial::Tunnel, self_port).await {
         Ok(c) => c,
         Err(e) => {
             let _ = client.write_all(BAD_GATEWAY).await;
@@ -185,46 +197,88 @@ async fn tunnel_connect(
 /// 上游 / 命中映射时请求行改 origin-form；经 http 上游时保持 absolute-form
 /// （上游按目标主机路由，改写反而不合法）。上游响应头同样改写为 `Connection: close`
 /// （Chrome 据此不复用本连接），之后进入双向 copy。
+///
+/// 请求体（client → 上游）必须与响应读取**并发**：服务端通常读完 body 才回响应头
+/// （Nginx/Tomcat/Express 对 >首块的 POST 都如此，`Expect: 100-continue` 更是等
+/// 100 才发 body），串行「先等响应头再 copy」会互相等待到超时。
+/// WebSocket 升级（请求带 `Upgrade`）例外：头原样透传，101 之后两向持续到任一侧关闭。
 async fn plain_http(
-    client: &mut TcpStream,
+    client: TcpStream,
     head: &Head,
     rules: Rules,
     upstream: UpstreamRef,
+    self_port: u16,
 ) -> std::io::Result<()> {
-    let authority = authority_of(head).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "普通 HTTP 请求无 Host",
-        )
-    })?;
-    let (host, port) = split_host_port(&authority)
+    let authority = match authority_of(head) {
+        Some(a) => a,
+        None => {
+            let mut client = client;
+            let _ = client.write_all(BAD_GATEWAY).await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "普通 HTTP 请求无 Host",
+            ));
+        }
+    };
+    let (host, port) = match split_host_port(&authority)
         .or_else(|| split_host_port(&format!("{authority}:80")))
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP 请求目标无法解析")
-        })?;
-    let remote = match connect_upstream(&host, port, &rules, &upstream, Dial::PlainHttp).await {
+    {
+        Some(hp) => hp,
+        None => {
+            let mut client = client;
+            let _ = client.write_all(BAD_GATEWAY).await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP 请求目标无法解析",
+            ));
+        }
+    };
+    let connected = connect_upstream(&host, port, &rules, &upstream, Dial::PlainHttp, self_port).await;
+    let remote = match connected {
         Ok(c) => c,
         Err(e) => {
+            let mut client = client;
             let _ = client.write_all(BAD_GATEWAY).await;
             return Err(e);
         }
     };
     let via_http_upstream = remote.via_http_upstream;
-    let mut remote = remote.stream;
+    let (mut remote_rd, mut remote_wr) = remote.stream.into_split();
     // 头 + 已读到的 body 前缀一次写出（少一个 TCP 段，也避免对端只读到半截）
     let mut request = rewrite_request(head, via_http_upstream);
     request.extend_from_slice(&head.body_prefix);
-    remote.write_all(&request).await?;
-    // 响应头改写后再透传：1xx 过渡响应原样透传，最终响应头换 Connection: close
-    let body_prefix = forward_response_head(&mut remote, client).await?;
-    if !body_prefix.is_empty() {
-        client.write_all(&body_prefix).await?;
+    if let Err(e) = remote_wr.write_all(&request).await {
+        let mut client = client;
+        let _ = client.write_all(BAD_GATEWAY).await;
+        return Err(e);
     }
-    copy(client, remote).await
+    let (mut client_rd, mut client_wr) = client.into_split();
+    // 请求体 client → 上游（剩余 body；首块前缀已写）。结束时 shutdown 上游写半：
+    // 读到 EOF 才响应的服务端依赖这个半关闭
+    let body_pump = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut client_rd, &mut remote_wr).await;
+        let _ = remote_wr.shutdown().await;
+    });
+    // 响应：头改写（1xx 透传 / 101 原样）→ body 直到上游 EOF（上游已 Connection: close）
+    let forwarded = async {
+        let body_prefix = forward_response_head(&mut remote_rd, &mut client_wr).await?;
+        if !body_prefix.is_empty() {
+            client_wr.write_all(&body_prefix).await?;
+        }
+        tokio::io::copy(&mut remote_rd, &mut client_wr).await?;
+        client_wr.shutdown().await
+    };
+    let result = forwarded.await;
+    // 响应结束即连接结束（普通 HTTP 一连接一请求；WebSocket 为对端关闭）：
+    // 不等 client→上游那一向自然 EOF，否则 Chrome 不关连接时任务悬挂
+    body_pump.abort();
+    result.map(|_| ())
 }
 
 /// 读上游响应头直到 `\r\n\r\n`（上限同 MAX_HEAD），返回 (头部原始字节含结尾, 之后的 body 前缀)
-async fn read_upstream_head(upstream: &mut TcpStream) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+async fn read_upstream_head<R: AsyncRead + Unpin>(
+    upstream: &mut R,
+) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(FIRST_CHUNK);
     let mut chunk = [0u8; FIRST_CHUNK];
     loop {
@@ -249,17 +303,22 @@ async fn read_upstream_head(upstream: &mut TcpStream) -> std::io::Result<(Vec<u8
     }
 }
 
-/// 上游响应头 → 客户端：1xx（除 101）过渡响应原样透传并继续读；最终响应头改写为
-/// `Connection: close`（去 Connection/Keep-Alive/Proxy-Connection）。返回 body 前缀。
+/// 上游响应头 → 客户端：1xx 过渡响应原样透传并继续读；101 Switching Protocols
+/// 原样透传（`Connection: Upgrade` 必须保留，否则客户端拒绝升级）；其余最终响应头
+/// 改写为 `Connection: close`（去 Connection/Keep-Alive/Proxy-Connection）。返回 body 前缀。
 /// 这是「一条连接一个请求」的落点：Chrome 只认响应头的 Connection 决定是否复用
-async fn forward_response_head(
-    upstream: &mut TcpStream,
-    client: &mut TcpStream,
+async fn forward_response_head<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    upstream: &mut R,
+    client: &mut W,
 ) -> std::io::Result<Vec<u8>> {
     loop {
         let (raw, body_prefix) = read_upstream_head(upstream).await?;
         let status = response_status(&raw);
-        if (100..200).contains(&status) && status != 101 {
+        if status == 101 {
+            client.write_all(&raw).await?;
+            return Ok(body_prefix);
+        }
+        if (100..200).contains(&status) {
             client.write_all(&raw).await?;
             continue;
         }
@@ -325,6 +384,7 @@ enum Dial {
 }
 
 /// 建连结果：裸 TCP + 是否"直连到 http 上游"（普通 HTTP 请求行须保持 absolute-form）
+#[derive(Debug)]
 struct Connected {
     stream: TcpStream,
     via_http_upstream: bool,
@@ -334,13 +394,17 @@ struct Connected {
 /// 解析域名——这正是上游存在的意义：本机解析器解不出 VPN 内网域名时仍可达），
 /// 无上游按原 host 走系统 DNS 直连。建连整体限时 15s。
 /// 普通 HTTP 经 http 上游不走 CONNECT 而是直接连上游、以 absolute-form 发请求
-/// （标准 HTTP 代理转发；也兼容只放行 443 CONNECT 的代理）
+/// （标准 HTTP 代理转发；也兼容只放行 443 CONNECT 的代理）。
+/// `self_port`：回环上游指向本代理自身端口时拒绝建连（502）——否则未命中流量会连回
+/// 自己再发 CONNECT，递归到 fd 耗尽；保存时已拦（见 ProxyRegistry::set_upstream），
+/// 这里兜住「设置早于端口分配」等时序
 async fn connect_upstream(
     host: &str,
     port: u16,
     rules: &Rules,
     upstream: &UpstreamRef,
     dial: Dial,
+    self_port: u16,
 ) -> std::io::Result<Connected> {
     let mapped = rules.read().unwrap().lookup(host).map(str::to_string);
     if let Some(ip) = mapped {
@@ -349,6 +413,14 @@ async fn connect_upstream(
             .map(|stream| Connected { stream, via_http_upstream: false });
     }
     let current = upstream.read().unwrap().clone();
+    if let Some(u) = &current {
+        if u.is_loopback() && u.port == self_port {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("上游代理 {} 指向本实例代理自身端口，拒绝回环", u.to_url()),
+            ));
+        }
+    }
     match current {
         Some(u) if dial == Dial::PlainHttp && u.scheme == UpstreamScheme::Http => {
             connect_tcp(&u, CONNECT_TIMEOUT)
@@ -383,7 +455,10 @@ async fn tcp_connect(target: &str, port: u16) -> std::io::Result<TcpStream> {
 /// 不设总超时——长连接 / SSE 必须活着
 async fn copy(client: &mut TcpStream, upstream: TcpStream) -> std::io::Result<()> {
     let mut upstream = upstream;
-    let _ = tokio::io::copy_bidirectional(client, &mut upstream).await;
+    // 隧道两端的 EOF / reset 都是正常收尾（Chrome 关标签、服务端 keep-alive 超时），只记 trace
+    if let Err(e) = tokio::io::copy_bidirectional(client, &mut upstream).await {
+        tracing::trace!("[proxy] 隧道结束: {e}");
+    }
     Ok(())
 }
 
@@ -401,6 +476,9 @@ fn rewrite_request(head: &Head, absolute: bool) -> Vec<u8> {
     let method = parts.first().copied().unwrap_or("");
     let version = parts.get(2).copied().unwrap_or("HTTP/1.1");
     let target = if absolute { head.target.as_str() } else { request_path(&head.target) };
+    // 升级请求（WebSocket 等）：`Connection: Upgrade` 是服务端触发 upgrade 事件的必要条件
+    // （Node/Nginx 只认 Connection 含 upgrade），整段原样转发，不追加 close
+    let upgrade = has_header(&head.raw, "upgrade");
 
     let mut out = Vec::with_capacity(head.raw.len());
     out.extend_from_slice(format!("{method} {target} {version}\r\n").as_bytes());
@@ -412,17 +490,27 @@ fn rewrite_request(head: &Head, absolute: bool) -> Vec<u8> {
             continue;
         }
         let name = line.split(':').next().unwrap_or("").trim();
-        if matches!(
+        let hop_by_hop = matches!(
             name.to_ascii_lowercase().as_str(),
             "proxy-connection" | "connection" | "keep-alive"
-        ) {
+        ) && !(upgrade && name.eq_ignore_ascii_case("connection"));
+        if hop_by_hop {
             continue;
         }
         out.extend_from_slice(line.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out.extend_from_slice(if upgrade { b"\r\n" } else { b"Connection: close\r\n\r\n" });
     out
+}
+
+/// 请求头里是否有指定名称的头（大小写不敏感，只看头区不看 body）
+fn has_header(raw: &[u8], name: &str) -> bool {
+    String::from_utf8_lossy(raw)
+        .split("\r\n")
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .any(|l| l.split(':').next().is_some_and(|n| n.trim().eq_ignore_ascii_case(name)))
 }
 
 /// 请求行 target → path（absolute-form 去 scheme+authority；origin-form 原样）
@@ -458,6 +546,57 @@ mod tests {
 
     fn head(raw: &str) -> Head {
         parse_head(raw.as_bytes().to_vec(), Vec::new()).unwrap()
+    }
+
+    /// 回环上游指向本代理端口 → 拒绝建连（否则连回自己递归到 fd 耗尽）；非自身端口放行
+    #[tokio::test]
+    async fn connect_upstream_refuses_loopback_self_port() {
+        let rules: Rules = Arc::new(RwLock::new(HostRules::default()));
+        let upstream: UpstreamRef =
+            Arc::new(RwLock::new(super::super::parse_upstream("http://127.0.0.1:18222").unwrap()));
+        let err = connect_upstream("unmatched.test", 80, &rules, &upstream, Dial::Tunnel, 18222)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("回环"), "{err}");
+        // 非自身端口：会真的去连 18222（本机大概率无人监听 → 连接错误，而不是回环拒绝）
+        let err = connect_upstream("unmatched.test", 80, &rules, &upstream, Dial::Tunnel, 18223)
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains("回环"), "{err}");
+    }
+
+    /// 升级请求保留 Connection 头且不追加 close；普通请求剔除并追加 close
+    #[test]
+    fn rewrite_request_keeps_upgrade_connection() {
+        let ws = head("GET /ws HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        let out = String::from_utf8(rewrite_request(&ws, false)).unwrap();
+        assert!(out.contains("Connection: Upgrade\r\n"), "{out}");
+        assert!(!out.contains("Connection: close"), "{out}");
+        assert!(out.ends_with("Sec-WebSocket-Version: 13\r\n\r\n"), "恰好一个空行: {out:?}");
+        let plain = head("GET / HTTP/1.1\r\nHost: a.test\r\nConnection: keep-alive\r\n\r\n");
+        let out = String::from_utf8(rewrite_request(&plain, false)).unwrap();
+        assert!(!out.contains("keep-alive") && out.ends_with("Connection: close\r\n\r\n"), "{out}");
+    }
+
+    /// 101 响应头原样透传（Connection: Upgrade 保留）；普通 200 改写为 close
+    #[tokio::test]
+    async fn response_head_101_passes_through() {
+        for (raw, expect_upgrade) in [
+            (&b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"[..], true),
+            (&b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\n\r\n"[..], false),
+        ] {
+            // duplex 对：up_peer 扮演"上游 socket 的对端"（上游写入），out_peer 收本函数写给客户端的字节
+            let (mut up_side, mut up_peer) = tokio::io::duplex(1024);
+            let (mut out, mut out_peer) = tokio::io::duplex(1024);
+            up_peer.write_all(raw).await.unwrap();
+            forward_response_head(&mut up_side, &mut out).await.unwrap();
+            drop(out);
+            let mut got = String::new();
+            out_peer.read_to_string(&mut got).await.unwrap();
+            assert_eq!(got.contains("Connection: Upgrade"), expect_upgrade, "{got}");
+            assert_eq!(got.contains("Connection: close"), !expect_upgrade, "{got}");
+        }
     }
 
     /// 请求头跨首块边界仍能拼回：`\r\n\r\n` 落在两个 read 之间不丢字节

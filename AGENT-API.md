@@ -108,7 +108,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 | 字段 | 说明 |
 |---|---|
 | `name` | 改名 |
-| `hostsSourceType` / `hostsSourceUrl` / `hostsLocalText` | hosts 源；`null` = 置空。**改了任一字段且终值非空 → 同步校验 + 热更新该环境全部运行中实例的代理**（刷新页面即生效）；终值为空 = 整表换空，运行中实例直连。只改名等无关字段不触发热更新 |
+| `hostsSourceType` / `hostsSourceUrl` / `hostsLocalText` | hosts 源。不传 = 不动；`hostsSourceType` 传 `null` = **回退缺省 `remote`**（不是置空；`hostsSourceUrl` 残留时会被重新使用）。**改了任一字段且终值非空 → 同步校验 + 热更新该环境带代理的运行中实例**（刷新页面即生效）；终值为空 = 整表换空，运行中实例直连。只改名等无关字段不触发热更新。**边界**：实例启动时环境没有 hosts → 该实例没有代理（Chrome 不带 `--proxy-server`），之后加 hosts 对它不生效，需 `instance restart`；PATCH 响应不区分这类实例，`hosts/refresh` 的 `updatedInstances` 只含真正换表的 |
 | `icon` / `startupArgs` | 同上置空语义；`startupArgs` 是附加 Chrome 启动参数（高级逃生口） |
 | `keepAlive` | true = 该环境实例意外退出自动重启（60s 窗口 3 次熔断），开关联动运行中实例的监控注册 |
 | `sessionCapture` | 身份层回写策略：`off` / `first-login` / `always` |
@@ -117,10 +117,11 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 
 ```json
 // 响应
-{ "environmentId": "env_...", "rules": 12, "updatedInstances": ["ins_..."] }
+{ "environmentId": "env_...", "rules": 12,
+  "updatedInstances": ["ins_..."], "skippedInstances": [] }
 ```
 
-仅 `hostsSourceType = remote` 的环境可用（local → `400 HOSTS_SOURCE_INVALID`「仅 remote 源支持刷新」）；重拉失败 → `500 HOSTS_FETCH_FAILED`，运行中实例保持旧规则。`updatedInstances` 为本次热更新命中的运行中实例（代理整表替换，Chrome 不重启）。Activity 记录 `hosts-refreshed`。
+仅 `hostsSourceType = remote` 的环境可用（local → `400 HOSTS_SOURCE_INVALID`「仅 remote 源支持刷新」）；重拉失败 → `500 HOSTS_FETCH_FAILED`，运行中实例保持旧规则。`updatedInstances` 为本次热更新命中的运行中实例（代理整表替换，Chrome 不重启）。`skippedInstances`（0.8.0 新增）为存活但**没有代理**的实例——它们启动时环境没有 hosts，Chrome 不带 `--proxy-server`，新规则对它们不生效，需 `instance restart`；非空时同时记 Activity warn 级 `hosts-update-skipped`（PATCH 路径同样记此事件，PATCH 响应仍只回 env）。Activity 另记录 `hosts-refreshed`。
 
 ### `DELETE /api/v1/environments/{id}` — 删除
 
@@ -206,12 +207,12 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 ```json
 { "id": "ins_9b198afd-...", "name": "checkout-e2e", "environmentId": "env_...", "loginProfileId": null,
   "profileDir": "~/Library/.../instances/ins_...", "pid": 18231, "cdpPort": 9333,
-  "status": "running", "hostRules": "...", "browserVersion": "131.0.6778.204",
+  "status": "running", "hostRules": "...", "proxyPort": 18222, "browserVersion": "158.0.8127.38",
   "startedAt": 1789298923396, "stoppedAt": null,
   "createdAt": 1789298923396, "updatedAt": 1789298923396 }
 ```
 
-（未命名实例 `name` 为 `null`；列表/详情响应均携带该字段。）
+（未命名实例 `name` 为 `null`；列表/详情响应均携带该字段。`proxyPort` 0.8.0 新增：实例本地代理端口，启动预检被占用时会自动换端口；旧版实例为 `null`，首次 `start` 时补分配。环境无 hosts 时端口也已分配但没有监听。）
 
 `GET /instances/{id}/status` 返回精简视图：`{ "id", "status", "pid", "cdpPort", "browserVersion" }`。
 
@@ -236,8 +237,9 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 { "instanceId": "ins_...", "host": "127.0.0.1", "port": 9333,
   "httpUrl": "http://127.0.0.1:9333", "webSocketUrl": "ws://127.0.0.1:9333/devtools/browser/..." }
 
-// 标签页对象
-{ "id": "ABC123", "type": "page", "title": "Example Domain", "url": "https://example.com" }
+// 标签页对象（title 带 environment-label 注入的环境前缀 `[环境名 #N] `——窗口级环境区分用；
+// 按标题匹配时用 contains / endsWith，不要把前缀当成页面标题的一部分）
+{ "id": "ABC123", "type": "page", "title": "[staging #1] Example Domain", "url": "https://example.com" }
 
 // GET .../metrics 响应（0.8.0：接替已退役的 page-diagnostics 扩展；按 tab 分组，不臆造"当前页面"）
 { "instanceId": "ins_...", 
@@ -451,8 +453,8 @@ agent 任务内动态规则（0.8.0 起唯一的网络改写面——原 net-rul
   Fetch 是合法值且行为级实测可拦 fetch/XHR API 请求**（拦全部请求类型则
   省略 `resourceTypes`）。**勿用 `WebSocket`/`Manifest`/`EventSource`/
   `CSPReport`/`Preflight`/`SignedExchange`**：这些在协议文档的枚举里存在，
-  但 CfT 131 的 `Fetch.enable` 真机拒绝（-32602 Unknown resource type），
-  domain 校验直接 400 并在 message 列合法集。
+  但 0.7.x 内核（CfT 131）真机拒绝（-32602 Unknown resource type）——系统 Chrome 上
+  未复核，按同集合保守使用；domain 校验直接 400 并在 message 列合法集。
 - **`times`**：命中次数上限，默认 1；`0` = 不限。耗尽后规则失效但可查询
   （GET 披露 hits/remaining/active）。
 - **生命周期**：绑定 page 控制连接——实例重启/断连重连后规则**自动失效**
@@ -464,8 +466,8 @@ agent 任务内动态规则（0.8.0 起唯一的网络改写面——原 net-rul
 - **mock 实现披露**：mock 经本地 loopback 上游改写（`Fetch.continueRequest`
   → `http://127.0.0.1:<port>/m/<token>`，上游注入 CORS 头使跨源可读；
   `allowOrigin` 声明时收紧为精确匹配才注入）——页面 JS 读到的
-  `response.url` 是 mock 上游 URL 而非原 URL；CfT 131 的
-  `Fetch.fulfillRequest` 存在响应体不交付缺陷（真机实测），故不走该路径。
+  `response.url` 是 mock 上游 URL 而非原 URL；0.7.x 内核（CfT 131）上
+  `Fetch.fulfillRequest` 存在响应体不交付缺陷（真机实测，系统 Chrome 未复核），故不走该路径。
   preflight OPTIONS 一律 204 空体（`allowOrigin` 不匹配时不带 CORS 放口头，
   预检在收紧声明下同样生效）。
 - **干预记录**（GET `journal`）：被 pause 的每个请求一条——`requestId`、
@@ -580,7 +582,7 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 
 ```json
 { "developerMode": true, "envLabelPosition": "top-right",
-  "envLabelColor": "#FF4D4F", "defaultStartUrl": "https://example.com",
+  "envLabelColor": "red", "defaultStartUrl": "https://example.com",
   "remoteAccessEnabled": false, "remoteAccessSshTarget": "", "remoteAccessToken": "",
   "chromePath": "", "upstreamProxy": "http://127.0.0.1:8899" }
 ```
@@ -632,8 +634,8 @@ curl -N http://127.0.0.1:17890/api/v1/events      # 挂住订阅（-N 禁用缓�
 
 | 类别 | 事件 |
 |---|---|
-| 环境 | `environment-created` · `environment-updated` · `environment-deleted` · `hosts-resolved` |
-| 实例 | `instance-created` · `instance-started` · `instance-stopped` · `instance-error` · `instance-deleted` · `instance-crashed`（keep-alive 捕获） |
+| 环境 | `environment-created` · `environment-updated` · `environment-deleted` · `hosts-resolved`（实例启动时，message 为映射条数） · `hosts-refreshed` · `hosts-fetch-failed`（warn：应用启动后的后台 hosts 刷新失败，代理继续用上次快照；或启动重挂时源不可达） · `hosts-update-skipped`（warn：热更新有存活实例因启动时无 hosts 而未生效，需 restart） |
+| 实例 | `instance-created` · `instance-started` · `instance-stopped` · `instance-error`（**error 级**，message 为 `CODE: 原因`，如 `HOSTS_FETCH_FAILED: …`） · `instance-deleted` · `instance-crashed`（keep-alive 捕获） · `extension-load-failed`（warn） · `extension-proxy-conflict`（warn：加载的扩展声明了 proxy 权限，会覆盖实例代理） |
 | 登录态 | `login-profile-changed` · `session_cookies_exported`（实例停止时导出 N 条） · `session_captured_from_instance`（按策略/显式固化新代） · `session_promote_failed`（自动升级失败，warn） · `session_restored`（回滚到历史代） · `session_reset`（清空身份层） |
 | 远程接入 | `tunnel_state_change` · `remote_access_token_rotated`（令牌轮换） |
 | CDP 会话 | `cdp_session_created` · `cdp_session_expired` |
@@ -700,12 +702,13 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | HTTP | code | 场景 |
 |---|---|---|
 | 400 | `INVALID_REQUEST` | 请求体校验失败（含非代理端点访问 `/cdp/*`） |
-| 400 | `HOSTS_SOURCE_INVALID` | hosts 配置源 URL 非法 |
+| 400 | `HOSTS_SOURCE_INVALID` | hosts 配置非法：`hostsSourceType` 非 local/remote、remote 源缺 url / url 非法、local 源调用 refresh |
 | 400 | `REMOTE_ACCESS_TARGET_INVALID` | 开启远程接入时 SSH 目标缺失/非法（含空白、`-` 开头、超长；已开启时置空） |
 | 400 | `EXTENSION_CONFIG_INVALID` | 扩展配置写入非法（非 configFile 扩展 / 非 JSON 对象 / >64KB） |
 | 400 | `CHROME_PATH_INVALID` | Settings `chromePath` 指向的文件不存在或是目录 |
-| 400 | `UPSTREAM_PROXY_INVALID` | Settings `upstreamProxy` 非 http/socks5、缺主机或带账号密码 |
-| 500 / 409 | `PROXY_PORT_UNAVAILABLE` | 实例本地代理端口 bind 失败（500）/ 启动预检被外部占用（409） |
+| 400 | `UPSTREAM_PROXY_INVALID` | Settings `upstreamProxy` 非 http/socks5、缺主机、端口 0、带路径/查询串或账号密码；回环上游指向运行中实例的代理端口（会形成回环） |
+| 500 | `HOSTS_EMPTY` | hosts 源自身为空（local 文本无有效行 / remote 返回空 body）；创建、更新、启动、refresh 同码 |
+| 500 / 409 | `PROXY_PORT_UNAVAILABLE` | 实例本地代理端口 bind 失败（500）；端口与上游代理端口冲突（409）。启动预检被占用时**自动换端口**不再报错 |
 | 401 | `UNAUTHORIZED` | 17891 访问缺少/错误 Bearer token（隧道与应用均在线的信号） |
 | 404 | `SESSION_NOT_FOUND` | CDP 会话不存在或已过期（30 分钟），或实例与会话不匹配 |
 | 403 | `EXTENSION_SYSTEM_LOCKED` | 内置扩展不可启停/移除 |
@@ -746,7 +749,7 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 409 | `CDP_PORT_UNAVAILABLE` | 实例 start 时 CDP 端口被外部进程占用 |
 | 500 | `CDP_PORT_UNAVAILABLE` | 创建实例时端口窗口耗尽（9222–9421 全部不可用） |
 | 500 | `KERNEL_NOT_READY` | 未找到系统 Google Chrome（默认路径与 `which` 均未命中），或 `chromePath` 指向的路径不存在/是目录 |
-| 500 | `INSTANCE_START_FAILED` / `CDP_CONNECTION_FAILED` / `HOSTS_FETCH_FAILED` | 启动/CDP/hosts 拉取失败 |
+| 500 | `INSTANCE_START_FAILED` / `CDP_CONNECTION_FAILED` / `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY` | 启动/CDP/hosts 拉取失败 / hosts 源为空（Activity `instance-error` 为 error 级，message 含 `CODE: 原因`） |
 | 500 | `INTERNAL_ERROR` | 未分类（附 message） |
 
 ## 接入注意事项

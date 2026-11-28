@@ -859,14 +859,14 @@ impl ChromeHostMcp {
         run(|| self.state.env_service.create(input)).await
     }
 
-    #[tool(description = "重拉 remote hosts 并热更新运行中实例（local 源 → 400 HOSTS_SOURCE_INVALID，改文本走 PATCH）")]
+    #[tool(description = "重拉 remote hosts 并热更新该环境带代理的运行中实例（local 源 → 400 HOSTS_SOURCE_INVALID；本工具不改 hosts 文本，改文本/源请走 REST PATCH /environments/{id} 或 CLI env update；启动时无 hosts 的实例没有代理、不在 updatedInstances 内，需重启实例）")]
     async fn refresh_hosts(
         &self,
         Parameters(a): Parameters<RefreshHostsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
             let (env, rules) = self.state.env_service.refresh_hosts(&a.environment_id).await?;
-            let updated = self
+            let rt = self
                 .state
                 .instance_service
                 .update_hosts_runtime(&a.environment_id, &rules)
@@ -874,7 +874,8 @@ impl ChromeHostMcp {
             Ok(serde_json::json!({
                 "environmentId": env.id,
                 "rules": rules.len(),
-                "updatedInstances": updated,
+                "updatedInstances": rt.updated,
+                "skippedInstances": rt.skipped,
             }))
         })
         .await
