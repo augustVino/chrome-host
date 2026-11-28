@@ -15,7 +15,7 @@ pnpm tauri dev
 
 ## 首次启动
 
-- 首次启动自动下载 **Chrome for Testing 131**（pinned 版本，双镜像）；进度与状态见 Settings 页内核卡片。
+- 需本机已安装 **Google Chrome**（自动探测默认路径；未探测到时在 Settings 页「浏览器内核」卡片填写 `chromePath`）。无需下载内核。
 - 应用常驻托盘：关闭主窗口默认隐藏到托盘，Quit 入口在托盘菜单。
 
 ## 开启命令行工具（CLI）

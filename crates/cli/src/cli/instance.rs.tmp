@@ -802,7 +802,7 @@ fn metrics_pairs(resp: &serde_json::Value) -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = Vec::new();
     for (i, tab) in tabs.iter().enumerate() {
         let label: String = match tab.get("targetId").and_then(|v| v.as_str()) {
-            Some(id) if single => String::new(),
+            Some(_) if single => String::new(),
             Some(id) => format!("[{id}] "),
             // 无归属项（tabFilterUnavailable）：序号标识，不脑造 id
             None => format!("[tab#{}] ", i + 1),
