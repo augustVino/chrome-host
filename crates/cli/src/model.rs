@@ -154,7 +154,8 @@ pub struct Extension {
     pub source_path: String,
     pub enabled: bool,
     pub status: ExtensionStatus,
-    /// 仅声明 configFile 的内置物化扩展为 true（如 net-rules；其余不可经 config API 写入）
+    /// 仅声明 configFile 的内置物化扩展为 true（其余不可经 config API 写入；
+    /// net-rules 已退役，当前无内置扩展声明 configFile）
     pub configurable: bool,
     /// 配置语法参考外链（chrome-host.json 的 configDocsUrl；仅 configurable 扩展非空）
     #[serde(default)]
