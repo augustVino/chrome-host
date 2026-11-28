@@ -22,12 +22,24 @@ function applyTitlePrefix() {
     document.title = titlePrefix + t;
 }
 
-/** 本次 DOM 变更是否碰了 <title>（元素增删 / 文本改动） */
+/** 节点是否为 <title>（SVG/XHTML 文档里 nodeName 是小写，用 localName） */
+function isTitleNode(n) {
+    return !!n && n.localName === 'title';
+}
+
+/** 本次 DOM 变更是否碰了 <title>：元素增删 / 文本改动 / 整段 head 被替换（子树里带 title） */
 function touchesTitle(records) {
-    return records.some((r) => {
-        if (r.target.nodeName === 'TITLE' || (r.target.parentNode && r.target.parentNode.nodeName === 'TITLE')) return true;
-        return [...r.addedNodes, ...r.removedNodes].some((n) => n.nodeName === 'TITLE');
-    });
+    for (const r of records) {
+        if (isTitleNode(r.target) || isTitleNode(r.target.parentNode)) return true;
+        for (const n of r.addedNodes) {
+            if (isTitleNode(n)) return true;
+            // document.head.outerHTML = '<head><title>…' / head.replaceWith(newHead)：
+            // addedNodes 是整个 head，title 在其子树里
+            if (n.nodeType === 1 && n.querySelector && n.querySelector('title')) return true;
+        }
+        if (r.removedNodes.length && [...r.removedNodes].some(isTitleNode)) return true;
+    }
+    return false;
 }
 
 /** 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right' → 定位样式 */
@@ -44,7 +56,12 @@ const COLOR_MAP = {
 };
 
 let labelEl = null;
-let observer = null;
+/** 角标守护：只看 documentElement 的直接子节点增删（角标被移除 / head 被整体替换）——不带 subtree，
+ *  重 DOM 页面每秒数千条变更不会给它分配 MutationRecord */
+let guardObserver = null;
+/** 标题观察：挂在 document.head 子树（页面骨架解析出 head 之前临时挂 documentElement） */
+let titleObserver = null;
+let titleTarget = null;
 
 function createLabel() {
     const el = document.createElement('div');
@@ -80,14 +97,32 @@ function mount() {
     if (labelEl && labelEl.isConnected) return;
     if (!labelEl) labelEl = createLabel();
     root.appendChild(labelEl);
-    // 守护观察：页面脚本移除标签或替换根节点时重新挂载；顺带监听 <title> 变化维护标题前缀。
-    // 重新 observe 以覆盖 documentElement 被整体替换（document.write）的场景。
-    if (observer) observer.disconnect();
-    observer = new MutationObserver((records) => {
+    // 守护观察：页面脚本移除标签 / 替换 head / document.write 重写根节点时重新挂载。
+    // 已知边界：document.open()「replace all」会把旧 documentElement 连同子树摘下，
+    // 挂在旧根上的观察器不再回调——角标与前缀双双丢失且不自愈（极少见，接受）
+    if (guardObserver) guardObserver.disconnect();
+    guardObserver = new MutationObserver(() => {
         if (!labelEl || !labelEl.isConnected) mount();
+        // head 被整体替换：标题观察器随旧 head 失效，重新挂到新 head 并补前缀
+        if (titleTarget !== document.head && document.head) {
+            observeTitle();
+            applyTitlePrefix();
+        }
+    });
+    guardObserver.observe(root, { childList: true });
+    observeTitle();
+}
+
+/** 标题观察挂到 head 子树（页面骨架未解析出 head 时退化为 documentElement，head 出现后由守护观察器切回） */
+function observeTitle() {
+    const target = document.head || document.documentElement;
+    if (!target) return;
+    if (titleObserver) titleObserver.disconnect();
+    titleTarget = target;
+    titleObserver = new MutationObserver((records) => {
         if (touchesTitle(records)) applyTitlePrefix();
     });
-    observer.observe(root, { childList: true, subtree: true, characterData: true });
+    titleObserver.observe(target, { childList: true, subtree: true, characterData: true });
 }
 
 // 无标题文档（text/plain、JSON 响应、图片等）：Chrome 自己拿 URL 当标签标题但 document.title
@@ -103,3 +138,6 @@ else window.addEventListener('load', fallbackTitle, true);
 
 mount();
 applyTitlePrefix();
+// document_start 时 documentElement 可能尚未解析出来（mount 直接返回、也没挂观察器）：
+// DOMContentLoaded 再兜一次，保证角标与前缀最终都在
+document.addEventListener('DOMContentLoaded', () => { mount(); applyTitlePrefix(); }, true);

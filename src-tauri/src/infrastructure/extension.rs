@@ -115,8 +115,10 @@ pub struct ExtensionManifest {
     pub description: Option<String>,
     pub version: Option<String>,
     pub manifest_version: Option<i64>,
+    /// 条目可能是字符串（"proxy"）或对象（`{"usb_devices":[...]}`，Chrome 100+ 形态），
+    /// 用 Value 容纳以免整体解析失败让冲突检测静默失效
     #[serde(default)]
-    pub permissions: Vec<String>,
+    pub permissions: Vec<serde_json::Value>,
 }
 
 impl ExtensionManifest {
@@ -124,7 +126,7 @@ impl ExtensionManifest {
     /// `chrome.proxy.settings` 接管实例代理，优先级高于启动参数 `--proxy-server`，
     /// 实例的 hosts 注入会被绕过（流量按扩展自己的代理设置走）。只检测不拦
     pub fn declares_proxy(&self) -> bool {
-        self.permissions.iter().any(|p| p == "proxy")
+        self.permissions.iter().any(|p| p.as_str() == Some("proxy"))
     }
 }
 

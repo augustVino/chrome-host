@@ -54,6 +54,10 @@ pub struct HostsRefreshResult {
     pub environment_id: String,
     pub rules: usize,
     pub updated_instances: Vec<String>,
+    /// 存活但没有代理的实例（启动时环境没有 hosts）：新规则对它们不生效，需 restart。
+    /// 旧服务端不返回该键 → 空
+    #[serde(default)]
+    pub skipped_instances: Vec<String>,
 }
 
 /// 来源：src-tauri/src/application/environment_service.rs `EnvironmentSummary`。
@@ -99,8 +103,9 @@ pub struct Instance {
     pub profile_dir: String,
     pub pid: Option<u32>,
     pub cdp_port: Option<u16>,
-    /// 实例本地代理端口（hosts 注入通道，0.8.0）；环境无 hosts / 旧服务端 → None
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 实例本地代理端口（hosts 注入通道，0.8.0）；旧服务端 → None。序列化保留 null 键：
+    /// `--json` 形态与服务端一致（jq `has()` 与 `== null` 语义不分叉）
+    #[serde(default)]
     pub proxy_port: Option<u16>,
     pub status: InstanceStatus,
     /// 启动时固化的 hosts 映射快照 JSON（服务端原样字符串，CLI 不解析）

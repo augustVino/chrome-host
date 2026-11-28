@@ -87,6 +87,17 @@ impl HostRules {
     pub fn to_snapshot_json(&self) -> String {
         serde_json::to_string(&self.0).unwrap_or_else(|_| "{}".to_string())
     }
+
+    /// 快照反序列化（启动重挂代理直接用它，不碰网络）。损坏 → 空表：
+    /// 代理照常起来（未命中直连/上游），后台刷新会把它换掉
+    pub fn from_snapshot_json(json: &str) -> Self {
+        serde_json::from_str::<BTreeMap<String, String>>(json)
+            .map(HostRules)
+            .unwrap_or_else(|e| {
+                tracing::warn!("[hosts] 实例规则快照损坏，按空表处理: {e}");
+                HostRules::default()
+            })
+    }
 }
 
 /// host 归一化：去首尾空白、去 IPv6 字面量方括号、去绝对名尾点、转小写。
@@ -99,13 +110,11 @@ fn normalize_host(host: &str) -> String {
     host.to_ascii_lowercase()
 }
 
-/// IP 校验：IPv4 点分格式；含 `:` 视为 IPv6 放行（不做 8 位段强校验）
+/// IP 校验：严格按 std 解析（IPv4 点分 / IPv6）。之前 IPv4 段只判 u16 范围会放行
+/// `10.0.0.256`，含 `:` 一律放行会把任意串当地址——两者都通过创建校验、运行时代理 502，
+/// 与前移校验的目标相悖
 pub fn is_valid_ip(value: &str) -> bool {
-    if value.contains(':') {
-        return true;
-    }
-    let parts: Vec<&str> = value.split('.').collect();
-    parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.parse::<u16>().is_ok())
+    value.parse::<std::net::Ipv4Addr>().is_ok() || value.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 /// 剔除系统/回环地址：注入会把实例内 localhost 等劫持到错误地址
@@ -197,6 +206,17 @@ bad_ip     x.com
         assert!(rules.to_snapshot_json().contains("v6.local"), "全球单播 IPv6 放行");
         assert!(!rules.to_snapshot_json().contains("link.local"), "链路本地 fe80:: 剧除");
         assert!(!rules.to_snapshot_json().contains("loop.v6"), "回环 ::1 剧除");
+    }
+
+    /// 快照往返：启动重挂代理只靠快照、不碰网络，反序列化必须无损；损坏按空表不 panic
+    #[test]
+    fn snapshot_json_roundtrip() {
+        let rules = HostRules::parse("10.1.1.1 a.internal.com\n10.1.1.2 b.internal.com\n");
+        let back = HostRules::from_snapshot_json(&rules.to_snapshot_json());
+        assert_eq!(back, rules);
+        assert_eq!(back.lookup("a.internal.com"), Some("10.1.1.1"));
+        assert_eq!(HostRules::from_snapshot_json("not json"), HostRules::default());
+        assert_eq!(HostRules::from_snapshot_json("{}"), HostRules::default());
     }
 
     /// 任意 http(s) URL 合法（响应体按 hosts 文本解析）；其他协议/非 URL 拒绝

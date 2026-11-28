@@ -63,9 +63,14 @@ pub fn describe_invalid_path(path: &Path) -> String {
 pub fn default_candidates() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        vec![PathBuf::from(
+        let mut v = vec![PathBuf::from(
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        )]
+        )];
+        // 用户级安装（Chrome 安装器默认落 ~/Applications）；`which google-chrome` 对 .app 无效
+        if let Some(home) = std::env::var_os("HOME") {
+            v.push(PathBuf::from(home).join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+        }
+        v
     }
     #[cfg(target_os = "windows")]
     {
@@ -232,8 +237,16 @@ fn parse_version_line(line: &str) -> Option<&str> {
 
 /// 旧版遗留目录清理：`<app_data>/kernel/`（CfT 下载落点，约 150MB+）整目录删除。
 /// 幂等：不存在视为已清理返回 false；删除失败只告警不阻断启动（旧目录留着
-/// 只占磁盘，不影响功能）
-pub fn prune_legacy_kernel_dir(root: &Path) -> bool {
+/// 只占磁盘，不影响功能）。`skip` = true 时本次跳过：升级瞬间若还有 0.7.x 的 CfT
+/// 实例在运行，删掉内核目录会让它们新开标签全部崩溃（Helper 已不存在）——
+/// 留到下次没有存活实例的启动再清
+pub fn prune_legacy_kernel_dir(root: &Path, skip: bool) -> bool {
+    if skip {
+        if root.join("kernel").is_dir() {
+            tracing::info!("[chrome] 仍有 0.7.x 内核实例在运行，本次跳过旧内核目录清理");
+        }
+        return false;
+    }
     let dir = root.join("kernel");
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => true,
@@ -405,13 +418,13 @@ mod tests {
         let keep = root.join("manager.db");
         std::fs::write(&keep, b"db").unwrap();
 
-        assert!(prune_legacy_kernel_dir(&root), "首次清理应删除");
+        assert!(prune_legacy_kernel_dir(&root, false), "首次清理应删除");
         assert!(!root.join("kernel").exists(), "kernel 目录整体移除");
         assert!(keep.exists(), "root 下其他文件不受影响");
 
-        assert!(!prune_legacy_kernel_dir(&root), "二次调用：目录已不存在 → false");
+        assert!(!prune_legacy_kernel_dir(&root, false), "二次调用：目录已不存在 → false");
         // root 本身不存在也不 panic
-        assert!(!prune_legacy_kernel_dir(&root.join("nonexistent")));
+        assert!(!prune_legacy_kernel_dir(&root.join("nonexistent"), false));
     }
 
     /// 真机冒烟（本机装了 google-chrome 才跑，否则跳过）：生产默认候选 + which 链路
