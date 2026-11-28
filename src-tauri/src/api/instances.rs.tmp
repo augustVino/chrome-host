@@ -155,16 +155,6 @@ pub async fn cdp(
     Ok(Json(json!(endpoint)))
 }
 
-/// GET /api/v1/instances/{id}/diagnostics：页面诊断快照透传
-/// （实例未运行/无 http 页 → 409 DIAGNOSTICS_UNAVAILABLE）
-pub async fn diagnostics(
-    State(state): State<ApiState>,
-    Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let view = state.instance_service.diagnostics(&id).await?;
-    Ok(Json(view))
-}
-
 #[derive(Deserialize)]
 pub struct ConsoleQuery {
     /// error / warning / info / debug / log（缺省全量）

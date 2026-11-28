@@ -84,7 +84,7 @@ pub async fn get_config(
 
 /// PUT /api/v1/extensions/:id/config?environmentId=：body 即配置 JSON 对象（整体覆盖）。
 /// 仅声明 configFile 的 system 物化扩展可配置（否则 400 EXTENSION_CONFIG_INVALID）；
-/// 体 ≤64KB；net-rules 写入时同步做 DNR 可编译校验。对新启动实例生效。
+/// 体 ≤64KB。对新启动实例生效。
 pub async fn put_config(
     State(state): State<ApiState>,
     Path(id): Path<String>,
