@@ -35,7 +35,19 @@ impl Upstream {
             UpstreamScheme::Http => "http",
             UpstreamScheme::Socks5 => "socks5",
         };
-        format!("{scheme}://{}:{}", self.host, self.port)
+        // IPv6 字面量的 authority 必须带方括号（否则 `http://::1:8899` 不是合法 URL，
+        // reqwest 的 hosts 拉取会报「上游代理无效」）
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        format!("{scheme}://{host}:{}", self.port)
+    }
+
+    /// 上游是否在本机回环。回环上游的端口若与某个实例代理端口相同，未命中流量会
+    /// 连回实例代理自己（或另一个实例代理）形成递归直到 fd 耗尽——保存时与建连时
+    /// 都要据此拦（见 ProxyRegistry::set_upstream / server::connect_upstream）
+    pub fn is_loopback(&self) -> bool {
+        self.host.eq_ignore_ascii_case("localhost")
+            || self.host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+            || self.host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
     }
 }
 
@@ -63,10 +75,17 @@ pub fn parse_upstream(raw: &str) -> Result<Option<Upstream>, String> {
     if host.is_empty() {
         return Err(format!("upstreamProxy 缺少主机: {raw}"));
     }
+    // 非特殊 scheme（socks5）的空路径是 ""，特殊 scheme 是 "/"
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return Err(format!("upstreamProxy 只接受 scheme://host[:port]，不接受路径 / 查询串: {raw}"));
+    }
     let port = url.port().unwrap_or(match scheme {
         UpstreamScheme::Http => 80,
         UpstreamScheme::Socks5 => 1080,
     });
+    if port == 0 {
+        return Err(format!("upstreamProxy 端口不能为 0: {raw}"));
+    }
     Ok(Some(Upstream { scheme, host, port }))
 }
 
@@ -81,7 +100,7 @@ pub async fn dial_via_upstream(
     let mut stream = connect_tcp(upstream, timeout).await?;
     match upstream.scheme {
         UpstreamScheme::Http => http_connect_tunnel(&mut stream, host, port, timeout).await?,
-        UpstreamScheme::Socks5 => socks5_handshake(&mut stream, host, port).await?,
+        UpstreamScheme::Socks5 => socks5_handshake(&mut stream, host, port, timeout).await?,
     }
     Ok(stream)
 }
@@ -117,8 +136,10 @@ async fn http_connect_tunnel(
     port: u16,
     timeout: Duration,
 ) -> std::io::Result<()> {
+    // IPv6 字面量的 authority 必须带方括号（split_host_port 已去掉），否则 `CONNECT 2606::1:443` 非法
+    let authority = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     stream
-        .write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes())
+        .write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
         .await?;
     let mut buf = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
@@ -140,7 +161,7 @@ async fn http_connect_tunnel(
     let head = String::from_utf8_lossy(&buf);
     let status_line = head.lines().next().unwrap_or_default().to_string();
     // 状态行第二段必须是 200（"200 Connection established"）；逐字节读无越界风险
-    if !status_line.split_whitespace().nth(1).is_some_and(|c| c == "200") {
+    if status_line.split_whitespace().nth(1) != Some("200") {
         return Err(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             format!("上游代理拒绝 CONNECT {host}:{port}: {status_line}"),
@@ -149,8 +170,38 @@ async fn http_connect_tunnel(
     Ok(())
 }
 
-/// SOCKS5 上游（无认证）：问候 `05 01 00` → `05 00`；CONNECT 域名型地址 → 成功应答
-async fn socks5_handshake(stream: &mut TcpStream, host: &str, port: u16) -> std::io::Result<()> {
+/// SOCKS5 上游（无认证）：问候 `05 01 00` → `05 00`；CONNECT（域名 / IPv4 / IPv6 按字面量
+/// 选 ATYP）→ 成功应答。整个握手与 http 上游同构地整体限时：上游 accept 后假死
+/// 不能让每条连接挂到 Chrome 自己放弃
+async fn socks5_handshake(
+    stream: &mut TcpStream,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let host = host.trim_matches(['[', ']']).to_string();
+    let host_bytes = host.as_bytes();
+    if host_bytes.len() > 255 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "目标主机名过长（SOCKS5 域名型上限 255）",
+        ));
+    }
+    tokio::time::timeout(timeout, socks5_exchange(stream, &host, host_bytes, port))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "等待上游 SOCKS5 代理应答超时")
+        })?
+}
+
+/// 握手报文交换（由 socks5_handshake 整体限时）
+async fn socks5_exchange(
+    stream: &mut TcpStream,
+    host: &str,
+    host_bytes: &[u8],
+    port: u16,
+) -> std::io::Result<()> {
+    // 问候：VER=5 NMETHODS=1 METHODS=00（无认证）→ 应答 05 00
     stream.write_all(&[0x05, 0x01, 0x00]).await?;
     let mut greet = [0u8; 2];
     stream.read_exact(&mut greet).await?;
@@ -160,16 +211,21 @@ async fn socks5_handshake(stream: &mut TcpStream, host: &str, port: u16) -> std:
             "上游 SOCKS5 代理不接受无认证连接",
         ));
     }
-    let host_bytes = host.as_bytes();
-    if host_bytes.len() > 255 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "目标主机名过长（SOCKS5 域名型上限 255）",
-        ));
+    // CONNECT：地址字段按字面量类型选 ATYP——IP 字面量送 0x01/0x04 字节（交给上游按域名
+    // "解析"一个 IP 字面量并不可靠），域名才用 0x03 由上游解析
+    let mut req = Vec::with_capacity(22);
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&v4.octets());
+    } else if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        req.push(0x04);
+        req.extend_from_slice(&v6.octets());
+    } else {
+        req.push(0x03);
+        req.push(host_bytes.len() as u8);
+        req.extend_from_slice(host_bytes);
     }
-    let mut req = Vec::with_capacity(7 + host_bytes.len());
-    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
-    req.extend_from_slice(host_bytes);
     req.extend_from_slice(&port.to_be_bytes());
     stream.write_all(&req).await?;
     let mut head = [0u8; 4];

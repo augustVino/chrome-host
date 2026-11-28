@@ -37,8 +37,8 @@ chrome-host status
 | 实例 Instance | 该环境的一次隔离运行：独立 user-data-dir + 动态 CDP 端口 + 进程级 hosts 注入 + 登录态克隆 | `ins_xxx` |
 
 - 一个环境可并行多个实例，互不干扰（独立 profile）。
-- hosts 与登录态都在**实例启动时**固化；改环境配置要重启实例才生效。
-- hosts 注入走每实例本地代理（`--proxy-server`），不改系统 hosts；环境 hosts 源支持本地文本（`--hosts-text`/`--hosts-file`）与远程 URL（`--hosts-url`）两种，创建即校验；`env hosts refresh` 可热更新运行中实例。
+- 登录态在**实例启动时**固化，换登录态要重启实例；hosts 改动**热更新**带代理的运行中实例（刷新页面即生效），只有「启动时环境没有 hosts」的实例例外（它没有代理，需 `instance restart`）。
+- hosts 注入走每实例本地代理（`--proxy-server`），不改系统 hosts；环境 hosts 源支持本地文本（`--hosts-text`/`--hosts-file`）与远程 URL（`--hosts-url`）两种，创建即校验；`env hosts refresh` 可热更新运行中实例（响应 `skippedInstances` 列出启动时无 hosts、需 restart 的实例）。hosts 源在内网且本机需代理出网时，先 `settings update --upstream-proxy http://127.0.0.1:<端口>`（hosts 拉取与未命中流量都经它）。
 
 ## 主工作流：用户指定环境排查问题
 
@@ -78,7 +78,7 @@ chrome-host instance list --env <envId> --json
 chrome-host instance open <insId> "https://xxx.example.com/path"
 ```
 
-URL 必须 http:// 或 https:// 开头（本地校验，非法 exit 2 且请求不发出）。查看已开页面：`chrome-host instance tabs <insId> --json`（返回 id/url/title）。
+URL 必须 http:// 或 https:// 开头（本地校验，非法 exit 2 且请求不发出）。查看已开页面：`chrome-host instance tabs <insId> --json`（返回 id/url/title；**title 带 `[环境名 #N] ` 前缀**——环境区分用，按标题匹配/断言时用 `contains`/`endsWith`，不要 `startsWith` 页面标题）。
 
 ### 4. 需要登录 → 停下等人工
 

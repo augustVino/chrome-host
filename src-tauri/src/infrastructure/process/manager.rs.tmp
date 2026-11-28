@@ -28,11 +28,12 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
     ];
     if let Some(port) = spec.proxy_port {
         // hosts 注入走本地正向代理：查表在代理内完成，规则热更新即刻生效。
-        // bypass 用 <-loopback> 显式保留回环字面量的直连（Chrome 对显式代理
-        // 默认会把 127.0.0.1 也送进代理，CDP/本地调试页需要绕开）；localhost
-        // 与 127.0.0.1 再列一次是跨版本保险
+        // 回环绕过：Chrome 新版对回环地址隐式绕过代理，但 <-loopback> 会把这个隐式规则
+        // **移除**（Puppeteer 用它让 localhost 走代理）——之前的写法等于只绕过两个名字、
+        // 把 [::1] / 127.0.0.x 送进代理。这里不用 <-loopback>，并把常见回环名显式列出
+        // 作跨版本保险：本地调试页 / CDP 端口不经代理（映射目标不可能是回环，无损失）
         args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
-        args.push("--proxy-bypass-list=<-loopback>;localhost;127.0.0.1".to_string());
+        args.push("--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_string());
     }
     args.extend(spec.extra_args.iter().cloned());
     args
@@ -56,6 +57,8 @@ pub trait ProcessManager: Send + Sync {
 
     /// 探活：进程存在 且 命令行包含本实例 profile_dir（防 pid 复用误判）
     fn is_alive(&self, pid: u32, profile_dir: &Path) -> Result<bool, AppError>;
+    /// 进程存在 且 命令行包含 needle（如旧内核目录路径，用于「升级时实例仍在跑」判断）
+    fn command_line_contains(&self, pid: u32, needle: &str) -> bool;
 }
 
 /// 已 spawn 但尚未挂 watcher 的 Child 暂存。
@@ -115,6 +118,10 @@ impl ProcessManager for DefaultProcessManager {
 
     fn is_alive(&self, pid: u32, profile_dir: &Path) -> Result<bool, AppError> {
         is_alive_platform(pid, profile_dir)
+    }
+
+    fn command_line_contains(&self, pid: u32, needle: &str) -> bool {
+        is_alive_platform(pid, std::path::Path::new(needle)).unwrap_or(false)
     }
 }
 
@@ -342,8 +349,8 @@ mod tests {
             "代理指向实例本地端口"
         );
         assert!(
-            args.contains(&"--proxy-bypass-list=<-loopback>;localhost;127.0.0.1".to_string()),
-            "回环直连绕过代理（CDP/本地页不经代理）"
+            args.contains(&"--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_string()),
+            "回环直连绕过代理（CDP/本地页不经代理；不用 <-loopback>，它会移除 Chrome 的隐式回环绕过）"
         );
         let proxy_at = args.iter().position(|a| a.starts_with("--proxy-server=")).unwrap();
         let extra_start = args.iter().position(|a| a == "--window-size=1280,800").unwrap();

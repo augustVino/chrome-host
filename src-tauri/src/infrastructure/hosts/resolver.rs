@@ -120,7 +120,11 @@ pub async fn fetch_remote_via(url: &str, upstream: Option<&str>) -> Result<HostR
         .map_err(|e| {
             AppError::business(500, "HOSTS_FETCH_FAILED", format!("HTTP 请求失败: {e}"))
         })?;
-    let text = resp.text().await?;
+    // body 中途断连同样归 HOSTS_FETCH_FAILED（否则走 From<reqwest::Error> 变 INTERNAL_ERROR：
+    // CLI exit 1、MCP 得内部错误，与连接失败同因不同码）
+    let text = resp.text().await.map_err(|e| {
+        AppError::business(500, "HOSTS_FETCH_FAILED", format!("读取 hosts 源响应体失败: {e}"))
+    })?;
     Ok(HostRules::parse(&text))
 }
 

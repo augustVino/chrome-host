@@ -60,11 +60,11 @@ export default function SettingsPage() {
   }, [settings, startUrl]);
 
   useEffect(() => {
-    if (settings && chromePath === null) setChromePath(settings.chromePath);
+    if (settings && chromePath === null) setChromePath(settings.chromePath ?? '');
   }, [settings, chromePath]);
 
   useEffect(() => {
-    if (settings && upstreamProxy === null) setUpstreamProxy(settings.upstreamProxy);
+    if (settings && upstreamProxy === null) setUpstreamProxy(settings.upstreamProxy ?? '');
   }, [settings, upstreamProxy]);
 
   useEffect(() => {
@@ -105,18 +105,22 @@ export default function SettingsPage() {
   const saveChromePath = useCallback(async () => {
     if (chromePath === null) return;
     setSavingChromePath(true);
-    await updateSettings({ chromePath: chromePath.trim() });
+    // 错误（如路径不存在 400 CHROME_PATH_INVALID）由 store.updateSettings 统一 Toast；成功才正向提示
+    if (await updateSettings({ chromePath: chromePath.trim() })) {
+      showToast('ok', chromePath.trim() ? 'Chrome 路径已保存，重启应用后生效' : '已恢复自动探测，重启应用后生效');
+    }
     setSavingChromePath(false);
-    // 错误（如路径不存在 400 CHROME_PATH_INVALID）由 store.updateSettings 统一 Toast
-  }, [chromePath, updateSettings]);
+  }, [chromePath, updateSettings, showToast]);
 
   const saveUpstreamProxy = useCallback(async () => {
     if (upstreamProxy === null) return;
     setSavingUpstream(true);
-    await updateSettings({ upstreamProxy: upstreamProxy.trim() });
+    // 错误（非法 scheme / 带认证 / 指向实例代理端口 400 UPSTREAM_PROXY_INVALID）由 store 统一 Toast
+    if (await updateSettings({ upstreamProxy: upstreamProxy.trim() })) {
+      showToast('ok', upstreamProxy.trim() ? '上游代理已生效（运行中实例无需重启）' : '已改为直连（运行中实例无需重启）');
+    }
     setSavingUpstream(false);
-    // 错误（非法 scheme / 带认证 400 UPSTREAM_PROXY_INVALID）由 store.updateSettings 统一 Toast
-  }, [upstreamProxy, updateSettings]);
+  }, [upstreamProxy, updateSettings, showToast]);
 
   const toggleAutoStart = useCallback(async () => {
     const next = !(autoStart ?? false);

@@ -65,6 +65,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 3. **时间戳**为 Unix epoch 毫秒。
 4. **内核 = 本机 Google Chrome**（自动探测或 Settings `chromePath` 指定）——找不到时 `create_instance` 返回 `KERNEL_NOT_READY`，复杂任务可先调 `kernel_status` 预判。
 5. 扩展启停只影响**之后启动的实例**；实例创建非幂等（每次新增一个）。可选 `name` 在同环境内唯一——重名创建会得到 409，可先 `list_instances` 查名再建。
+6. **MCP 不暴露 Settings**（`upstreamProxy` / `chromePath` 等）：改上游代理请走 REST `PUT /api/v1/settings`、CLI `settings update` 或 GUI。hosts 文本的修改也只有 REST `PATCH /environments/{id}` / CLI `env update`（`refresh_hosts` 只重拉不改文本）。
 
 - [工具总览（70 个）](#工具总览70-个)
 
@@ -98,7 +99,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `delete_environment` | `environmentId` | 删除环境（有运行中实例 → 409，可先 `stop_all_for_environment`） |
 | `set_keep_alive` | `environmentId`, `keepAlive: bool` | 实例意外退出自动重启（60s 窗口 3 次熔断） |
 | `stop_all_for_environment` | `environmentId` | 停止环境全部运行中实例（删除环境前置操作），返回停止的 id 列表 |
-| `refresh_hosts` | `environmentId` | 重拉 remote 源 hosts 并**热更新**该环境全部运行中实例的代理（刷新页面即生效，无需重启）；返回 `{environmentId, rules, updatedInstances}`。local 源 → 400 `HOSTS_SOURCE_INVALID`；拉取失败 → `HOSTS_FETCH_FAILED`，运行中实例保持旧规则 |
+| `refresh_hosts` | `environmentId` | 重拉 remote 源 hosts 并**热更新**该环境带代理的运行中实例（刷新页面即生效，无需重启；启动时无 hosts 的实例没有代理，不在 `updatedInstances` 内，需重启实例）；返回 `{environmentId, rules, updatedInstances, skippedInstances}`（`skippedInstances` = 启动时无 hosts、没有代理的运行中实例，新规则对它们不生效，需 `restart_instance`）。local 源 → 400 `HOSTS_SOURCE_INVALID`；拉取失败 → `HOSTS_FETCH_FAILED`，运行中实例保持旧规则 |
 | `activity` | `environmentId`；可选 `limit`（默认 50） | 环境最近事件流（创建/启动/停止/hosts 解析/快照等审计记录） |
 
 ## 实例
@@ -125,7 +126,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 
 | 工具 | 输入 | 说明 |
 |---|---|---|
-| `list_tabs` | `instanceId` | 全部页面标签（id/url/title，仅 page 类型） |
+| `list_tabs` | `instanceId` | 全部页面标签（id/url/title，仅 page 类型；title 带 `[环境名 #N] ` 环境前缀，按标题匹配用 contains） |
 | `open_tab` | `instanceId`, `url`（须含协议） | 新开标签页并导航 |
 | `navigate` | `instanceId`, `tabId`, `url` | 导航既有标签页（new+close 组合近似：丢失旧页历史；**推荐改用 `page_navigate`**——同 tab 内导航保留历史，本工具保留给兼容） |
 

@@ -51,6 +51,9 @@ const RUNTIME_ERROR_CODES: &[&str] = &[
     "CDP_PORT_UNAVAILABLE",
     "CDP_CONNECTION_FAILED",
     "HOSTS_FETCH_FAILED",
+    // hosts 源为空（Local 文本无有效行 / Remote 返回空 body）：环境配置问题而非内部错误，
+    // 与 HOSTS_FETCH_FAILED 同属「可修配置后重试」的运行时错误
+    "HOSTS_EMPTY",
     // page 控制族：Input 派发失败 / 工具预算超时 / 页内 eval 失败 /
     // CDP 发送失败——均为已知运行时故障，不落入 GENERAL 兜底；导航失败
     //（Page.navigate errorText，net::ERR_*）同为运行时故障
@@ -249,6 +252,16 @@ mod tests {
             (
                 "500 HOSTS_FETCH_FAILED",
                 api(500, "HOSTS_FETCH_FAILED"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "500 HOSTS_EMPTY",
+                api(500, "HOSTS_EMPTY"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "409 PROXY_PORT_UNAVAILABLE（代理端口被占；按 409 族归类）",
+                api(409, "PROXY_PORT_UNAVAILABLE"),
                 ExitCode::RUNTIME,
             ),
             // —— page 控制族：按 status 归类（404→3 / 409→5 / 400·422→7）——

@@ -114,7 +114,7 @@ fn main() {
             // 后需重启应用才生效（定位器无状态通知机制；Settings 页已明示）
             let chrome_path = settings_service.get()?.chrome_path;
             // 上游代理（启动期一次读取；保存时 api handler 即时切换）：须早于 reattach_proxies
-            // 生效，后者会拉 hosts
+            // 生效，后者在后台刷新 hosts 时要用它做出口
             let initial_upstream = settings_service.get()?.upstream_proxy;
             let chrome = Arc::new(ChromeLocator::new(
                 (!chrome_path.is_empty()).then(|| std::path::PathBuf::from(chrome_path)),
@@ -242,13 +242,17 @@ fn main() {
             // 孤儿物化目录对账（删除编排补齐前的历史残留，一次清）
             instance_service.prune_orphan_generated_extensions();
             // 旧版 CfT 内核目录（~150MB+）清理：0.8.0 起内核换系统 Chrome，不再需要
-            if prune_legacy_kernel_dir(&paths.root) {
+            // 升级瞬间若还有 0.7.x 内核实例在跑，这次不删（见 prune_legacy_kernel_dir）
+            let legacy_alive = instance_service.legacy_kernel_instances_alive(&paths.root.join("kernel"));
+            if prune_legacy_kernel_dir(&paths.root, legacy_alive) {
                 tracing::info!("已清理旧版 Chrome for Testing 内核目录");
             }
             // 存活实例重挂常驻诊断 watcher（应用重启丢进程内 registry）
             instance_service.reattach_diagnostics_watchers();
-            // 存活实例重挂代理（Chrome 仍指向 --proxy-server 端口，代理不在则全部请求失败）
-            tauri::async_runtime::block_on(instance_service.reattach_proxies());
+            // 存活实例重挂代理（Chrome 仍指向 --proxy-server 端口，代理不在则全部请求失败）。
+            // 按 DB 快照起代理、不做网络 I/O（窗口/托盘/API 的出现不依赖 hosts 源可达），
+            // 最新规则由它在后台刷新 + 热更新收敛
+            tauri::async_runtime::block_on(Arc::clone(&instance_service).reattach_proxies());
             // Capturing 卡死状态恢复（mark_capturing 与 mark_ready 之间崩溃遗留）
             profile_service.recover_stale_capturing();
 
