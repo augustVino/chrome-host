@@ -8,6 +8,8 @@ export default defineConfig({
   description:
     'Chrome 浏览器多环境管理工具：环境隔离 · 登录态快照 · hosts 注入 · CDP 自动化',
   base: '/chrome-host/',
+  // 内部工程交接文档只在仓库里，不发布到站点（vitepress 默认会把所有 md 渲染成页面）
+  srcExclude: ['v0.8.0-system-chrome-handoff.md'],
   themeConfig: {
     nav: [
       { text: '指南', link: '/guide/quickstart' },
