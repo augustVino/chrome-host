@@ -44,6 +44,8 @@ export interface Instance {
   /** 可选实例名（同环境内唯一）；旧版应用无此字段 */
   name?: string | null;
   environmentId: string;
+  /** 实例本地代理端口（hosts 注入通道，0.8.0）；环境无 hosts / 旧版应用 → null/缺失 */
+  proxyPort?: number | null;
   loginProfileId: string | null;
   profileDir: string;
   pid: number | null;
@@ -121,6 +123,9 @@ export interface AppSettings {
   remoteAccessToken: string;
   /** 系统 Google Chrome 可执行文件路径（空 = 自动探测） */
   chromePath: string;
+  /** 上游代理（空 = 直连；http://host[:port] / socks5://host[:port]）：实例内未命中 hosts 的流量
+   *  与 hosts 源拉取经它；命中 hosts 的流量永远直连映射 IP。保存即生效，无需重启 */
+  upstreamProxy: string;
 }
 
 /** 远程接入隧道状态（GET /remote-access/status） */
@@ -159,7 +164,7 @@ export interface Extension {
   sourcePath: string;
   enabled: boolean;
   status: 'ready' | 'missing' | 'invalid';
-  /** 仅声明 configFile 的内置物化扩展为 true（如 net-rules），可经 config API 写入 */
+  /** 声明了 configFile 的物化扩展为 true（0.8.0 内置无），可经 config API 写入 */
   configurable: boolean;
   /** 配置语法参考外链（仅 configurable 扩展非空） */
   configDocsUrl: string[] | null;

@@ -48,6 +48,13 @@ pub enum SettingsCommands {
         /// 全局默认起始页；空串合法（= 未配置，启动打开 about:blank）
         #[arg(long, value_name = "URL")]
         start_url: Option<String>,
+        /// 系统 Google Chrome 可执行文件路径；空串 = 自动探测（改后需重启应用生效）
+        #[arg(long, value_name = "PATH")]
+        chrome_path: Option<String>,
+        /// 上游代理（http://host[:port] 或 socks5://host[:port]）；空串 = 直连。未命中 hosts 的
+        /// 实例流量与 hosts 源拉取经它，命中 hosts 的流量永远直连映射 IP；保存即生效
+        #[arg(long, value_name = "URL")]
+        upstream_proxy: Option<String>,
     },
 }
 
@@ -64,6 +71,8 @@ pub fn run(
             env_label_position,
             env_label_color,
             start_url,
+            chrome_path,
+            upstream_proxy,
         } => update(
             globals,
             client,
@@ -71,6 +80,8 @@ pub fn run(
             env_label_position.as_deref(),
             env_label_color.as_deref(),
             start_url.as_deref(),
+            chrome_path.as_deref(),
+            upstream_proxy.as_deref(),
         ),
     }
 }
@@ -86,6 +97,8 @@ fn settings_kv_pairs(s: &AppSettingsView) -> Vec<(String, String)> {
         ("remoteAccessEnabled".into(), s.remote_access_enabled.to_string()),
         ("remoteAccessSshTarget".into(), s.remote_access_ssh_target.clone()),
         ("remoteAccessToken".into(), s.remote_access_token.clone()),
+        ("chromePath".into(), s.chrome_path.clone()),
+        ("upstreamProxy".into(), s.upstream_proxy.clone()),
     ]
 }
 
@@ -113,15 +126,19 @@ fn update(
     env_label_position: Option<&str>,
     env_label_color: Option<&str>,
     start_url: Option<&str>,
+    chrome_path: Option<&str>,
+    upstream_proxy: Option<&str>,
 ) -> Result<(), CliError> {
     if developer_mode.is_none()
         && env_label_position.is_none()
         && env_label_color.is_none()
         && start_url.is_none()
+        && chrome_path.is_none()
+        && upstream_proxy.is_none()
     {
         return Err(CliError::Local(
             "至少提供一个要更新的字段：--developer-mode / --env-label-position / \
-             --env-label-color / --start-url"
+             --env-label-color / --start-url / --chrome-path / --upstream-proxy"
                 .into(),
         ));
     }
@@ -143,12 +160,20 @@ fn update(
             serde_json::Value::String(v.to_string()),
         );
     }
+    // 以下三项空串原样透传（服务端语义「空 = 未配置/直连/自动探测」）：AppSettings
+    // 字段是非 Option String，空串本身即合法值，无需 null 中转
     if let Some(v) = start_url {
-        // 空串原样透传（服务端语义「空 = 未配置，打开 about:blank」）：与 env
-        // update 的 nullable() 置空映射不同——AppSettings 字段是非 Option String，
-        // 空串本身即合法值，无需 null 中转
         body.insert(
             "defaultStartUrl".into(),
+            serde_json::Value::String(v.to_string()),
+        );
+    }
+    if let Some(v) = chrome_path {
+        body.insert("chromePath".into(), serde_json::Value::String(v.to_string()));
+    }
+    if let Some(v) = upstream_proxy {
+        body.insert(
+            "upstreamProxy".into(),
             serde_json::Value::String(v.to_string()),
         );
     }

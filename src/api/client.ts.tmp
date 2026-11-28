@@ -15,7 +15,7 @@ const ERROR_TEXT: Record<string, string> = {
   HOSTS_SOURCE_INVALID: 'hosts 配置源须为 http(s):// 开头的合法 URL',
   HOSTS_FETCH_FAILED: 'hosts 配置拉取失败（源不可达或服务异常）',
   HOSTS_EMPTY: 'hosts 配置为空（源无有效记录）',
-  KERNEL_NOT_READY: '浏览器内核未就绪',
+  KERNEL_NOT_READY: '未找到 Google Chrome（或 chromePath 失效）',
   INSTANCE_START_FAILED: '浏览器启动失败（CDP 未就绪）',
   INSTANCE_ALREADY_RUNNING: '实例已在运行',
   INSTANCE_NOT_RUNNING: '实例未在运行',

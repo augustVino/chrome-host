@@ -34,7 +34,7 @@ interface AppStore {
   fetchSettings: () => Promise<void>;
   extensions: Extension[];
   fetchExtensions: () => Promise<void>;
-  updateSettings: (patch: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string }) => Promise<void>;
+  updateSettings: (patch: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string; upstreamProxy?: string }) => Promise<void>;
   fetchKernel: () => Promise<void>;
   initEvents: () => Promise<() => void>;
 }
@@ -119,7 +119,7 @@ export const useStore = create<AppStore>((set, get) => ({
     }
   },
 
-  updateSettings: async (patch: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string }) => {
+  updateSettings: async (patch: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string; upstreamProxy?: string }) => {
     try {
       set({ settings: (await api.updateSettings(patch)) as AppSettings });
     } catch (e) {
