@@ -40,3 +40,6 @@ docs/reference/
 # 子任务交接文档（lead/subagent 工作文档，不入库）
 HANDOFF.md
 TASK_*.md
+
+# 工具写文件残留的原子写临时副本（与原文件逐字节相同，误入库先例：911f754/e6392d0 带入 234 个）
+*.tmp
