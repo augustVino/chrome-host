@@ -329,7 +329,9 @@ impl InstanceService {
         }
 
         // 扩展加载：System（物化管道注入运行时配置）+ enabled 用户扩展，统一由
-        // ExtensionService 解析；全部不可用时不含 --load-extension，不阻断启动。
+        // ExtensionService 解析为目录列表；加载改在 CDP 就绪后经
+        // Extensions.loadUnpacked 逐个进行（见步骤 5b），这里只开调试开关。
+        // 全部不可用时不开开关、不发命令，不阻断启动。
         // 配置查表失败 → 空 map 降级（扩展照常加载，仅无 per-env 配置）
         let chrome_index = self
             .instances
@@ -349,17 +351,13 @@ impl InstanceService {
             .extensions
             .resolve_for_runtime(env, ins, chrome_index, &ext_configs);
         if !ext_paths.is_empty() {
-            let joined = ext_paths
-                .iter()
-                .map(|p| p.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(",");
-            extra_args.push(format!("--load-extension={}", joined));
+            // loadUnpacked 的前置开关（无此开关 Chrome 拒绝 Extensions.loadUnpacked）
+            extra_args.push("--enable-unsafe-extension-debugging".to_string());
         }
 
-        // 启动页：全局默认起始页（Settings 页配置）→ 未配置则打开 about:blank
+        // 启动页不再走命令行：改在扩展就位后经 CDP 打开（步骤 5c），
+        // 否则 content script 类扩展对首屏不生效
         let start_url = self.settings.resolve_start_url()?;
-        extra_args.push(start_url);
 
         let spec = LaunchSpec {
             executable,
@@ -388,50 +386,9 @@ impl InstanceService {
         )?;
 
         // 5. 等 CDP 就绪（不能仅凭 spawn 成功判断 Runtime 成功）
-        match cdp::client::wait_until_ready(ins.cdp_port.unwrap_or_default(), CDP_READY_TIMEOUT)
-            .await
-        {
-            Ok(v) => {
-                // 身份层注入：CDP 就绪后、置 running 前灌入保险库 Cookie。
-                // 必须先于 agent 看到.running 后的首次 open_tab；失败降级——
-                // 实例照常启动，仅丢失免登录（保证「实例永远能创建」）
-                if let Err(e) = self.inject_session_cookies(ins).await {
-                    tracing::warn!(
-                        "[session] 实例 {} Cookie 注入失败（降级为空登录态启动）: {e}",
-                        ins.id
-                    );
-                }
-                self.instances.update_runtime(
-                    &ins.id,
-                    RuntimeUpdate {
-                        status: Some(InstanceStatus::Running),
-                        started_at: Some(chrono::Utc::now().timestamp_millis()),
-                        browser_version: Some(v.browser),
-                        ..Default::default()
-                    },
-                )?;
-                self.emit("instance-started", &ins.id);
-                // 清上轮导出残留（P0-3）：export 文件生命周期 = 本轮实例——
-                // 崩溃场景（无新导出）不会把上轮 Cookie 当本轮新代提升
-                let stale = self.paths.instance_cookies(&ins.environment_id, &ins.id);
-                match std::fs::remove_file(&stale) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => tracing::warn!(
-                        "[session] 清理上轮导出残留失败（忽略）: {} - {e}",
-                        stale.display()
-                    ),
-                }
-                // 常驻诊断 watcher：置 running 后 spawn，不阻塞启动返回路径；
-                // 只订阅不操作，与外部 agent 的 CDP 会话共存
-                self.diagnostics
-                    .spawn(&ins.id, ins.cdp_port.unwrap_or_default());
-                tracing::info!(
-                    "实例启动成功: {} pid={pid} cdp={}",
-                    ins.id,
-                    ins.cdp_port.unwrap_or_default()
-                );
-            }
+        let cdp_port = ins.cdp_port.unwrap_or_default();
+        let version = match cdp::client::wait_until_ready(cdp_port, CDP_READY_TIMEOUT).await {
+            Ok(v) => v,
             Err(_) => {
                 // 起了但 CDP 不可达：杀进程 + 停代理 + error
                 let _ = self.process.terminate(pid);
@@ -442,7 +399,95 @@ impl InstanceService {
                     format!("实例 {} 的 CDP 端口未在超时内就绪，已回收进程", ins.id),
                 ));
             }
+        };
+
+        // 身份层注入：CDP 就绪后、置 running 前灌入保险库 Cookie。
+        // 必须先于 agent 看到.running 后的首次 open_tab；失败降级——
+        // 实例照常启动，仅丢失免登录（保证「实例永远能创建」）
+        if let Err(e) = self.inject_session_cookies(ins).await {
+            tracing::warn!(
+                "[session] 实例 {} Cookie 注入失败（降级为空登录态启动）: {e}",
+                ins.id
+            );
         }
+
+        // 5b. 扩展加载（在启动页之前，content script 才能作用于首屏）。
+        // 单路径失败只告警 + Activity 事件，不阻断启动（与原 --load-extension
+        // 纪律一致：个别扩展坏不应让实例起不来）；连接级失败同理降级
+        if !ext_paths.is_empty() {
+            match cdp::extensions::load_unpacked(cdp_port, &ext_paths).await {
+                Ok(results) => {
+                    for r in &results {
+                        if let Some(err) = &r.error {
+                            tracing::warn!(
+                                "[extensions] 实例 {} 扩展加载失败（跳过）: {} - {err}",
+                                ins.id,
+                                r.path.display()
+                            );
+                            self.activity.record(
+                                "warn",
+                                "extension-load-failed",
+                                Some(ins.environment_id.as_str()),
+                                Some(ins.id.as_str()),
+                                &r.path.to_string_lossy(),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "[extensions] 实例 {} 扩展加载连接失败（全部跳过）: {e}",
+                        ins.id
+                    );
+                    self.activity.record(
+                        "warn",
+                        "extension-load-failed",
+                        Some(ins.environment_id.as_str()),
+                        Some(ins.id.as_str()),
+                        &format!("CDP: {e}"),
+                    );
+                }
+            }
+        }
+
+        // 5c. 启动页：扩展就位后再开。失败即启动失败（不能让实例 running
+        // 却没有页面）——与 CDP 未就绪分支同款回收
+        if let Err(e) = open_start_page(cdp_port, &start_url).await {
+            tracing::error!("[start] 实例 {} 启动页打开失败: {e}", ins.id);
+            let _ = self.process.terminate(pid);
+            self.cleanup_failed_launch(&ins.id).await;
+            return Err(AppError::business(
+                500,
+                "INSTANCE_START_FAILED",
+                format!("实例 {} 启动页 {start_url} 打开失败，已回收进程: {e}", ins.id),
+            ));
+        }
+
+        self.instances.update_runtime(
+            &ins.id,
+            RuntimeUpdate {
+                status: Some(InstanceStatus::Running),
+                started_at: Some(chrono::Utc::now().timestamp_millis()),
+                browser_version: Some(version.browser),
+                ..Default::default()
+            },
+        )?;
+        self.emit("instance-started", &ins.id);
+        // 清上轮导出残留（P0-3）：export 文件生命周期 = 本轮实例——
+        // 崩溃场景（无新导出）不会把上轮 Cookie 当本轮新代提升
+        let stale = self.paths.instance_cookies(&ins.environment_id, &ins.id);
+        match std::fs::remove_file(&stale) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                "[session] 清理上轮导出残留失败（忽略）: {} - {e}",
+                stale.display()
+            ),
+        }
+        // 常驻诊断 watcher：置 running 后 spawn，不阻塞启动返回路径；
+        // 只订阅不操作，与外部 agent 的 CDP 会话共存
+        self.diagnostics.spawn(&ins.id, cdp_port);
+        tracing::info!("实例启动成功: {} pid={pid} cdp={cdp_port}", ins.id);
 
         Ok(self.instances.get(&ins.id)?)
     }
@@ -555,55 +600,6 @@ impl InstanceService {
     pub async fn restart(&self, id: &str) -> Result<Instance, AppError> {
         self.stop(id).await?;
         self.start(id).await
-    }
-
-    /// 页面诊断查询：对第一个 http(s) page target 做一次短连接 evaluate，
-    /// 透传页面扩展挂载的 __chromeHostDiagnostics 快照。连接即用即弃，
-    /// 常驻 console/network 订阅走常驻诊断 watcher。
-    /// 409 DIAGNOSTICS_UNAVAILABLE：实例未运行，或无 http(s) 页面目标；
-    /// diagnostics: null = 页面未注入（实例启动早于扩展加载，或目标页不运行
-    /// content script）。
-    pub async fn diagnostics(&self, id: &str) -> Result<serde_json::Value, AppError> {
-        let ins = self.reconciler.reconciled(id).await?;
-        if ins.status != InstanceStatus::Running {
-            return Err(AppError::conflict(
-                "DIAGNOSTICS_UNAVAILABLE",
-                format!("实例 {id} 未在运行，页面诊断仅对运行中实例可用"),
-            ));
-        }
-        let port = ins
-            .cdp_port
-            .ok_or_else(|| AppError::internal("实例缺少 CDP 端口"))?;
-        let targets = cdp::client::list_targets(port).await?;
-        let target = pick_diagnostic_target(&targets).ok_or_else(|| {
-            AppError::conflict(
-                "DIAGNOSTICS_UNAVAILABLE",
-                "无可诊断的页面目标（需先在实例内打开 http(s) 页面）",
-            )
-        })?;
-        // 页面级 WS 端点为 ws://.../devtools/page/<targetId>（Chrome 稳定约定，
-        // 与 /json 返回的 webSocketDebuggerUrl 同构），免扩 Target 结构
-        let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/{}", target.id);
-        let conn = CdpConnection::connect_ws(&ws_url, Duration::from_secs(5)).await?;
-        let resp: serde_json::Value = conn
-            .send(
-                "Runtime.evaluate",
-                serde_json::json!({
-                    "expression": "__chromeHostDiagnostics",
-                    "returnByValue": true
-                }),
-                None,
-            )
-            .await?;
-        // result.value 缺席 = undefined（扩展未注入）；exceptionDetails 不可能
-        // 出现（纯变量读取），出现连接级错误已在 send 内归为 CDP_COMMAND_FAILED
-        let diagnostics = resp.get("result").and_then(|r| r.get("value")).cloned();
-        Ok(serde_json::json!({
-            "instanceId": ins.id,
-            "targetId": target.id,
-            "targetUrl": target.url,
-            "diagnostics": diagnostics,
-        }))
     }
 
     /// 身份层注入：把环境保险库 Cookie 灌入刚就绪的实例（browser 级，无需 page）。
@@ -997,13 +993,32 @@ fn map_insert_unique_violation(e: AppError, name: &Option<String>) -> AppError {
     }
 }
 
-/// 诊断目标选择：第一个 http(s) page。过滤 chrome-extension:// 内部页（dev 环境
-/// 代理扩展常驻 options 页，会抢占「第一个 page」）与 about:blank（content script
-/// 不注入，读到的只有 undefined）——单页操作场景下首个 http 页即 agent 所在页面。
-fn pick_diagnostic_target(targets: &[cdp::client::Target]) -> Option<&cdp::client::Target> {
-    targets.iter().find(|t| {
-        t.target_type == "page" && (t.url.starts_with("http://") || t.url.starts_with("https://"))
-    })
+/// 启动页：记下现有 page target → `Target.createTarget(start_url)` → 关掉先前的
+/// page target（Chrome 启动自带的 about:blank 等，用户不应看到两个窗口）。
+///
+/// 为什么先 create 后 close：先全关再开，中间存在零窗口瞬间——macOS 关最后
+/// 一窗不退进程，但 Windows/Linux 上 Chrome 会在最后一个窗口关闭时退出，
+/// 实例直接死掉。先开后关则始终有窗口存活。
+///
+/// - `about:blank`：不开新页也不关初始页（用户看到的就是空白页，关了反而
+///   可能触发上述退出）；
+/// - 旧页关闭失败忽略（用户可能已手动关）；
+/// - createTarget 失败原样上抛（调用方按启动失败回收）。
+async fn open_start_page(port: u16, start_url: &str) -> Result<(), AppError> {
+    if start_url == super::settings_service::FALLBACK_START_PAGE {
+        return Ok(());
+    }
+    let existing: Vec<String> = cdp::client::list_targets(port)
+        .await?
+        .into_iter()
+        .filter(|t| t.target_type == "page")
+        .map(|t| t.id)
+        .collect();
+    cdp::client::new_target(port, start_url).await?;
+    for id in existing {
+        let _ = cdp::client::close_target(port, &id).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1150,27 +1165,79 @@ mod tests {
         assert_eq!(passed.status(), 500, "非约束错误原样透传（Db 默认 500）");
     }
 
-    /// 诊断目标选择：扩展内部页与空白页让位，首个 http(s) 页胜出；
-    /// 全非 http → None（调用方转 409 DIAGNOSTICS_UNAVAILABLE）
-    #[test]
-    fn pick_diagnostic_target_prefers_first_http_page() {
-        let mk = |ty: &str, url: &str| cdp::client::Target {
-            id: format!("t_{url}"),
-            target_type: ty.into(),
-            title: String::new(),
-            url: url.into(),
-        };
-        let targets = vec![
-            mk("page", "chrome-extension://abc/options.html"), // dev 环境代理扩展页
-            mk("page", "about:blank"),
-            mk("service_worker", "https://sw.example.com/sw.js"), // 非 page 类型不让位
-            mk("page", "https://app.example.com/home"),
-            mk("page", "http://other.example.com/late"),
-        ];
-        let picked = pick_diagnostic_target(&targets).unwrap();
-        assert_eq!(picked.url, "https://app.example.com/home", "首个 http 页");
+    /// 启动页编排：about:blank 零 CDP 往返；其它 URL 先 createTarget 再逐个
+    /// closeTarget 先前的 page（顺序由 mock 的命令日志验证），非 page 目标
+    /// （service_worker 等）不被关；createTarget 失败上抛
+    #[tokio::test]
+    async fn open_start_page_creates_before_closing_initial_pages() {
+        use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+        use axum::routing::get;
+        type CommandLog = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
 
-        assert!(pick_diagnostic_target(&[mk("page", "about:blank")]).is_none());
-        assert!(pick_diagnostic_target(&[]).is_none(), "空列表 → None");
+        async fn socket(mut s: WebSocket, log: CommandLog) {
+            while let Some(Ok(msg)) = s.recv().await {
+                let Message::Text(text) = msg else { continue };
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let Some(id) = v.get("id").and_then(|x| x.as_u64()) else { continue };
+                log.lock().unwrap().push(v.clone());
+                let reply = match v["method"].as_str() {
+                    Some("Target.createTarget") => {
+                        serde_json::json!({ "id": id, "result": { "targetId": "T_NEW" } })
+                    }
+                    Some("Target.getTargetInfo") => serde_json::json!({ "id": id, "result": {
+                        "targetInfo": { "targetId": "T_NEW", "type": "page", "title": "", "url": v["params"]["targetId"] }
+                    }}),
+                    Some("Target.closeTarget") => {
+                        serde_json::json!({ "id": id, "result": { "success": true } })
+                    }
+                    _ => continue,
+                };
+                let _ = s.send(Message::Text(reply.to_string().into())).await;
+            }
+        }
+
+        let log: CommandLog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log_ws = std::sync::Arc::clone(&log);
+        // /json/list：Chrome 启动自带的 about:blank page + 一个 service worker
+        let app = axum::Router::new()
+            .route(
+                "/json/version",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "Browser": "Chrome/142",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/ws"),
+                    }))
+                }),
+            )
+            .route(
+                "/json/list",
+                get(|| async move {
+                    axum::Json(serde_json::json!([
+                        { "id": "T_SW", "type": "service_worker", "title": "", "url": "chrome-extension://x/sw.js" },
+                        { "id": "T_INIT", "type": "page", "title": "", "url": "about:blank" }
+                    ]))
+                }),
+            )
+            .route(
+                "/ws",
+                get(move |ws: WebSocketUpgrade| async move { ws.on_upgrade(move |s| socket(s, log_ws)) }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        open_start_page(port, "about:blank").await.unwrap();
+        assert!(log.lock().unwrap().is_empty(), "about:blank 不发任何 CDP 命令");
+
+        open_start_page(port, "https://example.com/").await.unwrap();
+        let cmds = log.lock().unwrap().clone();
+        let methods: Vec<&str> = cmds.iter().map(|c| c["method"].as_str().unwrap()).collect();
+        assert_eq!(
+            methods,
+            ["Target.createTarget", "Target.getTargetInfo", "Target.closeTarget"],
+            "先 create 后 close；且只关 page（service_worker 不在列）"
+        );
+        assert_eq!(cmds[0]["params"]["url"], "https://example.com/");
+        assert_eq!(cmds[2]["params"]["targetId"], "T_INIT");
     }
 }

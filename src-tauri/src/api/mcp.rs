@@ -230,7 +230,7 @@ struct SetExtensionConfigArgs {
     extension_id: String,
     #[schemars(description = "环境 id；省略 = 全局默认配置（被 per-env 配置覆盖）")]
     environment_id: Option<String>,
-    #[schemars(description = "配置 JSON 对象（整体覆盖；net-rules 形状见工具描述）")]
+    #[schemars(description = "配置 JSON 对象（整体覆盖；形状由扩展目录 chrome-host.json 声明的 configFile 消费方定义）")]
     config: serde_json::Value,
 }
 
@@ -1007,17 +1007,7 @@ impl ChromeHostMcp {
         .await
     }
 
-    // ── 页面诊断 ──────────────────────────────────────────────────
-
-    #[tool(
-        description = "读取实例当前页面诊断快照：JS 错误（error/unhandledrejection）与失败资源（status≥400 或 transferSize==0）各环形 100 条 + LCP/FCP。对第一个 http(s) 页面目标短连接求值 page-diagnostics 扩展挂载的 window.__chromeHostDiagnostics；实例未运行或无 http 页面 → 409 DIAGNOSTICS_UNAVAILABLE；diagnostics: null = 页面未注入（实例启动早于扩展加载或目标页不运行 content script）"
-    )]
-    async fn get_diagnostics(
-        &self,
-        Parameters(a): Parameters<InstanceArgs>,
-    ) -> Result<CallToolResult, ErrorData> {
-        run(|| self.state.instance_service.diagnostics(&a.instance_id)).await
-    }
+    // ── 常驻诊断 ──────────────────────────────────────────────────
 
     #[tool(
         description = "常驻订阅的 console 环形缓冲（500 条，进程内态重启即清）：console API 输出 + 页面日志（含资源加载失败）。可选 level（error/warning/info/debug/log）、tab（targetId 按标签页过滤，由 tabs 获得）与 limit（缺省 100）"
@@ -1191,7 +1181,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "写入扩展运行时配置（整体覆盖；可选 environmentId 省略 = 全局默认；对新启动实例生效）。net-rules 形状：{\"block\":[\"*.google-analytics.com\"],\"redirect\":[{\"from\":\"https://api.foo.com/*\",\"to\":\"http://localhost:3000/$1\"}],\"headers\":[{\"url\":\"https://app.foo.com/*\",\"set\":{\"X-Debug-Uid\":\"42\"}}]}（block/headers 域锚定可带路径通配；redirect 的 * 依序为 $1 $2…）；；语法参考（DNR）：https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest 与匹配模式 https://developer.chrome.com/docs/extensions/develop/concepts/match-patterns（extension get 的 configDocsUrl 同源）；非法 → 400 EXTENSION_CONFIG_INVALID"
+        description = "写入扩展运行时配置（整体覆盖；可选 environmentId 省略 = 全局默认；对新启动实例生效）。body 即扩展自定义 JSON 对象，语法参考 list_extensions 透出的 configDocsUrl；非法（非对象 / 超 64KB / 扩展不可配置）→ 400 EXTENSION_CONFIG_INVALID"
     )]
     async fn set_extension_config(
         &self,
