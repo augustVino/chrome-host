@@ -257,6 +257,17 @@ function PopRow({ ins, name, envId, busy, g, onRelease, act }: {
       <span className="inline-flex gap-1.5">
         {running && (
           <button
+            key="focus"
+            className="ib"
+            data-tip="聚焦"
+            disabled={busy}
+            onClick={() => act(() => api.focusInstance(ins.id), ins.id)}
+          >
+            <Icon name="focus" />
+          </button>
+        )}
+        {running && (
+          <button
             key="cdp"
             className="ib"
             data-tip="复制 CDP"
