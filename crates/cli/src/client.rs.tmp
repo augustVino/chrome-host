@@ -561,17 +561,6 @@ impl AgentClient {
         ))
     }
 
-    /// GET /api/v1/instances/{id}/diagnostics —— 页面诊断快照（服务端透传的
-    /// 自由形状 JSON：页面扩展挂载的 __chromeHostDiagnostics），不建 DTO。
-    pub fn instance_diagnostics(&self, id: &str) -> Result<serde_json::Value, CliError> {
-        Self::decode(self.send(
-            Method::GET,
-            &format!("/api/v1/instances/{id}/diagnostics"),
-            None,
-            false,
-        ))
-    }
-
     /// GET /api/v1/instances/{id}/console —— 常驻订阅 console 环。
     /// query：可选 level（精确匹配）、tab（targetId 归属过滤）、limit；均为非敏感
     /// 标识，同 activity 的直拼先例。

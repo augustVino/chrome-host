@@ -6,8 +6,11 @@
 //!   materialize 物化：模板目录原样递归拷贝 + 写入单个 config 文件（哑管道，
 //!   配置内容由 ExtensionService 按 consumer 组装）；声明了 configFile 才可经 config API 写入
 //!
-//! 机制：Chromium `--load-extension=<dir>`（未打包 MV3）。CfT 为非品牌构建，
-//! 未受品牌版禁用该 flag 的影响；pinned 版本锁定行为。
+//! 机制：启动参数 `--enable-unsafe-extension-debugging` + CDP 就绪后
+//! `Extensions.loadUnpacked { path }`（未打包 MV3；见 cdp/extensions.rs）。
+//! 原先的 `--load-extension=<dir>` 命令行加载已退役——改走 CDP 是为了能让
+//! start_url 在扩展就位之后经 Target.createTarget 打开，content script 类扩展
+//! 对首屏生效。
 
 use std::path::{Path, PathBuf};
 
@@ -70,7 +73,7 @@ pub fn read_bundle_meta(dir: &Path) -> Result<ExtensionBundleMeta, AppError> {
 /// 统一物化管道：模板目录原样递归拷贝（含 chrome-host.json，Chrome 忽略未引用
 /// 文件）+ 写入单个配置文件。`.js` 写 `self.__CHROME_HOST_CONFIG__ = {...};` 赋值
 /// （content script 与 service worker 均可同步读全局变量，无 fetch 异步闪烁；
-/// 不进 web_accessible_resources——net-rules 配置含敏感头），其他扩展名写原始 JSON。
+/// 不进 web_accessible_resources——扩展配置可能含敏感值），其他扩展名写原始 JSON。
 /// out_dir = `<app_data>/generated-extensions/<ins_id>/<目录名>`，每次启动覆盖重写。
 pub fn materialize_with_config(
     templates_dir: &Path,
@@ -147,15 +150,14 @@ mod tests {
         std::fs::write(dir.join("icons").join("icon.png"), b"png").unwrap();
     }
 
-    /// 统一管道：模板树原样拷贝 + config.js 为同步赋值语句（同步全局变量，无 fetch）
-    /// 编译期清单与源码树强一致的自检：三个真实内置扩展必须在列
+    /// 编译期清单与源码树强一致的自检：真实内置扩展必须在列
     ///（build.rs 读不到 extensions/ 会直接 panic，不会静默空清单——
     /// 此测试防的是生成物被意外破坏/为空的回归）
     #[test]
     fn builtin_list_covers_source_tree_entries() {
         assert_eq!(
             BUILTIN_EXTENSION_DIRS,
-            ["environment-label", "net-rules", "page-diagnostics"].as_slice(),
+            ["environment-label"].as_slice(),
             "清单应与 src-tauri/extensions/ 现状一致（增删内置扩展需同步更新本断言）"
         );
     }

@@ -61,7 +61,7 @@ pub enum ExtensionCommands {
         yes: bool,
     },
 
-    /// 读写扩展运行时配置（仅 net-rules 等声明 configFile 的内置扩展；对新启动实例生效）
+    /// 读写扩展运行时配置（仅声明 configFile 的内置扩展；对新启动实例生效）
     #[command(about = "读写扩展运行时配置（省略 --env 读写全局默认；对新启动实例生效）")]
     Config {
         #[command(subcommand)]
