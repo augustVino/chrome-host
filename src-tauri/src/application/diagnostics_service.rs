@@ -162,7 +162,32 @@ impl DiagnosticsService {
         Ok(query_response(ins_id, result, &stats, since, live, None))
     }
 
-    /// GET network?failedOnly=&limit=&tab=：failedOnly = 失败请求或 HTTP ≥400；
+    /// GET metrics?tab=：Performance 域指标（LCP/FCP/DCL/Load 等，整数 ms），
+    /// 按 tab 分组——每个有快照的 page session 一项（attach 序）。多页面不带 tab
+    /// 时「当前页面」无法判定，任取一个是臆造，故全部返回由调用方选择。
+    /// meta.tabFilterUnavailable：存在无归属 session（detach 后迟到帧）时 true
+    /// （与 console/network 的归属降级同款诚实证据）。无 watcher / 尚无快照 →
+    /// `tabs: []`，meta 如实声明 live。
+    pub fn metrics(&self, ins_id: &str, tab: Option<&str>) -> Result<Value, AppError> {
+        let watched = self.require(ins_id)?;
+        let (tabs, tab_filter_unavailable, since, live) = match watched {
+            Some(w) => {
+                let (t, u) = w.buffer.lock().unwrap().metrics_view(tab);
+                (t, u, Some(w.since_ms), true)
+            }
+            // 无 watcher = 无采集：tabs 空 + since null + live false（与 console 同款）
+            None => (Vec::new(), false, None, false),
+        };
+        let mut meta = json!({ "since": since, "live": live });
+        if let Some(tab) = tab {
+            // 请求了 tab 才出过滤信息（同 console 的 filteredByTab 字段）
+            meta["filteredByTab"] = json!(tab);
+            meta["tabFilterUnavailable"] = json!(tab_filter_unavailable);
+        }
+        Ok(json!({ "instanceId": ins_id, "tabs": tabs, "meta": meta }))
+    }
+
+    /// GET network?failedOnly=&limit=&tab=：failedOnly = 失败请求或 HTTP ≥400;
     /// tab 按 targetId 归属过滤（同上）。meta 另带 scope:"completed"——
     /// 进行中的请求不可见（完成/失败时才入环）
     pub fn network(
@@ -508,6 +533,22 @@ async fn watch_loop(
                     if !watched.current.load(Ordering::Relaxed) {
                         break;
                     }
+                    // Performance.metrics 是周期性水位帧（不走 apply 的环/结算语义）：
+                    // 在同一把 buffer 锁内直接落快照，与 apply 互斥、不二次加锁
+                    if event.get("method").and_then(Value::as_str) == Some("Performance.metrics") {
+                        let session_id = event
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let params = event.get("params").cloned().unwrap_or(Value::Null);
+                        let metrics = params
+                            .get("metrics")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        watched.buffer.lock().unwrap().record_metrics(session_id, &metrics);
+                        continue;
+                    }
                     let outcome = watched.buffer.lock().unwrap().apply(&event, now_ms());
                     match outcome {
                         ApplyOutcome::Attach(sid) => enable_session(&watched, &sid).await,
@@ -567,13 +608,19 @@ async fn start_session(
     Ok(rx)
 }
 
-/// per-session 域启用（console/network/log 三源）。best-effort：失败仅该 session
+/// per-session 域启用（console/network/log + Performance 指标）。best-effort：失败仅该 session
 /// 缺数据，重连后自愈；不因单个 attach 失败拖垮 watcher
 async fn enable_session(watched: &Watched, session_id: &str) {
     let Some(shared) = watched.conn.lock().unwrap().clone() else {
         return;
     };
-    for method in ["Runtime.enable", "Network.enable", "Log.enable"] {
+    for method in [
+        "Runtime.enable",
+        "Network.enable",
+        "Log.enable",
+        // 采集 LCP/FCP 等绘制里程碑（Performance.metrics 事件需显式 enable 才上报）
+        "Performance.enable",
+    ] {
         if let Err(e) = shared.send::<Value>(method, (), Some(session_id)).await {
             tracing::debug!("[diagnostics] session {session_id} {method} 失败: {e}");
         }
@@ -1013,4 +1060,173 @@ mod tests {
             "超时预算生效，非命令通道 15s"
         );
     }
+
+    // ---------- Performance metrics（P5a） ----------
+
+    /// 无 watcher：实例运行中但 watcher 未起 → tabs 空数组 + live false（诚实证据，
+    /// 与 console 同款，而非伪装成「采到了」）；实例停止 → 409 同门卫
+    #[test]
+    fn metrics_empty_without_watcher_and_gated_on_liveness() {
+        let (repo, ins) = setup();
+        let svc = DiagnosticsService::new(repo.clone(), "0.8.0".into());
+        let resp = svc.metrics(&ins.id, None).unwrap();
+        assert_eq!(resp["instanceId"], "ins_diag");
+        assert_eq!(resp["tabs"].as_array().unwrap().len(), 0, "无 watcher = 空数组");
+        assert_eq!(resp["meta"]["since"], Value::Null);
+        assert_eq!(resp["meta"]["live"], false);
+        assert!(
+            resp["meta"].get("tabFilterUnavailable").is_none(),
+            "未请求 tab 不出过滤字段"
+        );
+
+        // 有 watcher 但尚无快照（页面刚 attach，Performance.metrics 尚未上报）
+        let watched = Arc::new(Watched::new());
+        svc.registry
+            .lock()
+            .unwrap()
+            .insert(ins.id.clone(), Arc::clone(&watched));
+        let resp = svc.metrics(&ins.id, Some("tab-1")).unwrap();
+        assert_eq!(resp["tabs"].as_array().unwrap().len(), 0, "尚无快照仍为空数组");
+        assert_eq!(resp["meta"]["live"], true, "watcher 在 = 活采集");
+        assert!(resp["meta"]["since"].as_i64().is_some());
+        assert_eq!(resp["meta"]["filteredByTab"], "tab-1", "请求了 tab 则回显");
+        assert_eq!(resp["meta"]["tabFilterUnavailable"], false);
+
+        repo.update_runtime(
+            &ins.id,
+            crate::domain::instance::RuntimeUpdate {
+                status: Some(InstanceStatus::Stopped),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err = svc.metrics(&ins.id, None).unwrap_err();
+        assert_eq!((err.status(), err.code()), (409, "DIAGNOSTICS_UNAVAILABLE"));
+    }
+
+    /// 事件泵端到端（mock CDP，与 fetch_response_body_against_mock_cdp 同源）：
+    /// ① attach 后 per-session 必发 `Performance.enable`（否则 Chrome 不上报
+    /// Performance.metrics，LCP/FCP 静默缺失）；② 服务端推一帧 Performance.metrics
+    /// 后 `metrics()` 查询能读到整数 ms 白名单值，且不污染 console/network 环。
+    #[tokio::test]
+    async fn watch_loop_enables_performance_and_records_metrics_events() {
+        use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::Router;
+
+        // 服务端收到的全部命令 method（验证 enable 域列表）
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_ws = Arc::clone(&seen);
+        async fn mock_socket(mut socket: WebSocket, seen: Arc<Mutex<Vec<String>>>) {
+            // 推一个 page target attach，触发 client 侧 enable_session
+            let _ = socket
+                .send(Message::Text(
+                    json!({ "method": "Target.attachedToTarget",
+                        "params": { "sessionId": "s1", "targetInfo": { "targetId": "tab-1", "type": "page", "url": "https://a/" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            while let Some(Ok(msg)) = socket.recv().await {
+                let Message::Text(text) = msg else { continue };
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let Some(id) = v.get("id").and_then(|x| x.as_u64()) else { continue };
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                seen.lock().unwrap().push(method.to_string());
+                let _ = socket
+                    .send(Message::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                    .await;
+                // Performance.enable 的应答之后推一帧指标（真实 Chrome 在 enable
+                // 后周期性上报；FCP 0.12s / LCP 0.7316s → 120 / 732ms）
+                if method == "Performance.enable" {
+                    let _ = socket
+                        .send(Message::Text(
+                            json!({ "method": "Performance.metrics", "sessionId": "s1",
+                                "params": { "metrics": [
+                                    { "name": "NavigationStart", "value": 0 },
+                                    { "name": "FirstContentfulPaint", "value": 0.12 },
+                                    { "name": "LargestContentfulPaint", "value": 0.7316 },
+                                    { "name": "Nodes", "value": 5 }
+                                ] } })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                }
+            }
+        }
+        let app = Router::new()
+            .route(
+                "/json/version",
+                get(|| async {
+                    axum::Json(json!({
+                        "Browser": "Chrome/131.0.0.0",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/ws", PORT_HOLDER.load(Ordering::Relaxed))
+                    }))
+                }),
+            )
+            .route(
+                "/ws",
+                get(move |ws: WebSocketUpgrade| {
+                    let seen = Arc::clone(&seen_ws);
+                    async move { ws.on_upgrade(move |s| mock_socket(s, seen)) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        PORT_HOLDER.store(port, Ordering::Relaxed);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (repo, ins) = setup();
+        let svc = DiagnosticsService::new(repo.clone(), "0.8.0".into());
+        svc.spawn(&ins.id, port);
+        // watcher 经 tauri 全局 runtime 跑，与测试 runtime 不同：轮询等待而非固定 sleep
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let resp = loop {
+            let resp = svc.metrics(&ins.id, None).unwrap();
+            if !resp["tabs"].as_array().unwrap().is_empty() || std::time::Instant::now() > deadline {
+                break resp;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(resp["meta"]["live"], true);
+        let tabs = resp["tabs"].as_array().unwrap();
+        assert_eq!(tabs.len(), 1, "按 tab 分组：一个 page session 一项");
+        assert_eq!(tabs[0]["targetId"], "tab-1");
+        assert_eq!(tabs[0]["targetUrl"], "https://a/");
+        assert_eq!(tabs[0]["metrics"]["FirstContentfulPaint"], 120);
+        assert_eq!(tabs[0]["metrics"]["LargestContentfulPaint"], 732);
+        assert_eq!(tabs[0]["metrics"]["NavigationStart"], 0);
+        assert!(
+            tabs[0]["metrics"].get("Nodes").is_none(),
+            "白名单外不得外泄"
+        );
+        // 带 tab 过滤形状一致
+        let filtered = svc.metrics(&ins.id, Some("tab-1")).unwrap();
+        assert_eq!(filtered["tabs"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["meta"]["filteredByTab"], "tab-1");
+        assert_eq!(
+            svc.metrics(&ins.id, Some("tab-zzz")).unwrap()["tabs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0,
+            "无命中 tab → 空集，不张冠李戴"
+        );
+        let methods = seen.lock().unwrap().clone();
+        assert!(
+            methods.contains(&"Performance.enable".to_string()),
+            "attach 后必须启用 Performance 域: {methods:?}"
+        );
+        // 指标帧不进 console/network 环（分派在 apply 之前）
+        let console = svc.console(&ins.id, None, None, None).unwrap();
+        assert_eq!(console["entries"].as_array().unwrap().len(), 0);
+        let network = svc.network(&ins.id, false, None, None).unwrap();
+        assert_eq!(network["entries"].as_array().unwrap().len(), 0);
+    }
+
+    /// mock 服务的端口（/json/version 需回 ws url，而端口在 bind 后才知；
+    /// 测试内 bind → store → spawn server，单测试独占，无并发写）
+    static PORT_HOLDER: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 }

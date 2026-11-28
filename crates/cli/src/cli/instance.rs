@@ -102,6 +102,18 @@ pub enum InstanceCommands {
         out: Option<String>,
     },
 
+    /// 页面 Performance 指标（LCP/FCP 等，整数 ms；接替 page-diagnostics）
+    #[command(
+        about = "Performance 指标水位（FCP/LCP/DomContentLoaded/Load 等，ms），按标签页分组；--tab 只看指定页"
+    )]
+    Metrics {
+        /// 实例 id 或 name（name 全局唯一命中时自动解析）
+        id: String,
+        /// 只看指定标签页（tab id，由 tabs 命令获得）；缺省全部页面分组输出
+        #[arg(long, value_name = "TAB_ID")]
+        tab: Option<String>,
+    },
+
     /// 读网络请求的响应体（脱敏后，分页）
     #[command(
         about = "读网络请求响应体（bodyState available/partial 才可读；--offset/--limit 为 UTF-16 单位）"
@@ -240,6 +252,7 @@ pub fn run(
         } => network(globals, client, id, *failed_only, tab.as_deref(), *limit),
         InstanceCommands::Screenshot { id, out } => screenshot(globals, client, id, out.as_deref()),
         InstanceCommands::Har { id, out } => har(globals, client, id, out.as_deref()),
+        InstanceCommands::Metrics { id, tab } => metrics(globals, client, id, tab.as_deref()),
         InstanceCommands::NetworkBody {
             id,
             request_id,
@@ -735,6 +748,90 @@ fn truncate(s: &str, max: usize) -> String {
         format!("{cut}…")
     }
 }
+/// `chrome-host instance metrics <ID> [--tab T]`：Performance 指标水位。
+/// 响应为自由形状 JSON（白名单键 → 整数 ms），不建 DTO（同 diagnostics 先例）。
+/// table：kv 列出全部指标（`Nms`）；metrics 为 null 时明示「尚无快照」而非输出空；
+/// quiet：每行 `name\tms`（供管道）；json：响应原样（含 meta.since/live/tabFilterUnavailable）。
+fn metrics(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    id: &str,
+    tab: Option<&str>,
+) -> Result<(), CliError> {
+    let out = OutputCtx::from(globals);
+    let id = resolve_instance_ref(client, id)?;
+    let resp = client.instance_metrics(&id, tab)?;
+    if out.quiet {
+        for (k, v) in metrics_pairs(&resp) {
+            out.print_id(&format!("{k}\t{v}"));
+        }
+        return Ok(());
+    }
+    out.render_kv(&metrics_pairs(&resp), resp);
+    Ok(())
+}
+
+/// metrics 渲染：按 tab 分组，每个页面一组 kv（固定白名单序，table 输出稳定可 diff）。
+/// 多页面时行键前缀 `[tabId]`；单页面不加前缀（常见场景输出简洁）。
+/// 未上报的键不渲染（不脑补 0）；无快照明示原因（live=false = 诊断未就绪）。
+fn metrics_pairs(resp: &serde_json::Value) -> Vec<(String, String)> {
+    const ORDER: [&str; 6] = [
+        "NavigationStart",
+        "DomContentLoaded",
+        "FirstContentfulPaint",
+        "LargestContentfulPaint",
+        "DomContentLoadedEventEnd",
+        "LoadEventEnd",
+    ];
+    let Some(tabs) = resp.get("tabs").and_then(|t| t.as_array()) else {
+        return vec![("tabs".into(), "null（旧服务端无此端点）".into())];
+    };
+    if tabs.is_empty() {
+        let live = resp
+            .pointer("/meta/live")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let why = if live {
+            "尚无快照（页面刚打开，Performance.metrics 尚未上报）"
+        } else {
+            "常驻诊断未就绪（实例刚启动或已重启）"
+        };
+        return vec![("tabs".into(), format!("[]：{why}"))];
+    }
+    let single = tabs.len() == 1;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (i, tab) in tabs.iter().enumerate() {
+        let label: String = match tab.get("targetId").and_then(|v| v.as_str()) {
+            Some(id) if single => String::new(),
+            Some(id) => format!("[{id}] "),
+            // 无归属项（tabFilterUnavailable）：序号标识，不脑造 id
+            None => format!("[tab#{}] ", i + 1),
+        };
+        if let Some(url) = tab.get("targetUrl").and_then(|v| v.as_str()) {
+            pairs.push((format!("{label}url"), url.to_string()));
+        }
+        if let Some(m) = tab.get("metrics").and_then(|v| v.as_object()) {
+            for name in ORDER {
+                if let Some(v) = m.get(name).and_then(|v| v.as_i64()) {
+                    pairs.push((format!("{label}{name}"), format!("{v}ms")));
+                }
+            }
+        }
+    }
+    if resp
+        .pointer("/meta/tabFilterUnavailable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        pairs.push((
+            "meta.tabFilterUnavailable".into(),
+            "true（存在无归属快照，tab 过滤可能不完整）".into(),
+        ));
+    }
+    pairs
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,6 +875,55 @@ mod tests {
         assert_eq!(unique[0].instance.id, "ins_4");
         assert!(match_by_name(&views, "task-2").is_empty(), "零命中");
         assert!(match_by_name(&views, "").is_empty(), "空串不匹配任何（含未命名）");
+    }
+
+    /// metrics 渲染：单页面不加前缀、固定白名单序（服务端键序不保证，输出需可 diff）；
+    /// 多页面每行加 [tabId] 前缀；未上报键不脑补；tabs 空按 meta.live 区分原因；
+    /// tabFilterUnavailable 在 table 里可见
+    #[test]
+    fn metrics_pairs_grouped_by_tab_with_stable_order() {
+        let resp = json!({
+            "instanceId": "ins_1",
+            "tabs": [
+                { "targetId": "tab-a", "targetUrl": "https://a/",
+                  "metrics": { "LargestContentfulPaint": 732, "NavigationStart": 0, "FirstContentfulPaint": 120 } }
+            ],
+            "meta": { "since": 1, "live": true }
+        });
+        let pairs = metrics_pairs(&resp);
+        // 单页面：无前缀；固定序 NavigationStart → FCP → LCP；url 行在前
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["url", "NavigationStart", "FirstContentfulPaint", "LargestContentfulPaint"]);
+        assert_eq!(pairs[0].1, "https://a/");
+        assert_eq!(pairs[1].1, "0ms");
+        assert_eq!(pairs[2].1, "120ms");
+        assert_eq!(pairs[3].1, "732ms");
+
+        // 多页面：[tabId] 前缀区分；无归属项用序号标识；tabFilterUnavailable 可见
+        let multi = json!({
+            "tabs": [
+                { "targetId": "tab-b", "targetUrl": "https://b/", "metrics": { "FirstContentfulPaint": 200 } },
+                { "targetId": null, "targetUrl": null, "metrics": { "FirstContentfulPaint": 50 } }
+            ],
+            "meta": { "live": true, "tabFilterUnavailable": true }
+        });
+        let pairs = metrics_pairs(&multi);
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["[tab-b] url", "[tab-b] FirstContentfulPaint", "[tab#2] FirstContentfulPaint", "meta.tabFilterUnavailable"]
+        );
+        assert_eq!(pairs[1].1, "200ms");
+        assert!(pairs[3].1.contains("无归属"), "{:?}", pairs[3]);
+
+        // tabs 空 + live：页面尚未上报（可重试）；非 live：watcher 未起
+        let live_empty = json!({ "tabs": [], "meta": { "live": true } });
+        assert!(metrics_pairs(&live_empty)[0].1.contains("尚无快照"));
+        let dead_empty = json!({ "tabs": [], "meta": { "live": false } });
+        assert!(metrics_pairs(&dead_empty)[0].1.contains("未就绪"));
+        // 旧服务端（无 tabs 键）
+        let legacy = json!({ "instanceId": "x" });
+        assert!(metrics_pairs(&legacy)[0].1.contains("旧服务端"));
     }
 }
 

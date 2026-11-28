@@ -208,6 +208,17 @@ struct ConsoleArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+struct MetricsArgs {
+    #[schemars(description = "实例 id（ins_ 前缀）")]
+    instance_id: String,
+    #[schemars(
+        description = "按标签页选快照（targetId，由 tabs 获得）；多页面实例不带 tab 无法确定读哪个页面，将以 meta.tabFilterUnavailable 标注"
+    )]
+    tab: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct NetworkArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
@@ -1118,6 +1129,16 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<InstanceArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run_sync(|| self.state.diagnostics.har(&a.instance_id))
+    }
+
+    #[tool(
+        description = "读取页面 Performance 指标水位（接替已退役的 page-diagnostics LCP/FCP）：按标签页分组返回 tabs[]，每项 {targetId, targetUrl, metrics}，metrics 为白名单键 NavigationStart/DomContentLoaded/FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd 的整数 ms。多页面时全部返回（不臆造当前页），可用 tab 参数（targetId，由 list_tabs 获得）只看指定页；存在无归属快照时 meta.tabFilterUnavailable=true；尚无快照 → tabs:[]。实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE"
+    )]
+    async fn get_metrics(
+        &self,
+        Parameters(a): Parameters<MetricsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_sync(|| self.state.diagnostics.metrics(&a.instance_id, a.tab.as_deref()))
     }
 
     // ── 登录态 ──────────────────────────────────────────────────────────
