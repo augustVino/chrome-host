@@ -52,10 +52,8 @@ jobs:
           | Windows | \`-setup.exe\`（NSIS） |
           | Skills 技能包 | \`skills.zip\` |
 
-          > macOS 安装后应用无法打开？（未做 Apple 公证，解除 Gatekeeper 拦截）
-          \`\`\`bash
-          xattr -cr /Applications/chrome-host.app
-          \`\`\`
+          > macOS 首次打开提示「无法验证开发者」：系统设置 → 隐私与安全性 → 「仍然打开」；
+          > 或终端解除 Gatekeeper 拦截（未做 Apple 公证）：\`xattr -cr /Applications/chrome-host.app\`
 
           ---
 
@@ -209,9 +207,30 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ env.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # macOS 不配证书时 bundler 会整个跳过 codesign：arm64 产物只剩 linker 的 ad-hoc 主二进制签名、
+          # 无 _CodeSignature，Gatekeeper 判为「已损坏」——不提供「仍然打开」（x64 产物未签名反而只提示
+          # 「无法验证开发者」，两种架构体验不一致，v0.8.0 真机踩坑）。identity 为 "-" 即 ad-hoc 签整个
+          # bundle，两类产物都走「无法验证开发者 → 仍然打开」路径。Linux/Windows 忽略此变量。
+          APPLE_SIGNING_IDENTITY: '-'
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           args: ${{ matrix.args }}
+
+      # 产物签名完整性守门：ad-hoc 签名后 bundle 必须能通过 --deep --strict 校验，
+      # 否则 macOS 用户会得到「已损坏」且无「仍然打开」可点（v0.8.0 aarch64 教训）
+      - name: Verify macOS bundle signature
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          shopt -nullglob
+          apps=(target/*/release/bundle/macos/*.app target/release/bundle/macos/*.app src-tauri/target/*/release/bundle/macos/*.app)
+          if [ ${#apps[@]} -eq 0 ]; then echo "::error::未找到 .app 产物"; exit 1; fi
+          for app in "${apps[@]}"; do
+            echo "== $app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign -dv "$app" 2>&1 | grep -E 'Signature|flags'
+            test -f "$app/Contents/_CodeSignature/CodeResources" || { echo "::error::$app 缺少 _CodeSignature/CodeResources（bundle 未签名）"; exit 1; }
+          done
 
   # 独立 CLI 产物（远程接入场景：云桌面/CI 只装 CLI，无桌面 app——
   # release.yml 此前仅以 sidecar 形态编 CLI 进 .app，独立安装无产物可下）
