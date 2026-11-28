@@ -37,8 +37,8 @@ chrome-host status
 | 实例 Instance | 该环境的一次隔离运行：独立 user-data-dir + 动态 CDP 端口 + 进程级 hosts 注入 + 登录态克隆 | `ins_xxx` |
 
 - 一个环境可并行多个实例，互不干扰（独立 profile）。
-- hosts 与登录态都在**实例启动时**固化；改环境配置要重启实例才生效。
-- hosts 注入用 `--host-resolver-rules` 进程级生效，不改系统 hosts，应用退出即消失。
+- 登录态在**实例启动时**固化，换登录态要重启实例；hosts 改动**热更新**带代理的运行中实例（刷新页面即生效），只有「启动时环境没有 hosts」的实例例外（它没有代理，需 `instance restart`）。
+- hosts 注入走每实例本地代理（`--proxy-server`），不改系统 hosts；环境 hosts 源支持本地文本（`--hosts-text`/`--hosts-file`）与远程 URL（`--hosts-url`）两种，创建即校验；`env hosts refresh` 可热更新运行中实例（响应 `skippedInstances` 列出启动时无 hosts、需 restart 的实例）。hosts 源在内网且本机需代理出网时，先 `settings update --upstream-proxy http://127.0.0.1:<端口>`（hosts 拉取与未命中流量都经它）。
 
 ## 主工作流：用户指定环境排查问题
 
@@ -53,10 +53,10 @@ chrome-host env list --json
 存在 → 记下 `id` 进入第 2 步。不存在 → 向用户确认新建，以及 hosts 配置源（返回 hosts 格式文本的 http(s) URL，qa 环境通常需要）：
 
 ```bash
-chrome-host env create qa12345 --hosts-source-url "https://.../hosts" --quiet
+chrome-host env create qa12345 --hosts-source-type remote --hosts-url "https://.../hosts" --quiet
 ```
 
-不传 `--hosts-source-url` 则不注入 hosts，域名解析与本机一致——内部域名可能指向错误地址。**用户没提 hosts 源而要访问内部域名时，主动问一句。**
+不传 hosts 字段则不注入 hosts，域名解析与本机一致——内部域名可能指向错误地址。**用户没提 hosts 源而要访问内部域名时，主动问一句。**
 
 ### 2. 复用或创建实例
 
@@ -70,7 +70,7 @@ chrome-host instance list --env <envId> --json
 
 实例可命名（1-64 字符、同环境唯一、重名 409）：**多任务并行时务必命名**——后续命令按名引用（如 `instance stop qa任务A`），免得拿 uuid 锚错实例。同名实例存在于多个环境时按名引用会报错并列出候选，改用 id 消歧。
 
-`instance create` 创建即启动、同步阻塞，CLI 对启动类长操作不设总超时——首次运行阻塞于内核下载（~200MB）是正常现象，不会误判失败。想先确认内核：`chrome-host runtime version`；未装则 `chrome-host runtime install`（默认上限 900s，超时 exit 9）。
+`instance create` 创建即启动、同步阻塞，CLI 对启动类长操作不设总超时；内核 = 本机 Google Chrome（无需下载），未找到时返回 KERNEL_NOT_READY，不会误判失败。想先确认内核：`chrome-host runtime version`（未找到 → 安装 Google Chrome 或在设置页 `chromePath` 指定可执行文件，改后需重启应用）。
 
 ### 3. 打开目标页面
 
@@ -78,7 +78,7 @@ chrome-host instance list --env <envId> --json
 chrome-host instance open <insId> "https://xxx.example.com/path"
 ```
 
-URL 必须 http:// 或 https:// 开头（本地校验，非法 exit 2 且请求不发出）。查看已开页面：`chrome-host instance tabs <insId> --json`（返回 id/url/title）。
+URL 必须 http:// 或 https:// 开头（本地校验，非法 exit 2 且请求不发出）。查看已开页面：`chrome-host instance tabs <insId> --json`（返回 id/url/title；**title 带 `[环境名 #N] ` 前缀**——环境区分用，按标题匹配/断言时用 `contains`/`endsWith`，不要 `startsWith` 页面标题）。
 
 ### 4. 需要登录 → 停下等人工
 
@@ -163,28 +163,23 @@ chrome-host instance network  <insId> --failed-only        # 失败请求或 HTT
 chrome-host instance network-body <insId> <requestId> [--offset N]  # 读响应体（已脱敏；分页续读看 truncated）
 chrome-host instance screenshot <insId> --out /tmp/now.png # 不动页面看当前现场（png）
 chrome-host instance har      <insId> --out /tmp/trace.har # 完整时序导出（HAR 1.2，可直接给 LLM 分析）
-chrome-host instance diagnostics <insId>                    # 当前页快照：JS 错误/失败资源/LCP/FCP
+chrome-host instance metrics <insId>                       # Performance 水位：LCP/FCP/DCL/Load（ms），按标签页分组
 ```
 
-选择顺序：console/network 先定位直接证据 → 需要看接口返回内容时 `network-body`（requestId 从 network 输出拿；仅 bodyState=available/partial 可读，响应已自动脱敏——敏感字段值变 [redacted] 是安全特性不是 bug）→ screenshot 看视觉现场 → diagnostics 拿性能指标 → har 导出做完整时序分析。
+选择顺序：console/network 先定位直接证据 → 需要看接口返回内容时 `network-body`（requestId 从 network 输出拿；仅 bodyState=available/partial 可读，响应已自动脱敏——敏感字段值变 [redacted] 是安全特性不是 bug）→ screenshot 看视觉现场 → metrics 拿绘制里程碑（FCP/LCP/DCL/Load）→ har 导出做完整时序分析。
 
 **证据边界意识（诚实证据）**：console/network 的 `--json` 输出带 meta（dropped=环溢出丢弃数、since=采集窗口起点、live=采集是否存活、scope="completed"=进行中请求不可见）；条目的 bodyState 披露响应体可用性（available/partial/evicted/unavailable + reason）。**meta 里 dropped≠0 或 since 晚于事发时刻时，明确告知用户"证据不完整"而不是当作"没有问题"**——这不是额外负担，是防止把"没采到"误读成"没发生"。缓冲随实例重启清空；har 未采集字段以 -1/空集占位（语义见 har 顶层 _meta）。
 
-### 7. 拦截/改写网络（net-rules 扩展持久层 + Fetch 会话层动态规则）
+### 7. 拦截/改写网络（Fetch 会话层动态规则）
 
-需要屏蔽埋点、或把前端接口指到本地 mock 服务时，不必改代码/代理：
+任务内需要 mock 接口、改请求头、按需 block 时，用 `page` 命令族的 Fetch 拦截（0.8.0 起唯一的内置网络改写面；原 net-rules 持久层扩展已随 hosts 改走本地代理退役）：
 
-- **持久环境级**（对新启动实例生效，跨会话存活）：写环境级网络规则——
 ```bash
-NR=$(chrome-host extension list --json | jq -r '.[] | select(.name=="Net Rules") | .id')
-# 屏蔽埋点域（域及全部子域；对新启动的实例生效）
-chrome-host extension config set $NR '{"block":["*.google-analytics.com"]}'
-# api 指到本地 mock（仅该环境）：https://api.foo.com/v1/x → http://localhost:3000/v1/x（* 依序对应 $1 $2…）
-chrome-host extension config set $NR '{"redirect":[{"from":"https://api.foo.com/*","to":"http://localhost:3000/$1"}]}' --env <envId>
+# 规则集整表下发（对当前 page 连接生效，连接重建即失效）；mock 经本地 loopback 上游回源
+chrome-host page intercept set <insId> '[{"urlPattern":"https://api.foo.com/v1/*","action":{"type":"mock","status":200,"headers":{"content-type":"application/json"},"body":"{\"ok\":true}"}}]'
+chrome-host page intercept get <insId>       # 命中/剩余/干预记录
 ```
-要点：省略 `--env` 写全局默认；headers 注入用 `[{"url":"...","set":{"X-Debug-Uid":"42"}}]`；语法参考 `chrome-host extension get $NR` 输出的 configDocsUrl。
-
-- **会话级动态规则**（任务内即时生效，REST `POST /instances/{id}/page/intercept`，连接重建自动失效）：mock 响应（status/headers/body/delayMs/allowOrigin CORS 收紧，body 为 JSON 自动 Content-Type）/ 请求头注入 / block，urlPattern 支持 `*` 通配（连续 `**` 自动折叠），可选 resourceTypes 类型过滤，支持 times 次数；干预记录可查（GET 同路径）。注意：匹配 XHR/fetch 请求时**省略 resourceTypes**（Fetch 域枚举坑，详见 AGENT-API「Fetch 会话层拦截」章）；任何规则错误都不会挂起页面（无命中即放行）。适合「测一个异常分支」「注入调试头」这类一次性场景。
+要点：一次性整表替换、应用本地决策（requestPaused 事件流内匹配，不逐请求往返）；跨任务持久的 block/redirect/headers 需求请经环境 `startupArgs` 自行加载扩展。语法与 `times`/`allowOrigin` 见 AGENT-API.md「Fetch 会话层拦截」。
 
 ### 8. 收尾
 
@@ -192,7 +187,7 @@ chrome-host extension config set $NR '{"redirect":[{"from":"https://api.foo.com/
 
 ## 危险操作与确认闸门
 
-带确认流的命令：`env delete`、`instance delete`、`extension remove`、`login-profile capture`（仅覆盖已有快照时）、`login-profile reset`、`runtime install --cancel`。
+带确认流的命令：`env delete`、`instance delete`、`extension remove`、`login-profile capture`（仅覆盖已有快照时）、`login-profile reset`。
 
 agent 的 shell 是非交互环境（非 TTY），缺 `--yes` 时这些命令直接 exit 2 拒绝，请求不发出。规则：
 
@@ -210,7 +205,7 @@ agent 的 shell 是非交互环境（非 TTY），缺 `--yes` 时这些命令直
 | page 命令族全量速查与 PAGE_* 错误码表 | references/cli.md「页面操控（page 命令族）」 |
 | 登录态自动保存 / 显式固化 / 回滚 | references/cli.md「登录态」 |
 | 远程接入原理与隧道排障 | references/cli.md「远程接入」 |
-| MCP 入口（57 个 tools，含 page_* 二十三族）与安全边界 | references/cli.md 末尾两章 |
+| MCP 入口（70 个 tools，含 page_* 族）与安全边界 | references/cli.md 末尾两章 |
 
 ## 评估与回归（evals/）
 

@@ -1,8 +1,7 @@
 //! CDP Fetch 会话层拦截规则（domain 纯函数层）。
 //!
-//! 与 net-rules 扩展（DNR 持久层）的分工：
-//! net-rules 管**跨任务持久**的 block/redirect/headers；本模块管 **agent
-//! 任务内动态**规则——mock 响应、修改请求头、按需 block。规则一次性下发
+//! 0.8.0 起唯一的内置网络改写面（原 net-rules 扩展的 DNR 持久层已随 hosts 改走
+//! 本地代理退役）。本模块管 **agent 任务内动态**规则——mock 响应、修改请求头、按需 block。规则一次性下发
 //! （`POST /instances/{id}/page/intercept` 整表替换），应用层本地决策
 //! （requestPaused 事件流内匹配 + 执行，不逐请求往返调用方），生命周期
 //! 绑定 page 控制连接（重建即失效）。
@@ -11,9 +10,9 @@
 //! pattern 展开。IO（Fetch.enable/continueRequest、mock 上游）归
 //! application 层（page_service + fetch_mock）。
 //!
-//! glob 语义（对外契约，AGENT-API.md 同步）：与 net-rules 同源的 `*`
+//! glob 语义（对外契约，AGENT-API.md 同步）：与 net-rules（已退役）同源的 `*`
 //! 通配（`*` = 任意字符序列含空），但独立实现（两层的匹配目标不同：
-//! net-rules 生成 DNR urlFilter，这里直接字符串匹配 + 透传 CDP
+//! net-rules 曾生成 DNR urlFilter，这里直接字符串匹配 + 透传 CDP
 //! Fetch urlPattern——真机实测 CDP pattern 同为 `*` 通配）。
 //! 连续 `*` 在编译期折叠为单个（`**` ≡ `*`，对齐上游参考实现
 //! `collapse_wildcards`——CDP urlPattern 收到 `**` 的行为未定义，折叠后

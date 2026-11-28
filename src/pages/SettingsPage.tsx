@@ -16,15 +16,6 @@ import {
   type UpdateState,
 } from '../lib/updater';
 
-const STAGE_LABEL: Record<string, string> = {
-  downloading: '下载中',
-  extracting: '解压中',
-  verifying: '校验中',
-  done: '完成',
-  error: '失败',
-  cancelled: '已取消',
-};
-
 /** 后端 cli_tool_status 命令返回值（camelCase 序列化） */
 type CliToolStatus = {
   bundled: boolean;
@@ -36,8 +27,7 @@ type CliToolStatus = {
 };
 
 export default function SettingsPage() {
-  const { kernel, kernelProgress, fetchKernel, showToast, settings, fetchSettings, updateSettings } = useStore();
-  const [busy, setBusy] = useState(false);
+  const { kernel, fetchKernel, showToast, settings, fetchSettings, updateSettings } = useStore();
   const root = useRef<HTMLDivElement>(null);
   usePageEnter(root);
   const { pref: motionPref, mode: motionMode, setPref: setMotionPref } = useQuality();
@@ -50,6 +40,12 @@ export default function SettingsPage() {
   /** 默认起始页本地草稿：加载后从 settings 同步；空串合法（= about:blank） */
   const [startUrl, setStartUrl] = useState<string | null>(null);
   const [savingStartUrl, setSavingStartUrl] = useState(false);
+  /** chromePath 本地草稿：加载后从 settings 同步；空串合法（= 自动探测） */
+  const [chromePath, setChromePath] = useState<string | null>(null);
+  const [savingChromePath, setSavingChromePath] = useState(false);
+  /** 上游代理本地草稿：空串合法（= 未命中 hosts 直连） */
+  const [upstreamProxy, setUpstreamProxy] = useState<string | null>(null);
+  const [savingUpstream, setSavingUpstream] = useState(false);
   /** CLI 工具状态：null=读取中（invoke 失败也保持 null，仅灰显） */
   const [cliTool, setCliTool] = useState<CliToolStatus | null>(null);
   const [cliBusy, setCliBusy] = useState(false);
@@ -62,6 +58,14 @@ export default function SettingsPage() {
   useEffect(() => {
     if (settings && startUrl === null) setStartUrl(settings.defaultStartUrl);
   }, [settings, startUrl]);
+
+  useEffect(() => {
+    if (settings && chromePath === null) setChromePath(settings.chromePath ?? '');
+  }, [settings, chromePath]);
+
+  useEffect(() => {
+    if (settings && upstreamProxy === null) setUpstreamProxy(settings.upstreamProxy ?? '');
+  }, [settings, upstreamProxy]);
 
   useEffect(() => {
     if (settings && remoteTarget === null) setRemoteTarget(settings.remoteAccessSshTarget);
@@ -97,6 +101,26 @@ export default function SettingsPage() {
       setSavingStartUrl(false);
     }
   }, [startUrl, updateSettings, showToast]);
+
+  const saveChromePath = useCallback(async () => {
+    if (chromePath === null) return;
+    setSavingChromePath(true);
+    // 错误（如路径不存在 400 CHROME_PATH_INVALID）由 store.updateSettings 统一 Toast；成功才正向提示
+    if (await updateSettings({ chromePath: chromePath.trim() })) {
+      showToast('ok', chromePath.trim() ? 'Chrome 路径已保存，重启应用后生效' : '已恢复自动探测，重启应用后生效');
+    }
+    setSavingChromePath(false);
+  }, [chromePath, updateSettings, showToast]);
+
+  const saveUpstreamProxy = useCallback(async () => {
+    if (upstreamProxy === null) return;
+    setSavingUpstream(true);
+    // 错误（非法 scheme / 带认证 / 指向实例代理端口 400 UPSTREAM_PROXY_INVALID）由 store 统一 Toast
+    if (await updateSettings({ upstreamProxy: upstreamProxy.trim() })) {
+      showToast('ok', upstreamProxy.trim() ? '上游代理已生效（运行中实例无需重启）' : '已改为直连（运行中实例无需重启）');
+    }
+    setSavingUpstream(false);
+  }, [upstreamProxy, updateSettings, showToast]);
 
   const toggleAutoStart = useCallback(async () => {
     const next = !(autoStart ?? false);
@@ -213,19 +237,6 @@ export default function SettingsPage() {
     return () => clearInterval(t);
   }, [fetchKernel, fetchSettings, checkApi]);
 
-  const download = async () => {
-    setBusy(true);
-    try {
-      const r = await api.kernelDownload();
-      if (!r.ok) showToast('err', '已有下载任务进行中');
-    } catch (e) {
-      showToast('err', String(e));
-    } finally {
-      setBusy(false);
-      fetchKernel();
-    }
-  };
-
   /** 手动检查更新 → 有新版则保持 available 态等待用户确认安装 */
   const checkUpdate = useCallback(async () => {
     setUpdateState({ phase: 'checking' });
@@ -255,56 +266,89 @@ export default function SettingsPage() {
     <div ref={root} className="mx-auto max-w-3xl">
       <PageHeader title="Settings" sub="内核、远程接入、更新与外观偏好" />
 
-      {/* 内核卡 */}
+      {/* 内核卡：系统 Google Chrome 定位结果 + chromePath 覆盖 */}
       <section className="gcard row-in mb-4 p-5">
-        <h2 className="text-sm font-medium text-ink">浏览器内核（Chrome for Testing）</h2>
+        <h2 className="text-sm font-medium text-ink">浏览器内核（Google Chrome）</h2>
+        <p className="mt-0.5 text-xs text-ink-3">
+          使用本机已安装的 Google Chrome；自动探测默认安装路径，未命中时可用下方 chromePath 指定可执行文件。
+        </p>
         {!kernel ? (
           <p className="mt-2 text-xs text-ink-3">Agent API 未连接，无法读取内核状态。</p>
-        ) : (
-          <div className="mt-3 space-y-2 text-xs">
-            <div className="flex gap-8">
-              <span className="text-ink-2">
-                pinned 版本：<span className="font-mono text-ink">{kernel.pinnedVersion}</span>
+        ) : kernel.found ? (
+          <>
+            <p className="mt-2 text-run-text">✓ Chrome {kernel.version ?? '(版本未知)'} 已就绪</p>
+            <div className="mt-1 flex flex-wrap gap-x-8 gap-y-1 text-xs text-ink-2">
+              <span>
+                来源：<span className="font-mono text-ink">{kernel.source === 'settings' ? 'chromePath 指定' : '自动探测'}</span>
               </span>
-              <span className="text-ink-2">
-                本地版本：
-                <span className="font-mono text-ink">{kernel.version ?? '未安装'}</span>
+              <span className="min-w-0 break-all">
+                路径：<span className="font-mono text-ink">{kernel.path}</span>
               </span>
             </div>
-            {kernel.downloading || kernelProgress ? (
-              <div>
-                {(() => {
-                  const p = kernelProgress;
-                  return (
-                    <div className="mb-1 flex items-center justify-between text-ink-2">
-                      <span>{p ? (STAGE_LABEL[p.stage] ?? p.stage) : '下载中'}</span>
-                      <span className="font-mono">{p ? `${p.percent}%` : ''}</span>
-                    </div>
-                  );
-                })()}
-                <div className="h-1.5 overflow-hidden rounded-full bg-surface-inset">
-                  <div
-                    className="h-full rounded-full bg-accent transition-all"
-                    style={{ width: `${kernelProgress?.percent ?? 0}%` }}
-                  />
-                </div>
-                <button className={`${btnGhost} mt-2`} onClick={() => api.kernelCancel()}>
-                  取消下载
-                </button>
-              </div>
-            ) : kernel.installed && !kernel.upgradeAvailable ? (
-              <p className="text-run-text">✓ 内核已就绪</p>
-            ) : (
-              <div className="flex items-center gap-2">
-                <span className={kernel.upgradeAvailable ? 'text-amber' : 'text-ink-2'}>
-                  {kernel.upgradeAvailable ? '有可用升级（pinned 版本更新）' : '内核未安装'}
-                </span>
-                <button className={btnPrimary} disabled={busy} onClick={download}>
-                  {kernel.upgradeAvailable ? '升级内核' : '下载内核'}
-                </button>
-              </div>
-            )}
-          </div>
+          </>
+        ) : (
+          <p className="mt-2 text-coral">未找到 Google Chrome，请安装或在下方指定 chromePath。</p>
+        )}
+        <div className="mt-3 flex gap-2">
+          <input
+            className={`${inputCls} flex-1`}
+            value={chromePath ?? ''}
+            onChange={(e) => setChromePath(e.target.value)}
+            placeholder="/usr/bin/google-chrome（留空 = 自动探测）"
+            disabled={chromePath === null}
+            spellCheck={false}
+          />
+          <button
+            className={btnPrimary}
+            disabled={
+              chromePath === null ||
+              savingChromePath ||
+              chromePath.trim() === (settings?.chromePath ?? '')
+            }
+            onClick={saveChromePath}
+          >
+            {savingChromePath ? '保存中…' : '保存'}
+          </button>
+        </div>
+        <p className="mt-1.5 text-[11px] text-ink-3">
+          须为已存在的可执行文件；修改后重启应用生效。
+        </p>
+        {chromePath === null && (
+          <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent API 未连接）</p>
+        )}
+      </section>
+
+      {/* 上游代理卡：未命中 hosts 的流量 + hosts 源拉取的出口 */}
+      <section className="gcard row-in mb-4 p-5">
+        <h2 className="text-sm font-medium text-ink">上游代理</h2>
+        <p className="mt-0.5 text-xs text-ink-3">
+          实例内<b>未命中 hosts</b> 的流量和 hosts 源拉取经这台代理出去（命中 hosts 的流量永远直连映射 IP）。
+          本机用 Whistle / Clash 等代理工具、或 VPN 分域 DNS 导致系统解析器解不出内网域名时配置它；留空 = 直连。
+          保存即生效，运行中实例无需重启。
+        </p>
+        <div className="mt-3 flex gap-2">
+          <input
+            className={`${inputCls} flex-1`}
+            value={upstreamProxy ?? ''}
+            onChange={(e) => setUpstreamProxy(e.target.value)}
+            placeholder="http://127.0.0.1:8899（留空 = 直连；支持 http:// 与 socks5://）"
+            disabled={upstreamProxy === null}
+            spellCheck={false}
+          />
+          <button
+            className={btnPrimary}
+            disabled={
+              upstreamProxy === null ||
+              savingUpstream ||
+              upstreamProxy.trim() === (settings?.upstreamProxy ?? '')
+            }
+            onClick={saveUpstreamProxy}
+          >
+            {savingUpstream ? '保存中…' : '保存'}
+          </button>
+        </div>
+        {upstreamProxy === null && (
+          <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent API 未连接）</p>
         )}
       </section>
 

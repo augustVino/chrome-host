@@ -11,7 +11,7 @@ import type {
 
 /**
  * 单一 store：环境 + 实例 + 内核状态。
- * 状态变化由后端事件（instance-* / environment-* / kernel-download）驱动重拉，
+ * 状态变化由后端事件（instance-* / environment-*）驱动重拉，
  * 前端不自行推断状态（对账真相在后端）。
  */
 
@@ -23,8 +23,6 @@ interface AppStore {
   /** 首拉完成标记：此后轮询静默刷新，loading 骨架不再出现（修复空环境页 3s 闪动） */
   envsLoaded: boolean;
   kernel: KernelStatus | null;
-  /** kernel-download 事件进度 */
-  kernelProgress: { stage: string; percent: number } | null;
   toast: { kind: 'ok' | 'err'; text: string } | null;
   /** 轮询失败去重标记：仅在“成功→失败”翻转时 toast 一次，避免 API 故障期每 3s 闪红条 */
   envsFetchFailed: boolean;
@@ -36,7 +34,7 @@ interface AppStore {
   fetchSettings: () => Promise<void>;
   extensions: Extension[];
   fetchExtensions: () => Promise<void>;
-  updateSettings: (patch: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string }) => Promise<void>;
+  updateSettings: (patch: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string; upstreamProxy?: string }) => Promise<boolean>;
   fetchKernel: () => Promise<void>;
   initEvents: () => Promise<() => void>;
 }
@@ -49,7 +47,6 @@ export const useStore = create<AppStore>((set, get) => ({
   envsLoading: false,
   envsLoaded: false,
   kernel: null,
-  kernelProgress: null,
   toast: null,
   envsFetchFailed: false,
   instancesFetchFailed: false,
@@ -122,17 +119,20 @@ export const useStore = create<AppStore>((set, get) => ({
     }
   },
 
-  updateSettings: async (patch: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string }) => {
+  updateSettings: async (patch: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string; upstreamProxy?: string }) => {
+    // 返回是否成功：错误已在此统一 Toast，调用方只需在成功时给正向反馈
     try {
       set({ settings: (await api.updateSettings(patch)) as AppSettings });
+      return true;
     } catch (e) {
       get().showToast('err', String(e));
+      return false;
     }
   },
 
   fetchKernel: async () => {
     try {
-      set({ kernel: (await api.kernelStatus()) as KernelStatus, kernelProgress: null });
+      set({ kernel: (await api.kernelStatus()) as KernelStatus });
     } catch {
       /* API 未启动时静默，Settings 页展示禁用态 */
     }
@@ -158,16 +158,6 @@ export const useStore = create<AppStore>((set, get) => ({
     ]) {
       unlistens.push(await listen(evt, refreshAll));
     }
-    unlistens.push(
-      await listen<{ stage: string; percent: number }>('kernel-download', (e) => {
-        const { stage, percent } = e.payload;
-        set({ kernelProgress: { stage, percent } });
-        if (stage === 'done' || stage === 'error' || stage === 'cancelled') {
-          get().fetchKernel();
-          setTimeout(() => set({ kernelProgress: null }), 1500);
-        }
-      }),
-    );
     return () => unlistens.forEach((u) => u());
   },
 }));

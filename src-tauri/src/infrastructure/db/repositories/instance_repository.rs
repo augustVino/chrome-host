@@ -23,8 +23,8 @@ impl InstanceRepository {
     pub fn insert(&self, ins: &Instance) -> Result<(), AppError> {
         let conn = self.pool.get()?;
         conn.execute(
-            "INSERT INTO instances (id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO instances (id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name, proxy_port)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 ins.id,
                 ins.environment_id,
@@ -40,6 +40,7 @@ impl InstanceRepository {
                 ins.created_at,
                 ins.created_at,
                 ins.name,
+                ins.proxy_port,
             ],
         )?;
         Ok(())
@@ -114,6 +115,10 @@ impl InstanceRepository {
             sets.push("host_rules = ?");
             values.push(Box::new(v));
         }
+        if let Some(v) = patch.proxy_port {
+            sets.push("proxy_port = ?");
+            values.push(Box::new(v as i64));
+        }
 
         let sql = format!("UPDATE instances SET {} WHERE id = ?", sets.join(", "));
         values.push(Box::new(id.to_string()));
@@ -167,7 +172,23 @@ impl InstanceRepository {
     /// 所有已登记实例占用的 CDP 端口（含已停止实例——端口保留）
     pub fn used_ports(&self) -> Result<BTreeSet<u16>, AppError> {
         let conn = self.pool.get()?;
-        let mut stmt = conn.prepare("SELECT cdp_port FROM instances WHERE cdp_port IS NOT NULL")?;
+        Self::collect_ports(conn, "SELECT cdp_port FROM instances WHERE cdp_port IS NOT NULL")
+    }
+
+    /// 所有已登记实例占用的代理端口（与 used_ports 同构：含已停止实例，重启复用）
+    pub fn used_proxy_ports(&self) -> Result<BTreeSet<u16>, AppError> {
+        let conn = self.pool.get()?;
+        Self::collect_ports(
+            conn,
+            "SELECT proxy_port FROM instances WHERE proxy_port IS NOT NULL",
+        )
+    }
+
+    fn collect_ports(
+        conn: r2d2::PooledConnection<r2d2_sqlite::SqliteConnectionManager>,
+        sql: &str,
+    ) -> Result<BTreeSet<u16>, AppError> {
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], |row: &rusqlite::Row| row.get::<_, i64>(0))?;
         let mut ports = BTreeSet::new();
         for row in rows {
@@ -187,12 +208,13 @@ impl InstanceRepository {
     }
 
     const SELECT: &'static str =
-        "SELECT id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name
+        "SELECT id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name, proxy_port
          FROM instances";
 
     fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Instance> {
         let pid: Option<i64> = row.get(4)?;
         let cdp_port: Option<i64> = row.get(5)?;
+        let proxy_port: Option<i64> = row.get(14)?;
         Ok(Instance {
             id: row.get(0)?,
             name: row.get(13)?,
@@ -201,6 +223,7 @@ impl InstanceRepository {
             profile_dir: row.get(3)?,
             pid: pid.map(|p| p as u32),
             cdp_port: cdp_port.map(|p| p as u16),
+            proxy_port: proxy_port.map(|p| p as u16),
             status: InstanceStatus::from_db(&row.get::<_, String>(6)?),
             host_rules: row.get(7)?,
             browser_version: row.get(8)?,
@@ -257,7 +280,46 @@ mod tests {
             stopped_at: None,
             created_at: 100,
             updated_at: 100,
+            proxy_port: None,
         }
+    }
+
+    /// proxy_port 与 cdp_port 同构：insert 往返、update_runtime 可改、used_proxy_ports
+    /// 含已停止实例（重启复用端口的前提）
+    #[test]
+    fn proxy_port_roundtrip_and_used_set() {
+        let (_pool, envs, instances) = setup();
+        envs.insert(&Environment {
+            id: "env_a".into(),
+            name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
+            hosts_source_url: None,
+            icon: None,
+            startup_args: None,
+            keep_alive: false,
+            session_capture: Default::default(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        let mut a = sample_instance("env_a", "ins_1", 9222);
+        a.proxy_port = Some(18222);
+        instances.insert(&a).unwrap();
+        assert_eq!(instances.get("ins_1").unwrap().proxy_port, Some(18222));
+
+        let mut stopped = sample_instance("env_a", "ins_2", 9223);
+        stopped.proxy_port = Some(18223);
+        stopped.status = InstanceStatus::Stopped;
+        instances.insert(&stopped).unwrap();
+        instances
+            .update_runtime("ins_1", RuntimeUpdate { proxy_port: Some(18299), ..Default::default() })
+            .unwrap();
+        assert_eq!(instances.get("ins_1").unwrap().proxy_port, Some(18299), "update_runtime 可改代理端口");
+
+        let used = instances.used_proxy_ports().unwrap();
+        assert_eq!(used.into_iter().collect::<Vec<_>>(), vec![18223, 18299], "含已停止实例，升序");
+        assert!(instances.used_ports().unwrap().contains(&9222), "CDP 端口集合不受影响");
     }
 
     #[test]
@@ -266,6 +328,8 @@ mod tests {
         envs.insert(&Environment {
             id: "env_a".into(),
             name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,
@@ -303,6 +367,8 @@ mod tests {
         envs.insert(&Environment {
             id: "env_a".into(),
             name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,
@@ -335,6 +401,8 @@ mod tests {
         envs.insert(&Environment {
             id: "env_a".into(),
             name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,
@@ -347,6 +415,8 @@ mod tests {
         envs.insert(&Environment {
             id: "env_b".into(),
             name: "B".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,

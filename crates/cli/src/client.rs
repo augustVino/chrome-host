@@ -25,17 +25,30 @@ use reqwest::Method;
 
 use crate::error::CliError;
 use crate::model::{
-    AppEvent, AppSettingsView, CdpEndpoint, CdpSessionView, CdpTarget, CftStatus, EnvStatus,
-    Environment, EnvironmentSummary, Extension, HealthReport, Instance, InstanceStatusView,
-    InstanceView, KernelCancelResult, KernelDownloadResult, LoginProfileRow, LoginProfileView,
+    AppEvent, AppSettingsView, CdpEndpoint, CdpSessionView, CdpTarget, EnvStatus,
+    Environment, EnvironmentSummary, Extension, HealthReport, HostsRefreshResult, Instance,
+    InstanceStatusView, InstanceView, KernelStatus, LoginProfileRow, LoginProfileView,
     SessionCaptureResult, SessionStatus,
 };
+
+/// `env_create` 的 hosts 相关入参（与 clap flag 一一对应；收成结构体避免 7 参数长表，
+/// 字段表只此一份——cli/env.rs 的 create 与本方法共用）。
+#[derive(Debug, Default)]
+pub struct EnvHostsInput<'a> {
+    pub name: &'a str,
+    pub kind: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub text: Option<&'a str>,
+    pub icon: Option<&'a str>,
+    pub session_capture: Option<&'a str>,
+}
 
 /// TCP 连接超时：API 绑定本机回环地址，3s 足够；连不上即按「服务不可达」（exit 8）。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 常规请求总超时：GET / DELETE 等读操作的安全上限。
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
 
 /// Agent API 客户端。内部持有两个底层 HTTP 客户端，按次选用：
 /// - `default_http`：带 30s 总超时，常规读写操作用；
@@ -58,8 +71,9 @@ impl AgentClient {
     /// 基础构造：同时准备「常规 30s 总超时」与「长操作无总超时」两个底层客户端。
     ///
     /// 为什么长操作不能设总超时：`instance create` 是「创建即启动」的复合语义，
-    /// 首次调用可能在服务端阻塞于 Chrome for Testing 内核下载（~150MB），
-    /// 30s 总超时会把正常下载误判为失败。是否用长超时由每次调用的 `long` 参数决定。
+    /// 服务端要现拉 hosts、spawn 浏览器并等 CDP 就绪，耗时随网络与机器而变，
+    /// 30s 总超时会把慢启动误判为失败。是否用长超时由每次调用的 `long` 参数决定。
+    /// （历史缘由是首次调用可能阻塞于 CfT 内核下载；0.8.0 换系统 Chrome 后该因素消失）
     ///
     /// 基地址由调用方传入（main.rs 用 `GlobalArgs::api_url()` 解析：flag > env > 默认）。
     pub fn new(base_url: &str) -> Result<Self, CliError> {
@@ -293,21 +307,30 @@ impl AgentClient {
     }
 
     /// POST /api/v1/environments —— body 镜像 `CreateEnvironmentInput`（camelCase）。
-    /// 轻操作，走 30s 总超时客户端（long = false）。
-    pub fn env_create(
-        &self,
-        name: &str,
-        hosts_source_url: Option<&str>,
-        icon: Option<&str>,
-        session_capture: Option<&str>,
-    ) -> Result<Environment, CliError> {
+    /// 轻操作，走 30s 总超时客户端（long = false）。但注意：v0.8.0 起 remote 源在
+    /// 服务端会前移拉一次校验（最多 10s 连接 + 30s 总超时），正常网络下仍在 30s 内。
+    pub fn env_create(&self, input: EnvHostsInput<'_>) -> Result<Environment, CliError> {
         let body = serde_json::json!({
-            "name": name,
-            "hostsSourceUrl": hosts_source_url,
-            "icon": icon,
-            "sessionCapture": session_capture,
+            "name": input.name,
+            // type 恒发（None → null）：服务端对 null 走兼容推导，与缺键同义
+            "hostsSourceType": input.kind,
+            "hostsSourceUrl": input.url,
+            "hostsLocalText": input.text,
+            "icon": input.icon,
+            "sessionCapture": input.session_capture,
         });
         Self::decode(self.send(Method::POST, "/api/v1/environments", Some(body), false))
+    }
+
+    /// POST /api/v1/environments/{id}/hosts/refresh —— 响应 `{environmentId, rules, updatedInstances}`。
+    /// remote 源现拉一次，服务端最多 10s 连接 + 30s 总超时，走默认客户端。
+    pub fn env_hosts_refresh(&self, id: &str) -> Result<HostsRefreshResult, CliError> {
+        Self::decode(self.send(
+            Method::POST,
+            &format!("/api/v1/environments/{id}/hosts/refresh"),
+            None,
+            false,
+        ))
     }
 
     /// PATCH /api/v1/environments/{id} —— body 由调用方（cli/env.rs）按「传入才进 body、
@@ -534,8 +557,8 @@ impl AgentClient {
     // runtime / status / doctor
     // -----------------------------------------------------------------------
 
-    /// GET /api/v1/kernel/status
-    pub fn kernel_status(&self) -> Result<CftStatus, CliError> {
+    /// GET /api/v1/kernel/status（系统 Chrome 定位结果）
+    pub fn kernel_status(&self) -> Result<KernelStatus, CliError> {
         Self::decode(self.send(Method::GET, "/api/v1/kernel/status", None, false))
     }
 
@@ -546,7 +569,7 @@ impl AgentClient {
 
     // -----------------------------------------------------------------------
     // 能力补齐组（instance 轻量轮询 / 标签页自动化 / activity /
-    // env status / settings / login-profile / kernel 下载控制）
+    // env status / settings / login-profile）
     // -----------------------------------------------------------------------
 
     /// GET /api/v1/instances/{id}/status —— 精简视图（轻量轮询用，区别于全量
@@ -555,17 +578,6 @@ impl AgentClient {
         Self::decode(self.send(
             Method::GET,
             &format!("/api/v1/instances/{id}/status"),
-            None,
-            false,
-        ))
-    }
-
-    /// GET /api/v1/instances/{id}/diagnostics —— 页面诊断快照（服务端透传的
-    /// 自由形状 JSON：页面扩展挂载的 __chromeHostDiagnostics），不建 DTO。
-    pub fn instance_diagnostics(&self, id: &str) -> Result<serde_json::Value, CliError> {
-        Self::decode(self.send(
-            Method::GET,
-            &format!("/api/v1/instances/{id}/diagnostics"),
             None,
             false,
         ))
@@ -654,6 +666,22 @@ impl AgentClient {
         Self::decode(self.send(
             Method::GET,
             &format!("/api/v1/instances/{id}/har"),
+            None,
+            false,
+        ))
+    }
+
+    /// GET /api/v1/instances/{id}/metrics —— Performance 指标水位（自由形状 JSON：
+    /// 白名单键 → 整数 ms，不建 DTO，同 diagnostics 先例）；tab 可选 query。
+    pub fn instance_metrics(
+        &self,
+        id: &str,
+        tab: Option<&str>,
+    ) -> Result<serde_json::Value, CliError> {
+        let query = join_query([tab.map(|t| format!("tab={t}")), None, None]);
+        Self::decode(self.send(
+            Method::GET,
+            &format!("/api/v1/instances/{id}/metrics{query}"),
             None,
             false,
         ))
@@ -806,18 +834,6 @@ impl AgentClient {
             Some(serde_json::json!({ "generation": generation })),
             false,
         ))
-    }
-
-    /// POST /api/v1/kernel/download —— 触发后台下载；ok=false 表示已在下载中
-    /// （服务端单飞语义，非错误）。
-    pub fn kernel_download(&self) -> Result<KernelDownloadResult, CliError> {
-        Self::decode(self.send(Method::POST, "/api/v1/kernel/download", None, false))
-    }
-
-    /// POST /api/v1/kernel/cancel —— 响应**只有 {"ok"} 一个字段**（独立 DTO，
-    /// 缘由见 model.rs [`crate::model::KernelCancelResult`] 注释）。
-    pub fn kernel_cancel(&self) -> Result<KernelCancelResult, CliError> {
-        Self::decode(self.send(Method::POST, "/api/v1/kernel/cancel", None, false))
     }
 
     // -----------------------------------------------------------------------

@@ -18,8 +18,8 @@ command -v python3 >/dev/null || { echo "需要 python3"; exit 1; }
 curl -s --max-time 3 "$BASE/environments" >/dev/null || { echo "Agent API 未就绪 ($BASE)"; exit 1; }
 
 echo "[0/10] 内核状态 + MCP"
-KS=$(curl -s "$BASE/kernel/status" | jqpy "d['pinnedVersion']")
-[ -n "$KS" ] && ok "kernel/status: pinned=$KS" || bad "kernel/status 无响应"
+KS=$(curl -s "$BASE/kernel/status" | jqpy "d['version'] if d.get('found') else ''")
+[ -n "$KS" ] && ok "kernel/status: 系统 Chrome $KS（$(curl -s "$BASE/kernel/status" | jqpy "d['source']")）" || bad "kernel/status 未找到 Chrome"
 # MCP over Streamable HTTP：initialize 握手（响应为 SSE 帧，提取 data 行）
 MCP_NAME=$(curl -s -X POST http://127.0.0.1:17890/mcp -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' | python3 -c "
@@ -67,7 +67,7 @@ EXT=$(curl -s -X POST "$BASE/extensions" -H 'content-type: application/json' -d 
 EXT_ID=$(echo "$EXT" | jqpy "d['id']")
 [ -n "${EXT_ID}" ] && ok "注册用户扩展（manifest 元数据提取）" || bad "扩展注册失败: ${EXT}"
 NSYS=$(curl -s "$BASE/extensions" | jqpy "len([e for e in d if e['type']=='system'])")
-check "$NSYS" "3" "内置 system 扩展种子（env-label/net-rules/page-diagnostics）"
+check "$NSYS" "1" "内置 system 扩展种子（environment-label；net-rules/page-diagnostics 已于 0.8.0 退役）"
 
 # 按任意路径注册非法目录应 400（服务端校验 manifest）
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/extensions" -H 'content-type: application/json' -d '{"path":"/nonexistent/ext-dir"}')
@@ -101,10 +101,14 @@ check "$CODE" "400" "非法 URL → 400"
 curl -s -X POST "$BASE/instances/$INS_ID/navigate" -H 'content-type: application/json' -d "{\"tabId\":\"$NTID\",\"url\":\"https://example.org\"}" > /dev/null
 CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/instances/$INS_ID/tabs")
 check "$CODE" "200" "GET tabs 可用"
-LOAD=$(ps -p $(curl -s "$BASE/instances/$INS_ID" | jqpy "d['pid']") -o command= | grep -c "load-extension" || true)
-check "$LOAD" "1" "实例加载扩展（--load-extension）"
-CMD=$(ps -p $(curl -s "$BASE/instances/$INS_ID" | jqpy "d['pid']") -o command=)
-echo "${CMD}" | grep -q -- "--load-extension" && echo "${CMD}" | grep -q "${EXT_DIR}" && ok "实例加载 user 扩展（--load-extension 含注册路径）" || bad "--load-extension 未含 user 扩展路径"
+# 0.8.0：正式版 Chrome 已移除 --load-extension，扩展经 CDP Extensions.loadUnpacked 加载——
+# 断言启动开关在、且 Activity 无 extension-load-failed
+LOAD=$(ps -p $(curl -s "$BASE/instances/$INS_ID" | jqpy "d['pid']") -o command= | grep -c "enable-unsafe-extension-debugging" || true)
+check "$LOAD" "1" "实例带扩展调试开关（loadUnpacked 前置）"
+EXTFAIL=$(curl -s "$BASE/environments/$ENV_ID/activity?limit=200" | jqpy "len([e for e in d if e.get('event')=='extension-load-failed' and e.get('targetId')=='$INS_ID'])")
+check "$EXTFAIL" "0" "扩展加载无失败（Activity 无 extension-load-failed）"
+PPORT=$(curl -s "$BASE/instances/$INS_ID" | jqpy "d.get('proxyPort')")
+[ -n "$PPORT" ] && [ "$PPORT" != "None" ] && ok "实例有代理端口 proxyPort=$PPORT" || bad "proxyPort 缺失"
 
 echo "[5/10] 环境运行时摘要"
 SUMMARY=$(curl -s "$BASE/environments/$ENV_ID/status" | jqpy "d['instances']['running']")

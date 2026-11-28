@@ -7,6 +7,7 @@ pub mod kernel;
 pub mod paths;
 pub mod platform;
 pub mod process;
+pub mod proxy;
 pub mod profile;
 pub mod settings;
 pub mod session_vault;

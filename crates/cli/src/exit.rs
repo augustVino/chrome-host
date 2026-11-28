@@ -28,9 +28,10 @@ impl ExitCode {
     pub const VALIDATION: ExitCode = ExitCode(7);
     /// 服务不可达：Agent API 连接拒绝 / 超时（桌面应用未运行）。
     pub const UNAVAILABLE: ExitCode = ExitCode(8);
-    /// CLI 侧等待超时 —— runtime install 轮询超过 `--timeout` 上限即显式返回
-    /// 本码（命令层 ExitCode，不经 CliError —— Local 会误映射 2，与 doctor
-    /// 同路径）。契约值 0–9 冻结（下方测试逐值断言）。
+    /// CLI 侧等待超时（契约值 9 冻结；测试逐值断言保留）。0.8.0 移除 runtime install
+    /// 后当前无命令显式返回本码，常量保留以免破坏对外退出码契约文档；
+    /// dead_code 豁免是有意决策（删常量会让 exit 9 在文档/测试里失去定义点）。
+    #[allow(dead_code)]
     pub const TIMEOUT: ExitCode = ExitCode(9);
     /// 未授权（401 UNAUTHORIZED）：远程接入令牌缺失/错误。**隧道与应用均在线**，
     /// 仅凭证问题——与 exit 8（不可达）形成三态诊断。0–9 冻结契约的**追加**项，
@@ -50,6 +51,9 @@ const RUNTIME_ERROR_CODES: &[&str] = &[
     "CDP_PORT_UNAVAILABLE",
     "CDP_CONNECTION_FAILED",
     "HOSTS_FETCH_FAILED",
+    // hosts 源为空（Local 文本无有效行 / Remote 返回空 body）：环境配置问题而非内部错误，
+    // 与 HOSTS_FETCH_FAILED 同属「可修配置后重试」的运行时错误
+    "HOSTS_EMPTY",
     // page 控制族：Input 派发失败 / 工具预算超时 / 页内 eval 失败 /
     // CDP 发送失败——均为已知运行时故障，不落入 GENERAL 兜底；导航失败
     //（Page.navigate errorText，net::ERR_*）同为运行时故障
@@ -248,6 +252,16 @@ mod tests {
             (
                 "500 HOSTS_FETCH_FAILED",
                 api(500, "HOSTS_FETCH_FAILED"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "500 HOSTS_EMPTY",
+                api(500, "HOSTS_EMPTY"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "409 PROXY_PORT_UNAVAILABLE（代理端口被占；按 409 族归类）",
+                api(409, "PROXY_PORT_UNAVAILABLE"),
                 ExitCode::RUNTIME,
             ),
             // —— page 控制族：按 status 归类（404→3 / 409→5 / 400·422→7）——

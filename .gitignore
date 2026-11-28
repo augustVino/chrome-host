@@ -36,3 +36,7 @@ docs/reference/
 .agents
 # 多 worktree 并行开发（hc agent 工作区）
 .wt/
+
+# 子任务交接文档（lead/subagent 工作文档，不入库）
+HANDOFF.md
+TASK_*.md

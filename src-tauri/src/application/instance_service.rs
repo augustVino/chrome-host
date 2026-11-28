@@ -3,10 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::AppHandle;
 use uuid::Uuid;
 
 use crate::domain::environment::Environment;
+use crate::domain::hosts::HostRules;
 use crate::domain::instance::{self as instance_domain, Instance, InstanceStatus, RuntimeUpdate};
 use crate::domain::page_control::validate_http_url;
 use crate::error::AppError;
@@ -16,11 +16,13 @@ use crate::infrastructure::db::repositories::environment_repository::Environment
 use crate::infrastructure::db::repositories::extension_config_repository::ExtensionConfigRepository;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
 use crate::infrastructure::hosts;
-use crate::infrastructure::kernel::KernelManager;
+use crate::infrastructure::profile::branding;
+use crate::infrastructure::kernel::ChromeLocator;
 use crate::infrastructure::paths::AppPaths;
 use crate::infrastructure::platform;
 use crate::infrastructure::process::port_allocator;
 use crate::infrastructure::process::{LaunchSpec, ProcessManager};
+use crate::infrastructure::proxy::ProxyManager;
 use crate::infrastructure::session_vault;
 
 use super::activity::Activity;
@@ -58,8 +60,10 @@ pub struct InstanceView {
 pub struct InstanceService {
     envs: Arc<EnvironmentRepository>,
     instances: Arc<InstanceRepository>,
-    kernel: Arc<KernelManager>,
+    chrome: Arc<ChromeLocator>,
     process: Arc<dyn ProcessManager>,
+    /// 实例本地正向代理（hosts 注入通道，规则热更新即刻生效）
+    proxies: Arc<dyn ProxyManager>,
     reconciler: Arc<Reconciler>,
     profiles: Arc<ProfileService>,
     sessions: Arc<SessionService>,
@@ -72,7 +76,14 @@ pub struct InstanceService {
     extension_configs: Arc<ExtensionConfigRepository>,
     settings: Arc<SettingsService>,
     paths: AppPaths,
-    app: AppHandle,
+}
+
+/// hosts 热更新结果：`updated` = 规则表已替换的存活实例；`skipped` = 存活但没有代理的实例
+/// （启动时环境没有 hosts），非空时代表新规则对它们不生效、需重启——调用方应让使用者看到
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HostsRuntimeUpdate {
+    pub updated: Vec<String>,
+    pub skipped: Vec<String>,
 }
 
 impl InstanceService {
@@ -80,8 +91,9 @@ impl InstanceService {
     pub fn new(
         envs: Arc<EnvironmentRepository>,
         instances: Arc<InstanceRepository>,
-        kernel: Arc<KernelManager>,
+        chrome: Arc<ChromeLocator>,
         process: Arc<dyn ProcessManager>,
+        proxies: Arc<dyn ProxyManager>,
         reconciler: Arc<Reconciler>,
         profiles: Arc<ProfileService>,
         sessions: Arc<SessionService>,
@@ -92,13 +104,13 @@ impl InstanceService {
         extension_configs: Arc<ExtensionConfigRepository>,
         settings: Arc<SettingsService>,
         paths: AppPaths,
-        app: AppHandle,
     ) -> Self {
         InstanceService {
             envs,
             instances,
-            kernel,
+            chrome,
             process,
+            proxies,
             reconciler,
             profiles,
             sessions,
@@ -109,7 +121,6 @@ impl InstanceService {
             extension_configs,
             settings,
             paths,
-            app,
         }
     }
 
@@ -128,10 +139,15 @@ impl InstanceService {
             }
         }
 
-        // 1. 分配 ID 与 CDP 端口
+        // 1. 分配 ID 与 CDP 端口；代理端口同步分配（两段端口区间独立，重启复用）
         let id = format!("ins_{}", Uuid::new_v4());
         let used = self.instances.used_ports()?;
         let port = port_allocator::allocate(port_allocator::START_PORT, &used).await?;
+        let mut used_proxy = self.instances.used_proxy_ports()?;
+        // 回环上游的端口不能分给实例代理（未命中流量会连回它形成回环）
+        used_proxy.extend(self.proxies.reserved_port());
+        let proxy_port =
+            port_allocator::allocate(port_allocator::PROXY_START_PORT, &used_proxy).await?;
 
         // 2. 实例独立 profile 目录+ 登录态克隆（端口分配后、hosts 解析前）。
         //    未配置/未就绪/降级 → None，实例照常创建。
@@ -149,6 +165,7 @@ impl InstanceService {
             profile_dir: profile_dir.to_string_lossy().to_string(),
             pid: None,
             cdp_port: Some(port),
+            proxy_port: Some(proxy_port),
             status: InstanceStatus::Starting,
             host_rules: None,
             browser_version: None,
@@ -173,35 +190,81 @@ impl InstanceService {
         Ok(running)
     }
 
-    /// start 前的端口预检：被占时先尝试清理本实例残留进程并等待释放（Chrome 退出异步），
-    /// 仍被外部进程占用才报 409。
-    async fn ensure_port_ready(&self, ins: &Instance) -> Result<(), AppError> {
+    /// start 前的端口预检：被占时先尝试清理本实例残留进程/代理并等待释放（Chrome 退出、
+    /// listener drop 都是异步），仍被外部进程占用才报 409。
+    async fn ensure_port_ready(&self, ins: &mut Instance) -> Result<(), AppError> {
         let port = ins
             .cdp_port
             .ok_or_else(|| AppError::internal("实例缺少 CDP 端口"))?;
-        if port_allocator::is_free(port).await {
-            return Ok(());
+        if !port_allocator::is_free(port).await {
+            // 可能是本实例旧进程未退透：终止并等待端口释放（≤3s）
+            if let Some(pid) = ins.pid {
+                if self
+                    .process
+                    .is_alive(pid, std::path::Path::new(&ins.profile_dir))?
+                {
+                    tracing::info!("[start] 端口 {port} 被本实例旧进程占用，先终止: pid={pid}");
+                    self.process.terminate(pid)?;
+                }
+            }
+            for _ in 0..30 {
+                if port_allocator::is_free(port).await {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            return Err(AppError::conflict(
+                "CDP_PORT_UNAVAILABLE",
+                format!("端口 {port} 已被占用，无法启动实例 {}", ins.id),
+            ));
         }
-        // 可能是本实例旧进程未退透：终止并等待端口释放（≤3s）
-        if let Some(pid) = ins.pid {
-            if self
-                .process
-                .is_alive(pid, std::path::Path::new(&ins.profile_dir))?
-            {
-                tracing::info!("[start] 端口 {port} 被本实例旧进程占用，先终止: pid={pid}");
-                self.process.terminate(pid)?;
+        // 代理端口预检同构：本实例上一代代理可能仍在注册表（stop 后残留），
+        // 先 shutdown 再等；被外部进程占用 → 409 PROXY_PORT_UNAVAILABLE。
+        // 无代理端口的实例（旧库存量行）跳过
+        if let Some(proxy_port) = ins.proxy_port {
+            // 与回环上游端口相同：Chrome 的流量会连回自己，换端口（端口是内部实现，可变）
+            let reserved = self.proxies.reserved_port();
+            let mut taken = reserved == Some(proxy_port);
+            if !taken && !port_allocator::is_free(proxy_port).await {
+                // 可能是本实例旧代理未退透：先停再等释放
+                if self.proxies.is_running(&ins.id) {
+                    tracing::info!(
+                        "[start] 代理端口 {proxy_port} 被本实例旧代理占用，先关闭: ins={}",
+                        ins.id
+                    );
+                    self.proxies.shutdown(&ins.id).await;
+                }
+                for _ in 0..30 {
+                    if port_allocator::is_free(proxy_port).await {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                taken = !port_allocator::is_free(proxy_port).await;
+            }
+            if taken {
+                // 被外部进程占用 / 并发 create 撞号 / 与上游冲突：重分配并落库，而不是让实例
+                // 永久 409（proxy_port 对用户不可见，没有"必须保留"的理由）
+                let reason = if reserved == Some(proxy_port) { "与上游代理端口冲突" } else { "被占用" };
+                let mut used = self.instances.used_proxy_ports()?;
+                used.insert(port); // 占用者未必登记在表里（外部进程），显式排除
+                used.extend(reserved);
+                let fresh = port_allocator::allocate(port_allocator::PROXY_START_PORT, &used).await?;
+                tracing::info!(
+                    "[start] 代理端口 {proxy_port} {reason}，实例 {} 改用 {fresh}",
+                    ins.id
+                );
+                self.instances.update_runtime(
+                    &ins.id,
+                    RuntimeUpdate {
+                        proxy_port: Some(fresh),
+                        ..Default::default()
+                    },
+                )?;
+                ins.proxy_port = Some(fresh);
             }
         }
-        for _ in 0..30 {
-            if port_allocator::is_free(port).await {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        Err(AppError::conflict(
-            "CDP_PORT_UNAVAILABLE",
-            format!("端口 {port} 已被占用，无法启动实例 {}", ins.id),
-        ))
+        Ok(())
     }
 
     /// 启动已停止/失败实例：按原配置重新拉起，hosts 现拉最新。
@@ -228,7 +291,26 @@ impl InstanceService {
             }
         }
 
-        self.ensure_port_ready(&ins).await?;
+        let mut ins = ins;
+        self.ensure_port_ready(&mut ins).await?;
+
+        // 0.7.5 存量实例（proxy_port NULL）：首次在代理体系下启动时补分配（schema
+        // 注释承诺的「start 时视为无端口重新分配」在此落地）。分配与 create 同源：
+        // 排除 DB 已登记端口 + 回环上游端口 + 本机可绑定。不补则带 hosts 的环境必 500
+        if ins.proxy_port.is_none() {
+            let mut used_proxy = self.instances.used_proxy_ports()?;
+            used_proxy.extend(self.proxies.reserved_port());
+            let port =
+                port_allocator::allocate(port_allocator::PROXY_START_PORT, &used_proxy).await?;
+            self.instances.update_runtime(
+                id,
+                RuntimeUpdate {
+                    proxy_port: Some(port),
+                    ..Default::default()
+                },
+            )?;
+            ins.proxy_port = Some(port);
+        }
 
         let env = self.envs.get(&ins.environment_id)?;
         // 清残留 pid + 标 starting（pid 必须显式置 NULL，见 mark_starting 注释）
@@ -237,18 +319,28 @@ impl InstanceService {
         self.launch_and_wait(&env, &ins).await
     }
 
-    /// 公共启动流程：内核就绪 → hosts 解析注入 → spawn → 等 CDP。
-    /// 调用方保证实例记录已存在（starting 状态），失败路径由本方法统一置 error。
+    /// 公共启动流程：内核定位 → hosts 解析注入 → spawn → 等 CDP。
+    /// 调用方保证实例记录已存在（starting 状态），失败路径由本方法统一置 error
+    /// 并把原因落到日志与 Activity（`instance-error`，error 级，`CODE: message`）。
     async fn launch_and_wait(
         &self,
         env: &Environment,
         ins: &Instance,
     ) -> Result<Instance, AppError> {
+        // 0. 内核定位最先做：Chrome 未安装 / 路径无效时不必先等 hosts 拉取（最长 30s）
+        let executable = match self.chrome.locate() {
+            Ok(path) => path,
+            Err(e) => {
+                self.mark_error(&ins.id, &e);
+                return Err(e);
+            }
+        };
+
         // 1. hosts 解析（在 spawn 之前；失败即失败，不起"缺环境"的实例）
-        let rules = match hosts::resolver::resolve(env.hosts_source_url.as_deref()).await {
+        let rules = match hosts::resolver::resolve(&env.hosts_source()).await {
             Ok(r) => r,
             Err(e) => {
-                self.mark_error(&ins.id);
+                self.mark_error(&ins.id, &e);
                 return Err(e);
             }
         };
@@ -265,32 +357,33 @@ impl InstanceService {
                 &ins.id,
                 &format!("{} 条映射", rules.len()),
             );
-        }
-
-        // 2. 内核就绪（未装则下载，进度经 kernel-download 事件推送）
-        let executable = match self.kernel.ensure_ready(&self.app).await {
-            Ok(path) => path,
-            Err(e) => {
-                self.mark_error(&ins.id);
-                return Err(AppError::business(500, "KERNEL_NOT_READY", e));
+            // 启实例本地代理（hosts 注入通道）。端口在创建时已定，这里只 bind；
+            // bind 失败即失败（不起「缺 hosts」的实例，与 hosts 解析失败同纪律）。
+            // 先于 spawn：Chrome 带 --proxy-server 启动，代理必须已在监听
+            let Some(proxy_port) = ins.proxy_port else {
+                let e = AppError::internal(format!("实例 {} 有 hosts 规则但缺少代理端口", ins.id));
+                self.mark_error(&ins.id, &e);
+                return Err(e);
+            };
+            if let Err(e) = self.proxies.start(&ins.id, proxy_port, rules.clone()).await {
+                self.mark_error(&ins.id, &e);
+                return Err(e);
             }
-        };
-
-        // 3. 启动参数：DNS 注入与 no-proxy 成对出现
-        let mut extra_args: Vec<String> = Vec::new();
-        if let Some(rules) = &rules {
-            extra_args.push(format!(
-                "--host-resolver-rules={}",
-                rules.to_resolver_rules()
-            ));
-            extra_args.push("--no-proxy-server".to_string());
         }
+
+        // 3. 启动参数：hosts 注入改走本地代理（LaunchSpec.proxy_port），此处只剩
+        //    startupArgs + 扩展调试开关。环境区分不再走 --install-autogenerated-theme
+        //    （真机 Chrome 158/macOS 肉眼无差，已删）：窗口级靠 environment-label 的
+        //    标题前缀（标签栏/窗口菜单/Mission Control 直接看到环境名），页面级靠角标
+        let mut extra_args: Vec<String> = Vec::new();
         if let Some(args) = &env.startup_args {
             extra_args.extend(args.split_whitespace().map(str::to_string));
         }
 
         // 扩展加载：System（物化管道注入运行时配置）+ enabled 用户扩展，统一由
-        // ExtensionService 解析；全部不可用时不含 --load-extension，不阻断启动。
+        // ExtensionService 解析为目录列表；加载改在 CDP 就绪后经
+        // Extensions.loadUnpacked 逐个进行（见步骤 5b），这里只开调试开关。
+        // 全部不可用时不开开关、不发命令，不阻断启动。
         // 配置查表失败 → 空 map 降级（扩展照常加载，仅无 per-env 配置）
         let chrome_index = self
             .instances
@@ -299,6 +392,13 @@ impl InstanceService {
             .position(|i| i.id == ins.id)
             .map(|p| p + 1)
             .unwrap_or(0);
+        // Profile 显示名（best-effort：失败仅告警，品牌是体验项不是启动前提）。
+        // 与 environment-label 角标/标题前缀文本同源（Profile 名只在不改装 Chrome 的
+        // 前提下多一处显示环境名的地方；窗口级区分主要靠标题前缀）
+        let display_name = format!("{} · Chrome #{}", env.name, chrome_index);
+        if let Err(e) = branding::apply(PathBuf::from(&ins.profile_dir).as_path(), &display_name) {
+            tracing::warn!("[branding] 实例 {} Profile 显示名写入失败（忽略）: {e}", ins.id);
+        }
         let ext_configs = self
             .extension_configs
             .resolve_map_for_env(&env.id)
@@ -309,23 +409,42 @@ impl InstanceService {
         let ext_paths = self
             .extensions
             .resolve_for_runtime(env, ins, chrome_index, &ext_configs);
+        // 冲突告警：声明 proxy 权限的扩展（ZeroOmega / SwitchyOmega 等）经 chrome.proxy.settings
+        // 接管实例代理，优先级高于 --proxy-server——实例的 hosts 注入对它失效、流量按扩展
+        // 自己的代理设置走（旧 profile 还会保留 0.7.x 时期在实例内配好的代理模式）。只告警
+        // 不拦：用户可能有意让扩展接管；Activity 留痕供排查「hosts 不生效」
+        for path in &ext_paths {
+            if crate::infrastructure::extension::declares_proxy_permission(path) {
+                self.activity.record(
+                    "warn",
+                    "extension-proxy-conflict",
+                    Some(ins.environment_id.as_str()),
+                    Some(ins.id.as_str()),
+                    &format!("{} 声明了 proxy 权限，将覆盖实例代理（hosts 注入对该实例失效）", path.display()),
+                );
+            }
+        }
         if !ext_paths.is_empty() {
-            let joined = ext_paths
-                .iter()
-                .map(|p| p.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(",");
-            extra_args.push(format!("--load-extension={}", joined));
+            // loadUnpacked 的前置开关（无此开关 Chrome 拒绝 Extensions.loadUnpacked）
+            extra_args.push("--enable-unsafe-extension-debugging".to_string());
         }
 
-        // 启动页：全局默认起始页（Settings 页配置）→ 未配置则打开 about:blank
-        let start_url = self.settings.resolve_start_url()?;
-        extra_args.push(start_url);
+        // 启动页不再走命令行：改在扩展就位后经 CDP 打开（步骤 5c），
+        // 否则 content script 类扩展对首屏不生效。失败同样收尾（代理已启动）
+        let start_url = match self.settings.resolve_start_url() {
+            Ok(u) => u,
+            Err(e) => {
+                self.cleanup_failed_launch(&ins.id, &e).await;
+                return Err(e);
+            }
+        };
 
         let spec = LaunchSpec {
             executable,
             user_data_dir: PathBuf::from(&ins.profile_dir),
             cdp_port: ins.cdp_port.unwrap_or_default(),
+            // 无 hosts 规则 → 不启代理、Chrome 不带 --proxy-server（按系统设置走）
+            proxy_port: if rules.is_some() { ins.proxy_port } else { None },
             extra_args,
         };
 
@@ -333,75 +452,131 @@ impl InstanceService {
         let pid = match self.process.launch(&spec) {
             Ok(pid) => pid,
             Err(e) => {
-                self.mark_error(&ins.id);
+                self.cleanup_failed_launch(&ins.id, &e).await;
                 return Err(e);
             }
         };
         self.attach_exit_watcher(&ins.id, pid);
+        if let Err(e) = self
+            .instances
+            .update_runtime(
+                &ins.id,
+                RuntimeUpdate {
+                    pid: Some(pid),
+                    ..Default::default()
+                },
+            )
+        {
+            // Chrome 已起而 pid 没落库：回收进程，否则成为无主实例
+            let _ = self.process.terminate(pid);
+            self.cleanup_failed_launch(&ins.id, &e).await;
+            return Err(e);
+        }
+
+        // 5. 等 CDP 就绪（不能仅凭 spawn 成功判断 Runtime 成功）
+        let cdp_port = ins.cdp_port.unwrap_or_default();
+        let version = match cdp::client::wait_until_ready(cdp_port, CDP_READY_TIMEOUT).await {
+            Ok(v) => v,
+            Err(e) => {
+                // 起了但 CDP 不可达：杀进程 + 停代理 + error（原因保留内部错误文本）
+                let _ = self.process.terminate(pid);
+                let err = AppError::business(
+                    500,
+                    "INSTANCE_START_FAILED",
+                    format!("实例 {} 的 CDP 端口未在超时内就绪，已回收进程（{e}）", ins.id),
+                );
+                self.cleanup_failed_launch(&ins.id, &err).await;
+                return Err(err);
+            }
+        };
+
+        // 身份层注入：CDP 就绪后、置 running 前灌入保险库 Cookie。
+        // 必须先于 agent 看到.running 后的首次 open_tab；失败降级——
+        // 实例照常启动，仅丢失免登录（保证「实例永远能创建」）
+        if let Err(e) = self.inject_session_cookies(ins).await {
+            tracing::warn!(
+                "[session] 实例 {} Cookie 注入失败（降级为空登录态启动）: {e}",
+                ins.id
+            );
+        }
+
+        // 5b. 扩展加载（在启动页之前，content script 才能作用于首屏）。
+        // 单路径失败只告警 + Activity 事件，不阻断启动（与原 --load-extension
+        // 纪律一致：个别扩展坏不应让实例起不来）；连接级失败同理降级
+        if !ext_paths.is_empty() {
+            match cdp::extensions::load_unpacked(cdp_port, &ext_paths).await {
+                Ok(results) => {
+                    for r in &results {
+                        if let Some(err) = &r.error {
+                            tracing::warn!(
+                                "[extensions] 实例 {} 扩展加载失败（跳过）: {} - {err}",
+                                ins.id,
+                                r.path.display()
+                            );
+                            self.activity.record(
+                                "warn",
+                                "extension-load-failed",
+                                Some(ins.environment_id.as_str()),
+                                Some(ins.id.as_str()),
+                                &r.path.to_string_lossy(),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "[extensions] 实例 {} 扩展加载连接失败（全部跳过）: {e}",
+                        ins.id
+                    );
+                    self.activity.record(
+                        "warn",
+                        "extension-load-failed",
+                        Some(ins.environment_id.as_str()),
+                        Some(ins.id.as_str()),
+                        &format!("CDP: {e}"),
+                    );
+                }
+            }
+        }
+
+        // 5c. 启动页：扩展就位后再开。失败即启动失败（不能让实例 running
+        // 却没有页面）——与 CDP 未就绪分支同款回收
+        if let Err(e) = open_start_page(cdp_port, &start_url).await {
+            let _ = self.process.terminate(pid);
+            let err = AppError::business(
+                500,
+                "INSTANCE_START_FAILED",
+                format!("实例 {} 启动页 {start_url} 打开失败，已回收进程: {e}", ins.id),
+            );
+            self.cleanup_failed_launch(&ins.id, &err).await;
+            return Err(err);
+        }
+
         self.instances.update_runtime(
             &ins.id,
             RuntimeUpdate {
-                pid: Some(pid),
+                status: Some(InstanceStatus::Running),
+                started_at: Some(chrono::Utc::now().timestamp_millis()),
+                browser_version: Some(version.browser),
                 ..Default::default()
             },
         )?;
-
-        // 5. 等 CDP 就绪（不能仅凭 spawn 成功判断 Runtime 成功）
-        match cdp::client::wait_until_ready(ins.cdp_port.unwrap_or_default(), CDP_READY_TIMEOUT)
-            .await
-        {
-            Ok(v) => {
-                // 身份层注入：CDP 就绪后、置 running 前灌入保险库 Cookie。
-                // 必须先于 agent 看到.running 后的首次 open_tab；失败降级——
-                // 实例照常启动，仅丢失免登录（保证「实例永远能创建」）
-                if let Err(e) = self.inject_session_cookies(ins).await {
-                    tracing::warn!(
-                        "[session] 实例 {} Cookie 注入失败（降级为空登录态启动）: {e}",
-                        ins.id
-                    );
-                }
-                self.instances.update_runtime(
-                    &ins.id,
-                    RuntimeUpdate {
-                        status: Some(InstanceStatus::Running),
-                        started_at: Some(chrono::Utc::now().timestamp_millis()),
-                        browser_version: Some(v.browser),
-                        ..Default::default()
-                    },
-                )?;
-                self.emit("instance-started", &ins.id);
-                // 清上轮导出残留（P0-3）：export 文件生命周期 = 本轮实例——
-                // 崩溃场景（无新导出）不会把上轮 Cookie 当本轮新代提升
-                let stale = self.paths.instance_cookies(&ins.environment_id, &ins.id);
-                match std::fs::remove_file(&stale) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => tracing::warn!(
-                        "[session] 清理上轮导出残留失败（忽略）: {} - {e}",
-                        stale.display()
-                    ),
-                }
-                // 常驻诊断 watcher：置 running 后 spawn，不阻塞启动返回路径；
-                // 只订阅不操作，与外部 agent 的 CDP 会话共存
-                self.diagnostics
-                    .spawn(&ins.id, ins.cdp_port.unwrap_or_default());
-                tracing::info!(
-                    "实例启动成功: {} pid={pid} cdp={}",
-                    ins.id,
-                    ins.cdp_port.unwrap_or_default()
-                );
-            }
-            Err(_) => {
-                // 起了但 CDP 不可达：杀进程 + error
-                let _ = self.process.terminate(pid);
-                self.mark_error(&ins.id);
-                return Err(AppError::business(
-                    500,
-                    "INSTANCE_START_FAILED",
-                    format!("实例 {} 的 CDP 端口未在超时内就绪，已回收进程", ins.id),
-                ));
-            }
+        self.emit("instance-started", &ins.id);
+        // 清上轮导出残留（P0-3）：export 文件生命周期 = 本轮实例——
+        // 崩溃场景（无新导出）不会把上轮 Cookie 当本轮新代提升
+        let stale = self.paths.instance_cookies(&ins.environment_id, &ins.id);
+        match std::fs::remove_file(&stale) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                "[session] 清理上轮导出残留失败（忽略）: {} - {e}",
+                stale.display()
+            ),
         }
+        // 常驻诊断 watcher：置 running 后 spawn，不阻塞启动返回路径；
+        // 只订阅不操作，与外部 agent 的 CDP 会话共存
+        self.diagnostics.spawn(&ins.id, cdp_port);
+        tracing::info!("实例启动成功: {} pid={pid} cdp={cdp_port}", ins.id);
 
         Ok(self.instances.get(&ins.id)?)
     }
@@ -455,6 +630,9 @@ impl InstanceService {
             }
         }
 
+        // 停代理（停 accept；已建立连接不动，Chrome 退出自然断）。在 terminate 之前：
+        // stop 语义已定，无需再为将退出的 Chrome 接受新连接
+        self.proxies.shutdown(id).await;
         if let Some(pid) = ins.pid {
             // 身份层挂钩 A：terminate 前经 CDP 导出实例 Cookie（尽力而为，不阻塞停止）
             self.sessions.on_instance_stopping(&ins).await;
@@ -486,6 +664,7 @@ impl InstanceService {
                 continue;
             }
             self.keep_alive.cancel(&ins.id);
+            self.proxies.shutdown(&ins.id).await;
             // 身份层挂钩（同 stop：导出 → 停止 → 策略升级）；CAS 置位防与
             // 退出 watcher 双 promote（见 stop 的注释）
             self.sessions.on_instance_stopping(&ins).await;
@@ -510,55 +689,6 @@ impl InstanceService {
     pub async fn restart(&self, id: &str) -> Result<Instance, AppError> {
         self.stop(id).await?;
         self.start(id).await
-    }
-
-    /// 页面诊断查询：对第一个 http(s) page target 做一次短连接 evaluate，
-    /// 透传页面扩展挂载的 __chromeHostDiagnostics 快照。连接即用即弃，
-    /// 常驻 console/network 订阅走常驻诊断 watcher。
-    /// 409 DIAGNOSTICS_UNAVAILABLE：实例未运行，或无 http(s) 页面目标；
-    /// diagnostics: null = 页面未注入（实例启动早于扩展加载，或目标页不运行
-    /// content script）。
-    pub async fn diagnostics(&self, id: &str) -> Result<serde_json::Value, AppError> {
-        let ins = self.reconciler.reconciled(id).await?;
-        if ins.status != InstanceStatus::Running {
-            return Err(AppError::conflict(
-                "DIAGNOSTICS_UNAVAILABLE",
-                format!("实例 {id} 未在运行，页面诊断仅对运行中实例可用"),
-            ));
-        }
-        let port = ins
-            .cdp_port
-            .ok_or_else(|| AppError::internal("实例缺少 CDP 端口"))?;
-        let targets = cdp::client::list_targets(port).await?;
-        let target = pick_diagnostic_target(&targets).ok_or_else(|| {
-            AppError::conflict(
-                "DIAGNOSTICS_UNAVAILABLE",
-                "无可诊断的页面目标（需先在实例内打开 http(s) 页面）",
-            )
-        })?;
-        // 页面级 WS 端点为 ws://.../devtools/page/<targetId>（Chrome 稳定约定，
-        // 与 /json 返回的 webSocketDebuggerUrl 同构），免扩 Target 结构
-        let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/{}", target.id);
-        let conn = CdpConnection::connect_ws(&ws_url, Duration::from_secs(5)).await?;
-        let resp: serde_json::Value = conn
-            .send(
-                "Runtime.evaluate",
-                serde_json::json!({
-                    "expression": "__chromeHostDiagnostics",
-                    "returnByValue": true
-                }),
-                None,
-            )
-            .await?;
-        // result.value 缺席 = undefined（扩展未注入）；exceptionDetails 不可能
-        // 出现（纯变量读取），出现连接级错误已在 send 内归为 CDP_COMMAND_FAILED
-        let diagnostics = resp.get("result").and_then(|r| r.get("value")).cloned();
-        Ok(serde_json::json!({
-            "instanceId": ins.id,
-            "targetId": target.id,
-            "targetUrl": target.url,
-            "diagnostics": diagnostics,
-        }))
     }
 
     /// 身份层注入：把环境保险库 Cookie 灌入刚就绪的实例（browser 级，无需 page）。
@@ -720,6 +850,8 @@ impl InstanceService {
             ));
         }
         self.keep_alive.cancel(id);
+        // 代理随实例删除（停实例时已 shutdown；此处兼底 error/stopped 残留）
+        self.proxies.shutdown(id).await;
 
         let dir = std::path::Path::new(&ins.profile_dir);
         if let Err(e) = std::fs::remove_dir_all(dir) {
@@ -783,6 +915,190 @@ impl InstanceService {
         }
     }
 
+    /// 启动重挂实例代理：应用重启丢进程内 ProxyRegistry，对账确认存活且带 hosts 规则
+    /// 的实例重新起代理（Chrome 仍指向该端口的 --proxy-server，代理不在则全部
+    /// 请求失败）。规则重新 resolve（现拉），失败仅告警并跳过——这是恢复已运行
+    /// 实例的网络面而非启动实例，不改「拉取失败即失败」纪律。
+    /// main 启动编排（reconcile_all、reattach_diagnostics_watchers 之后）调用
+    /// 启动期代理重挂（`block_on` 在 setup 里同步调用，因此**不能有任何网络 I/O**——
+    /// 见 tests::reattach_must_not_touch_network）：用 instances.host_rules 快照直接起代理，
+    /// 毫秒级完成，窗口/托盘/API 的出现不再依赖 hosts 源可达；随后 spawn 一次后台刷新
+    /// 把最新规则热更新进去（[`Self::refresh_hosts_after_reattach`]）。
+    /// 快照 Some = Chrome 是带 --proxy-server 起的，代理必须在；快照损坏按空表（未命中直连/上游）
+    pub async fn reattach_proxies(self: Arc<Self>) {
+        let rows = match self.instances.list_all() {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("[proxy] 实例表读取失败，跳过代理重挂: {e}");
+                return;
+            }
+        };
+        let mut n = 0;
+        let mut envs_to_refresh: Vec<String> = Vec::new();
+        for ins in rows.iter().filter(|i| i.status.is_alive_status()) {
+            // 无 hosts 快照的实例从未启过代理（Chrome 不带 --proxy-server）
+            let Some(snapshot) = ins.host_rules.as_deref() else {
+                continue;
+            };
+            let Some(port) = ins.proxy_port else {
+                tracing::warn!("[proxy] 实例 {} 有 hosts 规则但无代理端口，跳过重挂", ins.id);
+                continue;
+            };
+            match self
+                .proxies
+                .start(&ins.id, port, HostRules::from_snapshot_json(snapshot))
+                .await
+            {
+                Ok(()) => {
+                    n += 1;
+                    if !envs_to_refresh.contains(&ins.environment_id) {
+                        envs_to_refresh.push(ins.environment_id.clone());
+                    }
+                }
+                Err(e) => tracing::warn!("[proxy] 实例 {} 代理重挂失败（端口 {port}）: {e}", ins.id),
+            }
+        }
+        if n > 0 {
+            tracing::info!("[proxy] 启动对账为 {} 个存活实例按快照重挂代理，后台刷新 {} 个环境的 hosts", n, envs_to_refresh.len());
+        }
+        if !envs_to_refresh.is_empty() {
+            tauri::async_runtime::spawn(async move {
+                self.refresh_hosts_after_reattach(envs_to_refresh).await;
+            });
+        }
+    }
+
+    /// 重挂后的后台刷新：按环境重拉 hosts（同环境只拉一次），成功则热更新到该环境带代理的
+    /// 存活实例并写回快照；源已被清空 → 换空表；失败 → 代理继续用快照跑，记 warn Activity
+    /// `hosts-fetch-failed`（应用关闭期间规则可能已变，所以启动后要收敛到最新）
+    pub async fn refresh_hosts_after_reattach(self: &Self, env_ids: Vec<String>) {
+        for env_id in &env_ids {
+            let env = match self.envs.get(env_id) {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!("[proxy] 环境 {env_id} 读取失败，跳过启动后 hosts 刷新: {e}");
+                    continue;
+                }
+            };
+            match hosts::resolver::resolve(&env.hosts_source()).await {
+                Ok(fresh) => {
+                    let fresh = fresh.unwrap_or_default();
+                    let rt = self.update_hosts_runtime_inner(env_id, &fresh, false).await;
+                    tracing::info!(
+                        "[proxy] 环境 {} 启动后 hosts 刷新完成：{} 条映射，热更新 {} 个实例",
+                        env.name,
+                        fresh.len(),
+                        rt.updated.len()
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!("[proxy] 环境 {} 启动后 hosts 刷新失败，代理继续使用快照: {e}", env.name);
+                    self.activity.record(
+                        "warn",
+                        "hosts-fetch-failed",
+                        Some(env_id.as_str()),
+                        None,
+                        &format!("启动后 hosts 刷新失败，代理继续使用上次快照: {e}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// 应用上游代理（Settings.upstreamProxy，全局一项）：实例代理的未命中流量出口 +
+    /// hosts 源拉取出口同时切换。调用方：api settings PUT（保存即生效）、main 启动期
+    /// （须早于 reattach_proxies——它会拉 hosts）。值已由 SettingsService 校验，
+    /// 这里再解析一次只为拆出结构体；空串 = 直连
+    pub fn apply_upstream_proxy(&self, raw: &str) -> Result<(), AppError> {
+        let upstream = crate::infrastructure::proxy::parse_upstream(raw)
+            .map_err(|m| AppError::business(400, "UPSTREAM_PROXY_INVALID", m))?;
+        match &upstream {
+            Some(u) => tracing::info!("[proxy] 上游代理: {}（未命中 hosts 的流量与 hosts 源拉取经它）", u.to_url()),
+            None => tracing::info!("[proxy] 上游代理: 未配置（未命中 hosts 的流量直连）"),
+        }
+        // 回环上游指向运行中实例代理端口 → 400（否则未命中流量连回实例代理形成回环）
+        self.proxies.set_upstream(upstream)?;
+        hosts::resolver::set_fetch_upstream(Some(raw.to_string()).filter(|s| !s.trim().is_empty()));
+        Ok(())
+    }
+
+    /// 是否还有运行在旧版（0.7.x CfT）内核上的实例：有则升级启动时不能删内核目录
+    /// （它们的 Helper 进程仍在从该目录 exec，删了新开标签全部崩溃），留到下次清理
+    pub fn legacy_kernel_instances_alive(&self, kernel_dir: &std::path::Path) -> bool {
+        let needle = kernel_dir.to_string_lossy();
+        self.instances
+            .list_all()
+            .map(|rows| {
+                rows.iter()
+                    .filter(|i| i.status.is_alive_status())
+                    .filter_map(|i| i.pid)
+                    .any(|pid| self.process.command_line_contains(pid, &needle))
+            })
+            .unwrap_or(false)
+    }
+
+    /// hosts 热更新：对该环境所有存活实例的代理整表替换规则，返回更新的实例 id。
+    /// 新连接立即命中新规则（查表在代理内，不经 Chrome DNS 缓存）；未运行的实例
+    /// 不在返回内（下次 start 时现拉，本就是既有语义）。调用方：api environments
+    /// 的 patch / refresh_hosts handler 与 MCP refresh_hosts（handler 编排，服务层不互持）。
+    pub async fn update_hosts_runtime(&self, env_id: &str, rules: &HostRules) -> HostsRuntimeUpdate {
+        self.update_hosts_runtime_inner(env_id, rules, true).await
+    }
+
+    /// `report_skipped`：启动后的后台刷新传 false——实例启动时无 hosts 是当时的合法状态，
+    /// 每次启动都重复告警只是噪音；PATCH / refresh 路径传 true（用户刚改了 hosts，应当知道
+    /// 哪些实例没吃到）
+    async fn update_hosts_runtime_inner(
+        &self,
+        env_id: &str,
+        rules: &HostRules,
+        report_skipped: bool,
+    ) -> HostsRuntimeUpdate {
+        let list = match self.instances.list_by_env(env_id) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!("[proxy] 环境实例列表读取失败，跳过 hosts 热更新: {e}");
+                return HostsRuntimeUpdate::default();
+            }
+        };
+        let mut out = HostsRuntimeUpdate::default();
+        let snapshot = rules.to_snapshot_json();
+        for i in list.iter().filter(|i| i.status.is_alive_status()) {
+            if self.proxies.update_rules(&i.id, rules) {
+                out.updated.push(i.id.clone());
+                // 快照写回：启动重挂代理只认快照（见 reattach_proxies），热更新后不写回就会
+                // 在下次启动时用旧规则起代理；只在内容变化时写，避免每次刷新都落库
+                if i.host_rules.as_deref() != Some(snapshot.as_str()) {
+                    if let Err(e) = self.instances.update_runtime(
+                        &i.id,
+                        RuntimeUpdate {
+                            host_rules: Some(snapshot.clone()),
+                            ..Default::default()
+                        },
+                    ) {
+                        tracing::warn!("[proxy] 实例 {} hosts 快照写回失败: {e}", i.id);
+                    }
+                }
+            } else if !rules.is_empty() {
+                // 存活但没有代理 = 启动时环境没有 hosts（Chrome 不带 --proxy-server）：
+                // 新规则对它不生效，必须点名——否则三条路径都会以为"运行中实例已全部热更新"
+                out.skipped.push(i.id.clone());
+            }
+        }
+        if report_skipped && !out.skipped.is_empty() {
+            let env = self.envs.get(env_id);
+            let env_name = env.as_ref().map(|e| e.name.as_str()).unwrap_or(env_id);
+            let msg = format!(
+                "{} 个运行中实例启动时环境没有 hosts、没有代理，新 hosts 规则对它们不生效，需 instance restart: {}",
+                out.skipped.len(),
+                out.skipped.join(", ")
+            );
+            tracing::warn!("[proxy] 环境 {env_name} hosts 热更新：{msg}");
+            self.activity.record("warn", "hosts-update-skipped", Some(env_id), None, &msg);
+        }
+        out
+    }
+
     /// 进程退出监听：reaper 线程回收子进程（防僵尸）并事件化退出。
     /// 用户手动关闭 Chrome 窗口 → 此回调立即触发 → DB stopped + 事件 → UI 即时回正。
     /// pid 匹配防止旧实例的迟到回调污染 stop/restart 后的状态。
@@ -790,12 +1106,20 @@ impl InstanceService {
         let instances = self.instances.clone();
         let sessions = self.sessions.clone();
         let activity = self.activity.clone();
+        let proxies = self.proxies.clone();
         let id = ins_id.to_string();
         let result = self.process.attach_exit_watcher(
             pid,
             Box::new(move |_code| {
                 let Ok(row) = instances.get(&id) else { return };
                 if row.pid == Some(pid) && row.status == InstanceStatus::Running {
+                    // 实例已死：停本实例代理（停 accept），否则 listener 残留到应用退出
+                    // （Chrome 已不在，无人再连）。keepAlive 重启路径会在同端口重新 bind
+                    let proxies = proxies.clone();
+                    let id3 = id.clone();
+                    tauri::async_runtime::spawn(async move {
+                        proxies.shutdown(&id3).await;
+                    });
                     let env_id = row.environment_id.clone();
                     // CAS 抢置位权：正常 stop 主路径可能已抢先（此时静默退场，
                     // 事件/promote 由主路径持有）；抢到 = 崩溃/用户关窗场景
@@ -835,7 +1159,9 @@ impl InstanceService {
         }
     }
 
-    fn mark_error(&self, id: &str) {
+    /// 启动失败落库 + 日志 + Activity（error 级，`CODE: message`）。原因必须带上：
+    /// CLI/API 只拿到本次调用的错误，Activity/日志是事后排查「实例为什么起不来」的唯一线索
+    fn mark_error(&self, id: &str, reason: &AppError) {
         let _ = self.instances.update_runtime(
             id,
             RuntimeUpdate {
@@ -843,7 +1169,23 @@ impl InstanceService {
                 ..Default::default()
             },
         );
-        self.emit("instance-error", id);
+        tracing::warn!("[instance] 启动失败 {id}: {} {}", reason.code(), reason);
+        self.activity.record(
+            "error",
+            "instance-error",
+            None,
+            Some(id),
+            &format!("{}: {}", reason.code(), reason),
+        );
+    }
+
+    /// 启动失败收尾：置 error + 停本实例代理。代理先于 spawn 启动，spawn 之前
+    /// （内核下载）与 CDP 未就绪两条路径都必须回收，否则监听端口残留到下次
+    /// start 被 ensure_port_ready 误判为「被占用」。同步等待：调用方就在 async
+    /// 上下文，返回前必须已释放端口
+    async fn cleanup_failed_launch(&self, id: &str, reason: &AppError) {
+        self.mark_error(id, reason);
+        self.proxies.shutdown(id).await;
     }
 
     /// emit 与 Activity 落库同点：服务层禁止直接调 app.emit
@@ -873,18 +1215,63 @@ fn map_insert_unique_violation(e: AppError, name: &Option<String>) -> AppError {
     }
 }
 
-/// 诊断目标选择：第一个 http(s) page。过滤 chrome-extension:// 内部页（dev 环境
-/// 代理扩展常驻 options 页，会抢占「第一个 page」）与 about:blank（content script
-/// 不注入，读到的只有 undefined）——单页操作场景下首个 http 页即 agent 所在页面。
-fn pick_diagnostic_target(targets: &[cdp::client::Target]) -> Option<&cdp::client::Target> {
-    targets.iter().find(|t| {
-        t.target_type == "page" && (t.url.starts_with("http://") || t.url.starts_with("https://"))
-    })
+/// 启动页：记下现有 page target → `Target.createTarget(start_url)` → 关掉先前的
+/// page target（Chrome 启动自带的 about:blank 等，用户不应看到两个窗口）。
+///
+/// 为什么先 create 后 close：先全关再开，中间存在零窗口瞬间——macOS 关最后
+/// 一窗不退进程，但 Windows/Linux 上 Chrome 会在最后一个窗口关闭时退出，
+/// 实例直接死掉。先开后关则始终有窗口存活。
+///
+/// - `about:blank`：不开新页也不关初始页（用户看到的就是空白页，关了反而
+///   可能触发上述退出）；
+/// - 旧页关闭失败忽略（用户可能已手动关）；
+/// - createTarget 失败原样上抛（调用方按启动失败回收）。
+async fn open_start_page(port: u16, start_url: &str) -> Result<(), AppError> {
+    if start_url == super::settings_service::FALLBACK_START_PAGE {
+        return Ok(());
+    }
+    let existing: Vec<String> = cdp::client::list_targets(port)
+        .await?
+        .into_iter()
+        .filter(|t| t.target_type == "page")
+        .map(|t| t.id)
+        .collect();
+    cdp::client::new_target(port, start_url).await?;
+    for id in existing {
+        let _ = cdp::client::close_target(port, &id).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 架构守卫：`reattach_proxies` 在 setup 里被 `block_on` 同步调用，函数体内不得出现任何
+    /// 网络 I/O（hosts 拉取 / 上游建连），否则窗口、托盘、Agent API 的出现会依赖 hosts 源可达
+    /// （源不可达时最长 30s × 环境数，应用像没启动）。刷新必须走 spawn 的
+    /// `refresh_hosts_after_reattach`。用源码文本锁住而不是靠 review 记性
+    #[test]
+    fn reattach_must_not_touch_network() {
+        let src = include_str!("instance_service.rs");
+        let start = src
+            .find("pub async fn reattach_proxies(")
+            .expect("reattach_proxies 存在");
+        let body = &src[start..];
+        let end = body[1..]
+            .find("pub async fn refresh_hosts_after_reattach(")
+            .map(|i| i + 1)
+            .expect("reattach 之后紧跟后台刷新函数");
+        let body = &body[..end];
+        for forbidden in ["resolver::resolve", "fetch_remote", "dial_via_upstream", "connect_tcp"] {
+            assert!(
+                !body.contains(forbidden),
+                "reattach_proxies 不得调用 {forbidden}（它是同步阻塞启动路径，刷新请放到 refresh_hosts_after_reattach）"
+            );
+        }
+        assert!(body.contains("from_snapshot_json"), "重挂必须只用 DB 快照");
+        assert!(body.contains("spawn"), "刷新必须在后台任务里");
+    }
     use crate::infrastructure::db::client::{init_pool, DbPool};
     use crate::infrastructure::db::schema::init_schema;
 
@@ -920,6 +1307,7 @@ mod tests {
             profile_dir: "/tmp/x".into(),
             pid: None,
             cdp_port: Some(9333),
+            proxy_port: None,
             status: InstanceStatus::Stopped,
             host_rules: None,
             browser_version: None,
@@ -934,6 +1322,8 @@ mod tests {
         Environment {
             id: id.into(),
             name: name.into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,
@@ -1025,27 +1415,79 @@ mod tests {
         assert_eq!(passed.status(), 500, "非约束错误原样透传（Db 默认 500）");
     }
 
-    /// 诊断目标选择：扩展内部页与空白页让位，首个 http(s) 页胜出；
-    /// 全非 http → None（调用方转 409 DIAGNOSTICS_UNAVAILABLE）
-    #[test]
-    fn pick_diagnostic_target_prefers_first_http_page() {
-        let mk = |ty: &str, url: &str| cdp::client::Target {
-            id: format!("t_{url}"),
-            target_type: ty.into(),
-            title: String::new(),
-            url: url.into(),
-        };
-        let targets = vec![
-            mk("page", "chrome-extension://abc/options.html"), // dev 环境代理扩展页
-            mk("page", "about:blank"),
-            mk("service_worker", "https://sw.example.com/sw.js"), // 非 page 类型不让位
-            mk("page", "https://app.example.com/home"),
-            mk("page", "http://other.example.com/late"),
-        ];
-        let picked = pick_diagnostic_target(&targets).unwrap();
-        assert_eq!(picked.url, "https://app.example.com/home", "首个 http 页");
+    /// 启动页编排：about:blank 零 CDP 往返；其它 URL 先 createTarget 再逐个
+    /// closeTarget 先前的 page（顺序由 mock 的命令日志验证），非 page 目标
+    /// （service_worker 等）不被关；createTarget 失败上抛
+    #[tokio::test]
+    async fn open_start_page_creates_before_closing_initial_pages() {
+        use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+        use axum::routing::get;
+        type CommandLog = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
 
-        assert!(pick_diagnostic_target(&[mk("page", "about:blank")]).is_none());
-        assert!(pick_diagnostic_target(&[]).is_none(), "空列表 → None");
+        async fn socket(mut s: WebSocket, log: CommandLog) {
+            while let Some(Ok(msg)) = s.recv().await {
+                let Message::Text(text) = msg else { continue };
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let Some(id) = v.get("id").and_then(|x| x.as_u64()) else { continue };
+                log.lock().unwrap().push(v.clone());
+                let reply = match v["method"].as_str() {
+                    Some("Target.createTarget") => {
+                        serde_json::json!({ "id": id, "result": { "targetId": "T_NEW" } })
+                    }
+                    Some("Target.getTargetInfo") => serde_json::json!({ "id": id, "result": {
+                        "targetInfo": { "targetId": "T_NEW", "type": "page", "title": "", "url": v["params"]["targetId"] }
+                    }}),
+                    Some("Target.closeTarget") => {
+                        serde_json::json!({ "id": id, "result": { "success": true } })
+                    }
+                    _ => continue,
+                };
+                let _ = s.send(Message::Text(reply.to_string().into())).await;
+            }
+        }
+
+        let log: CommandLog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log_ws = std::sync::Arc::clone(&log);
+        // /json/list：Chrome 启动自带的 about:blank page + 一个 service worker
+        let app = axum::Router::new()
+            .route(
+                "/json/version",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "Browser": "Chrome/142",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/ws"),
+                    }))
+                }),
+            )
+            .route(
+                "/json/list",
+                get(|| async move {
+                    axum::Json(serde_json::json!([
+                        { "id": "T_SW", "type": "service_worker", "title": "", "url": "chrome-extension://x/sw.js" },
+                        { "id": "T_INIT", "type": "page", "title": "", "url": "about:blank" }
+                    ]))
+                }),
+            )
+            .route(
+                "/ws",
+                get(move |ws: WebSocketUpgrade| async move { ws.on_upgrade(move |s| socket(s, log_ws)) }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        open_start_page(port, "about:blank").await.unwrap();
+        assert!(log.lock().unwrap().is_empty(), "about:blank 不发任何 CDP 命令");
+
+        open_start_page(port, "https://example.com/").await.unwrap();
+        let cmds = log.lock().unwrap().clone();
+        let methods: Vec<&str> = cmds.iter().map(|c| c["method"].as_str().unwrap()).collect();
+        assert_eq!(
+            methods,
+            ["Target.createTarget", "Target.getTargetInfo", "Target.closeTarget"],
+            "先 create 后 close；且只关 page（service_worker 不在列）"
+        );
+        assert_eq!(cmds[0]["params"]["url"], "https://example.com/");
+        assert_eq!(cmds[2]["params"]["targetId"], "T_INIT");
     }
 }

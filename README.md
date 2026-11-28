@@ -9,7 +9,7 @@
 - **环境与实例**：环境 = 一份配置（可选 hosts 配置源 + keepAlive）；实例 = 该环境的一次隔离运行（独立 user-data-dir + CDP 端口）
 - **页面操控（page 命令族）**：内置 `chrome-host page` 命令族——snap @eN 引用、原生输入点击（含遮挡拦截）、表单填写、按键、元素等待、弹窗自动接管、任意 CDP 透传；本地/远程同用，无需脚本或端口凭证
 - **登录态自动保存（实例即登录源）**：在实例里登录 → 关闭实例 → 登录态（文件快照 + 含 session cookie 的保险库）自动保存为环境身份；之后创建的实例自动注入。环境可配回写策略（first-login 默认 / always / off），保险库保留最近 5 代可回滚
-- **hosts 注入**：实例启动时从 hosts 配置源现拉最新配置，经 `--host-resolver-rules` 进程级注入，不改系统 hosts
+- **hosts 注入**：每实例一个本地正向代理（`--proxy-server`），环境 hosts 源支持**本地文本 / 远程 URL** 两种；远程源启动时现拉，拉取失败即失败（不起"缺环境"的实例）。规则在代理内存表里查，**热更新即刻生效**（`POST /environments/{id}/hosts/refresh` 或 PATCH 本地文本），不改系统 hosts
 - **多入口共享服务层**：GUI / Agent API（REST）/ MCP / CLI 四个入口，同一套业务契约，专为 AI Agent 与自动化设计
 - **keepAlive**：环境级开关；实例异常退出自动重启，60s 窗口内连续崩溃 3 次自动熔断
 
@@ -20,7 +20,7 @@ pnpm install
 pnpm tauri dev
 ```
 
-首次启动自动下载 Chrome for Testing 131（pinned，双镜像）；内核状态见 Settings 页。
+使用本机已安装的 **Google Chrome**（自动探测默认安装路径，或在 Settings 页 `chromePath` 指定）；无需下载内核。
 
 ## 命令行工具（CLI）
 
@@ -55,7 +55,7 @@ claude mcp add --transport http chrome-host http://127.0.0.1:17890/mcp
 ## 已知边界（FAQ）
 
 - **单 session 互踢**：内部系统若为单 session 策略，多个实例共用同一登录态可能互相踢下线
-- **CfT 蓝条**："仅适用于自动测试"提示为 Chrome for Testing 构建硬编码，无官方开关
+- **"正受自动测试软件控制"提示条**：正式版 Chrome 对 `--remote-debugging-port` 可能显示此提示，`--test-type` 可抑制"不受支持的命令行标记"条；无法完全隐藏
 - **旧数据迁移**：`node scripts/migrate-legacy.js <旧 chrome-host.db>`（按 name 幂等；hosts 映射 JSON 不迁移，实例启动时现拉）
 
 ## 开发

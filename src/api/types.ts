@@ -1,8 +1,15 @@
 /// 与后端 camelCase 序列化对齐的类型
 
+/// hosts 源类型（domain/environment.rs HostsSourceType，lowercase）
+export type HostsSourceType = 'local' | 'remote';
+
 export interface Environment {
   id: string;
   name: string;
+  /** v0.8.0 新增；旧版应用无此字段 */
+  hostsSourceType: HostsSourceType;
+  /** local 源的 hosts 格式文本；remote 源为 null */
+  hostsLocalText: string | null;
   hostsSourceUrl: string | null;
   icon: string | null;
   startupArgs: string | null;
@@ -14,6 +21,13 @@ export interface Environment {
 export interface EnvironmentSummary extends Environment {
   runningInstances: number;
   totalInstances: number;
+}
+
+/** POST /environments/:id/hosts/refresh 响应 */
+export interface HostsRefreshResult {
+  environmentId: string;
+  rules: number;
+  updatedInstances: string[];
 }
 
 export type InstanceStatus =
@@ -30,6 +44,8 @@ export interface Instance {
   /** 可选实例名（同环境内唯一）；旧版应用无此字段 */
   name?: string | null;
   environmentId: string;
+  /** 实例本地代理端口（hosts 注入通道，0.8.0）；环境无 hosts / 旧版应用 → null/缺失 */
+  proxyPort?: number | null;
   loginProfileId: string | null;
   profileDir: string;
   pid: number | null;
@@ -62,13 +78,14 @@ export interface LoginProfileView {
   lastCapturedAt: number | null;
 }
 
+/** 浏览器内核（系统 Google Chrome）定位结果（GET /kernel/status） */
 export interface KernelStatus {
-  installed: boolean;
+  found: boolean;
+  path: string | null;
+  /** `<binary> --version` 解析的四段版本号；探测失败为 null */
   version: string | null;
-  pinnedVersion: string;
-  upgradeAvailable: boolean;
-  downloading: boolean;
-  binaryPath: string | null;
+  /** 'settings'（chromePath 覆盖）| 'detected'（默认路径 / which）| null（未找到） */
+  source: 'settings' | 'detected' | null;
 }
 
 export interface EnvStatusSummary {
@@ -104,6 +121,11 @@ export interface AppSettings {
   remoteAccessSshTarget: string;
   /** 远程访问令牌（首次开启自动生成；隧道落地监听器 Bearer 校验用） */
   remoteAccessToken: string;
+  /** 系统 Google Chrome 可执行文件路径（空 = 自动探测） */
+  chromePath: string;
+  /** 上游代理（空 = 直连；http://host[:port] / socks5://host[:port]）：实例内未命中 hosts 的流量
+   *  与 hosts 源拉取经它；命中 hosts 的流量永远直连映射 IP。保存即生效，无需重启 */
+  upstreamProxy: string;
 }
 
 /** 远程接入隧道状态（GET /remote-access/status） */
@@ -142,7 +164,7 @@ export interface Extension {
   sourcePath: string;
   enabled: boolean;
   status: 'ready' | 'missing' | 'invalid';
-  /** 仅声明 configFile 的内置物化扩展为 true（如 net-rules），可经 config API 写入 */
+  /** 声明了 configFile 的物化扩展为 true（0.8.0 内置无），可经 config API 写入 */
   configurable: boolean;
   /** 配置语法参考外链（仅 configurable 扩展非空） */
   configDocsUrl: string[] | null;

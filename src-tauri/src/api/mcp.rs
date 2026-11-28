@@ -101,12 +101,25 @@ struct CreateInstanceArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct CreateEnvironmentArgs {
-    #[schemars(description = "环境名，如 qapub")]
+    #[schemars(description = "环境名，如 staging")]
     name: String,
     #[schemars(
-        description = "可选 hosts 配置源地址（返回 hosts 格式文本的 http(s) URL）；不传则不做 hosts 注入"
+        description = "hosts 源类型：local（hostsLocalText 文本）或 remote（hostsSourceUrl 现拉）。不传则按旧语义推导：传了 hostsSourceUrl → remote，否则 local"
+    )]
+    hosts_source_type: Option<String>,
+    #[schemars(description = "local 源：hosts 格式文本（每行 `IP host1 host2`，# 注释）。创建时解析一次校验，全无效 → 500 HOSTS_EMPTY")]
+    hosts_local_text: Option<String>,
+    #[schemars(
+        description = "remote 源：hosts 格式文本的 http(s) URL。创建时拉一次仅校验（失败 → 500 HOSTS_FETCH_FAILED）；实例启动时现拉"
     )]
     hosts_source_url: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct RefreshHostsArgs {
+    #[schemars(description = "环境 id（env_ 前缀）")]
+    environment_id: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -195,6 +208,17 @@ struct ConsoleArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+struct MetricsArgs {
+    #[schemars(description = "实例 id（ins_ 前缀）")]
+    instance_id: String,
+    #[schemars(
+        description = "按标签页过滤（targetId，由 tabs 获得）；多页面实例不带 tab 返回全部页面的 tabs[]（不臆造当前页），带 tab 只看指定页"
+    )]
+    tab: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct NetworkArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
@@ -230,7 +254,7 @@ struct SetExtensionConfigArgs {
     extension_id: String,
     #[schemars(description = "环境 id；省略 = 全局默认配置（被 per-env 配置覆盖）")]
     environment_id: Option<String>,
-    #[schemars(description = "配置 JSON 对象（整体覆盖；net-rules 形状见工具描述）")]
+    #[schemars(description = "配置 JSON 对象（整体覆盖；形状由扩展目录 chrome-host.json 声明的 configFile 消费方定义）")]
     config: serde_json::Value,
 }
 
@@ -804,10 +828,10 @@ impl ChromeHostMcp {
 
     // ── 内核 ────────────────────────────────────────────────────────────
 
-    /// create_instance 的前置判断：内核未安装时实例创建会阻塞于首次下载（~200MB）
-    #[tool(description = "查询浏览器内核状态（pinned 版本/本地版本/是否在下载）")]
+    /// create_instance 的前置判断：未找到系统 Chrome 时实例创建会失败（KERNEL_NOT_READY）
+    #[tool(description = "查询浏览器内核状态（系统 Google Chrome 是否可定位：版本/路径/来源）")]
     async fn kernel_status(&self) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| Ok(self.state.kernel.status()))
+        run_sync(|| Ok(self.state.chrome.status()))
     }
 
     // ── 环境 ────────────────────────────────────────────────────────────
@@ -818,7 +842,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "创建环境（name + 可选 hosts 配置源）。实例起始页由 Settings 默认起始页决定，未配置则打开 about:blank"
+        description = "创建环境（name + hosts 源：local 文本或 remote URL，创建时前移校验一次）。实例起始页由 Settings 默认起始页决定，未配置则打开 about:blank"
     )]
     async fn create_environment(
         &self,
@@ -826,11 +850,35 @@ impl ChromeHostMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let input = CreateEnvironmentInput {
             name: a.name,
+            hosts_source_type: a.hosts_source_type,
+            hosts_local_text: a.hosts_local_text,
             hosts_source_url: a.hosts_source_url,
             icon: None,
             session_capture: None,
         };
-        run_sync(|| self.state.env_service.create(input))
+        run(|| self.state.env_service.create(input)).await
+    }
+
+    #[tool(description = "重拉 remote hosts 并热更新该环境带代理的运行中实例（local 源 → 400 HOSTS_SOURCE_INVALID；本工具不改 hosts 文本，改文本/源请走 REST PATCH /environments/{id} 或 CLI env update；启动时无 hosts 的实例没有代理、不在 updatedInstances 内，需重启实例）")]
+    async fn refresh_hosts(
+        &self,
+        Parameters(a): Parameters<RefreshHostsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| async {
+            let (env, rules) = self.state.env_service.refresh_hosts(&a.environment_id).await?;
+            let rt = self
+                .state
+                .instance_service
+                .update_hosts_runtime(&a.environment_id, &rules)
+                .await;
+            Ok(serde_json::json!({
+                "environmentId": env.id,
+                "rules": rules.len(),
+                "updatedInstances": rt.updated,
+                "skippedInstances": rt.skipped,
+            }))
+        })
+        .await
     }
 
     #[tool(description = "删除环境（有运行中实例时 409，可先 stop_all_for_environment）")]
@@ -846,15 +894,22 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<SetKeepAliveArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| {
-            self.state.env_service.update(
-                &a.environment_id,
-                crate::domain::environment::UpdateEnvironmentInput {
-                    keep_alive: Some(a.keep_alive),
-                    ..Default::default()
-                },
-            )
+        // 只改 keepAlive，hosts 三字段不动 → rules 必为 None，不触发热更新，只取 env
+        run(|| async {
+            let (env, _) = self
+                .state
+                .env_service
+                .update(
+                    &a.environment_id,
+                    crate::domain::environment::UpdateEnvironmentInput {
+                        keep_alive: Some(a.keep_alive),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            Ok(env)
         })
+        .await
     }
 
     #[tool(description = "停止环境全部运行中实例（删除环境前置操作）")]
@@ -885,7 +940,7 @@ impl ChromeHostMcp {
     // ── 实例 ────────────────────────────────────────────────────────────
 
     #[tool(
-        description = "为环境创建并启动完全隔离的 Chrome 实例（独立 profile + hosts 注入 + 登录态克隆）。首次运行可能阻塞于内核下载。错误时先查 kernel_status。可选 name（1-64 字符，同环境唯一，重名 → 409 INSTANCE_NAME_CONFLICT）"
+        description = "为环境创建并启动完全隔离的 Chrome 实例（独立 profile + hosts 注入 + 登录态克隆）。未找到 Google Chrome 时返回 KERNEL_NOT_READY，可先查 kernel_status。可选 name（1-64 字符，同环境唯一，重名 → 409 INSTANCE_NAME_CONFLICT）"
     )]
     async fn create_instance(
         &self,
@@ -1007,17 +1062,7 @@ impl ChromeHostMcp {
         .await
     }
 
-    // ── 页面诊断 ──────────────────────────────────────────────────
-
-    #[tool(
-        description = "读取实例当前页面诊断快照：JS 错误（error/unhandledrejection）与失败资源（status≥400 或 transferSize==0）各环形 100 条 + LCP/FCP。对第一个 http(s) 页面目标短连接求值 page-diagnostics 扩展挂载的 window.__chromeHostDiagnostics；实例未运行或无 http 页面 → 409 DIAGNOSTICS_UNAVAILABLE；diagnostics: null = 页面未注入（实例启动早于扩展加载或目标页不运行 content script）"
-    )]
-    async fn get_diagnostics(
-        &self,
-        Parameters(a): Parameters<InstanceArgs>,
-    ) -> Result<CallToolResult, ErrorData> {
-        run(|| self.state.instance_service.diagnostics(&a.instance_id)).await
-    }
+    // ── 常驻诊断 ──────────────────────────────────────────────────
 
     #[tool(
         description = "常驻订阅的 console 环形缓冲（500 条，进程内态重启即清）：console API 输出 + 页面日志（含资源加载失败）。可选 level（error/warning/info/debug/log）、tab（targetId 按标签页过滤，由 tabs 获得）与 limit（缺省 100）"
@@ -1085,6 +1130,16 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<InstanceArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run_sync(|| self.state.diagnostics.har(&a.instance_id))
+    }
+
+    #[tool(
+        description = "读取页面绘制/导航里程碑水位（接替已退役的 page-diagnostics LCP/FCP）：按标签页分组返回 tabs[]，每项 {targetId, targetUrl, metrics}，metrics 为 FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd 的整数 ms（相对导航起点，尚未发生的键不出现）。多页面时全部返回（不臆造当前页），可用 tab 参数（targetId，由 list_tabs 获得）只看指定页；无 page 会话 → tabs:[]；读不到的会话数以 meta.unreadable 标注。实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE"
+    )]
+    async fn get_metrics(
+        &self,
+        Parameters(a): Parameters<MetricsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| self.state.diagnostics.metrics(&a.instance_id, a.tab.as_deref())).await
     }
 
     // ── 登录态 ──────────────────────────────────────────────────────────
@@ -1191,7 +1246,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "写入扩展运行时配置（整体覆盖；可选 environmentId 省略 = 全局默认；对新启动实例生效）。net-rules 形状：{\"block\":[\"*.google-analytics.com\"],\"redirect\":[{\"from\":\"https://api.foo.com/*\",\"to\":\"http://localhost:3000/$1\"}],\"headers\":[{\"url\":\"https://app.foo.com/*\",\"set\":{\"X-Debug-Uid\":\"42\"}}]}（block/headers 域锚定可带路径通配；redirect 的 * 依序为 $1 $2…）；；语法参考（DNR）：https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest 与匹配模式 https://developer.chrome.com/docs/extensions/develop/concepts/match-patterns（extension get 的 configDocsUrl 同源）；非法 → 400 EXTENSION_CONFIG_INVALID"
+        description = "写入扩展运行时配置（整体覆盖；可选 environmentId 省略 = 全局默认；对新启动实例生效）。body 即扩展自定义 JSON 对象，语法参考 list_extensions 透出的 configDocsUrl；非法（非对象 / 超 64KB / 扩展不可配置）→ 400 EXTENSION_CONFIG_INVALID"
     )]
     async fn set_extension_config(
         &self,

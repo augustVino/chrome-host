@@ -16,7 +16,7 @@ use crate::infrastructure::db::client::DbPool;
 use crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository;
 use crate::infrastructure::db::repositories::extension_repository::ExtensionRepository;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
-use crate::infrastructure::kernel::KernelManager;
+use crate::infrastructure::kernel::ChromeLocator;
 use crate::infrastructure::paths::AppPaths;
 
 use super::tunnel::{TunnelService, LOCAL_LANDING_PORT, REMOTE_PORT};
@@ -55,7 +55,7 @@ pub struct HealthReport {
 
 pub struct HealthService {
     pool: DbPool,
-    kernel: Arc<KernelManager>,
+    chrome: Arc<ChromeLocator>,
     paths: AppPaths,
     env_repo: Arc<EnvironmentRepository>,
     ins_repo: Arc<InstanceRepository>,
@@ -68,7 +68,7 @@ impl HealthService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         pool: DbPool,
-        kernel: Arc<KernelManager>,
+        chrome: Arc<ChromeLocator>,
         paths: AppPaths,
         env_repo: Arc<EnvironmentRepository>,
         ins_repo: Arc<InstanceRepository>,
@@ -76,7 +76,7 @@ impl HealthService {
         app_version: String,
         tunnel: Arc<TunnelService>,
     ) -> Self {
-        HealthService { pool, kernel, paths, env_repo, ins_repo, extensions, app_version, tunnel }
+        HealthService { pool, chrome, paths, env_repo, ins_repo, extensions, app_version, tunnel }
     }
 
     /// 产出健康快照。各项检查独立执行、不短路（doctor 要一次给出全部问题）
@@ -117,46 +117,39 @@ impl HealthService {
         }
     }
 
-    /// 内核：pinned 版本已装且二进制存在 → ok；未装但下载中 → ok=true（正在自动恢复）；
-    /// 其余 → ok=false 并给出安装指引
+    /// 内核：系统 Google Chrome 可定位 → ok（附版本/路径/来源）；否则 ok=false 并给出
+    /// 安装/配置指引。检查项名保留 "kernel"：CLI `status` 的 kernel 行按此名取 detail
     fn check_kernel(&self) -> HealthCheck {
-        let status = self.kernel.status();
-        if status.installed {
+        let status = self.chrome.status();
+        if status.found {
             HealthCheck {
                 name: "kernel".into(),
                 ok: true,
                 detail: format!(
-                    "Chrome for Testing {} 就绪: {}",
-                    status.pinned_version,
-                    status.binary_path.unwrap_or_default()
+                    "Google Chrome {} 就绪: {}（来源：{}）",
+                    status.version.as_deref().unwrap_or("版本未知"),
+                    status.path.as_deref().unwrap_or_default(),
+                    status.source.as_deref().unwrap_or("detected")
                 ),
-                suggestion: None,
-            }
-        } else if status.downloading {
-            HealthCheck {
-                name: "kernel".into(),
-                ok: true,
-                detail: format!("Chrome for Testing {} 未安装，正在下载中", status.pinned_version),
                 suggestion: None,
             }
         } else {
             HealthCheck {
                 name: "kernel".into(),
                 ok: false,
-                detail: format!("Chrome for Testing {} 未安装", status.pinned_version),
+                detail: "未找到 Google Chrome".into(),
                 suggestion: Some(
-                    "运行 chrome-host runtime install 或在 GUI 设置页下载 Chrome for Testing".into(),
+                    "安装 Google Chrome，或在设置页 chromePath 指定可执行文件路径".into(),
                 ),
             }
         }
     }
 
-    /// 目录：root / kernel_root / environments_root 存在且可写。
+    /// 目录：root / environments_root 存在且可写。
     /// 可写用探测法（创建+删除临时文件），不假设权限模型
     fn check_directories(&self) -> HealthCheck {
         let targets = [
             ("root", self.paths.root.clone()),
-            ("kernel", self.paths.kernel_root()),
             ("environments", self.paths.environments_root()),
         ];
         let mut ok = true;
@@ -281,12 +274,13 @@ mod tests {
     use crate::domain::instance::{Instance, InstanceStatus};
     use crate::infrastructure::db::client::init_pool;
     use crate::infrastructure::db::schema::init_schema;
-    use crate::infrastructure::kernel::constants::{CFT_VERSION, cft_binary_rel_path, cft_platform};
 
     fn sample_env(id: &str) -> Environment {
         Environment {
             id: id.to_string(),
             name: "health-test".to_string(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
             hosts_source_url: None,
             icon: None,
             startup_args: None,
@@ -306,6 +300,7 @@ mod tests {
             profile_dir: format!("/tmp/health/{id}"),
             pid: None,
             cdp_port: Some(port),
+            proxy_port: None,
             status,
             host_rules: None,
             browser_version: None,
@@ -334,39 +329,20 @@ mod tests {
         }
     }
 
-    /// 构造"内核已装"假象：meta.json（版本/平台匹配）+ 空二进制文件。
-    /// installed_binary_path 只校验 meta + 文件存在（不执行），空文件即可通过
-    fn fake_installed_kernel(root: &std::path::Path) {
-        let version_dir = root.join(CFT_VERSION);
-        // binary rel path 含多级目录（.app/Contents/MacOS），先建父目录
-        let binary = version_dir.join(cft_binary_rel_path());
-        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        std::fs::write(&binary, b"").unwrap();
-        std::fs::write(
-            root.join("meta.json"),
-            format!(
-                r#"{{"version":"{CFT_VERSION}","platform":"{}","downloaded_at":"2025-01-01T00:00:00Z"}}"#,
-                cft_platform(),
-            ),
-        )
-        .unwrap();
-    }
-
-    /// 公共装配：临时 DB + 临时目录（AppPaths 三目录就绪）+ 指定 kernel_root。
+    /// 公共装配：临时 DB + 临时目录（AppPaths 两目录就绪）+ 指定 ChromeLocator。
     /// 返回 pool 供测试用例插入数据（DbPool 是 Arc 包装，clone 廉价）
-    fn setup(kernel_root: std::path::PathBuf) -> (HealthService, DbPool) {
+    fn setup(chrome: Arc<ChromeLocator>) -> (HealthService, DbPool) {
         let dir = std::env::temp_dir().join(format!("cem-health-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let paths = AppPaths::new(dir.clone());
-        // 三个被检目录就绪（生产中分别由首次启动 init_pool / 内核下载 / 创建环境时创建）
-        std::fs::create_dir_all(paths.kernel_root()).unwrap();
+        // 两个被检目录就绪（生产中分别由首次启动 init_pool / 创建环境时创建）
         std::fs::create_dir_all(paths.environments_root()).unwrap();
 
         let pool = init_pool(&paths.db_file()).unwrap();
         init_schema(&pool).unwrap();
         let svc = HealthService::new(
             pool.clone(),
-            Arc::new(KernelManager::new(kernel_root)),
+            chrome,
             paths,
             Arc::new(EnvironmentRepository::new(pool.clone())),
             Arc::new(InstanceRepository::new(pool.clone())),
@@ -377,13 +353,21 @@ mod tests {
         (svc, pool)
     }
 
-    /// 临时 DB + 临时目录 + 内核已装 → 全部检查通过，counts 与数据一致
+    /// 临时 DB + 临时目录 + Chrome 可定位 → 全部检查通过，counts 与数据一致；
+    /// kernel 项 detail 含版本/路径/来源
+    #[cfg(unix)]
     #[test]
     fn all_healthy_reports_full_counts() {
-        let kernel_root =
-            std::env::temp_dir().join(format!("cem-health-kernel-{}", uuid::Uuid::new_v4()));
-        fake_installed_kernel(&kernel_root);
-        let (svc, pool) = setup(kernel_root);
+        // 可执行假二进制：status 会执行 --version 读版本，需 shebang + 执行权限
+        let dir = std::env::temp_dir().join(format!("cem-health-chrome-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("chrome");
+        std::fs::write(&bin, b"#!/bin/sh\necho \"Google Chrome 142.0.0.1\"\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (svc, pool) = setup(Arc::new(ChromeLocator::with_candidates_for_test(&[bin.clone()])));
 
         // 1 环境 + 2 实例（1 running / 1 stopped）+ 1 扩展
         let envs = EnvironmentRepository::new(pool.clone());
@@ -400,7 +384,7 @@ mod tests {
 
         let report = svc.snapshot();
         assert!(report.ok, "全健康场景 report.ok 应为 true: {:?}", report.checks);
-        assert!(report.checks.iter().all(|c| c.ok), "四项检查均通过: {:?}", report.checks);
+        assert!(report.checks.iter().all(|c| c.ok), "五项检查均通过: {:?}", report.checks);
         assert_eq!(report.version, "0.0.0-test");
         assert_eq!(report.counts.environments, 1);
         assert_eq!(report.counts.instances, 2);
@@ -409,24 +393,29 @@ mod tests {
             "running 按 is_alive_status 口径（running/starting），stopped 不计入"
         );
         assert_eq!(report.counts.extensions, 1);
+        let kernel = report.checks.iter().find(|c| c.name == "kernel").unwrap();
+        let detail = &kernel.detail;
+        assert!(detail.contains("142.0.0.1"), "detail 含版本: {detail}");
+        assert!(detail.contains(&bin.display().to_string()), "detail 含路径: {detail}");
+        assert!(detail.contains("detected"), "detail 含来源: {detail}");
     }
 
-    /// kernel_root 指向不存在路径 → 仅 kernel 项 ok=false；
+    /// 候选全空（未找到 Chrome）→ 仅 kernel 项 ok=false 且 suggestion 含 chromePath；
     /// 其余检查独立执行不受影响（不短路契约）
     #[test]
-    fn missing_kernel_fails_isolated_check() {
-        // 不构造 meta/二进制：root 不存在 → 未安装
-        let kernel_root =
-            std::env::temp_dir().join(format!("cem-health-missing-{}", uuid::Uuid::new_v4()));
-        let (svc, _pool) = setup(kernel_root);
+    fn missing_chrome_fails_isolated_check() {
+        let ghost = std::env::temp_dir()
+            .join(format!("cem-health-missing-{}", uuid::Uuid::new_v4()))
+            .join("chrome");
+        let (svc, _pool) = setup(Arc::new(ChromeLocator::with_candidates_for_test(&[ghost])));
 
         let report = svc.snapshot();
         assert!(!report.ok, "任一检查失败 → report.ok == false");
         let kernel = report.checks.iter().find(|c| c.name == "kernel").unwrap();
         assert!(!kernel.ok);
         assert!(
-            kernel.suggestion.as_deref().unwrap().contains("chrome-host runtime install"),
-            "未安装时给出安装指引: {kernel:?}"
+            kernel.suggestion.as_deref().unwrap().contains("chromePath"),
+            "未找到时给出安装/配置指引: {kernel:?}"
         );
 
         for name in ["database", "directories", "extensions"] {

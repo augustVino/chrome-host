@@ -12,15 +12,17 @@ use super::client::DbPool;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS environments (
-    id               TEXT PRIMARY KEY,
-    name             TEXT NOT NULL,
-    hosts_source_url TEXT,
-    icon             TEXT,
-    startup_args     TEXT,
-    keep_alive       INTEGER NOT NULL DEFAULT 0,
-    created_at       INTEGER NOT NULL,
-    updated_at       INTEGER NOT NULL,
-    session_capture  TEXT NOT NULL DEFAULT 'first-login'
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL,
+    hosts_source_type TEXT NOT NULL DEFAULT 'remote',
+    hosts_local_text  TEXT,
+    hosts_source_url  TEXT,
+    icon              TEXT,
+    startup_args      TEXT,
+    keep_alive        INTEGER NOT NULL DEFAULT 0,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,
+    session_capture   TEXT NOT NULL DEFAULT 'first-login'
 );
 
 CREATE TABLE IF NOT EXISTS login_profiles (
@@ -51,12 +53,14 @@ CREATE TABLE IF NOT EXISTS instances (
     stopped_at       INTEGER,
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL,
-    name             TEXT
+    name             TEXT,
+    proxy_port       INTEGER
 );
 
 -- 注意：instances 的同环境 name 唯一索引（partial，NULL 不参与）不在本 batch 内
 -- 创建——旧库执行到此处时 name 列尚不存在（列由 ensure_instances_name_column
--- ALTER 追加），索引统一在该函数内建，新旧库路径收敛。
+-- ALTER 追加），索引统一在该函数内建，新旧库路径收敛。proxy_port 同理由
+-- ensure_instances_proxy_port 追加，固定在末尾以保持新旧库列序一致。
 
 CREATE INDEX IF NOT EXISTS idx_instances_env ON instances(environment_id);
 CREATE INDEX IF NOT EXISTS idx_instances_status ON instances(status);
@@ -112,7 +116,9 @@ pub fn init_schema(pool: &DbPool) -> Result<(), AppError> {
     drop_legacy_columns(&conn)?;
     drop_login_profile_cdp_port(&conn)?;
     ensure_session_capture_column(&conn)?;
+    ensure_environments_hosts_source(&conn)?;
     ensure_instances_name(&conn)?;
+    ensure_instances_proxy_port(&conn)?;
     Ok(())
 }
 
@@ -173,6 +179,26 @@ fn ensure_instances_name(conn: &PooledConnection<SqliteConnectionManager>) -> Re
     Ok(())
 }
 
+/// 迁移：为旧库的 instances 补 proxy_port 列（实例本地代理端口，hosts 注入通道）。
+/// 与 ensure_instances_name 同款 pragma 检查 + 幂等；列固定加在末尾（name 之后），
+/// 保证新库（CREATE 内联）与旧库（ALTER 追加）的列序一致——map_row 按下标读列。
+/// 存量行 NULL = 该实例从未在代理模式下启动，start 时视为「无端口」重新分配
+/// 的语义由 InstanceService 负责（本层只补列）。
+fn ensure_instances_proxy_port(
+    conn: &PooledConnection<SqliteConnectionManager>,
+) -> Result<(), AppError> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('instances') WHERE name = 'proxy_port'",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        conn.execute("ALTER TABLE instances ADD COLUMN proxy_port INTEGER", [])?;
+        tracing::info!("[schema] 已为 instances 增加 proxy_port 列（可空，实例本地代理端口）");
+    }
+    Ok(())
+}
+
 /// 迁移：为旧库的 environments 补 session_capture 列（身份层回写策略）。
 /// 与 drop_legacy_columns 同款 pragma 检查 + 幂等；列固定加在末尾，
 /// 保证新库（CREATE 内联）与旧库（ALTER 追加）的 SELECT * 列序一致。
@@ -188,6 +214,36 @@ fn ensure_session_capture_column(conn: &PooledConnection<SqliteConnectionManager
             [],
         )?;
         tracing::info!("[schema] 已为 environments 增加 session_capture 列（默认 first-login）");
+    }
+    Ok(())
+}
+
+/// 迁移：为旧库的 environments 补 hosts_source_type / hosts_local_text 两列
+/// （v0.8.0 hosts 源本地/远程双形态）。与 ensure_session_capture_column 同款 pragma
+/// 检查 + 幂等；逐列独立检查（不假设两列同时存在，半迁移库也能收敛）。
+/// 注意列序：新库 CREATE 内联为 type → local_text → url（见 SCHEMA），旧库 ALTER 只能
+/// 追加到末尾——repository 一律按列名显式 SELECT，不用 SELECT *，列序差异不影响读取。
+/// hosts_source_type 默认 'remote'：存量行只有 hosts_source_url 一种形态，回退 remote
+/// 保持旧行为（url 为 NULL 的行派生为不注入，同样不变）。
+fn ensure_environments_hosts_source(conn: &PooledConnection<SqliteConnectionManager>) -> Result<(), AppError> {
+    let column_exists = |name: &str| -> Result<bool, AppError> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('environments') WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(n > 0)
+    };
+    if !column_exists("hosts_source_type")? {
+        conn.execute(
+            "ALTER TABLE environments ADD COLUMN hosts_source_type TEXT NOT NULL DEFAULT 'remote'",
+            [],
+        )?;
+        tracing::info!("[schema] 已为 environments 增加 hosts_source_type 列（默认 remote）");
+    }
+    if !column_exists("hosts_local_text")? {
+        conn.execute("ALTER TABLE environments ADD COLUMN hosts_local_text TEXT", [])?;
+        tracing::info!("[schema] 已为 environments 增加 hosts_local_text 列");
     }
     Ok(())
 }
@@ -305,6 +361,59 @@ mod tests {
         assert_eq!(sc, "first-login", "存量行自动取默认档");
     }
 
+    /// 迁移：v0.7.5 库（有 hosts_source_url、无 hosts_source_type/hosts_local_text）→
+    /// init_schema 后两列补上；存量 url 行落 remote + local_text NULL + 原 url 保留；
+    /// 再次 init 幂等（不重复 ALTER 报错）。
+    /// 表达迁移核心价值：升级后旧环境仍是 remote 语义，不会因为类型缺省错位变成不注入。
+    #[test]
+    fn legacy_hosts_source_url_migrates_to_remote_type() {
+        let dir = std::env::temp_dir().join(format!("cem-mig4-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::infrastructure::db::client::init_pool(&dir.join("test.db")).unwrap();
+        let conn = pool.get().unwrap();
+        conn.execute_batch(LEGACY_INSTANCES_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO environments (id, name, hosts_source_url, created_at, updated_at)
+             VALUES ('env_url', '有源', 'https://h/hosts.txt', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO environments (id, name, hosts_source_url, created_at, updated_at)
+             VALUES ('env_nourl', '无源', NULL, 1, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        init_schema(&pool).unwrap();
+        init_schema(&pool).unwrap(); // 幂等
+
+        let conn = pool.get().unwrap();
+        let cols = column_names(&conn, "environments");
+        assert!(cols.contains(&"hosts_source_type".to_string()), "{cols:?}");
+        assert!(cols.contains(&"hosts_local_text".to_string()), "{cols:?}");
+
+        let row = |id: &str| -> (String, Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT hosts_source_type, hosts_local_text, hosts_source_url FROM environments WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            row("env_url"),
+            ("remote".into(), None, Some("https://h/hosts.txt".into())),
+            "存量 url 行：类型 remote、本地文本 NULL、url 保留"
+        );
+        assert_eq!(
+            row("env_nourl"),
+            ("remote".into(), None, None),
+            "无源行同样落 remote，url NULL 派生为不注入（行为不变）"
+        );
+    }
+
     /// 幂等：新库重复 init_schema 为 no-op（迁移对新库/已迁移库不动作）
     #[test]
     fn migration_is_idempotent() {
@@ -380,5 +489,57 @@ mod tests {
             conn.execute(&ins("ins_n4", "env_b", Some("task-1")), []).is_ok(),
             "跨环境同名允许（唯一性是环境级的）"
         );
+    }
+
+    /// 迁移：v0.7.5 真实形态的旧库（instances 已有 name 列、无 proxy_port 列）
+    /// → init_schema 后 proxy_port 补在末尾、存量行 NULL、其余数据完整、幂等；
+    /// 且新旧库列序一致（map_row 按下标读列，错位即静默读错字段）。
+    #[test]
+    fn legacy_instances_get_proxy_port_column() {
+        let dir = std::env::temp_dir().join(format!("cem-mig4-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::infrastructure::db::client::init_pool(&dir.join("test.db")).unwrap();
+        let conn = pool.get().unwrap();
+        conn.execute_batch(LEGACY_INSTANCES_SCHEMA).unwrap();
+        conn.execute("ALTER TABLE instances ADD COLUMN name TEXT", []).unwrap();
+        conn.execute(
+            "INSERT INTO environments (id, name, created_at, updated_at) VALUES ('env_a', 'A', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO instances (id, environment_id, profile_dir, cdp_port, status, created_at, updated_at, name)
+             VALUES ('ins_old', 'env_a', '/tmp/ins_old', 9333, 'stopped', 1, 1, 'task-1')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        init_schema(&pool).unwrap();
+        init_schema(&pool).unwrap(); // 幂等：第二次不动作
+
+        let conn = pool.get().unwrap();
+        let cols = column_names(&conn, "instances");
+        assert!(cols.contains(&"proxy_port".to_string()), "旧库自动补 proxy_port 列: {cols:?}");
+        assert_eq!(cols.last().unwrap(), "proxy_port", "列固定加在末尾: {cols:?}");
+        let (status, name, cdp, proxy): (String, Option<String>, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT status, name, cdp_port, proxy_port FROM instances WHERE id = 'ins_old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "stopped", "存量行数据完整");
+        assert_eq!(name.as_deref(), Some("task-1"));
+        assert_eq!(cdp, Some(9333));
+        assert_eq!(proxy, None, "存量行 proxy_port 为 NULL");
+
+        // 新库（CREATE 内联）与旧库（ALTER 追加）列序必须一致
+        let fresh_dir = std::env::temp_dir().join(format!("cem-mig4-fresh-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        let fresh = crate::infrastructure::db::client::init_pool(&fresh_dir.join("test.db")).unwrap();
+        init_schema(&fresh).unwrap();
+        let fresh_cols = column_names(&fresh.get().unwrap(), "instances");
+        assert_eq!(cols, fresh_cols, "新旧库 instances 列序一致");
     }
 }

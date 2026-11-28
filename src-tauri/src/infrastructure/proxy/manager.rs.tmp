@@ -1,0 +1,1132 @@
+//! ProxyRegistry：实例 → 代理的生命周期管理（注册表 + accept loop）。
+//!
+//! 端口由调用方（InstanceService）经 port_allocator 分配后传入，本层只负责在
+//! 该端口 bind：端口分配策略与 CDP 端口同源（DB 已登记 + 本机可绑定），
+//! 代理不重复造轮子；重启复用同一端口也与 CDP 端口策略一致。
+//!
+//! shutdown 只停 accept：已建立的连接不主动断——Chrome 退出时自然断开，
+//! stop 瞬间主动断会让尚未关掉的页面报网络错误。
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use tokio::sync::watch;
+
+use crate::domain::hosts::HostRules;
+use crate::error::AppError;
+use crate::infrastructure::process::port_allocator;
+
+use super::server;
+use super::upstream::Upstream;
+
+/// bind 重试窗口：stop 后立即 start，上一代 listener 释放有瞬态延迟
+const BIND_RETRY: Duration = Duration::from_millis(100);
+const BIND_ATTEMPTS: usize = 10;
+/// shutdown 后等端口释放：accept loop 退出由 reactor 调度，通常 1 个 tick 内完成；
+/// 上限 1s 是防御性兜底（超时不报错——listener 必然随 task 退出释放，只是稍晚）
+const RELEASE_WAIT_STEP: Duration = Duration::from_millis(10);
+const RELEASE_WAIT_ATTEMPTS: usize = 100;
+
+/// 手写 dyn-compatible 的 async trait（项目无 async-trait 依赖且不新增）：
+/// `async fn` 在 trait 里不是 dyn compatible（返回匿名 future 无法建 vtable），
+/// 以 `Pin<Box<dyn Future>>` 返回类型换取 `Arc<dyn ProxyManager>` 装配。
+/// 实现体用私有 `async fn` 承载逻辑，trait 方法只做 Box::pin。
+pub trait ProxyManager: Send + Sync {
+    /// 在 port 上启动代理并以 rules 初始化规则表。bind 失败 → PROXY_PORT_UNAVAILABLE。
+    /// 同实例重复 start（未 shutdown）不覆盖、不报错——避免双 listener，且
+    /// 启动对账窗口内 reattach 与 launch 叠加是无害的幂等调用。
+    fn start<'a>(
+        &'a self,
+        ins_id: &'a str,
+        port: u16,
+        rules: HostRules,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>>;
+    /// 整表替换规则（热更新）；无代理运行 → false
+    fn update_rules(&self, ins_id: &str, rules: &HostRules) -> bool;
+    /// 幂等停代理（停 accept；已建立连接不动）
+    fn shutdown<'a>(&'a self, ins_id: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    /// 登记的代理端口（测试断言用；生产路径以 Instance.proxy_port 为准）
+    #[allow(dead_code)]
+    fn port_of(&self, ins_id: &str) -> Option<u16>;
+    /// 整体切换上游代理（Settings 全局一项）：对全部实例代理即时生效——每条连接
+    /// 建连时现读，已建立的连接不受影响。None = 未命中直连。
+    /// 回环上游的端口与任一运行中代理端口相同 → 400 UPSTREAM_PROXY_INVALID（否则未命中
+    /// 流量连回实例代理形成递归到 fd 耗尽）
+    fn set_upstream(&self, upstream: Option<Upstream>) -> Result<(), AppError>;
+    /// 回环上游的端口（非回环 / 未配置 → None）：端口分配须避开它
+    fn reserved_port(&self) -> Option<u16>;
+    fn is_running(&self, ins_id: &str) -> bool;
+}
+
+struct ProxyHandle {
+    port: u16,
+    rules: Arc<RwLock<HostRules>>,
+    /// 显式发 true 通知 accept loop 退出；随 handle drop 关闭 channel 是第二道兜底
+    /// （changed() 在 channel 关闭时同样返回 Err）
+    cancel: watch::Sender<bool>,
+}
+
+pub struct ProxyRegistry {
+    inner: std::sync::Mutex<HashMap<String, Arc<ProxyHandle>>>,
+    /// 全局上游（Settings.upstreamProxy 解析值）；所有实例代理共享，连接建连时现读
+    upstream: Arc<RwLock<Option<Upstream>>>,
+}
+
+impl ProxyRegistry {
+    pub fn new() -> Self {
+        ProxyRegistry {
+            inner: std::sync::Mutex::new(HashMap::new()),
+            upstream: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    fn handle(&self, ins_id: &str) -> Option<Arc<ProxyHandle>> {
+        self.inner.lock().unwrap().get(ins_id).cloned()
+    }
+}
+
+impl Default for ProxyRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProxyRegistry {
+    /// start 的真实实现（trait 方法只做 Box::pin）
+    async fn start_inner(&self, ins_id: &str, port: u16, rules: HostRules) -> Result<(), AppError> {
+        if self.handle(ins_id).is_some() {
+            tracing::warn!("[proxy] 实例 {ins_id} 的代理已在运行（port={port}），忽略重复 start");
+            return Ok(());
+        }
+        if self.reserved_port() == Some(port) {
+            return Err(AppError::conflict(
+                "PROXY_PORT_UNAVAILABLE",
+                format!("代理端口 {port} 与上游代理端口相同（会形成回环），无法为实例 {ins_id} 启动代理"),
+            ));
+        }
+        // bind 带短重试：与 CDP 端口预检同理，上一代 listener 释放存在瞬态窗口
+        let listener = bind_with_retry(port).await.ok_or_else(|| {
+            AppError::business(
+                500,
+                "PROXY_PORT_UNAVAILABLE",
+                format!("代理端口 {port} 无法绑定（实例 {ins_id}）"),
+            )
+        })?;
+        let rules = Arc::new(RwLock::new(rules));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let handle = Arc::new(ProxyHandle {
+            port,
+            rules: Arc::clone(&rules),
+            cancel: cancel_tx,
+        });
+        self.inner
+            .lock()
+            .unwrap()
+            .insert(ins_id.to_string(), Arc::clone(&handle));
+
+        // tokio::spawn 而非 tauri::async_runtime::spawn（与 diagnostics 不同）：
+        // start 是 async fn，调用方必在 runtime 内；listener 由本 runtime 创建，
+        // accept loop 必须跑在同一 runtime 上，否则 io 对象跨 runtime 驱动失效
+        // （diagnostics 从 main 的同步 setup 调用，才需要 tauri 全局 runtime）
+        let upstream = Arc::clone(&self.upstream);
+        tokio::spawn(accept_loop(listener, rules, upstream, cancel_rx));
+        tracing::info!("[proxy] 实例 {ins_id} 代理已启动: 127.0.0.1:{port}");
+        Ok(())
+    }
+
+    /// shutdown 的真实实现：从注册表移除 → 关闭 accept 信号 → 等端口真正释放。
+    /// 等待是契约的一部分：调用方（stop→start 紧凑衔接、ensure_port_ready 预检）
+    /// 依赖「返回即端口可绑定」，不能靠 reactor 的下一次调度运气
+    async fn shutdown_inner(&self, ins_id: &str) {
+        let Some(handle) = self.inner.lock().unwrap().remove(ins_id) else {
+            return;
+        };
+        // 取出即从注册表移除：后续 connect 落到已释放端口会被拒绝（而非挂起）。
+        // 显式发信号 → accept loop 的 changed() 唤醒 → break → drop listener
+        let port = handle.port;
+        let _ = handle.cancel.send(true);
+        drop(handle);
+        for _ in 0..RELEASE_WAIT_ATTEMPTS {
+            if port_allocator::is_free(port).await {
+                break;
+            }
+            tokio::time::sleep(RELEASE_WAIT_STEP).await;
+        }
+        tracing::info!("[proxy] 实例 {ins_id} 代理已停止");
+    }
+}
+
+impl ProxyManager for ProxyRegistry {
+    fn start<'a>(
+        &'a self,
+        ins_id: &'a str,
+        port: u16,
+        rules: HostRules,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>> {
+        Box::pin(self.start_inner(ins_id, port, rules))
+    }
+
+    fn update_rules(&self, ins_id: &str, rules: &HostRules) -> bool {
+        let Some(handle) = self.handle(ins_id) else {
+            return false;
+        };
+        // 写锁只被「读首块后查表」的连接短暂持有（微秒级、不跨 await），
+        // 整表替换是 O(1) 指针交换；同步签名天然适配 std 锁
+        *handle.rules.write().unwrap() = rules.clone();
+        true
+    }
+
+    fn shutdown<'a>(&'a self, ins_id: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.shutdown_inner(ins_id))
+    }
+
+    fn port_of(&self, ins_id: &str) -> Option<u16> {
+        self.handle(ins_id).map(|h| h.port)
+    }
+
+    fn set_upstream(&self, upstream: Option<Upstream>) -> Result<(), AppError> {
+        if let Some(u) = &upstream {
+            if u.is_loopback() {
+                let colliding: Vec<String> = self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, h)| h.port == u.port)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if !colliding.is_empty() {
+                    return Err(AppError::business(
+                        400,
+                        "UPSTREAM_PROXY_INVALID",
+                        format!(
+                            "上游代理 {} 的端口与运行中实例代理相同（{}），未命中流量会连回实例代理形成回环",
+                            u.to_url(),
+                            colliding.join(", ")
+                        ),
+                    ));
+                }
+            }
+        }
+        *self.upstream.write().unwrap() = upstream;
+        Ok(())
+    }
+
+    fn reserved_port(&self) -> Option<u16> {
+        self.upstream
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|u| u.is_loopback())
+            .map(|u| u.port)
+    }
+
+    fn is_running(&self, ins_id: &str) -> bool {
+        self.handle(ins_id).is_some()
+    }
+}
+
+async fn bind_with_retry(port: u16) -> Option<tokio::net::TcpListener> {
+    for attempt in 1..=BIND_ATTEMPTS {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => return Some(l),
+            Err(e) if attempt < BIND_ATTEMPTS => {
+                tracing::debug!("[proxy] 端口 {port} 暂不可绑定，重试: {e}");
+                tokio::time::sleep(BIND_RETRY).await;
+            }
+            Err(e) => {
+                tracing::warn!("[proxy] 端口 {port} 绑定失败（重试 {BIND_ATTEMPTS} 次）: {e}");
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// accept loop：每条连接独立 task；cancel 触发即退出（listener 随之释放）。
+/// accept 失败（典型：fd 耗尽 EMFILE）退避后再试，避免忙循环把 CPU 打满
+async fn accept_loop(
+    listener: tokio::net::TcpListener,
+    rules: Arc<RwLock<HostRules>>,
+    upstream: Arc<RwLock<Option<Upstream>>>,
+    mut cancel: watch::Receiver<bool>,
+) {
+    let self_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _peer) = match accepted {
+                    Ok(x) => x,
+                    Err(e) => {
+                        tracing::warn!("[proxy] accept 失败（{}ms 后重试）: {e}", ACCEPT_BACKOFF.as_millis());
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                };
+                let rules = Arc::clone(&rules);
+                let upstream = Arc::clone(&upstream);
+                tokio::spawn(async move {
+                    server::handle(stream, rules, upstream, self_port).await;
+                });
+            }
+            _ = cancel.changed() => break,
+        }
+    }
+}
+
+/// accept 失败后的退避（fd 耗尽时给在途连接释放的时间）
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::super::parse_upstream;
+
+    fn rules(host: &str, ip: &str) -> HostRules {
+        HostRules::from_map(std::collections::BTreeMap::from([(
+            host.to_string(),
+            ip.to_string(),
+        )]))
+    }
+
+    /// 本地假上游：接受一条连接，回显收到的首块，并把上行数据原样回给客户端
+    async fn upstream_echo() -> (u16, tokio::task::JoinHandle<String>) {
+        upstream_echo_on("127.0.0.1").await
+    }
+
+    /// 绑定指定回环 IP 的假上游（热更新测试用两个 IP 区分新旧规则落点）。
+    /// macOS 默认只有 127.0.0.1（127.0.0.2 需手工 ifconfig alias），第二个回环用
+    /// IPv6 `::1`——macOS/Linux 的 lo 都自带，CI 与开发机行为一致
+    async fn upstream_echo_on(
+        ip: &'static str,
+    ) -> (u16, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let got = String::from_utf8_lossy(&buf[..n]).to_string();
+            sock.write_all(b"pong\n").await.unwrap();
+            got
+        });
+        (port, task)
+    }
+
+    /// 经代理发一次 CONNECT：收到 200 后往隧道写 payload，并等上游回包。
+    /// 返回是否走通（200 + 有回包）；客户端在函数末 drop，上游 accept 侧另行断言
+    async fn connect_through(port: u16, host: &str, up_port: u16, payload: &[u8]) -> bool {
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(format!("CONNECT {host}:{up_port} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut b = vec![0u8; 64];
+        let n = c.read(&mut b).await.unwrap();
+        if !std::str::from_utf8(&b[..n]).unwrap().starts_with("HTTP/1.1 200") {
+            return false;
+        }
+        c.write_all(payload).await.unwrap();
+        let mut got = vec![0u8; 64];
+        matches!(tokio::time::timeout(Duration::from_secs(2), c.read(&mut got)).await, Ok(Ok(_)))
+    }
+
+    /// 读满请求的假上游：累积读到「头结束 + Content-Length 字节 body」后回一行
+    /// 确认，返回收到的全部字节。对头/body 分段到达鲁棒——body_prefix 回归测试
+    /// 必须用它而非 upstream_echo（后者只读一次，分段到达时自己就会漏）
+    async fn upstream_collect_body() -> (u16, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "上游在收满请求前被关闭");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(head_len) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) {
+                    let head = String::from_utf8_lossy(&buf[..head_len]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .map(|v| v.trim().parse().unwrap())
+                        .unwrap_or(0);
+                    if buf.len() >= head_len + len {
+                        break;
+                    }
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n").await.unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        (port, task)
+    }
+
+    /// 普通 HTTP 用假上游：读首块后回一个合法 HTTP 响应（`pong\n`）。
+    /// 普通 HTTP 路径会解析并改写响应头（强制 Connection: close），上游必须说 HTTP
+    async fn upstream_http_echo() -> (u16, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let got = String::from_utf8_lossy(&buf[..n]).to_string();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\npong\n")
+                .await
+                .unwrap();
+            got
+        });
+        (port, task)
+    }
+
+    /// 多连接 HTTP 回显上游：每个连接读首块（记录）→ 回一个 `Connection: close` 的
+    /// HTTP 响应 → 关闭（遵守 close 语义的真实服务端行为）。上游路径测试要连多次
+    /// （CONNECT + GET / 切换前后），单连接的 upstream_echo 不够用
+    async fn upstream_echo_multi() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\npong\n")
+                        .await;
+                    // drop 即关闭：Connection: close 的服务端发完就关，EOF 沿链路回到客户端
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// 读到对端关闭为止（代理改写后的响应头与 body 可能分两段到达）
+    async fn read_until_closed(s: &mut tokio::net::TcpStream) -> String {
+        let mut got = Vec::new();
+        let mut chunk = vec![0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&got).to_string()
+    }
+
+    /// 可绑定端口（与 port_allocator 同款探测，用完即关）
+    async fn free_port() -> u16 {
+        // 内核分配的临时端口：测试并行时 port_allocator 的「第一个空闲」语义会让两个
+        // 测试拿到同一候选（bind 时撞 PROXY_PORT_UNAVAILABLE），临时端口天然唯一
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    /// 端到端：CONNECT 命中规则 → 200 + 双向透传。
+    /// 规则把 api.test 指到本地假上游（from_map 允许回环），验证的是
+    /// 「查表后的映射 IP 被真正用于建连」而非仅查表返回值。
+    #[tokio::test]
+    async fn connect_tunnel_maps_host_and_relays_bidirectionally() {
+        let (up_port, up) = upstream_echo().await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy
+            .start("ins_a", port, rules("api.test", "127.0.0.1"))
+            .await
+            .unwrap();
+        assert!(proxy.is_running("ins_a"));
+        assert_eq!(proxy.port_of("ins_a"), Some(port));
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(format!("CONNECT api.test:{up_port} HTTP/1.1\r\nHost: api.test:{up_port}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 1024];
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(
+            &buf[..n],
+            b"HTTP/1.1 200 Connection Established\r\n\r\n",
+            "CONNECT 先回 200"
+        );
+        // 隧道内上行数据透传到映射 IP 的上游
+        client.write_all(b"ping\n").await.unwrap();
+        let mut got = vec![0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut got)).await.unwrap().unwrap();
+        assert_eq!(&got[..n], b"pong\n", "上游回包透传回客户端");
+        let seen = up.await.unwrap();
+        assert!(!seen.contains("CONNECT api.test"), "上游不应收到 CONNECT 请求行");
+        assert!(seen.contains("ping"), "上游收到隧道内的裸数据: {seen:?}");
+        drop(client);
+        proxy.shutdown("ins_a").await;
+    }
+
+    /// 未命中 host：直连真实回环地址（走系统 DNS/字面 IP），不经规则改写
+    #[tokio::test]
+    async fn connect_tunnel_unmatched_host_connects_directly() {
+        let (up_port, up) = upstream_echo().await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_b", port, HostRules::default()).await.unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(format!("CONNECT 127.0.0.1:{up_port} HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 1024];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("HTTP/1.1 200"));
+        client.write_all(b"hello\n").await.unwrap();
+        let seen = up.await.unwrap();
+        assert!(seen.contains("hello"), "未命中直连: {seen:?}");
+        proxy.shutdown("ins_b").await;
+    }
+
+    /// absolute-form GET：上游收到的请求行已改 origin-form、逐跳头被剔除；客户端收到的
+    /// 响应头已强制 Connection: close（上游回的是 keep-alive）
+    #[tokio::test]
+    async fn plain_http_rewrites_request_and_drops_proxy_connection() {
+        let (up_port, up) = upstream_http_echo().await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_c", port, rules("web.test", "127.0.0.1")).await.unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://web.test:{up_port}/index.html?q=1 HTTP/1.1\r\nHost: web.test:{up_port}\r\nProxy-Connection: keep-alive\r\nX-Keep: yes\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let resp = read_until_closed(&mut client).await;
+        assert!(resp.ends_with("\r\n\r\npong\n"), "上游响应透传回客户端: {resp:?}");
+        assert!(resp.contains("\r\nConnection: close\r\n"), "响应头强制 close: {resp:?}");
+        drop(client);
+        let seen = up.await.unwrap();
+        assert!(seen.starts_with("GET /index.html?q=1 HTTP/1.1\r\n"), "请求行改 origin-form: {seen:?}");
+        assert!(seen.contains("\r\nConnection: close\r\n"), "请求侧也以 close 声明: {seen:?}");
+        assert!(seen.contains("Host: web.test"), "Host 头保留: {seen:?}");
+        assert!(!seen.contains("Proxy-Connection"), "逐跳头剔除: {seen:?}");
+        assert!(seen.contains("X-Keep: yes"), "其余头原样: {seen:?}");
+        proxy.shutdown("ins_c").await;
+    }
+
+    /// 回归（P0）：头与 body 在同一 TCP 段到达时，body 不得随 truncate 丢失。
+    /// read_head 曾把 `\r\n\r\n` 之后的字节丢掉，导致带 body 的 http 请求
+    /// （表单提交、XHR POST）上游永远等不到 body → 挂起。头几百字节 + body 紧随
+    /// 其后在同一段是常态，不是边界情况。
+    #[tokio::test]
+    async fn plain_http_forwards_body_prefix_arriving_with_head() {
+        let (up_port, up) = upstream_collect_body().await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_h", port, rules("web.test", "127.0.0.1")).await.unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        // 头 + body 一次 write 发出：模拟 Chrome 把整个请求写进一个段
+        client
+            .write_all(
+                format!(
+                    "POST http://web.test:{up_port}/api HTTP/1.1\r\nHost: web.test:{up_port}\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let resp = read_until_closed(&mut client).await;
+        assert!(resp.ends_with("\r\n\r\nok\n"), "上游收满请求后才回包——代理没丢 body: {resp:?}");
+
+        let seen = up.await.unwrap();
+        assert!(seen.starts_with("POST /api HTTP/1.1\r\n"), "请求行改 origin-form: {seen:?}");
+        assert!(seen.ends_with("\r\n\r\nhello"), "body 原样紧跟头部到达上游: {seen:?}");
+        proxy.shutdown("ins_h").await;
+    }
+
+    /// 回归（真机）：上游无视请求侧 `Connection: close`、响应头回 keep-alive 时，
+    /// 代给客户端的响应头必须仍是 `Connection: close`——Chrome 只认响应头决定是否
+    /// 复用代理连接；若原样透传 keep-alive，Chrome 复用后第二个请求（absolute-form）
+    /// 会撞到已按 close 关闭的上游。假上游显式回 keep-alive 并保持连接 2s
+    #[tokio::test]
+    async fn plain_http_response_head_forces_connection_close_even_if_upstream_keeps_alive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+            // 上游保持连接不关（模拟 keep-alive 服务端），等客户端先关
+            let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
+        });
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_k", port, rules("web.test", "127.0.0.1")).await.unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(format!("GET http://web.test:{up_port}/x HTTP/1.1\r\nHost: web.test:{up_port}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut got = vec![0u8; 1024];
+        let mut total = 0;
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut got[total..])).await.unwrap().unwrap();
+            total += n;
+            if n == 0 || got[..total].ends_with(b"ok") {
+                break;
+            }
+        }
+        let resp = String::from_utf8_lossy(&got[..total]).to_string();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp:?}");
+        assert!(resp.contains("\r\nConnection: close\r\n"), "响应头强制 close: {resp:?}");
+        assert!(!resp.contains("keep-alive"), "上游 keep-alive 不得透出: {resp:?}");
+        assert!(resp.ends_with("\r\n\r\nok"), "body 原样: {resp:?}");
+        proxy.shutdown("ins_k").await;
+    }
+
+    // ---------- 上游代理（热切换：对新连接即时生效） ----------
+
+    /// 假 HTTP 上游：CONNECT → 连目标回 200 后裸转发；absolute-form 请求 → 连目标后
+    /// 首块原样转给目标再裸转发（上游按目标主机路由）。记录收到的请求行
+    async fn fake_http_proxy() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let log2 = log.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = listener.accept().await else { break };
+                let log = log2.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = c.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = head.lines().next().unwrap_or("").to_string();
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let target = parts.next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(first);
+                    let (host, port) = if method == "CONNECT" {
+                        let (h, p) = target.rsplit_once(':').unwrap();
+                        (h.to_string(), p.parse::<u16>().unwrap())
+                    } else {
+                        let u = url::Url::parse(&target).unwrap();
+                        (u.host_str().unwrap().to_string(), u.port_or_known_default().unwrap())
+                    };
+                    let Ok(mut up) = tokio::net::TcpStream::connect((host.as_str(), port)).await
+                    else {
+                        let _ = c
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    if method == "CONNECT" {
+                        let _ = c.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+                    } else {
+                        let _ = up.write_all(&buf[..n]).await;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+                });
+            }
+        });
+        (port, log)
+    }
+
+    /// 假 SOCKS5 上游（无认证，域名型地址）：记录收到的 host:port
+    async fn fake_socks5_proxy() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let log2 = log.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = listener.accept().await else { break };
+                let log = log2.clone();
+                tokio::spawn(async move {
+                    let mut greet = [0u8; 2];
+                    if c.read_exact(&mut greet).await.is_err() {
+                        return;
+                    }
+                    // 问候 = VER + NMETHODS + METHODS[NMETHODS]：方法列表字节必须读掉，否则后续错位
+                    let mut methods = vec![0u8; greet[1] as usize];
+                    if c.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    let _ = c.write_all(&[0x05, 0x00]).await;
+                    let mut head = [0u8; 4];
+                    if c.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    // ATYP：0x03 域名（上游解析）/ 0x01 IPv4 / 0x04 IPv6（字面量直送字节）
+                    let host = match head[3] {
+                        0x03 => {
+                            let mut len = [0u8; 1];
+                            let _ = c.read_exact(&mut len).await;
+                            let mut h = vec![0u8; len[0] as usize];
+                            let _ = c.read_exact(&mut h).await;
+                            String::from_utf8_lossy(&h).to_string()
+                        }
+                        0x01 => {
+                            let mut b = [0u8; 4];
+                            let _ = c.read_exact(&mut b).await;
+                            std::net::Ipv4Addr::from(b).to_string()
+                        }
+                        0x04 => {
+                            let mut b = [0u8; 16];
+                            let _ = c.read_exact(&mut b).await;
+                            std::net::Ipv6Addr::from(b).to_string()
+                        }
+                        other => format!("unknown-atyp-{other}"),
+                    };
+                    let mut pb = [0u8; 2];
+                    let _ = c.read_exact(&mut pb).await;
+                    let port = u16::from_be_bytes(pb);
+                    log.lock().unwrap().push(format!("{host}:{port}"));
+                    let Ok(mut up) = tokio::net::TcpStream::connect((host.as_str(), port)).await
+                    else {
+                        let _ = c.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                        return;
+                    };
+                    let _ = c.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+                });
+            }
+        });
+        (port, log)
+    }
+
+    /// 命中规则 → 直连映射 IP，永不经上游。上游假代理收到的连接数必须为 0
+    #[tokio::test]
+    async fn mapped_hosts_bypass_upstream() {
+        let (up_port, _up) = upstream_echo().await;
+        let (px_port, px_log) = fake_http_proxy().await;
+        let proxy = ProxyRegistry::new();
+        proxy.set_upstream(parse_upstream(&format!("http://127.0.0.1:{px_port}")).unwrap()).unwrap();
+        let port = free_port().await;
+        proxy
+            .start("ins_m", port, rules("api.test", "127.0.0.1"))
+            .await
+            .unwrap();
+        assert!(connect_through(port, "api.test", up_port, b"direct\n").await, "命中规则直连映射 IP");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), _up).await.unwrap().unwrap().contains("direct")
+        );
+        // 负向断言需给假上游时间：它的 log.push 在 accept/read 之后异步发生，立即断言恒真
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            px_log.lock().unwrap().is_empty(),
+            "命中规则不得经过上游: {:?}",
+            px_log.lock().unwrap()
+        );
+        proxy.shutdown("ins_m").await;
+    }
+
+    /// 未命中 + http 上游：CONNECT 经上游隧道；普通 HTTP 请求行保持 absolute-form
+    /// 一路到源站（http 上游按目标主机路由，改写成 origin-form 反而不合法）
+    #[tokio::test]
+    async fn unmatched_via_http_upstream_connect_and_absolute_form() {
+        // 目标主机用回环字面量：假上游要真的连得上它（真实上游负责解析任意域名）
+        let (up_port, up_seen) = upstream_echo_multi().await;
+        let (px_port, px_log) = fake_http_proxy().await;
+        let proxy = ProxyRegistry::new();
+        proxy.set_upstream(parse_upstream(&format!("http://127.0.0.1:{px_port}")).unwrap()).unwrap();
+        let port = free_port().await;
+        proxy.start("ins_u", port, HostRules::default()).await.unwrap();
+
+        // CONNECT：经上游 CONNECT 隧道 → 200 → 裸数据到目标
+        assert!(connect_through(port, "127.0.0.1", up_port, b"via-http\n").await, "经 http 上游的 CONNECT 走通");
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{up_port}/index.html HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let resp = read_until_closed(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "普通 HTTP 经上游拿到响应: {resp:?}");
+        drop(client);
+        let seen = up_seen.lock().unwrap().clone();
+        assert!(
+            seen[1].starts_with(&format!("GET http://127.0.0.1:{up_port}/index.html HTTP/1.1\r\n")),
+            "absolute-form 原样到源站: {seen:?}"
+        );
+        assert!(seen[1].contains("Connection: close"), "逐跳头处理仍然生效: {seen:?}");
+        let px = px_log.lock().unwrap().clone();
+        assert_eq!(px[0], format!("CONNECT 127.0.0.1:{up_port} HTTP/1.1"), "上游收到的是 CONNECT: {px:?}");
+        assert!(px[1].starts_with(&format!("GET http://127.0.0.1:{up_port}/index.html")), "{px:?}");
+        proxy.shutdown("ins_u").await;
+    }
+
+    /// 未命中 + socks5 上游：握手（无认证）→ 裸隧道；域名走 ATYP 0x03 由上游解析，
+    /// IP 字面量走 0x01/0x04 直送字节；上游记录到目标 host:port
+    #[tokio::test]
+    async fn unmatched_via_socks5_upstream() {
+        let (up_port, _seen) = upstream_echo_multi().await;
+        let (px_port, px_log) = fake_socks5_proxy().await;
+        let proxy = ProxyRegistry::new();
+        proxy
+            .set_upstream(parse_upstream(&format!("socks5://127.0.0.1:{px_port}")).unwrap())
+            .unwrap();
+        let port = free_port().await;
+        proxy.start("ins_s", port, HostRules::default()).await.unwrap();
+        assert!(connect_through(port, "localhost", up_port, b"via-socks\n").await, "经 socks5 上游走通（域名型）");
+        assert!(
+            connect_through(port, "127.0.0.1", up_port, b"via-socks\n").await,
+            "经 socks5 上游走通（IPv4 字面量型）"
+        );
+        assert_eq!(
+            px_log.lock().unwrap().as_slice(),
+            &[format!("localhost:{up_port}"), format!("127.0.0.1:{up_port}")],
+            "域名交上游解析；IPv4 字面量按 ATYP 0x01 直送"
+        );
+        proxy.shutdown("ins_s").await;
+    }
+
+    /// 读到 `\r\n\r\n` 为止（客户端侧读响应头；EOF 前未出现 → None）
+    async fn read_response_head(c: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut b = [0u8; 1];
+        while buf.len() < 16 * 1024 {
+            let n = c.read(&mut b).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.push(b[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                return Some(String::from_utf8_lossy(&buf).to_string());
+            }
+        }
+        None
+    }
+
+    /// 明文 POST 的 body 大于首块（8KiB）：源站读完 body 才响应（Nginx/Tomcat/Express 的
+    /// 常规行为）——代理必须并发转发请求体，串行「先等响应头再 copy」会互相等待到超时
+    #[tokio::test]
+    async fn plain_http_large_post_body_is_pumped_concurrently() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = origin.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = vec![0u8; 8192];
+                    let head_end = loop {
+                        let Ok(n) = s.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    let mut have = buf.len() - head_end;
+                    while have < len {
+                        let Ok(n) = s.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        have += n;
+                    }
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{}",
+                                "y".repeat(len)
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_p", port, HostRules::default()).await.unwrap();
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let body = vec![b'x'; 64 * 1024];
+        c.write_all(
+            format!(
+                "POST http://127.0.0.1:{origin_port}/upload HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        c.write_all(&body).await.unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), read_until_closed(&mut c))
+            .await
+            .expect("大于首块的 POST 不能死锁");
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        assert!(resp.ends_with(&"y".repeat(body.len())), "源站读到完整 body 才回包: len={}", resp.len());
+        proxy.shutdown("ins_p").await;
+    }
+
+    /// 明文 WebSocket 升级：`Connection: Upgrade` 必须原样到源站（Node/Nginx 只认它触发
+    /// upgrade 事件），101 响应头原样回客户端（不能被改成 close），之后双向透传
+    #[tokio::test]
+    async fn plain_websocket_upgrade_passes_through() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let seen: std::sync::Arc<std::sync::Mutex<String>> = Default::default();
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = origin.accept().await else { break };
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let Some(head) = read_response_head(&mut s).await else { return };
+                    *seen.lock().unwrap() = head.clone();
+                    let lower = head.to_ascii_lowercase();
+                    if !lower.contains("connection: upgrade") || !lower.contains("upgrade: websocket") {
+                        let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
+                        return;
+                    }
+                    let _ = s
+                        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                        .await;
+                    let mut b = [0u8; 64];
+                    loop {
+                        let Ok(n) = s.read(&mut b).await else { return };
+                        if n == 0 || s.write_all(&b[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_w", port, HostRules::default()).await.unwrap();
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(
+            format!(
+                "GET http://127.0.0.1:{origin_port}/ws HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let head = tokio::time::timeout(Duration::from_secs(3), read_response_head(&mut c))
+            .await
+            .expect("升级握手不能挂起")
+            .expect("收到响应头");
+        assert!(head.starts_with("HTTP/1.1 101"), "{head:?}");
+        assert!(head.to_ascii_lowercase().contains("connection: upgrade"), "101 头原样: {head}");
+        assert!(!head.to_ascii_lowercase().contains("connection: close"), "不得改写成 close: {head}");
+        c.write_all(b"\x81\x05hello").await.unwrap();
+        let mut b = [0u8; 7];
+        tokio::time::timeout(Duration::from_secs(3), c.read_exact(&mut b)).await.unwrap().unwrap();
+        assert_eq!(&b, b"\x81\x05hello", "升级后双向透传");
+        let seen = seen.lock().unwrap().to_ascii_lowercase();
+        assert!(seen.contains("connection: upgrade"), "源站收到 Connection: Upgrade: {seen}");
+        proxy.shutdown("ins_w").await;
+    }
+
+    /// 读到请求头后的失败一律 502（不再静默关连接让 Chrome 报 ERR_EMPTY_RESPONSE）：
+    /// 普通 HTTP 无 Host / CONNECT 缺端口
+    #[tokio::test]
+    async fn malformed_requests_after_head_get_502() {
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_m", port, HostRules::default()).await.unwrap();
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"GET /path HTTP/1.1\r\n\r\n").await.unwrap();
+        let resp = read_until_closed(&mut c).await;
+        assert!(resp.starts_with("HTTP/1.1 502"), "无 Host: {resp:?}");
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"CONNECT a.test HTTP/1.1\r\nHost: a.test\r\n\r\n").await.unwrap();
+        let resp = read_until_closed(&mut c).await;
+        assert!(resp.starts_with("HTTP/1.1 502"), "CONNECT 缺端口: {resp:?}");
+        proxy.shutdown("ins_m").await;
+    }
+
+    /// 回环上游指向运行中实例代理端口 → set_upstream 拒绝（400 UPSTREAM_PROXY_INVALID），
+    /// 运行中的上游不变；指向非代理端口 / 非回环主机放行
+    #[tokio::test]
+    async fn set_upstream_rejects_loopback_port_of_running_proxy() {
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_l", port, HostRules::default()).await.unwrap();
+        let err = proxy
+            .set_upstream(parse_upstream(&format!("http://127.0.0.1:{port}")).unwrap())
+            .unwrap_err();
+        assert_eq!(err.code(), "UPSTREAM_PROXY_INVALID");
+        assert!(err.to_string().contains("ins_l"), "点名冲突实例: {err}");
+        assert!(err.to_string().contains("回环"), "说明原因: {err}");
+        assert_eq!(proxy.reserved_port(), None, "拒绝后上游不变（未配置）");
+
+        let other = free_port().await;
+        proxy.set_upstream(parse_upstream(&format!("http://127.0.0.1:{other}")).unwrap()).unwrap();
+        assert_eq!(proxy.reserved_port(), Some(other), "非冲突回环端口放行并登记为保留端口");
+        proxy
+            .set_upstream(parse_upstream("http://proxy.corp:8080").unwrap())
+            .unwrap();
+        assert_eq!(proxy.reserved_port(), None, "非回环上游不占端口");
+        proxy.shutdown("ins_l").await;
+    }
+
+    /// set_upstream 热切换：同一条代理，切换后新连接立即走新上游；置 None 回直连
+    #[tokio::test]
+    async fn set_upstream_applies_to_new_connections_immediately() {
+        let (up_port, _up) = upstream_echo_multi().await;
+        let (px_port, px_log) = fake_http_proxy().await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_h", port, HostRules::default()).await.unwrap();
+
+        // 无上游：直连（目标就是回环字面量，直连可达）
+        assert!(connect_through(port, "127.0.0.1", up_port, b"direct\n").await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(px_log.lock().unwrap().is_empty(), "无上游不经上游");
+
+        proxy.set_upstream(parse_upstream(&format!("http://127.0.0.1:{px_port}")).unwrap()).unwrap();
+        assert!(connect_through(port, "127.0.0.1", up_port, b"via\n").await);
+        assert_eq!(px_log.lock().unwrap().len(), 1, "切换后新连接立即走上游");
+
+        proxy.set_upstream(None);
+        assert!(connect_through(port, "127.0.0.1", up_port, b"direct2\n").await);
+        assert_eq!(px_log.lock().unwrap().len(), 1, "置 None 回直连，不再经上游");
+        proxy.shutdown("ins_h").await;
+    }
+
+    /// CONNECT 无 body：请求行 + 头之后不发任何字节，200 之后才进入隧道。
+    /// 确认 read_head 的 split_off 对 CONNECT 零影响：上游收到的第一个字节
+    /// 必须是隧道内的裸数据，而非 CONNECT 请求的任何残留
+    #[tokio::test]
+    async fn connect_has_no_body_prefix() {
+        let (up_port, up) = upstream_echo().await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_i", port, rules("api.test", "127.0.0.1")).await.unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(format!("CONNECT api.test:{up_port} HTTP/1.1\r\nHost: api.test:{up_port}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut b = vec![0u8; 128];
+        let n = client.read(&mut b).await.unwrap();
+        assert_eq!(&b[..n], b"HTTP/1.1 200 Connection Established\r\n\r\n", "CONNECT 先回 200");
+        // 隧道内发一个字节，让假上游的 read 返回
+        client.write_all(b"\x16").await.unwrap();
+        let seen = up.await.unwrap();
+        assert_eq!(seen, "\x16", "上游收到的恰好是隧道内数据，无 CONNECT 头残留: {seen:?}");
+        proxy.shutdown("ins_i").await;
+    }
+
+    /// 热更新：update_rules 整表替换后，新连接立即命中新规则（查表在代理内，
+    /// 不经 Chrome DNS 缓存——这正是改用代理替代启动期 resolver 规则注入的原因）。
+    /// 两个假上游绑不同回环 IP（127.0.0.1 / ::1），规则 v1/v2 把同一 host 指向不同 IP：
+    /// 以「连到谁」验证规则替换，不依赖未命中时的系统 DNS 行为
+    #[tokio::test]
+    async fn update_rules_applies_to_new_connections_immediately() {
+        let (a_port, a) = upstream_echo_on("127.0.0.1").await;
+        let (b_port, b) = upstream_echo_on("::1").await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy
+            .start("ins_d", port, rules("api.test", "127.0.0.1"))
+            .await
+            .unwrap();
+        assert!(!proxy.update_rules("ins_none", &HostRules::default()), "无代理 → false");
+
+        // v1：api.test → 127.0.0.1
+        assert!(connect_through(port, "api.test", a_port, b"v1\n").await, "v1 规则下 CONNECT 走通");
+        assert!(tokio::time::timeout(Duration::from_secs(2), a).await.unwrap().unwrap().contains("v1"));
+
+        // 整表替换为 v2：api.test → ::1。已建立的旧连接不受影响（无），新连接走新表
+        assert!(proxy.update_rules("ins_d", &rules("api.test", "::1")));
+        assert!(connect_through(port, "api.test", b_port, b"v2\n").await, "v2 规则下 CONNECT 走通");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), b).await.unwrap().unwrap().contains("v2"),
+            "同一 host 的新连接落到更新后的映射 IP"
+        );
+        proxy.shutdown("ins_d").await;
+    }
+
+    /// shutdown：is_running 立即 false；重复 shutdown 幂等；port_of 清空
+    #[tokio::test]
+    async fn shutdown_is_idempotent_and_clears_registry() {
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_e", port, HostRules::default()).await.unwrap();
+        assert!(proxy.is_running("ins_e"));
+        proxy.shutdown("ins_e").await;
+        proxy.shutdown("ins_e").await;
+        assert!(!proxy.is_running("ins_e"));
+        assert_eq!(proxy.port_of("ins_e"), None);
+        assert!(!proxy.update_rules("ins_e", &HostRules::default()));
+        // 端口随 listener 释放：停代理后可重新分配
+        assert!(port_allocator::is_free(port).await, "listener 应已释放");
+    }
+
+    /// bind 失败 → PROXY_PORT_UNAVAILABLE（端口被占的真实 TCP 场景）
+    #[tokio::test]
+    async fn start_on_occupied_port_returns_proxy_port_unavailable() {
+        let holder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let proxy = ProxyRegistry::new();
+        let err = proxy.start("ins_f", port, HostRules::default()).await.unwrap_err();
+        assert_eq!(err.code(), "PROXY_PORT_UNAVAILABLE");
+        assert_eq!(err.status(), 500);
+        assert!(!proxy.is_running("ins_f"), "失败不登记");
+    }
+
+    /// 同实例重复 start 不覆盖、不双 listener（port_of 保持首代端口）
+    #[tokio::test]
+    async fn duplicate_start_keeps_first_generation() {
+        let proxy = ProxyRegistry::new();
+        let p1 = free_port().await;
+        // p2 取内核分配的临时端口后立即释放：与 p1 必不同，且测试并行时不受
+        // 其他测试占用 28222 段的干扰（allocate 是「第一个空闲」语义，并行下
+        // 两次调用可能返回同一候选）
+        let p2 = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        proxy.start("ins_g", p1, HostRules::default()).await.unwrap();
+        proxy.start("ins_g", p2, HostRules::default()).await.unwrap();
+        assert_eq!(proxy.port_of("ins_g"), Some(p1), "重复 start 保持首代端口");
+        assert!(
+            port_allocator::is_free(p2).await,
+            "第二代未 bind（p1={p1} p2={p2}）"
+        );
+        proxy.shutdown("ins_g").await;
+    }
+}

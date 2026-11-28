@@ -155,16 +155,6 @@ pub async fn cdp(
     Ok(Json(json!(endpoint)))
 }
 
-/// GET /api/v1/instances/{id}/diagnostics：页面诊断快照透传
-/// （实例未运行/无 http 页 → 409 DIAGNOSTICS_UNAVAILABLE）
-pub async fn diagnostics(
-    State(state): State<ApiState>,
-    Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let view = state.instance_service.diagnostics(&id).await?;
-    Ok(Json(view))
-}
-
 #[derive(Deserialize)]
 pub struct ConsoleQuery {
     /// error / warning / info / debug / log（缺省全量）
@@ -228,6 +218,24 @@ pub async fn network_body(
     let view = state
         .diagnostics
         .network_body(&id, &request_id, q.offset, q.limit)?;
+    Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+pub struct MetricsQuery {
+    /// 按 tab 过滤（targetId，由 GET tabs 获得）：多页面时必须带 tab 才能确定读哪个页面
+    pub tab: Option<String>,
+}
+
+/// GET /api/v1/instances/{id}/metrics：绘制/导航里程碑水位（FCP/LCP/DCL/Load，整数 ms，
+/// 查询时经页内 Performance API 现查）。实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE
+///（与 console/network 同门卫）
+pub async fn metrics(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Query(q): Query<MetricsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let view = state.diagnostics.metrics(&id, q.tab.as_deref()).await?;
     Ok(Json(view))
 }
 

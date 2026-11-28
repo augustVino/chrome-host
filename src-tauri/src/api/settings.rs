@@ -27,6 +27,12 @@ pub struct UpdateSettingsBody {
     pub remote_access_enabled: Option<bool>,
     #[serde(rename = "remoteAccessSshTarget")]
     pub remote_access_ssh_target: Option<String>,
+    /// 系统 Google Chrome 可执行文件路径（空 = 自动探测）
+    #[serde(rename = "chromePath")]
+    pub chrome_path: Option<String>,
+    /// 上游代理（空 = 直连；`http://host[:port]` / `socks5://host[:port]`）
+    #[serde(rename = "upstreamProxy")]
+    pub upstream_proxy: Option<String>,
 }
 
 /// PUT /api/v1/settings（部分更新：只更新传入字段）
@@ -34,14 +40,34 @@ pub async fn put(
     State(state): State<ApiState>,
     Json(body): Json<UpdateSettingsBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let view = state.settings_service.update(
+    // 上游代理：先切后存。切换可能被拒（回环上游指向运行中实例端口 → 400），此时不能让
+    // 设置先落库——库里记着一个没生效的上游，重启后还会按它拉 hosts；存失败则切回旧值，
+    // 保证「库里的 = 运行中的」始终成立。保存即切出口（运行中实例的新连接 + 之后的主机拉取）
+    let upstream_changed = body.upstream_proxy.is_some();
+    if let Some(raw) = &body.upstream_proxy {
+        state.instance_service.apply_upstream_proxy(raw)?;
+    }
+    let view = match state.settings_service.update(
         body.developer_mode,
         body.env_label_position,
         body.env_label_color,
         body.default_start_url,
         body.remote_access_enabled,
         body.remote_access_ssh_target,
-    )?;
+        body.chrome_path,
+        body.upstream_proxy,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            if upstream_changed {
+                let prev = state.settings_service.get().map(|s| s.upstream_proxy).unwrap_or_default();
+                if let Err(re) = state.instance_service.apply_upstream_proxy(&prev) {
+                    tracing::warn!("[settings] 保存失败后回滚上游代理出错（忽略）: {re}");
+                }
+            }
+            return Err(e);
+        }
+    };
     // 编排点：全项目唯一 settings 写路径，PUT 成功即收敛隧道。
     // 薄壳编排两个服务，不引入 SettingsService → TunnelService 依赖
     state

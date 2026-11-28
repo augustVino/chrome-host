@@ -308,11 +308,33 @@ pub enum ApplyOutcome {
 }
 
 /// attach 登记的 session 归属：tab 的 targetId + attach 时的页面 URL
-/// （**已脱敏**——record_session 冲口统一处理，所有派生消费面免信任）
+/// （**已脱敏**——record_session 冲口统一处理，所有派生消费面免信任）。
+/// pub：metrics 查询以 [`DiagBuffer::page_sessions`] 快照带出锁外，由服务层现查 CDP
 #[derive(Debug, Clone)]
-struct SessionInfo {
-    target_id: String,
-    target_url: String,
+pub struct SessionInfo {
+    pub target_id: String,
+    pub target_url: String,
+    /// 目标类型（`targetInfo.type`）：metrics 只采 `page`——browser 级 autoAttach
+    /// 还会挂上 service_worker（各扩展 SW）/browser_ui（omnibox popup）等目标，
+    /// 它们没有页面绘制里程碑，混入会让 `tabs[]` 出现非页面项
+    pub target_type: String,
+    /// attach 序号（单调递增）：metrics 的 tabs 数组按此排序（"先打开的在前"），
+    /// sessions 是 HashMap 无插入序，必须显式记序
+    pub seq: u64,
+}
+
+/// metrics 查询投影的一项：一个 page session 的当前指标水位
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabMetrics {
+    /// 归属 tab 的 targetId
+    pub target_id: String,
+    /// attach 时的页面 URL（已脱敏）
+    pub target_url: String,
+    /// 绘制/导航里程碑（整数 ms，相对导航起点）：FirstContentfulPaint /
+    /// LargestContentfulPaint / DomContentLoadedEventEnd / LoadEventEnd；
+    /// 尚未发生的键不出现（不脑补 0）
+    pub metrics: serde_json::Map<String, Value>,
 }
 
 #[derive(Default)]
@@ -324,6 +346,8 @@ pub struct DiagBuffer {
     network_dropped: u64,
     /// session_id → 归属信息（attach 时登记，detach 移除；条目留档）
     sessions: HashMap<String, SessionInfo>,
+    /// 下一个 attach 序号（record_session 赋给 SessionInfo.seq）
+    attach_seq: u64,
     /// (session_id, request_id) → 进行中的请求；完成/失败时结算入环
     pending: HashMap<(String, String), PendingRequest>,
     /// 环内已保留 body 的字节总量（分层驱逐的预算账本）
@@ -339,11 +363,20 @@ struct PendingRequest {
 }
 
 impl DiagBuffer {
-    pub fn record_session(&mut self, session_id: &str, target_id: &str, target_url: &str) {
+    pub fn record_session(
+        &mut self,
+        session_id: &str,
+        target_id: &str,
+        target_url: &str,
+        target_type: &str,
+    ) {
+        self.attach_seq += 1;
         self.sessions.insert(
             session_id.to_string(),
             SessionInfo {
                 target_id: target_id.to_string(),
+                target_type: target_type.to_string(),
+                seq: self.attach_seq,
                 // 落环前脱敏（与 requestWillBeSent 同一契约）：attach 时刻的
                 // 页面/OOPIF iframe URL 常带 SSO token、OAuth code——session
                 // URL 派生出 console 条目 targetUrl、network 条目 targetUrl
@@ -400,10 +433,15 @@ impl DiagBuffer {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                let target_type = info
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
                 if sid.is_empty() {
                     return ApplyOutcome::None;
                 }
-                self.record_session(&sid, &tid, &url);
+                self.record_session(&sid, &tid, &url, &target_type);
                 ApplyOutcome::Attach(sid)
             }
             "Target.detachedFromTarget" => {
@@ -784,6 +822,24 @@ impl DiagBuffer {
     /// 不出现在本次 HAR 中）。
     pub fn har_snapshot(&self) -> Vec<NetworkEntry> {
         self.network.iter().cloned().collect()
+    }
+
+    /// metrics 查询的 session 快照：只取 `page` 目标（attach 序，"先打开的在前"），
+    /// 带 `tab` 只保留归属命中项（无命中 → 空集，绝不回其他 tab）。返回
+    /// `(session_id, 归属信息)`：指标值由调用方持快照在锁外经 CDP 现查——
+    /// 真机 Chrome 158 的 `Performance.enable` 不上报 `Performance.metrics` 事件，
+    /// 且 `Performance.getMetrics` 不含 FCP/LCP，事件驱动采集拿不到数据，
+    /// 改为查询时对各页面 session `Runtime.evaluate` 页内 Performance API
+    pub fn page_sessions(&self, tab: Option<&str>) -> Vec<(String, SessionInfo)> {
+        let mut rows: Vec<(u64, String, SessionInfo)> = self
+            .sessions
+            .iter()
+            .filter(|(_, info)| info.target_type == "page")
+            .filter(|(_, info)| tab.map_or(true, |t| info.target_id == t))
+            .map(|(sid, info)| (info.seq, sid.clone(), info.clone()))
+            .collect();
+        rows.sort_by_key(|(seq, _, _)| *seq);
+        rows.into_iter().map(|(_, sid, info)| (sid, info)).collect()
     }
 }
 
@@ -1855,5 +1911,38 @@ mod tests {
             e1["response"]["content"].get("text").is_none(),
             "不可用条目无 text"
         );
+    }
+
+    // ---------- Performance metrics：page session 快照（值由服务层经 CDP 现查） ----------
+
+    /// page_sessions：只取 page 目标（service_worker / iframe 等不入列），按 attach 序；
+    /// 带 tab 只留命中项；detach 后移除
+    #[test]
+    fn page_sessions_filters_pages_sorts_by_attach_and_tracks_detach() {
+        let mut buf = DiagBuffer::default();
+        buf.apply(
+            &json!({ "method": "Target.attachedToTarget",
+                "params": { "sessionId": "s_sw", "targetInfo": { "targetId": "sw-1", "type": "service_worker", "url": "chrome-extension://x/sw.js" } } }),
+            0,
+        );
+        buf.apply(&attached_as("s2", "tab-b", "https://b/"), 0);
+        buf.apply(&attached_as("s1", "tab-a", "https://a/"), 0);
+        buf.apply(
+            &json!({ "method": "Target.attachedToTarget",
+                "params": { "sessionId": "s_frame", "targetInfo": { "targetId": "f-1", "type": "iframe", "url": "https://a/frame" } } }),
+            0,
+        );
+        let all: Vec<(String, String)> =
+            buf.page_sessions(None).into_iter().map(|(sid, i)| (sid, i.target_id)).collect();
+        assert_eq!(all, vec![("s2".into(), "tab-b".into()), ("s1".into(), "tab-a".into())],
+            "只取 page，attach 序（先打开的在前）");
+        assert_eq!(buf.page_sessions(Some("tab-a"))[0].0, "s1", "带 tab 只留命中项");
+        assert!(buf.page_sessions(Some("tab-zzz")).is_empty(), "无命中 → 空集，不张冠李戴");
+        buf.apply(
+            &json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": "s2" } }),
+            0,
+        );
+        let ids: Vec<String> = buf.page_sessions(None).into_iter().map(|(sid, _)| sid).collect();
+        assert_eq!(ids, vec!["s1".to_string()], "detach 后不再出现");
     }
 }

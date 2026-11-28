@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as RKeyboardEvent, type MouseEvent as RMouseEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
-import type { EnvironmentSummary, Instance } from '../api/types';
+import type { EnvironmentSummary, HostsSourceType, Instance } from '../api/types';
 import { useStore } from '../store';
 import { useFeed, type FeedItem } from '../feed';
 import { confirmDeleteEnv, deleteEnv } from '../lib/deleteEnv';
-import { envGradient, envInitial } from '../lib/envColor';
+import { envGradient, envInitial, hostsBadge } from '../lib/envColor';
 import {
   EmptyState,
   Field,
@@ -165,7 +165,7 @@ function EnvCard({ g, instances, loaded, busy, onNew, onDelete, onRelease }: {
           <div className="env-t">
             <h3 data-flip-id={`name-${env.id}`}>{env.name}</h3>
             <p className="meta">
-              {env.hostsSourceUrl ? 'hosts 已配置 · ' : ''}
+              {env.hostsSourceType === 'local' ? 'hosts 本地 · ' : env.hostsSourceUrl ? 'hosts 远程 · ' : ''}
               {total} instance{total === 1 ? '' : 's'}
             </p>
           </div>
@@ -261,7 +261,7 @@ function Deck({ envs }: { envs: EnvironmentSummary[] }) {
               </div>
               <div>
                 <small>HOSTS</small>
-                <b>{e.hostsSourceUrl ? 'ON' : 'OFF'}</b>
+                <b>{hostsBadge(e)}</b>
               </div>
             </div>
           </div>
@@ -321,7 +321,13 @@ function FeedPane() {
 export default function EnvironmentsPage() {
   const { envs, envsLoading, envsLoaded, instancesByEnv, kernel, fetchEnvs, fetchInstances, showToast } = useStore();
   const [creating, setCreating] = useState(false);
-  const [form, setForm] = useState({ name: '', hostsSourceUrl: '' });
+  const [form, setForm] = useState<{ name: string; hostsType: HostsSourceType; hostsSourceUrl: string; hostsLocalText: string }>({
+    name: '',
+    hostsType: 'remote',
+    hostsSourceUrl: '',
+    hostsLocalText: '',
+  });
+  const emptyForm = { name: '', hostsType: 'remote' as HostsSourceType, hostsSourceUrl: '', hostsLocalText: '' };
   const [submitting, setSubmitting] = useState(false);
   const [tab, setTab] = useState<'envs' | 'feed'>('envs');
   const [busyEnv, setBusyEnv] = useState<string | null>(null);
@@ -339,10 +345,13 @@ export default function EnvironmentsPage() {
     try {
       await api.createEnvironment({
         name: form.name,
-        hostsSourceUrl: form.hostsSourceUrl || null,
+        hostsSourceType: form.hostsType,
+        // 只发当前类型的那个源，另一字段置 null（避免切类型后残留值被服务端当终值）
+        hostsSourceUrl: form.hostsType === 'remote' ? form.hostsSourceUrl || null : null,
+        hostsLocalText: form.hostsType === 'local' ? form.hostsLocalText || null : null,
       });
       setCreating(false);
-      setForm({ name: '', hostsSourceUrl: '' });
+      setForm(emptyForm);
       showToast('ok', '环境已创建');
       fetchEnvs();
     } catch (e) {
@@ -413,7 +422,7 @@ export default function EnvironmentsPage() {
   const { list, release } = useGhostList(envs, (e) => e.id, envsLoaded);
   useFlipOnChange(grid, list.map((g) => g.key + (g.leaving ? '~' : '')).join(','));
 
-  const pillOk = kernel?.installed;
+  const pillOk = kernel?.found;
   const major = kernel?.version?.split('.')[0];
 
   return (
@@ -425,7 +434,7 @@ export default function EnvironmentsPage() {
           kernel && (
             <span className={`pill ${pillOk ? 'ok' : 'err'}`}>
               <i />
-              {pillOk ? `Chrome for Testing${major ? ` ${major}` : ''} · ready` : 'Chrome 内核未安装'}
+              {pillOk ? `Chrome${major ? ` ${major}` : ''} · ready` : '未找到 Google Chrome'}
             </span>
           )
         }
@@ -548,17 +557,42 @@ export default function EnvironmentsPage() {
             autoFocus
           />
         </Field>
-        <Field
-          label="hosts 配置源（可选）"
-          hint="返回 hosts 格式文本的 http(s) URL；实例启动时现拉最新配置并注入进程级 DNS 映射"
-        >
-          <input
-            className={inputCls}
-            value={form.hostsSourceUrl}
-            onChange={(e) => setForm({ ...form, hostsSourceUrl: e.target.value })}
-            placeholder="https://example.com/hosts.txt"
+        <Field label="hosts 来源">
+          <Seg
+            value={form.hostsType}
+            onChange={(hostsType) => setForm({ ...form, hostsType })}
+            options={[
+              ['local', '本地文本'],
+              ['remote', '远程 URL'],
+            ]}
           />
         </Field>
+        {form.hostsType === 'local' ? (
+          <Field
+            label="hosts 文本（可选）"
+            hint="hosts 格式，每行「IP 域名…」，# 注释。创建时解析一次校验（全无效 → 拒绝）；实例启动时与系统 hosts 合并注入"
+          >
+            <textarea
+              className={`${inputCls} h-28 resize-y font-mono text-xs`}
+              value={form.hostsLocalText}
+              onChange={(e) => setForm({ ...form, hostsLocalText: e.target.value })}
+              placeholder={'10.0.0.1  api.example.com\n10.0.0.2  web.example.com'}
+              spellCheck={false}
+            />
+          </Field>
+        ) : (
+          <Field
+            label="hosts 配置源 URL（可选）"
+            hint="返回 hosts 格式文本的 http(s) URL；创建时拉一次校验，实例启动时现拉最新配置并注入"
+          >
+            <input
+              className={inputCls}
+              value={form.hostsSourceUrl}
+              onChange={(e) => setForm({ ...form, hostsSourceUrl: e.target.value })}
+              placeholder="https://example.com/hosts.txt"
+            />
+          </Field>
+        )}
         <div className="mf">
           <button className={btnGhost} onClick={() => setCreating(false)}>
             取消

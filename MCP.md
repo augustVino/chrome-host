@@ -8,7 +8,7 @@
 
 - [连接配置](#连接配置)
 - [通用行为约定](#通用行为约定)
-- [工具总览（69 个）](#工具总览69-个)
+- [工具总览（70 个）](#工具总览70-个)
 - [内核](#内核)
 - [环境](#环境)
 - [实例](#实例)
@@ -63,19 +63,20 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 
 2. **字段 camelCase**，与 REST 完全一致；`id` 前缀约定：环境 `env_`、实例 `ins_`、扩展 `ext_`。
 3. **时间戳**为 Unix epoch 毫秒。
-4. **内核未装时 `create_instance` 会阻塞于首次下载**（约 150MB）——复杂任务先调 `kernel_status` 预判。
+4. **内核 = 本机 Google Chrome**（自动探测或 Settings `chromePath` 指定）——找不到时 `create_instance` 返回 `KERNEL_NOT_READY`，复杂任务可先调 `kernel_status` 预判。
 5. 扩展启停只影响**之后启动的实例**；实例创建非幂等（每次新增一个）。可选 `name` 在同环境内唯一——重名创建会得到 409，可先 `list_instances` 查名再建。
+6. **MCP 不暴露 Settings**（`upstreamProxy` / `chromePath` 等）：改上游代理请走 REST `PUT /api/v1/settings`、CLI `settings update` 或 GUI。hosts 文本的修改也只有 REST `PATCH /environments/{id}` / CLI `env update`（`refresh_hosts` 只重拉不改文本）。
 
-- [工具总览（69 个）](#工具总览69-个)
+- [工具总览（70 个）](#工具总览70-个)
 
 | 分组 | 工具 |
 |---|---|
 | 内核（1） | `kernel_status` |
-| 环境（6） | `list_environments` · `create_environment` · `delete_environment` · `set_keep_alive` · `stop_all_for_environment` · `activity` |
+| 环境（7） | `list_environments` · `create_environment` · `delete_environment` · `set_keep_alive` · `stop_all_for_environment` · `refresh_hosts` · `activity` |
 | 实例（9） | `create_instance` · `list_instances` · `get_instance` · `start_instance` · `stop_instance` · `restart_instance` · `delete_instance` · `get_cdp` · `create_cdp_session` |
-| 常驻诊断（6） | `get_diagnostics` · `get_console` · `get_network` · `get_network_body` · `get_screenshot` · `get_har` |
+| 常驻诊断（6） | `get_console` · `get_network` · `get_network_body` · `get_metrics` · `get_screenshot` · `get_har` |
 | 标签页（3） | `list_tabs` · `open_tab` · `navigate` |
-- [工具总览（69 个）](#工具总览69-个)
+- [工具总览（70 个）](#工具总览70-个)
 | 页面控制（35） | `page_snap` · `page_click` · `page_fill` · `page_press` · `page_hover` · `page_scroll` · `page_drag` · `page_select` · `page_check` · `page_tap` · `page_wait` · `page_dialogs` · `page_eval` · `page_raw` · `page_html` · `page_clickxy` · `page_loadall` · `page_type` · `page_navigate` · `page_back` · `page_forward` · `page_reload` · `page_screenshot` · `page_pdf` · `page_diff` · `page_diff_shot` · `page_profiler_start` · `page_profiler_stop` · `page_record_start` · `page_record_stop` · `page_emulate` · `page_extract` · `page_download_wait` · `page_downloads` · `page_upload` |
 | 登录态（2） | `login_profile`（action: get / capture / reset） · `session_status` |
 | 扩展（7） | `list_extensions` · `get_extension` · `register_extension` · `set_extension_enabled` · `delete_extension` · `get_extension_config` · `set_extension_config` |
@@ -86,25 +87,26 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 
 查询浏览器内核状态（**无参数**）。
 
-返回 `{ installed, version, pinnedVersion, upgradeAvailable, downloading, binaryPath }`。
-`create_instance` 前置判断：`installed: false && downloading: false` 时创建会先触发下载（长阻塞）。
+返回 `{ found, path, version, source }`（系统 Google Chrome 定位结果：`source` 为 `"settings"`（chromePath 指定）或 `"detected"`；未找到时各字段 `null/false`）。
+`create_instance` 前置判断：`found: false` 时创建会返回 `KERNEL_NOT_READY`（未找到 Google Chrome 或 chromePath 失效；无下载流程）。
 
 ## 环境
 
 | 工具 | 输入 | 说明 |
 |---|---|---|
 | `list_environments` | — | 全部环境（含运行中实例摘要 runningInstances/totalInstances） |
-| `create_environment` | `name`；可选 `hostsSourceUrl`（返回 hosts 格式文本的 http(s) URL，不传则不做 hosts 注入） | 创建环境 |
+| `create_environment` | `name`；可选 `hostsSourceType`（`local`/`remote`，缺省按传了哪个字段推导：有 `hostsSourceUrl` → remote）、`hostsSourceUrl`（remote：返回 hosts 格式文本的 http(s) URL）、`hostsLocalText`（local：hosts 格式文本）；两者都不传则不做 hosts 注入 | 创建环境。**创建即校验**：remote 源会拉一次、local 源解析一次，不合法拒绝（`HOSTS_SOURCE_INVALID` / `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY`） |
 | `delete_environment` | `environmentId` | 删除环境（有运行中实例 → 409，可先 `stop_all_for_environment`） |
 | `set_keep_alive` | `environmentId`, `keepAlive: bool` | 实例意外退出自动重启（60s 窗口 3 次熔断） |
 | `stop_all_for_environment` | `environmentId` | 停止环境全部运行中实例（删除环境前置操作），返回停止的 id 列表 |
+| `refresh_hosts` | `environmentId` | 重拉 remote 源 hosts 并**热更新**该环境带代理的运行中实例（刷新页面即生效，无需重启；启动时无 hosts 的实例没有代理，不在 `updatedInstances` 内，需重启实例）；返回 `{environmentId, rules, updatedInstances, skippedInstances}`（`skippedInstances` = 启动时无 hosts、没有代理的运行中实例，新规则对它们不生效，需 `restart_instance`）。local 源 → 400 `HOSTS_SOURCE_INVALID`；拉取失败 → `HOSTS_FETCH_FAILED`，运行中实例保持旧规则 |
 | `activity` | `environmentId`；可选 `limit`（默认 50） | 环境最近事件流（创建/启动/停止/hosts 解析/快照等审计记录） |
 
 ## 实例
 
 | 工具 | 输入 | 说明 |
 |---|---|---|
-| `create_instance` | `environmentId`；可选 `name`（1-64 字符、非纯空白；同环境唯一，重名 → 409 `INSTANCE_NAME_CONFLICT`） | 创建并启动完全隔离的 Chrome 实例（独立 profile + hosts 注入 + 登录态克隆）。**首次可能阻塞于内核下载**；出错先查 `kernel_status`。多任务并行时建议命名，便于按任务锚定（返回体与 list 均携带 name） |
+| `create_instance` | `environmentId`；可选 `name`（1-64 字符、非纯空白；同环境唯一，重名 → 409 `INSTANCE_NAME_CONFLICT`） | 创建并启动完全隔离的 Chrome 实例（独立 profile + hosts 注入 + 登录态克隆）。内核即本机 Google Chrome（首次拉起稍慢属正常）；出错先查 `kernel_status`。多任务并行时建议命名，便于按任务锚定（返回体与 list 均携带 name） |
 | `list_instances` | `environmentId` | 环境下全部实例（name/状态/端口/pid） |
 | `get_instance` | `instanceId` | 单实例详情（name/状态/pid/CDP 端口/profile 目录） |
 | `start_instance` | `instanceId` | 启动已停止实例（重复 start → 409 INSTANCE_ALREADY_RUNNING） |
@@ -118,13 +120,13 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `get_network_body` | `instanceId`, `requestId`；可选 `offset`、`limit` | 分页读响应体（脱敏后；UTF-16 单位计量不劈代理对，limit 缺省 8192/上限 65536，truncated=true 时 offset+=returned 续读）。仅 bodyState available/partial 可读：404 = requestId 不在环（进程内态重启即清）；409 = 状态不可读（message 携带 bodyState/bodyReason，如 mime/timeout/no-data/not-text/not-finished/redact-failed/evicted） |
 | `get_screenshot` | `instanceId` | 当前页面 png 截图（base64，复用常驻连接；未运行/未就绪/无 http 页 → 409） |
 | `get_har` | `instanceId` | 请求环生成 HAR 1.2 文档（`_targetUrl` 标注归属页面；未采集字段按规范占位，语义见顶层 `_meta.uncollected`） |
-| `get_diagnostics` | `instanceId` | 当前页面诊断快照（JS 错误/失败资源各环形 100 条 + LCP/FCP；对第一个 http(s) 页面短连接求值页面扩展）。未运行或无 http 页 → 409 `DIAGNOSTICS_UNAVAILABLE`；`diagnostics: null` = 页面未注入 |
+| `get_metrics` | `instanceId`；可选 `tab`（targetId） | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，相对导航起点，未发生的键不出现；查询时经页内 Performance API 现查），按标签页分组返回 `tabs[]`（每项 `targetId/targetUrl/metrics`）；多页面全部返回，不臆造当前页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；未运行 → 409 `DIAGNOSTICS_UNAVAILABLE` |
 
 ## 标签页
 
 | 工具 | 输入 | 说明 |
 |---|---|---|
-| `list_tabs` | `instanceId` | 全部页面标签（id/url/title，仅 page 类型） |
+| `list_tabs` | `instanceId` | 全部页面标签（id/url/title，仅 page 类型；title 带 `[环境名 #N] ` 环境前缀，按标题匹配用 contains） |
 | `open_tab` | `instanceId`, `url`（须含协议） | 新开标签页并导航 |
 | `navigate` | `instanceId`, `tabId`, `url` | 导航既有标签页（new+close 组合近似：丢失旧页历史；**推荐改用 `page_navigate`**——同 tab 内导航保留历史，本工具保留给兼容） |
 
@@ -173,7 +175,7 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 | `page_clickxy` | `instanceId`, `x`, `y`；可选 `tab` | 视口坐标点击（CSS 像素；无定位/遮挡校验，坐标即意图）；跨域 iframe 元素兜底 |
 | `page_loadall` | `instanceId`, `selector`；可选 `interval`, `maxClicks`, `tab` | 循环点击直到消失（interval 缺省 `"1500ms"`，maxClicks 缺省 200）；达上限仍未消失时结果明示 still present |
 | `page_type` | `instanceId`, `text`；可选 `tab` | 向当前焦点元素直接输入（无定位无校验）；跨域 iframe 内坐标级兜底（@eN 已支持帧直达，selector 不可达帧内时先 `page_clickxy` 点入）；空文本 → 400 |
-- [工具总览（69 个）](#工具总览69-个)
+- [工具总览（70 个）](#工具总览70-个)
 | `page_download_wait` | `instanceId`；可选 `timeoutMs`（缺省 30000）、`tab` | 等待**下一次**下载完成（命令式：先调本工具再另行 `page_click` 触发；等待期不阻塞其他命令）。返回 filePath/fileName/bytes（落盘在实例 profile 的 downloads/）；失败/取消 → 500 PAGE_DOWNLOAD_FAILED；超时 → 409 PAGE_DOWNLOAD_TIMEOUT |
 | `page_downloads` | `instanceId`；可选 `tab` | 下载终态记录环（最近 20 条，含已消费——matched 区分；并发下载未被等待者拿走的在此可查） |
 | `page_upload` | `instanceId`, `target`, `filePath`；可选 `tab` | 主机文件设入 input[type=file]（触发原生 change；React 受控表单同常收到）。filePath 绝对路径且拒符号链接（422，macOS /tmp 类软链拒绝）、不存在 → 404、超 100MB → 422；非 file input → 422 PAGE_TARGET_NOT_FILE_INPUT |
@@ -225,14 +227,14 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 | `set_extension_enabled` | `extensionId`, `enabled: bool` | 启停（system → 403 EXTENSION_SYSTEM_LOCKED；只影响之后启动的实例） |
 | `delete_extension` | `extensionId` | 移除注册项（不删源文件；system → 403） |
 | `get_extension_config` | `extensionId`；可选 `environmentId` | 读运行时配置（未配置 → `config: null`；省略 `environmentId` = 全局默认） |
-| `set_extension_config` | `extensionId`, `config`（JSON 对象）；可选 `environmentId` | 写运行时配置（整体覆盖，对新启动实例生效）。仅 `configurable: true` 的 system 扩展（如 net-rules）；形状：`{"block":["*.google-analytics.com"],"redirect":[{"from":"https://api.foo.com/*","to":"http://localhost:3000/$1"}],"headers":[{"url":"...","set":{"X-Debug-Uid":"42"}}]}`；非法 → 400 `EXTENSION_CONFIG_INVALID` |
+| `set_extension_config` | `extensionId`, `config`（JSON 对象）；可选 `environmentId` | 写运行时配置（整体覆盖，对新启动实例生效）。仅 `configurable: true` 的 system 扩展（0.8.0 起内置扩展均不可配置，该工具为用户自注册的物化型扩展预留）；非法 → 400 `EXTENSION_CONFIG_INVALID` |
 
 ## 典型编排闭环
 
 应用内嵌的 server instructions 已向 AI 声明标准路径：
 
 ```text
-1. kernel_status                       # 预判内核（未装则提示先下载）
+1. kernel_status                       # 预判内核（未找到 Google Chrome 则提示安装/指定 chromePath）
 2. list_environments                   # 选定/确认环境（没有则 create_environment）
 3. create_instance                     # 创建并启动（返回 cdpPort 与完整实例）
 4. open_tab → list_tabs                # 打开目标页 → 读 title/url 确认到达

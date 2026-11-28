@@ -86,6 +86,8 @@ pub struct Instance {
     pub profile_dir: String,
     pub pid: Option<u32>,
     pub cdp_port: Option<u16>,
+    /// 实例本地代理端口（hosts 注入通道）：创建时分配，重启复用（与 CDP 端口同策略）
+    pub proxy_port: Option<u16>,
     pub status: InstanceStatus,
     /// 启动时固化的 hosts 映射快照 JSON
     pub host_rules: Option<String>,
@@ -106,6 +108,8 @@ pub struct RuntimeUpdate {
     pub browser_version: Option<String>,
     /// hosts 映射快照 JSON
     pub host_rules: Option<String>,
+    /// 代理端口
+    pub proxy_port: Option<u16>,
 }
 
 #[cfg(test)]

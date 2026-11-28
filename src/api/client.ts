@@ -1,4 +1,4 @@
-import type { ApiError, ExtensionConfigView } from './types';
+import type { ApiError, Environment, ExtensionConfigView, HostsRefreshResult, HostsSourceType } from './types';
 
 const BASE = 'http://127.0.0.1:17890/api/v1';
 
@@ -15,7 +15,7 @@ const ERROR_TEXT: Record<string, string> = {
   HOSTS_SOURCE_INVALID: 'hosts 配置源须为 http(s):// 开头的合法 URL',
   HOSTS_FETCH_FAILED: 'hosts 配置拉取失败（源不可达或服务异常）',
   HOSTS_EMPTY: 'hosts 配置为空（源无有效记录）',
-  KERNEL_NOT_READY: '浏览器内核未就绪',
+  KERNEL_NOT_READY: '未找到 Google Chrome（或 chromePath 失效）',
   INSTANCE_START_FAILED: '浏览器启动失败（CDP 未就绪）',
   INSTANCE_ALREADY_RUNNING: '实例已在运行',
   INSTANCE_NOT_RUNNING: '实例未在运行',
@@ -54,13 +54,27 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   // environments
   listEnvironments: () => request('/environments'),
-  createEnvironment: (body: { name: string; hostsSourceUrl?: string | null }) =>
-    request('/environments', { method: 'POST', body: JSON.stringify(body) }),
-  updateEnvironment: (id: string, body: Partial<{ name: string; hostsSourceUrl: string | null; startupArgs: string | null }>) =>
-    request(`/environments/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  createEnvironment: (body: {
+    name: string;
+    hostsSourceType?: HostsSourceType;
+    hostsSourceUrl?: string | null;
+    hostsLocalText?: string | null;
+  }) => request<Environment>('/environments', { method: 'POST', body: JSON.stringify(body) }),
+  updateEnvironment: (
+    id: string,
+    body: Partial<{
+      name: string;
+      hostsSourceType: HostsSourceType | null;
+      hostsSourceUrl: string | null;
+      hostsLocalText: string | null;
+      startupArgs: string | null;
+    }>,
+  ) => request<Environment>(`/environments/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteEnvironment: (id: string) => request(`/environments/${id}`, { method: 'DELETE' }),
   envStatus: (id: string) => request(`/environments/${id}/status`),
   stopAll: (id: string) => request<{ environmentId: string; stopped: string[] }>(`/environments/${id}/stop-all`, { method: 'POST' }),
+  /** 重拉 remote hosts（local 源 → 400 HOSTS_SOURCE_INVALID） */
+  refreshHosts: (id: string) => request<HostsRefreshResult>(`/environments/${id}/hosts/refresh`, { method: 'POST' }),
 
   // instances
   listInstances: (envId: string) => request(`/environments/${envId}/instances`),
@@ -85,7 +99,7 @@ export const api = {
 
   // settings
   getSettings: () => request('/settings'),
-  updateSettings: (body: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string }) =>
+  updateSettings: (body: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string; upstreamProxy?: string }) =>
     request('/settings', { method: 'PUT', body: JSON.stringify(body) }),
 
   // remote access
@@ -96,10 +110,8 @@ export const api = {
   getActivity: (envId: string, limit = 50) =>
     request(`/environments/${envId}/activity?limit=${limit}`),
 
-  // kernel
+  // kernel（系统 Google Chrome 定位；0.8.0 起无下载/取消）
   kernelStatus: () => request('/kernel/status'),
-  kernelDownload: () => request<{ ok: boolean }>('/kernel/download', { method: 'POST' }),
-  kernelCancel: () => request<{ ok: boolean }>('/kernel/cancel', { method: 'POST' }),
 
   // extensions
   listExtensions: () => request('/extensions'),
