@@ -222,7 +222,7 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          shopt -nullglob
+          shopt -s nullglob
           apps=(target/*/release/bundle/macos/*.app target/release/bundle/macos/*.app src-tauri/target/*/release/bundle/macos/*.app)
           if [ ${#apps[@]} -eq 0 ]; then echo "::error::未找到 .app 产物"; exit 1; fi
           for app in "${apps[@]}"; do
