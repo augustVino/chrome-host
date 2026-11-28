@@ -113,12 +113,12 @@ pub enum InstanceCommands {
 
     /// 页面 Performance 指标（LCP/FCP 等，整数 ms；接替 page-diagnostics）
     #[command(
-        about = "Performance 指标水位（FCP/LCP/DomContentLoaded/Load 等，ms）：--tab 多页面时指定标签页；尚无快照输出 null"
+        about = "Performance 指标水位（FCP/LCP/DomContentLoaded/Load 等，ms），按标签页分组；--tab 只看指定页"
     )]
     Metrics {
         /// 实例 id 或 name（name 全局唯一命中时自动解析）
         id: String,
-        /// 按标签页选快照（tab id，由 tabs 命令获得；多页面时不带 tab 无法确定读哪个页面）
+        /// 只看指定标签页（tab id，由 tabs 命令获得）；缺省全部页面分组输出
         #[arg(long, value_name = "TAB_ID")]
         tab: Option<String>,
     },
@@ -781,8 +781,9 @@ fn metrics(
     Ok(())
 }
 
-/// metrics kv：按固定白名单序输出（服务端键序来自 JSON 对象，不保证；固定序
-/// 让 table 输出稳定可 diff）。null → 单行明示；未上报的键不渲染（不脑补 0）。
+/// metrics 渲染：按 tab 分组，每个页面一组 kv（固定白名单序，table 输出稳定可 diff）。
+/// 多页面时行键前缀 `[tabId]`；单页面不加前缀（常见场景输出简洁）。
+/// 未上报的键不渲染（不脑补 0）；无快照明示原因（live=false = 诊断未就绪）。
 fn metrics_pairs(resp: &serde_json::Value) -> Vec<(String, String)> {
     const ORDER: [&str; 6] = [
         "NavigationStart",
@@ -792,10 +793,10 @@ fn metrics_pairs(resp: &serde_json::Value) -> Vec<(String, String)> {
         "DomContentLoadedEventEnd",
         "LoadEventEnd",
     ];
-    let Some(m) = resp.get("metrics") else {
-        return vec![("metrics".into(), "null（旧服务端无此端点）".into())];
+    let Some(tabs) = resp.get("tabs").and_then(|t| t.as_array()) else {
+        return vec![("tabs".into(), "null（旧服务端无此端点）".into())];
     };
-    if m.is_null() {
+    if tabs.is_empty() {
         let live = resp
             .pointer("/meta/live")
             .and_then(|v| v.as_bool())
@@ -805,23 +806,36 @@ fn metrics_pairs(resp: &serde_json::Value) -> Vec<(String, String)> {
         } else {
             "常驻诊断未就绪（实例刚启动或已重启）"
         };
-        return vec![("metrics".into(), format!("null：{why}"))];
+        return vec![("tabs".into(), format!("[]：{why}"))];
     }
-    let mut pairs: Vec<(String, String)> = ORDER
-        .iter()
-        .filter_map(|k| {
-            m.get(k)
-                .and_then(|v| v.as_i64())
-                .map(|v| (k.to_string(), format!("{v}ms")))
-        })
-        .collect();
-    if let Some(true) = resp
+    let single = tabs.len() == 1;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (i, tab) in tabs.iter().enumerate() {
+        let label: String = match tab.get("targetId").and_then(|v| v.as_str()) {
+            Some(id) if single => String::new(),
+            Some(id) => format!("[{id}] "),
+            // 无归属项（tabFilterUnavailable）：序号标识，不脑造 id
+            None => format!("[tab#{}] ", i + 1),
+        };
+        if let Some(url) = tab.get("targetUrl").and_then(|v| v.as_str()) {
+            pairs.push((format!("{label}url"), url.to_string()));
+        }
+        if let Some(m) = tab.get("metrics").and_then(|v| v.as_object()) {
+            for name in ORDER {
+                if let Some(v) = m.get(name).and_then(|v| v.as_i64()) {
+                    pairs.push((format!("{label}{name}"), format!("{v}ms")));
+                }
+            }
+        }
+    }
+    if resp
         .pointer("/meta/tabFilterUnavailable")
         .and_then(|v| v.as_bool())
+        .unwrap_or(false)
     {
         pairs.push((
-            "tabFilterUnavailable".into(),
-            "true（多页面且未指定 --tab，值为其中任一页面；带 --tab 精确读）".into(),
+            "meta.tabFilterUnavailable".into(),
+            "true（存在无归属快照，tab 过滤可能不完整）".into(),
         ));
     }
     pairs
