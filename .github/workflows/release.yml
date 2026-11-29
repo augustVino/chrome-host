@@ -266,6 +266,22 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
+      - name: Update CLI version from tag
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "Updating CLI version to $VERSION"
+          # CLI 的 --version 经 clap crate_version!() 编译期取自 crates/cli/Cargo.toml，build job 的
+          # 三处同步不覆盖此文件（v0.8.2 的 CLI 产物因此自报 0.8.1）。tag 是唯一版本源，仓库内
+          # 版本号仅为开发占位，发版不再手动 bump。找不到 version 行则显式失败，避免产物静默带旧版本。
+          node -e "
+            const fs = require('fs');
+            const f = 'crates/cli/Cargo.toml';
+            let toml = fs.readFileSync(f, 'utf8');
+            if (!/^version = \".*\"/m.test(toml)) { console.error('::error::' + f + ' 未找到 version 行'); process.exit(1); }
+            fs.writeFileSync(f, toml.replace(/^version = \".*\"/m, 'version = \"$VERSION\"'));
+          "
+
       - name: Build CLI
         run: cargo build --release -p chrome-host-cli --target ${{ matrix.target }}
 
