@@ -1,6 +1,8 @@
-use axum::extract::{Path, Query, State};
+use axum::body::Bytes;
+use axum::extract::{Path, State};
 use axum::Json;
 use serde::Deserialize;
+use super::query::AppQuery;
 use serde_json::json;
 
 use crate::error::AppError;
@@ -76,7 +78,7 @@ pub struct ConfigQuery {
 pub async fn get_config(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<ConfigQuery>,
+    AppQuery(q): AppQuery<ConfigQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let view = state.extension_service.get_config(&id, q.environment_id.as_deref())?;
     Ok(Json(view))
@@ -84,13 +86,28 @@ pub async fn get_config(
 
 /// PUT /api/v1/extensions/:id/config?environmentId=：body 即配置 JSON 对象（整体覆盖）。
 /// 仅声明 configFile 的 system 物化扩展可配置（否则 400 EXTENSION_CONFIG_INVALID）；
-/// 体 ≤64KB。对新启动实例生效。
+/// 体 ≤64KB：路由级 DefaultBodyLimit 放行到 64KB+1 字节，此处判长 → 400 统一
+/// ErrorBody（CLI exit 7）；**>64KB+1 字节仍由 axum 层 413 纯文本拒绝**（非
+/// ErrorBody，CLI 报 Protocol → exit 1）——路由层限制只让「恰好超限」这一个
+/// 字节进 handler，该区间的差异已在 AGENT-API.md 披露，不改路由。
+/// 对新启动实例生效。
 pub async fn put_config(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<ConfigQuery>,
-    body: String,
+    AppQuery(q): AppQuery<ConfigQuery>,
+    body: Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    // 与 service 层 CONFIG_MAX_BYTES 同码同文案（handler 先拦，service 层校验仍保留作兜底）
+    if body.len() > 64 * 1024 {
+        return Err(AppError::business(
+            400,
+            "EXTENSION_CONFIG_INVALID",
+            "配置体超过 64KB 上限",
+        ));
+    }
+    let body = String::from_utf8(body.to_vec()).map_err(|_| {
+        AppError::business(400, "EXTENSION_CONFIG_INVALID", "配置体不是合法 UTF-8 文本")
+    })?;
     state.extension_service.set_config(&id, q.environment_id.as_deref(), &body)?;
     Ok(Json(json!({ "ok": true })))
 }

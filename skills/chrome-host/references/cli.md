@@ -43,7 +43,7 @@ chrome-host env activity <id> [--limit N]   事件审计流（排查启动失败
 chrome-host instance list [--env <envId>]   列表
 chrome-host instance get <id>               详情（status/pid/cdpPort/profileDir）
 chrome-host instance status <id>            轻量状态（轮询用）
-chrome-host instance create <envId> [--name NAME]  创建即启动（同步阻塞；长操作无总超时）。--name 可选（1-64 字符、同环境唯一，重名 409 INSTANCE_NAME_CONFLICT）；多任务并行建议命名，后续命令按名引用（同名跨环境 → exit 2 列候选，改用 id）
+chrome-host instance create <envId> [--name NAME]  创建即启动（同步阻塞；无 30s 限制，客户端兜底 10 分钟——更长等待用作业级超时）。--name 可选（1-64 字符、同环境唯一，重名 409 INSTANCE_NAME_CONFLICT）；多任务并行建议命名，后续命令按名引用（同名跨环境 → exit 2 列候选，改用 id）
 chrome-host instance start|stop|restart <id>   生命周期（restart 重拉 hosts）
 chrome-host instance open <id> <url>        新开标签页并导航（http/https 本地校验）
 chrome-host instance tabs <id>              标签页列表（仅 page 类型；id 即 page 命令的 tab 参数）
@@ -80,20 +80,22 @@ page extract <id> [sel|@eN] [--tab t] [--out f.json]  表格 → 结构化 JSON�
 page pdf     <id> [--out f] [--landscape] [--no-print-background] [--paper-width 8.5] [--paper-height 11] [--tab t]  整页 PDF（缺省 Letter 纵向带背景）
 page diff    <id> [t] [-s sel] [-c] [-d n] [--baseline-file f]  快照文本 diff：当前 snap ↔ 上次基线（滚动更新；@eN 记号不剥，漂移即变化）；--baseline-file 只比较不更新；响应 {changed, added, removed, counts, diff}；快照超 2MiB 不入基线标 baselineCleared；quiet=changed
 page diff-shot <id> --baseline-file <png> [--full] [--tab t] [--out f]  像素 diff：基线 png（必填）↔ 当前截图（--full 全页）；{differing, ratio, image?, dimensionMismatch?}；--out 落差异图（红标+灰阶）
-page profiler-start <id> [t] [--categories "a,b"]  启动性能采样（Chrome tracing ReportEvents+采样；不占串行锁；缺省全家桶分类；重复 → 409 PAGE_PROFILER_ALREADY_ACTIVE）
-page profiler-stop  <id> [--out f.json]  停止采样并落盘 traceEvents JSON（按 start 锚点路由无需 tab；收集至多 30s；缺省 <id>-trace.json；无运行中 → 409 PAGE_PROFILER_NOT_RUNNING；quiet=落盘路径）
-
-| `page record-start <ID> <FILE> [--fps N] [--cursor] [--tab T]` | 启动录屏：screencast→ffmpeg；FILE 扩展名定容器（.webm/.mp4/.mov）；fps 1-60 缺省 30；--cursor 合成光标；缺 ffmpeg → 422 PAGE_RECORD_NO_FFMPEG；重复 → 409 |
-| `page record-stop <ID> [--status]` | 停止录屏落盘（编码收尾数秒；响应 path/frames/capturedFrames/fps；无运行中 → 409 PAGE_RECORD_NOT_RUNNING） |page emulate <id> --preset NAME | --viewport WxH [--user-agent UA] [--mobile] [--touch] | --off [--tab t]  设备仿真（预设：iphone-14/iphone-se/pixel-7/galaxy-s23/ipad-air/desktop-1080p；仅作用该 tab，重复=覆盖，--off 恢复）
+page profiler-start <id> [t] [--categories "a,b"]  启动性能采样（Chrome tracing ReportEvents+采样；不占串行锁；与录屏互斥；缺省全家桶分类；重复 → 409 PAGE_PROFILER_ALREADY_ACTIVE）
+page profiler-stop  <id> [--out f.json]  停止采样并落盘 traceEvents JSON（按 start 锚点路由无需 tab；收集至多 30s；缺省 <id>-trace.json，相对路径（含显式 --out）按 CLI 当前目录解析为绝对路径，建议直接传绝对路径；无运行中 → 409 PAGE_PROFILER_NOT_RUNNING；输出带 warning/lagged 行 = trace 残缺；quiet=落盘路径）
+page record-start <id> <FILE> [--fps N] [--cursor] [--tab T]  启动录屏：screencast→ffmpeg；FILE 扩展名定容器（.webm/.mp4/.mov），相对路径按 CLI 当前目录解析；fps 1-60 缺省 30；--cursor 合成光标（大视口/高 DPR 下 CPU 不足会报 encoder lag 失败）；与 profiler 互斥；缺 ffmpeg → 422 PAGE_RECORD_NO_FFMPEG（message 附已搜索路径）；重复 → 409 PAGE_RECORD_ALREADY_ACTIVE
+page record-stop <id> [--status]  停止录屏落盘（编码收尾数秒；响应 path/frames/capturedFrames/fps；无运行中 → 409 PAGE_RECORD_NOT_RUNNING；quiet=产物路径）
+page intercept-set <id> --rules '<json>'|--rules @rules.json [--tab t]  拦截规则整表下发（mock/setHeaders/block；wire 形态每条带 id、urlPattern 在 match 嵌套下；'[]' = 清空；非法 JSON → exit 2；连接重建即失效；quiet=规则数）
+page intercept-get <id> [--tab t]  拦截状态：规则表 ID/URL_PATTERN/ACTION/HITS/REMAINING/ACTIVE + journal 表（60 字符截断，全量走 --json）
+page emulate <id> --preset NAME | --viewport WxH [--user-agent UA] [--mobile] [--touch] | --off [--tab t]  设备仿真（预设：iphone-14/iphone-se/pixel-7/galaxy-s23/ipad-air/desktop-1080p；仅作用该 tab，重复=覆盖，--off 恢复）
 page eval    <id> <expr> [--tab t]          执行 JS（returnByValue+awaitPromise；优先用上面的原语）
-page raw     <id> <method> [json] [--tab t] [--browser]  任意 CDP 命令透传（⚠ 最高权限逃生舱；--browser 发 browser 级）
+page raw     <id> <method> [json] [--tab t] [--browser]  任意 CDP 命令透传（⚠ 最高权限逃生舱；--browser 发 browser 级，不依赖 tab；被拒 → 500 PAGE_RAW_FAILED）
 page html    <id> [selector] [--tab t]      页面/元素 outerHTML
 page clickxy <id> <x> <y> [--tab t]         视口 CSS 像素坐标点击（无 hit-test；跨域 iframe 入口）
-page type    <id> <text> [--tab t]          当前焦点处输入（clickxy 点入跨域 iframe 后用它）
+page type    <id> <text> [--tab t]          当前焦点处输入（整段插入，换行/制表符走真按键；clickxy 点入跨域 iframe 后用它）
 page loadall <id> <sel> [--interval 1.5s] [--tab t]  循环点击直到元素消失
 page dialogs <id> [--tab t] [--since N]     自动接管弹窗历史（近 32 条；--since 增量拉取）
-page download-wait <id> [--timeout-ms 30000] [--tab t]  等下一次下载完成（命令式：先调它，再另行 click 触发下载；落盘实例 profile/downloads/；超时 409 = 无下载发生，失败 500 = 下载了但失败）
-page downloads <id> [--tab t]               下载终态记录环（近 20 条；STATE/FILE/BYTES/MATCHED；含失败与已被 download-wait 消费的）
+page download-wait <id> [--timeout-ms 30000] [--tab t]  等下一次下载完成（命令式：先调它，再另行 click 触发下载；落盘实例 profile/downloads/，filePath 取 Chrome 真实落盘路径（重名时带 (1)）；只结算归属该 tab 的下载；超时 409 = 无下载发生，失败 500 = 下载了但失败）
+page downloads <id> [--tab t]               下载终态记录环（近 20 条；STATE/FILE/BYTES/MATCHED；含失败与已被 download-wait 消费的；--tab 只列归属该 tab 或归属未知的）
 page upload <id> <sel|@eN> <abs> [--tab t]  主机文件设入 input[type=file]（触发原生 change；必须物理绝对路径——macOS /tmp、/var 软链拒绝改传 /private/...；拒软链/目录/超100MB → 422，不存在 → 404）
 ```
 
@@ -103,10 +105,9 @@ page upload <id> <sel|@eN> <abs> [--tab t]  主机文件设入 input[type=file]�
 
 | 错误码 | 处置 |
 |---|---|
-| PAGE_TAB_NOT_FOUND / PAGE_TAB_AMBIGUOUS | 前者：连接刚建立时重试同一命令；后者：带 tab 列表，显式选一个 |
+| PAGE_TAB_NOT_FOUND / PAGE_TAB_AMBIGUOUS | 前者（404 → exit 3，处置见退出码表；此处仅因处置文案不同保留）：连接刚建立时重试同一命令；后者：带 tab 列表，显式选一个 |
 | PAGE_REF_STALE | 节点已死（导航/替换/恢复无果）：重新 snap 取新引用 |
-| PAGE_REF_NOT_FOUND | 未 snap 过或引用拼错：先 snap / 核对引用号 |
-| PAGE_ELEMENT_NOT_FOUND / PAGE_ELEMENT_NOT_VISIBLE | 核对选择器；不可见先处理可见性 |
+| PAGE_ELEMENT_NOT_FOUND / PAGE_ELEMENT_NOT_VISIBLE | 前者（404 → exit 3，处置见退出码表；此处仅因处置文案不同保留）：核对选择器；后者：不可见先处理可见性 |
 | PAGE_ELEMENT_BLOCKED | 点击点被浮层遮挡（信息含遮挡元素）——先关浮层或改点遮挡层自身 |
 | PAGE_TARGET_NOT_FILLABLE | 目标不是可输入元素（input/textarea/contenteditable 编辑根） |
 | PAGE_FILL_VALUE_MISMATCH | 写入可能部分生效——先观察实际值再决定，勿盲目重试 |
@@ -115,7 +116,8 @@ page upload <id> <sel|@eN> <abs> [--tab t]  主机文件设入 input[type=file]�
 | PAGE_NAV_NO_HISTORY | back/forward 已在历史边界（409），换方向或继续任务 |
 | PAGE_NAV_FAILED | Page.navigate 返回 net::ERR_*（导航未发生）；与 loaded:false（已开始未证实）严格区分 |
 | PAGE_EMULATE_UNKNOWN_PRESET | 预设名不在表内（422），message 列出全部可用预设 |
-| PAGE_DISPATCH_FAILED | 附 effect_state：none=未发出可重试；unknown=已发出禁盲目重试，先观察 |
+| PAGE_DISPATCH_FAILED | 附 effect_state：none=未发出可重试；unknown=已发出禁盲目重试，先观察（page type 中途失败时 message 披露已插入 N/M 段） |
+| PAGE_RAW_FAILED | page raw 透传命令被 Chrome 拒绝/发送失败（500）：核对方法名与参数（-32602 类），不是输入派发问题 |
 | PAGE_DOWNLOAD_TIMEOUT | download-wait 窗口耗尽且无终态（409）：确认触发动作是否执行；有下载在进行中会在 message 披露——加大 --timeout-ms 再试 |
 | PAGE_DOWNLOAD_FAILED | 下载了但终态失败（interrupted/canceled/文件名不安全被拒，500）：重触发下载，勿盲目重试 |
 | PAGE_UPLOAD_PATH_INVALID | 路径非绝对/经符号链接/非普通文件（422）：message 附物理路径提示，改传物理绝对路径 |
@@ -123,7 +125,7 @@ page upload <id> <sel|@eN> <abs> [--tab t]  主机文件设入 input[type=file]�
 | PAGE_UPLOAD_FILE_TOO_LARGE | 超 100MB 上限（422）：拆分或换文件 |
 | PAGE_TARGET_NOT_FILE_INPUT | upload 目标非 input[type=file]（422）：重 snap 核对目标元素 |
 | CDP_COMMAND_FAILED（大面积超时 + dialogs 无记录） | 疑似无主对话框卡死（对话框在应用断连期间弹出，CDP 通道不注册）：用 page raw 发 Page.navigate 强制导航恢复，或让用户在浏览器点掉 |
-| PAGE_EVAL_FAILED | 表达式抛异常（信息含异常文本） |
+| PAGE_EVAL_FAILED | 表达式抛异常（信息含异常描述原文） |
 
 ### 登录态
 
@@ -143,7 +145,7 @@ chrome-host env session-restore <envId> <gen>       回滚 Cookie 保险库
 
 ```text
 chrome-host extension list|get <id>         列表 / 详情（ready/missing/invalid；system=内置锁定）
-chrome-host extension add <path>            注册本地目录（须含 manifest.json）
+chrome-host extension add <path>            注册本地目录（绝对路径，须含 manifest.json；同目录已注册 → exit 4，内置目录 → exit 7）
 chrome-host extension enable|disable <id>   启停（system 扩展锁定 → exit 6）
 chrome-host extension remove <id> --yes     移除注册项（不删源文件）
 chrome-host settings get                    应用设置
@@ -161,8 +163,8 @@ chrome-host runtime list                    同上列表渲染
 | 0 | 成功 | 继续 |
 | 1 | 一般错误（协议破坏、未知 5xx、doctor 有失败项） | 转述错误行给用户，勿盲目重试 |
 | 2 | 参数错误 / 危险操作缺 `--yes` / 本地校验失败 | 核对命令；若是确认闸门，先取得用户同意 |
-| 3 | 资源不存在（`*_NOT_FOUND` 族） | 重新 `list` 核对 id，勿盲目重试 |
-| 4 | 资源已存在（预留） | — |
+| 3 | 资源不存在（`*_NOT_FOUND` 族；含 page 族 `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND`） | 重新 `list` 核对 id，勿盲目重试；`PAGE_REF_NOT_FOUND`（从未 snap / 引用拼错）先 `page snap`；`PAGE_ELEMENT_NOT_FOUND` 核对选择器 |
+| 4 | 资源已存在（`EXTENSION_ALREADY_EXISTS`：`extension add` 对同目录重复注册，message 含既有 id） | 改用既有 id，或先 `extension remove` 再注册 |
 | 5 | 运行时冲突 / 运行时错误（409 族、内核/启动/CDP 500 族） | 按下方 code 细分处置 |
 | 6 | 权限拒绝（`EXTENSION_SYSTEM_LOCKED`） | 无解，告知用户 |
 | 7 | 请求校验失败（400 族） | 修正参数后重试 |
@@ -178,15 +180,18 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 |------|------|------|
 | `INSTANCE_ALREADY_RUNNING` | 重复 start | 直接复用现有实例 |
 | `INSTANCE_NOT_RUNNING` | 操作需要运行中实例 | 先 `instance start` 再重试 |
-| `PROFILE_IN_USE` | 捕获时登录浏览器未关（或捕获进行中） | 请用户关闭登录浏览器后重试 |
-| `CDP_PORT_UNAVAILABLE` | 实例启动时 CDP 端口被占 | 直接重试 start（会重新分配端口） |
+| `PROFILE_IN_USE` | 捕获时快照操作进行中，或旧版本遗留的登录浏览器仍在运行（0.3.0 前升级场景） | 稍后重试；遗留浏览器请用户关闭 |
+| `SESSION_CAPTURE_FAILED` | 传统 `capture`（无 `--from`）的母本为空；或 `capture --from` 的实例没有已导出的 Cookie / Cookie 为空 | 母本为空：在实例里登录后停止实例（自动保存）或改用 `capture --from <insId>`；实例侧：先正常停止实例（崩溃退出无导出） |
+| `CDP_PORT_UNAVAILABLE` | 实例启动时（start）或创建时（create，落库前预检）CDP 端口被外部进程占用 | 直接重试（会重新分配端口；create 被拒不留下实例行） |
 | `INSTANCE_START_FAILED` | Chrome 启动失败或 CDP 超时（进程已回收） | `env activity <id>` 看原因，重试一次；连续失败告知用户 |
 | `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY` | hosts 源拉取失败/内容为空，实例拒绝启动（创建/更新时也会校验） | 检查 `--hosts-url` 可达性或本地文本有有效行，`env update` 修正后重试；报错提到「域名解析失败」且本机用代理工具/VPN 出网时，`settings update --upstream-proxy http://127.0.0.1:<端口>` 让 hosts 拉取走该上游（`env activity` 的 `instance-error` 带原因） |
 | `UPSTREAM_PROXY_INVALID` | 上游代理值非法（400）：非 http/socks5、缺主机、端口 0、带路径或账号密码，或回环上游指向了运行中实例的代理端口 | 按提示修正 `--upstream-proxy`（`instance get` 的 proxyPort 不能当上游端口） |
-| `PROXY_PORT_UNAVAILABLE` | 实例本地代理端口 bind 失败 / 与上游代理端口冲突 | `instance status` 看状态，重试 start（预检被占时已自动换端口；与上游冲突时改上游端口） |
+| `PROXY_PORT_UNAVAILABLE` | 实例本地代理端口 bind 失败（500）/ 与上游代理端口冲突（409），均 exit 5 | `instance status` 看状态，重试 start（预检被占时已自动换端口；与上游冲突时改上游端口） |
 | `CHROME_PATH_INVALID` | 保存设置时 `chromePath` 指向的路径不存在或是目录（400） | macOS 填 `.app` 包内的 `Contents/MacOS/Google Chrome`，不是 .app 目录本身 |
-| `CDP_CONNECTION_FAILED` / `CDP_NOT_READY` | 实例 CDP 不可达（可能刚崩溃） | `instance status` 查看，必要时 `restart` |
+| `CDP_CONNECTION_FAILED` | 实例 CDP 不可达（可能刚崩溃） | `instance status` 查看，必要时 `restart` |
 | `KERNEL_NOT_READY` | 未找到 Google Chrome（或 chromePath 指向的文件不存在/是目录） | `runtime version` 看定位结果；安装 Chrome 或在设置页指定 chromePath（需重启应用） |
+| `PAGE_PROFILER_INCOMPLETE`（exit 5） | `page profiler-stop` 事件收集期事件总线溢出吞掉完成信号，trace 不完整未落盘、本地运行态已终结 | 直接重新 `page profiler-start`（勿反复 stop——不是可重试的 TOOL_TIMEOUT；与录屏互斥，确认已 `record stop`） |
+| `PAGE_SCREENSHOT_TOO_LARGE`（exit 7） | 元素截图区域超 Chrome 光栅面上限（16384 设备像素 ÷ DPR，超高长表格） | 缩小截图目标（改选更小的容器/行）或改用 `--full` 全页（超限为截断 + `truncated`）；必要时先 `page scroll` 到目标附近再视口截图 |
 
 补充：应用启动时若 17890 被占，Agent API 降级禁用——表现为健康检查持续 exit 8，提示用户重启应用。错误为「响应格式异常」时，典型原因是**运行中的应用是旧版本**（缺 CLI 依赖的新端点），业务命令通常仍正常，请用户更新应用即可，勿误判为 API 故障。
 
@@ -201,20 +206,20 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 
 变体与工具：
 
-- **显式固化某实例**：`login-profile capture <envId> --from <insId> --yes`（实例须已停止；覆盖已有快照需确认）
+- **显式固化某实例**：`login-profile capture <envId> --from <insId> --yes`（实例须已停止；`--yes` 仅在覆盖已有快照（snapshotVersion > 0）时必需，带上无害）
 - **每次实例退出都保存**：`env update <envId> --session-capture always`；关闭保存用 `--session-capture off`
 - **回滚登录态**：`env session-restore <envId> <gen>`（gen 来自 env session；仅回滚 Cookie 层，文件快照保留当前）
 - `login-profile launch`（独立登录浏览器母本）已于 0.3.0 移除（breaking）——登录一律走实例即登录源
 
 已知边界，引导用户时提前说明：
 
-- **session cookie（关浏览器即失效那类）不落盘**——Chrome 标准语义。此类系统免登录 = 复用 running 实例。
+- **session cookie 由保险库保存、每次实例启动时注入**（`start` / `create` 都注入）——不是「关浏览器即失效」。`off` 策略不保存；注入失败（CDP 不可达）降级为空登录态。
 - **单 session 互踢**：单 session 策略的内部系统，多实例共用同一快照会互相踢下线。此类环境一次只跑一个实例。
-- 快照过期（后端 session 过期）→ 实例里重新登录并关闭（自动保存新代），或 `reset --yes` 后重来。
+- 快照过期（后端 session 过期）→ `always` 策略自动保存新代（实例里重新登录并关闭即可）；`first-login` 策略**不会**自动覆盖，需 `login-profile capture <envId> --from <insId> --yes` 显式固化（实例须已停止），或 `reset --yes` 后重来。传统 `capture`（无 `--from`）只是母本自我固化、不产生新登录态（兼容保留；母本为空 → 409 `SESSION_CAPTURE_FAILED`）。
 
 ## 远程接入（云桌面 / 远程机器）
 
-应用内置「远程接入」：守护一条 SSH 反向隧道（仅转发 17890 → 主机端 17891 鉴权监听器；主机 = 运行桌面应用的 Mac 或 Windows）。远程机器访问**自己的** `127.0.0.1:17890` 即等价于访问主机上应用的 API，CLI 默认地址零改动。
+应用内置「远程接入」：守护一条 SSH 反向隧道（仅转发 17890 → 主机端 17891 鉴权监听器；主机 = 运行桌面应用的 macOS / Linux 机器，Windows 主机暂不支持隧道）。远程机器访问**自己的** `127.0.0.1:17890` 即等价于访问主机上应用的 API，CLI 默认地址零改动。
 
 远程探活三态：
 
@@ -238,10 +243,11 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 
 ## MCP 入口
 
-应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，70 个 tools，能力为 CLI 子集——无 settings）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
+应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，70 个 tools，能力为 CLI 子集——无 settings、无 intercept）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
 
 ## 安全与边界
 
 - **扩展只引用已注册资源**：`extension add` 需显式注册（服务端校验 manifest），没有"按任意路径加载扩展"的入口——这是有意设计的安全边界（任意路径 = 任意代码执行），不要尝试绕过。
 - hosts 注入走实例本地代理（`--proxy-server`，仅绑回环），永不修改系统 hosts；`env hosts refresh` 热更新运行中实例。
 - API 仅绑定 127.0.0.1；不要把端口暴露到网络。
+- **远程访问令牌只经 `settings get --json` 取**（agent 配 SSH 隧道时的合法路径）；table 模式 `remoteAccessToken` 已脱敏为 `***`。取到后直接写入隧道配置，不要回显到对话/日志/共享终端。

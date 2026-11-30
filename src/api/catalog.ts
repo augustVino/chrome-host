@@ -38,7 +38,7 @@ export const API_CATALOG: CatalogGroup[] = [
       },
       { method: 'DELETE', path: '/environments/:id', desc: '删除环境（运行中 → 409）' },
       { method: 'GET', path: '/environments/:id/status', desc: '运行时摘要' },
-      { method: 'GET', path: '/environments/:id/activity', desc: 'Activity 流（?limit=50）' },
+      { method: 'GET', path: '/environments/:id/activity', desc: 'Activity 流（?limit=50，1–200）' },
       {
         method: 'POST',
         path: '/environments/:id/hosts/refresh',
@@ -145,7 +145,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/instances/:id/console',
         desc: 'console 环（?level=&limit=&tab=）',
-        note: '常驻订阅的环形缓冲（500 条，重启即清），非 Chrome 查询接口；level 精确匹配，tab 按 targetId 归属过滤；响应 meta 恒带 dropped/capacity/since/live（证据边界契约：溢出与采集窗口显式可见）',
+        note: '常驻订阅的环形缓冲（500 条，重启即清），非 Chrome 查询接口：console API + 未捕获异常/unhandledrejection（source: "exception"，level=error）+ 页面日志；level 精确匹配，tab 按 targetId 归属过滤（只匹配该 target 自身，跨域 iframe/OOPIF 子 target 需不带 tab 全量查）；响应 meta 恒带 dropped/capacity/since/live（证据边界契约：溢出与采集窗口显式可见；live=false = watcher 未就绪/已断退避中，entries 为断连前旧数据）',
       },
       {
         method: 'GET',
@@ -163,7 +163,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/instances/:id/screenshot',
         desc: '当前页面 png 截图',
-        note: 'base64，复用常驻诊断连接；未运行/未就绪/无 http 页 → 409',
+        note: 'base64，复用常驻诊断连接的第一个 http(s) 页面 session；已停止/错误/连接未就绪/无 http 页/后台页 5s 未渲染超时 → 409（超时可重试）',
       },
       {
         method: 'GET',
@@ -379,6 +379,7 @@ export const API_CATALOG: CatalogGroup[] = [
         path: '/instances/:id/page/record/stop',
         desc: '停止录屏并落盘（编码收尾数秒；响应 path/frames/capturedFrames/fps；无运行中 → 409）（v0.7+）',
         body: '{ "status": false }',
+        note: '按 start 锚点路由，无需 tab；无运行中（从未 start / 已 stop / 连接重建或锚点 tab 关闭致运行态废弃）→ 409 PAGE_RECORD_NOT_RUNNING；启动中调 stop → 409 PAGE_RECORD_ALREADY_ACTIVE「录制正在启动」；失败不回填（capture 任务已终结，诚实报错即终态）',
       },
       {
         method: 'POST',
@@ -422,7 +423,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/remote-access/status',
         desc: '隧道实时状态',
-        note: '{ enabled, target, state: disabled/connecting/connected/reconnecting, lastError, since, pid, restarts }',
+        note: '{ enabled, target, state: disabled/connecting/connected/reconnecting/unsupported, lastError, since, pid, restarts, landingReady }',
       },
       {
         method: 'POST',
@@ -474,7 +475,7 @@ export const API_CATALOG: CatalogGroup[] = [
         path: '/extensions',
         desc: '注册扩展（服务端读 manifest 提取元数据）',
         body: '{ "path": "/absolute/path/to/extension-dir" }',
-        note: '注册后新实例自动加载；Agent 只能引用已注册资源，无按路径加载',
+        note: '注册后新实例自动加载；Agent 只能引用已注册资源，无按路径加载；path 须为绝对路径，同目录重复（含已禁用）→ 409 EXTENSION_ALREADY_EXISTS',
       },
       { method: 'GET', path: '/extensions/:id', desc: '扩展详情（manifest 元数据）' },
       {
@@ -489,14 +490,14 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/extensions/:id/config',
         desc: '读扩展运行时配置（?environmentId=）',
-        note: '省略 query = 全局默认；未配置 → config: null；仅 configurable 扩展（0.8.0 内置无，用户自注册物化扩展可声明 configFile）',
+        note: '省略 query = 全局默认；未配置 → config: null；未知 environmentId → 404。仅内置 system 扩展且声明 configFile 才可配置——当前内置扩展均未声明，暂无任何扩展可配置；用户注册的扩展为 Direct Mode，configurable 恒为 false。端点为未来内置可配置扩展预留',
       },
       {
         method: 'PUT',
         path: '/extensions/:id/config',
         desc: '写扩展运行时配置（?environmentId=）',
-        body: '{ "block": ["*.google-analytics.com"], "redirect": [{ "from": "https://api.foo.com/*", "to": "http://localhost:3000/$1" }] }',
-        note: 'body 即 JSON 对象（≤64KB，非法 → 400）；per-env 覆盖全局默认；对新启动实例生效；语法参考见 extension get 的 configDocsUrl',
+        body: '{}',
+        note: 'body 即扩展自定义 JSON 对象（≤64KB，非法 → 400 EXTENSION_CONFIG_INVALID）；per-env 覆盖全局默认；对新启动实例生效；当前暂无任何扩展可配置（见 GET），语法参考见 extension get 的 configDocsUrl',
       },
     ],
   },

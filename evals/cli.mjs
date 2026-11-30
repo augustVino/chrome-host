@@ -228,7 +228,7 @@ function printUsage() {
   node evals/cli.mjs report [--json]                       重看最近一次运行
 
 前置：chrome-host 应用已运行（默认 http://127.0.0.1:17890，--api-url 覆盖）；
-      chrome-host CLI 可发现（$CARGO_TARGET_DIR/debug/chrome-host > PATH > --cli）。
+      chrome-host CLI 可发现（--cli > $CARGO_TARGET_DIR/debug/chrome-host > target/debug/chrome-host > PATH）。
 
 退出码：0 全过 · 1 有 failed · 2 有 unverified · 3 前置失败 · 4 加载失败`);
 }

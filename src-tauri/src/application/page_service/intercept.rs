@@ -88,7 +88,7 @@ fn merge_request_headers(original: Option<&Value>, overrides: &[(String, String)
 }
 /// requestPaused 事件流内决策（红线：不碰串行锁；任何错误必放行）。
 /// 无规则/未命中/耗尽 → continueRequest 裸放行；决策命令失败 → 裸 continue
-/// 兑底（requestPaused 不回应 = 页面挂死，真机实测）；兑底也失败（连接
+/// 兜底（requestPaused 不回应 = 页面挂死，真机实测）；兜底也失败（连接
 /// 已死）→ journal 记 stranded（请求随连接死亡，无从挽救）。
 pub(crate) async fn on_request_paused(watched: &Watched, session_id: &str, params: &Value) {
     let Some(conn) = watched.conn.lock().unwrap().clone() else {
@@ -223,7 +223,7 @@ pub(crate) async fn on_request_paused(watched: &Watched, session_id: &str, param
         }
         Err(e) => {
             // 红线 ②：决策失败必放行（裸 continue，不改写任何东西）；
-            // 兑底也失败 = 连接已死，journal 记 stranded（诚实披露）
+            // 兜底也失败 = 连接已死，journal 记 stranded（诚实披露）
             let fallback = cdp_send(
                 &conn,
                 "Fetch.continueRequest",

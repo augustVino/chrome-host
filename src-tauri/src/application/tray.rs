@@ -3,7 +3,7 @@
 //! 纪律：托盘不直接操作进程，所有动作映射回服务层；
 //! 菜单刷新由服务层事件驱动（instance-*/environment-*/login-profile-changed），500ms 防抖整体重建。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +27,10 @@ pub struct TrayState {
     pub instance_service: Arc<InstanceService>,
 }
 
-static REBUILD_SCHEDULED: AtomicBool = AtomicBool::new(false);
+/// 重建请求代数：每次事件 +1；worker 以「重建前后代数是否变化」判断期间有无新事件
+static REBUILD_REVISION: AtomicU64 = AtomicU64::new(0);
+/// 是否已有重建 worker 在跑（保证不并发重建）
+static REBUILD_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Popover 上次上报的内容高度（显示前预设窗口尺寸，减少弹出后的跳变）
 static LAST_POPOVER_HEIGHT: std::sync::Mutex<f64> = std::sync::Mutex::new(540.0);
@@ -206,17 +209,31 @@ fn toggle_popover(app: &AppHandle) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 防抖调度：事件风暴下 500ms 内只重建一次；重建总是读最新数据，风暴期间的事件不丢失
+/// 防抖调度：事件只递增代数；worker 起来后固定等 500ms 再重建一次（固定延迟，非 trailing-edge），
+/// 重建期间到达的事件（代数变化）触发再一轮，不丢也不并发（旧实现把标志清在重建之前，
+/// 重建耗时 >500ms 时会并发多次 set_menu，且注释承诺的「500ms 内只重建一次」不成立）
 fn schedule_rebuild(app: &AppHandle) {
-    if REBUILD_SCHEDULED.swap(true, Ordering::SeqCst) {
-        return;
+    REBUILD_REVISION.fetch_add(1, Ordering::SeqCst);
+    if REBUILD_RUNNING.swap(true, Ordering::SeqCst) {
+        return; // 已有 worker：它会在重建后比对代数决定是否再来一轮
     }
     let a = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(REBUILD_DEBOUNCE_MS)).await;
-        REBUILD_SCHEDULED.store(false, Ordering::SeqCst);
-        if let Err(e) = rebuild_menu(&a).await {
-            tracing::warn!("托盘菜单刷新失败: {e}");
+        let mut seen;
+        loop {
+            tokio::time::sleep(Duration::from_millis(REBUILD_DEBOUNCE_MS)).await;
+            seen = REBUILD_REVISION.load(Ordering::SeqCst);
+            if let Err(e) = rebuild_menu(&a).await {
+                tracing::warn!("托盘菜单刷新失败: {e}");
+            }
+            if REBUILD_REVISION.load(Ordering::SeqCst) == seen {
+                break; // 重建期间没有新事件
+            }
+        }
+        REBUILD_RUNNING.store(false, Ordering::SeqCst);
+        // 退出窗口期（上面比对之后、标志清零之前）到达的事件会被 running=true 挡下，补一次调度
+        if REBUILD_REVISION.load(Ordering::SeqCst) != seen {
+            schedule_rebuild(&a);
         }
     });
 }

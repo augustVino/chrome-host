@@ -94,7 +94,7 @@ URL 必须 http:// 或 https:// 开头（本地校验，非法 exit 2 且请求�
 - 查看保存状态与历史代：`chrome-host env session <envId>`（当前代 / Cookie 数 / 来源实例 / 历史代）。
 - 回滚登录态到上一代：`chrome-host env session-restore <envId> <gen>`（gen 来自 env session 输出；仅回滚 Cookie 层）。
 - 需要**显式固化某个实例**的登录态（如 always 策略下反复保存、或想把当前实例状态存为基准）：`chrome-host login-profile capture <envId> --from <insId> --yes`（实例须已停止）。
-- 免登录判定链：新实例启动时注入保险库 Cookie（失败降级为空登录态，实例照常可用）；session cookie（关浏览器即失效那类）不在注入范围——此类系统免登录 = 复用 running 实例。
+- 免登录判定链：新实例启动时注入保险库 Cookie（`start` / `create` 都注入；失败降级为空登录态，实例照常可用）；session cookie 由保险库保存并在每次实例启动时注入（不是「关浏览器即失效」），`off` 策略不保存；只有注入失败（CDP 不可达）时才降级为空登录态。
 - 环境级策略可调：`env create/update --session-capture <off|first-login|always>`（默认 first-login：仅首个实例退出时保存）。
 
 ### 5. 页面操控（chrome-host page 命令族）
@@ -102,10 +102,10 @@ URL 必须 http:// 或 https:// 开头（本地校验，非法 exit 2 且请求�
 操控命令直连应用 API——**本地与远程接入（exit 10）均直接可用，无需拿 CDP 端口或代理凭证**。`<tab>` 是 `instance tabs` 输出的 targetId 唯一前缀（如 `6BE8AB81`）；单标签实例可省略，多标签缺省会报 `PAGE_TAB_AMBIGUOUS` 并列出全部 tab 供选择。
 
 ```bash
-chrome-host page snap    <id> [tab] [-c|-i|-d N|-u|-s sel]  # 可访问性树 + @eN 引用 + [hover] 提示（操作循环起点；flags：-c 压缩 / -i 只看可交互 / -d 深度 / -u 链接 url / -s 只快照某选择器子树）
+chrome-host page snap    <id> [tab] [-c|-i|-d N|-u|-s sel]  # 可访问性树 + @eN 引用 + [hover] 提示（操作循环起点；flags：-c 压缩 / -i 只看可交互 / -d 深度 / -u 链接 url / -s 只渲染某选择器子树——@eN 表仍为全树，子树外引用照常可用；flags 只影响输出不降成本）
 chrome-host page click   <id> <sel|@eN> [--double|--right] [--tab t]  # 原生输入点击（非 el.click()；--double 双击 / --right 右键）
 chrome-host page fill    <id> <sel|@eN> <value> [--tab t]  # 聚焦+清空+输入+回读校验（表单用它，别 eval 手写）
-chrome-host page press   <id> <key> [--target <sel|@eN>] [--tab t]  # Enter/Tab/箭头/F1-F12/Control+A 组合键
+chrome-host page press   <id> <key> [--target <sel|@eN>] [--tab t]  # Enter/Tab/箭头/F1-F12/Control+A 组合键（F5 等浏览器快捷键不触发浏览器动作，刷新用 page reload）
 chrome-host page hover   <id> <sel|@eN> [--tab t]      # 悬停（mouseMoved；展开后重 snap 拿新引用）
 chrome-host page scroll  <id> [sel|@eN] <dx> <dy> [--tab t]  # 滚动：有目标滚元素，无目标滚页面（像素可负）
 chrome-host page drag    <id> <from> <to> [--tab t]   # 拖拽（滑块/排序/拖放；弧线轨迹；两端点同帧）
@@ -121,16 +121,18 @@ chrome-host page screenshot <id> [sel|@eN] [--full] [--out f] [--tab t]  # 视�
 chrome-host page pdf     <id> [--out f] [--landscape] [--paper-width 8.5] [--paper-height 11] [--tab t]  # 整页 PDF
 chrome-host page diff    <id> [t] [-s sel] [-c] [-d n] [--baseline-file f]  # 快照文本 diff：当前 snap ↔ 上次基线（滚动更新）；quiet 输出 changed 布尔
 chrome-host page diff-shot <id> --baseline-file <png> [--full] [--tab t] [--out f]  # 像素 diff：基线 png ↔ 当前截图；--out 落差异图（红标+灰阶）
-chrome-host page profiler-start <id> [t] [--categories "a,b"]  # 启动性能采样（Chrome tracing；不占串行锁；重复 → 409）
-chrome-host page profiler-stop  <id> [--out f.json]  # 停止采样并落盘 traceEvents JSON（缺省 <id>-trace.json）
-chrome-host page record-start <id> <file> [--fps n] [--cursor] [--tab t]  # 启动录屏（file 扩展名定容器 .webm/.mp4；缺 ffmpeg → 422；录制期间其他命令正常可用）
-chrome-host page record-stop  <id> [--status] [--out]  # 停止录屏落盘（编码收尾数秒；--cursor 时视频含合成光标轨迹）
+chrome-host page profiler-start <id> [t] [--categories "a,b"]  # 启动性能采样（Chrome tracing；不占串行锁；与录屏互斥；重复 → 409）
+chrome-host page profiler-stop  <id> [--out f.json]  # 停止采样并落盘 traceEvents JSON（缺省 <id>-trace.json；相对路径按 CLI 当前目录解析；输出若带 warning/lagged 行 = trace 残缺）
+chrome-host page record-start <id> <file> [--fps n] [--cursor] [--tab t]  # 启动录屏（file 扩展名定容器 .webm/.mp4，相对路径按 CLI 当前目录解析；缺 ffmpeg → 422；录制期间其他命令正常可用；与 profiler 互斥；--cursor 大视口/高 DPR 下 CPU 不足会报 encoder lag 失败）
+chrome-host page record-stop  <id> [--status]  # 停止录屏落盘（编码收尾数秒；--cursor 时视频含合成光标轨迹）
+chrome-host page intercept-set <id> --rules '<json>'|--rules @rules.json [--tab t]  # 拦截规则整表下发（mock/setHeaders/block；'[]' = 清空；连接重建即失效）
+chrome-host page intercept-get <id> [--tab t]  # 拦截状态：规则命中/剩余/活跃表 + 干预记录 journal
 chrome-host page emulate <id> --preset iphone-14|... | --viewport WxH [--user-agent UA] | --off [--tab t]  # 设备仿真（仅作用该 tab）
 chrome-host page eval    <id> <expr> [--tab t]         # 执行 JS（优先用上面的原语，eval 是逃生舱）
 chrome-host page raw     <id> <method> [json] [--tab t] [--browser]  # 任意 CDP 命令透传（最高权限逃生舱，未覆盖场景用）
 chrome-host page html    <id> [selector] [--tab t]     # 页面/元素 HTML
 chrome-host page clickxy <id> <x> <y> [--tab t]        # 视口 CSS 像素坐标点击（跨域 iframe 用它+type）
-chrome-host page type    <id> <text> [--tab t]         # 焦点处输入（clickxy 点入跨域 iframe 后用它）
+chrome-host page type    <id> <text> [--tab t]         # 焦点处输入（整段插入，换行/制表符走真按键；clickxy 点入跨域 iframe 后用它）
 chrome-host page loadall <id> <sel> [--interval 1.5s] [--tab t]  # 反复点"加载更多"直到消失
 chrome-host page dialogs <id> [--tab t] [--since N]    # 自动接管的弹窗历史（近 32 条）
 chrome-host page download-wait <id> [--timeout-ms 30000] [--tab t]  # 等下一次下载完成（命令式：先调它再 click 触发；落盘实例 profile/downloads/）
@@ -142,11 +144,11 @@ chrome-host page upload <id> <sel|@eN> <主机绝对路径> [--tab t]  # 文件�
 
 关键约定（断链几乎都出在这里）：
 
-- **元素定位优先 @eN 引用**：snap 给可交互节点（button/link/textbox/checkbox…）编号输出 `- button "提交" @e3`，click/fill/press 直接吃引用，比 CSS 选择器稳（不受 CSS-in-JS hash、动态列表位移影响）。引用是 **durable** 的：SPA 同文档局部刷新/pushState 后旧 @eN 仍可用（同节点直接命中，节点换新时按 role/name 唯一匹配恢复）；只有报 `PAGE_REF_STALE`（节点已随导航/替换死亡且恢复无果）才需要重新 snap——此时重 snap 再操作，不要对旧引用重试。快照 meta 有 `removedRefs`（本次消失的旧引用）时说明页面删了节点，旧引用需对表。
+- **元素定位优先 @eN 引用**：snap 给可交互节点（button/link/textbox/checkbox…）编号输出 `- button "提交" @e3`，click/fill/press 直接吃引用，比 CSS 选择器稳（不受 CSS-in-JS hash、动态列表位移影响）。引用是 **durable** 的：SPA 同文档局部刷新/pushState 后旧 @eN 仍可用（同节点直接命中，节点换新时按 role/name 唯一匹配恢复）；只有报 `PAGE_REF_STALE`（节点已随导航/替换死亡且恢复无果）才需要重新 snap——此时重 snap 再操作，不要对旧引用重试。`-s sel` 子树快照**只裁剪渲染输出**，@eN 表仍为全树，之前拿到的子树外引用照常可用，不必为此重 snap。快照 meta 有 `removedRefs`（本次消失的旧引用）时说明页面删了节点，旧引用需对表；`cursorScan: skipped`（任一帧——含跨域 iframe——元素 >20000）说明超大页面跳过了 cursor 扫描，display:none 的原生 checkbox/radio 的 label 不会被提升为可点行——这类控件此时要用 CSS 选择器而非依赖 snap 行。
 - **[hover] / [hover-reveal] 提示（菜单类页面必看）**：snap 会静态扫描页面 CSS 的 :hover 规则，在行尾标记两类元素——`- button "菜单" @e1 [hover]` = 悬停它有反应（用 `page hover @e1` 悬停），`- button "子项" @e2 [hover-reveal]` = 它藏在某 hover 展开区里（先 `page hover` 触发器再重 snap 拿展开后的新引用）。没有标记 ≠ 确认无 hover（响应 meta 的 hoverScan: ok|truncated|skipped|error 披露扫描完整性，truncated=可能漏看）。
-- **截图/PDF/仿真/diff/profiler**：`page screenshot` 带选择器或 @eN 截该元素（不滚动页面，跨行元素取完整包围盒），不带截当前视口；`page pdf` 整页导出（默认 Letter 纵向带背景）；`page emulate --preset iphone-14` 模拟设备视口+UA+触控（仅该 tab，`--off` 恢复，重复 emulate=覆盖）。回归比对用 diff 族：`page diff` 比较两次访问的快照文本（无 --baseline-file 时自动滚基线，@eN 记号漂移也算变化），`page diff-shot --baseline-file png.png` 做像素级比对（尺寸不一致会披露 dimensionMismatch）。页面卡顿排查用 `page profiler-start` → 操作页面 → `page profiler-stop --out trace.json`（Perfetto 可打开；采样期间其他命令正常可用）。
+- **截图/PDF/仿真/diff/profiler**：`page screenshot` 带选择器或 @eN 截该元素（不滚动页面，跨行元素取完整包围盒），不带截当前视口；`page pdf` 整页导出（默认 Letter 纵向带背景）；`page emulate --preset iphone-14` 模拟设备视口+UA+触控（仅该 tab，`--off` 恢复，重复 emulate=覆盖）。回归比对用 diff 族：`page diff` 比较两次访问的快照文本（无 --baseline-file 时自动滚基线，@eN 记号漂移也算变化），`page diff-shot --baseline-file png.png` 做像素级比对（尺寸不一致会披露 dimensionMismatch）。页面卡顿排查用 `page profiler-start` → 操作页面 → `page profiler-stop --out trace.json`（Perfetto 可打开；采样期间其他命令正常可用；**与录屏互斥**——两者同时跑会让 trace 收集溢出，先停一个再起另一个；stop 输出若带 `warning`/`lagged` 行说明 trace 残缺；报 `PAGE_PROFILER_INCOMPLETE`（exit 5）= 事件流溢出吞掉完成信号、本地运行态已终结，直接重新 start 即可，勿反复 stop）。
 - **弹窗已自动接管**：页面 alert/confirm/prompt/beforeunload 由应用自动 accept（beforeunload=放行离开，prompt 提交默认文本），不阻塞命令；命令期间弹过的窗以 `dialogs_seen` 附在输出里，`page dialogs` 查历史。
-- **错误看 [PAGE_*] 前缀分支处置**，不解析文案：`PAGE_ELEMENT_BLOCKED`（被浮层遮挡，先处理遮挡）/ `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_REF_NOT_FOUND`·`PAGE_REF_STALE`（重 snap）/ `PAGE_TARGET_NOT_FILLABLE` / `PAGE_FILL_VALUE_MISMATCH`（写入可能部分生效，先观察再重试）/ `PAGE_WAIT_TIMEOUT` / `PAGE_DISPATCH_FAILED`（附 effect_state：none=未发出可重试，unknown=已发出禁盲目重试；click/drag 链一律保守 unknown）/ `PAGE_SELECT_NO_OPTION`（检查选项拼写，message 列出可用项）/ `PAGE_DRAG_CROSS_FRAME`（drag 两端点改同帧目标）/ `PAGE_TAB_AMBIGUOUS`（多 tab，带列表重选）。
+- **错误看 [PAGE_*] 前缀分支处置**，不解析文案：`PAGE_ELEMENT_BLOCKED`（被浮层遮挡，先处理遮挡）/ `PAGE_ELEMENT_NOT_VISIBLE`（目标不可见，hover/tap/check 同码）/ `PAGE_ELEMENT_DISABLED` / `INVALID_REQUEST` 且 message 为 `Invalid selector` / `selector 非法`（**选择器语法错误，不是元素不存在**——修选择器，不要反复 snap 找）/ `PAGE_REF_NOT_FOUND`·`PAGE_REF_STALE`（重 snap）/ `PAGE_TARGET_NOT_FILLABLE` / `PAGE_FILL_VALUE_MISMATCH`（写入可能部分生效，先观察再重试）/ `PAGE_WAIT_TIMEOUT` / `PAGE_DISPATCH_FAILED`（press/type/tap/click 的 Input 派发失败同码；附 effect_state：none=未发出可重试，unknown=已发出禁盲目重试；kit 链一律保守 unknown）/ `PAGE_SELECT_NO_OPTION`（检查选项拼写，message 列出可用项）/ `PAGE_SELECT_AMBIGUOUS`（value 与另一选项文本重合，换唯一 value）/ `PAGE_DRAG_CROSS_FRAME`（drag 两端点改同帧目标）/ `PAGE_TAB_AMBIGUOUS`（message 列出候选 targetId，带列表重选）。
 - **跨域 iframe（OOPIF）**：snap 已内嵌帧内容（Iframe 节点行下的缩进子树，@eN 跨帧连续编号），click/fill/press 对帧内 @eN 直接可用（kit 解析链自动路由到帧会话）；CSS 选择器仍只查主 frame，帧内 selector 找不到时改用 @eN；帧内容换掉后旧帧内 ref 解析失败报 `PAGE_REF_STALE`（重新 snap）；坐标级兑底（clickxy+type）仍可用。
 - **文件下载/上传**：下载是**命令式等待**——先 `page download-wait` 挂住，再另行 `page click` 点下载链接（等待不阻塞 click），返回落盘路径/大小（目录 = 实例 profile 的 `downloads/`，随实例删除清理）；`page downloads` 查终态记录环（失败/已消费都在）。上传 `page upload` 吃 @eN 或选择器，主机路径**必须物理绝对路径**（macOS 的 /tmp、/var 是软链会被拒，改传 /private/tmp/... 形态）；非 input[type=file] → 422。超时（409 PAGE_DOWNLOAD_TIMEOUT）= 无下载发生，与失败（500 PAGE_DOWNLOAD_FAILED）严格区分；drop 拖拽上传不支持。
 - **无主对话框卡死（罕见）**：对话框在应用无连接期间弹出（如应用重启前埋的 setTimeout alert）时，CDP 通道不认识它——命令大面积超时但 `page dialogs` 无记录。恢复：`chrome-host page raw <id> "Page.navigate" '{"url":"<当前页>"}' --tab <t>`（强制导航丢弃对话框），或让用户在浏览器窗口点掉。
@@ -158,7 +160,7 @@ chrome-host page upload <id> <sel|@eN> <主机绝对路径> [--tab t]  # 文件�
 页面报错/白屏/接口失败时，**实例在后台持续记录 console 与全部请求**（环形缓冲，进程内态）——直接查历史即可，重新加载页面会破坏现场（spa 状态丢失、错误可能不再复现）：
 
 ```bash
-chrome-host instance console  <insId> --level error        # JS 错误（含 unhandledrejection）
+chrome-host instance console  <insId> --level error        # JS 错误（含未捕获异常/unhandledrejection，SOURCE=exception）
 chrome-host instance network  <insId> --failed-only        # 失败请求或 HTTP ≥400（table 含 BODY 列 = bodyState）
 chrome-host instance network-body <insId> <requestId> [--offset N]  # 读响应体（已脱敏；分页续读看 truncated）
 chrome-host instance screenshot <insId> --out /tmp/now.png # 不动页面看当前现场（png）
@@ -168,6 +170,8 @@ chrome-host instance metrics <insId>                       # Performance 水位�
 
 选择顺序：console/network 先定位直接证据 → 需要看接口返回内容时 `network-body`（requestId 从 network 输出拿；仅 bodyState=available/partial 可读，响应已自动脱敏——敏感字段值变 [redacted] 是安全特性不是 bug）→ screenshot 看视觉现场 → metrics 拿绘制里程碑（FCP/LCP/DCL/Load）→ har 导出做完整时序分析。
 
+**`--tab` 的边界**：console/network 的 `--tab` **只匹配该 target 自身**。跨域 iframe（OOPIF）在 CDP 里是独立子 target（targetId ≠ 父页面），它发出的请求/异常归属到子 target——用父页面的 tab 过滤看不到。排「支付弹窗/广告/第三方登录 iframe 里的接口 500 或报错」时**不带 `--tab` 全量查**，按条目 `targetUrl` 分辨来源。
+
 **证据边界意识（诚实证据）**：console/network 的 `--json` 输出带 meta（dropped=环溢出丢弃数、since=采集窗口起点、live=采集是否存活、scope="completed"=进行中请求不可见）；条目的 bodyState 披露响应体可用性（available/partial/evicted/unavailable + reason）。**meta 里 dropped≠0 或 since 晚于事发时刻时，明确告知用户"证据不完整"而不是当作"没有问题"**——这不是额外负担，是防止把"没采到"误读成"没发生"。缓冲随实例重启清空；har 未采集字段以 -1/空集占位（语义见 har 顶层 _meta）。
 
 ### 7. 拦截/改写网络（Fetch 会话层动态规则）
@@ -176,10 +180,18 @@ chrome-host instance metrics <insId>                       # Performance 水位�
 
 ```bash
 # 规则集整表下发（对当前 page 连接生效，连接重建即失效）；mock 经本地 loopback 上游回源
-chrome-host page intercept set <insId> '[{"urlPattern":"https://api.foo.com/v1/*","action":{"type":"mock","status":200,"headers":{"content-type":"application/json"},"body":"{\"ok\":true}"}}]'
-chrome-host page intercept get <insId>       # 命中/剩余/干预记录
+# 规则 JSON 是**服务端 wire 形态**：每条带 id，urlPattern 在 match 嵌套下（不是扁平）
+chrome-host page intercept-set <insId> --rules '[{"id":"r1","match":{"urlPattern":"https://api.foo.com/v1/*"},"action":{"type":"mock","status":200,"headers":{"content-type":"application/json"},"body":"{\"ok\":true}"}}]'
+# 规则多/带转义时写文件更稳：
+#   cat > rules.json <<'EOF'
+#   [{"id":"r1","match":{"urlPattern":"https://api.foo.com/v1/*"},"action":{"type":"mock","status":200,"body":"{\"ok\":true}"}},
+#    {"id":"r2","match":{"urlPattern":"*://ads.example.com/*"},"action":{"type":"block"}}]
+#   EOF
+chrome-host page intercept-set <insId> --rules @rules.json
+chrome-host page intercept-get <insId>       # 规则命中/剩余/活跃表 + 干预记录 journal（--json 全量）
+chrome-host page intercept-set <insId> --rules '[]'  # 清空
 ```
-要点：一次性整表替换、应用本地决策（requestPaused 事件流内匹配，不逐请求往返）；跨任务持久的 block/redirect/headers 需求请经环境 `startupArgs` 自行加载扩展。语法与 `times`/`allowOrigin` 见 AGENT-API.md「Fetch 会话层拦截」。
+要点：一次性整表替换、应用本地决策（requestPaused 事件流内匹配，不逐请求往返）；`times` 计数在决策时、mock 上游初始化失败不回滚（journal 记 failed-then-passed 且规则视为已用）；跨任务持久的 block/redirect/headers 需求请经环境 `startupArgs` 自行加载扩展。语法与 `times`/`allowOrigin` 见 AGENT-API.md「Fetch 会话层拦截」。
 
 ### 8. 收尾
 
@@ -201,7 +213,7 @@ agent 的 shell 是非交互环境（非 TTY），缺 `--yes` 时这些命令直
 |------|------|
 | 完整命令与全局 flag 速查 | references/cli.md「命令速查」 |
 | exit 0–10 全表与处置 | references/cli.md「退出码契约」 |
-| exit 5/7 时按 `[CODE]` 细分 | references/cli.md「错误码细分决策表」 |
+| exit 非 3/6/8 时按 `[CODE]` 细分 | references/cli.md「错误码细分决策表」 |
 | page 命令族全量速查与 PAGE_* 错误码表 | references/cli.md「页面操控（page 命令族）」 |
 | 登录态自动保存 / 显式固化 / 回滚 | references/cli.md「登录态」 |
 | 远程接入原理与隧道排障 | references/cli.md「远程接入」 |
@@ -209,4 +221,4 @@ agent 的 shell 是非交互环境（非 TTY），缺 `--yes` 时这些命令直
 
 ## 评估与回归（evals/）
 
-项目内置浏览器能力评估框架（顶级 `evals/` 目录，node 零依赖）：`CARGO_TARGET_DIR=<target> node evals/cli.mjs run` 跑三类证据源（页面事件/CLI 输出标记/外部事实）× 三态判定（证据缺失 ≠ 通过）。修 page 命令族 bug 时应同步补 regression case——详见 evals/README.md。
+项目内置浏览器能力评估框架（顶级 `evals/` 目录，node 零依赖）：`cargo build -p chrome-host-cli && node evals/cli.mjs run`（CLI 自动探测 `target/debug/chrome-host`，或 `--cli <path>` 指定）跑三类证据源（页面事件/CLI 输出标记/外部事实）× 三态判定（证据缺失 ≠ 通过）。修 page 命令族 bug 时应同步补 regression case——详见 evals/README.md。

@@ -240,9 +240,12 @@ export default function SettingsPage() {
   const saveRemoteTarget = useCallback(async () => {
     if (remoteTarget === null) return;
     setSavingRemote(true);
-    await updateSettings({ remoteAccessSshTarget: remoteTarget.trim() });
+    // 错误（如目标为空 400）由 store.updateSettings 统一 Toast；按钮仅在值变化时可点，成功即反馈
+    if (await updateSettings({ remoteAccessSshTarget: remoteTarget.trim() })) {
+      showToast('ok', 'SSH 目标已保存');
+    }
     setSavingRemote(false);
-  }, [remoteTarget, updateSettings]);
+  }, [remoteTarget, updateSettings, showToast]);
 
   const toggleRemote = useCallback(() => {
     // 错误（如目标为空 400）由 store.updateSettings 统一 Toast
@@ -539,7 +542,11 @@ export default function SettingsPage() {
               开启后实例行显示 PID / CDP 端口 / Profile 目录等技术字段
             </p>
           </div>
-          <Switch checked={settings?.developerMode ?? false} onClick={() => updateSettings({ developerMode: !settings?.developerMode })} />
+          <Switch
+            checked={settings?.developerMode ?? false}
+            disabled={settings === null}
+            onClick={() => updateSettings({ developerMode: !settings?.developerMode })}
+          />
         </div>
       </section>
 
@@ -553,7 +560,7 @@ export default function SettingsPage() {
               实例 CDP 由会话代理提供，不开放额外端口。
             </p>
           </div>
-          <Switch checked={settings?.remoteAccessEnabled ?? false} onClick={toggleRemote} />
+          <Switch checked={settings?.remoteAccessEnabled ?? false} onClick={toggleRemote} disabled={settings === null} />
         </div>
         <div className="mt-3 flex gap-2">
           <input
@@ -596,11 +603,27 @@ export default function SettingsPage() {
                 <span className="size-2 shrink-0 rounded-full bg-status-stopped" />
                 <span className="text-ink-3">未启用</span>
               </>
-            ) : remoteStatus.state === 'connected' ? (
+            ) : remoteStatus.state === 'unsupported' ? (
+              // 非 unix 主机：后端不 spawn 不重试，红点 + 原因（不再落入「重连中」分支）
               <>
-                <span className="size-2 shrink-0 rounded-full bg-status-running" />
-                <span className="text-run-text">已连接 {remoteStatus.target}</span>
+                <span className="size-2 shrink-0 rounded-full bg-status-error" />
+                <span className="truncate text-status-error" title={remoteStatus.lastError ?? undefined}>
+                  {remoteStatus.lastError ?? '当前平台不支持远程接入隧道'}
+                </span>
               </>
+            ) : remoteStatus.state === 'connected' ? (
+              // connected 但本机落地监听器未就绪（17891 被占/尚未启动）：远端流量到不了本应用，黄点提示
+              remoteStatus.landingReady === false ? (
+                <>
+                  <span className="size-2 shrink-0 rounded-full bg-status-starting" />
+                  <span className="text-ink-2">已连接 {remoteStatus.target}，但本机落地监听器未就绪</span>
+                </>
+              ) : (
+                <>
+                  <span className="size-2 shrink-0 rounded-full bg-status-running" />
+                  <span className="text-run-text">已连接 {remoteStatus.target}</span>
+                </>
+              )
             ) : (
               <>
                 <span className="size-2 shrink-0 animate-pulse rounded-full bg-status-starting" />

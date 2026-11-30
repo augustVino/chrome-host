@@ -146,6 +146,10 @@ impl SettingsService {
     /// 保存时就拦下，而不是等到启动实例才报 KERNEL_NOT_READY。
     /// upstreamProxy 非空时须为 http:// 或 socks5:// 上游（否则 400
     /// UPSTREAM_PROXY_INVALID）；保存后的出口切换由 api handler 编排（同 tunnel.apply）。
+    ///
+    /// 顺序纪律：**全部校验先于第一次写入**。各 `set_*` 自取连接、逐条自动提交，没有跨连接
+    /// 事务；校验若夹在写入之间，后置 400 会留下半套已落库的新值（api handler 的上游回滚
+    /// 读到的也是已落库的新值，回滚形同虚设）。校验前置后剩余失败只有 IO 错误。
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
@@ -158,38 +162,34 @@ impl SettingsService {
         chrome_path: Option<String>,
         upstream_proxy: Option<String>,
     ) -> Result<AppSettingsView, AppError> {
-        if let Some(on) = developer_mode {
-            self.set_bool(KEY_DEVELOPER_MODE, on)?;
-        }
-        if let Some(pos) = env_label_position {
+        // ---- 校验段：只算终值，不落库；任何 400 都在这里返回 ----
+        if let Some(pos) = &env_label_position {
             if !ENV_LABEL_POSITIONS.contains(&pos.as_str()) {
                 return Err(AppError::invalid_request(format!(
                     "envLabelPosition 非法: {pos}（允许 {ENV_LABEL_POSITIONS:?}）"
                 )));
             }
-            self.set_str(KEY_ENV_LABEL_POSITION, &pos)?;
         }
-        if let Some(color) = env_label_color {
+        if let Some(color) = &env_label_color {
             if !ENV_LABEL_COLORS.contains(&color.as_str()) {
                 return Err(AppError::invalid_request(format!(
                     "envLabelColor 非法: {color}（允许 {ENV_LABEL_COLORS:?}）"
                 )));
             }
-            self.set_str(KEY_ENV_LABEL_COLOR, &color)?;
         }
-        if let Some(url) = default_start_url {
-            let url = validate_start_url(&url)?;
-            self.set_str(KEY_DEFAULT_START_URL, &url)?;
+        let default_start_url = default_start_url.as_deref().map(validate_start_url).transpose()?;
+        let chrome_path = chrome_path.as_deref().map(validate_chrome_path).transpose()?;
+        let upstream_proxy = upstream_proxy.as_deref().map(validate_upstream_proxy).transpose()?;
+        // 非 unix 主机无法运行守尸包裹（/bin/sh + socketpair + 进程组）：开启一律拒绝，
+        // 而不是让 supervise 进入无限重连。已开启（数据目录迁移）时改 target 不受影响
+        #[cfg(not(unix))]
+        if remote_access_enabled == Some(true) {
+            return Err(AppError::business(
+                400,
+                "REMOTE_ACCESS_UNSUPPORTED",
+                "当前平台不支持远程接入隧道（仅 macOS/Linux 主机）",
+            ));
         }
-        if let Some(path) = chrome_path {
-            let path = validate_chrome_path(&path)?;
-            self.set_str(KEY_CHROME_PATH, &path)?;
-        }
-        if let Some(raw) = upstream_proxy {
-            let raw = validate_upstream_proxy(&raw)?;
-            self.set_str(KEY_UPSTREAM_PROXY, &raw)?;
-        }
-        // ---- 远程接入：前置校验 → 写入（顺序保证失败时不落半套状态）----
         let incoming_target = remote_access_ssh_target
             .as_deref()
             .map(validate_ssh_target)
@@ -214,6 +214,27 @@ impl SettingsService {
                 ));
             }
         }
+
+        // ---- 写入段：校验已全部通过，逐项落库（无跨连接事务，剩余失败只有 IO 错误）----
+        if let Some(on) = developer_mode {
+            self.set_bool(KEY_DEVELOPER_MODE, on)?;
+        }
+        if let Some(pos) = env_label_position {
+            self.set_str(KEY_ENV_LABEL_POSITION, &pos)?;
+        }
+        if let Some(color) = env_label_color {
+            self.set_str(KEY_ENV_LABEL_COLOR, &color)?;
+        }
+        if let Some(url) = default_start_url {
+            self.set_str(KEY_DEFAULT_START_URL, &url)?;
+        }
+        if let Some(path) = chrome_path {
+            self.set_str(KEY_CHROME_PATH, &path)?;
+        }
+        if let Some(raw) = upstream_proxy {
+            self.set_str(KEY_UPSTREAM_PROXY, &raw)?;
+        }
+        // 远程接入：校验已在前段完成，此处只写入
         if let Some(target) = incoming_target {
             self.set_str(KEY_REMOTE_ACCESS_SSH_TARGET, &target)?;
         }
@@ -442,6 +463,54 @@ mod tests {
         }
         s.update(None, None, None, None, None, None, None, Some("".into())).unwrap();
         assert_eq!(s.get().unwrap().upstream_proxy, "", "空串 = 清除回直连");
+    }
+
+    /// 多字段 PUT 的后置校验失败（远程接入不变量排在 upstream 写入之后）：任一 400 都不得
+    /// 留下半套状态——developerMode / upstreamProxy 必须仍是旧值。此前校验夹在写入之间，
+    /// 前置字段先落库、api handler 的上游回滚读到的也是新值，回滚形同虚设
+    #[test]
+    fn validation_failure_leaves_no_partial_state() {
+        let s = setup();
+        s.update(Some(false), None, None, None, None, None, None, None).unwrap();
+        s.update(None, None, None, None, None, None, None, Some("http://127.0.0.1:8899".into()))
+            .unwrap();
+        let before = s.get().unwrap();
+
+        // 同一次请求：developerMode + upstreamProxy + 开启远程接入但未配 sshTarget
+        let err = s.update(
+            Some(true),
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+            Some("http://127.0.0.1:9999".into()),
+        )
+        .unwrap_err();
+        assert_eq!((err.status(), err.code()), (400, "REMOTE_ACCESS_TARGET_INVALID"));
+        let after = s.get().unwrap();
+        assert!(!after.developer_mode, "前置字段不得先落库");
+        assert_eq!(after.upstream_proxy, "http://127.0.0.1:8899", "upstream 不得落新值");
+        assert_eq!(after, before, "整份设置与请求前一致");
+
+        // 已开启远程接入时置空目标（唯一后置 400 点）同样不得动其他字段
+        s.update(None, None, None, None, Some(true), Some("user@example.com".into()), None, None)
+            .unwrap();
+        let before = s.get().unwrap();
+        let err = s.update(
+            Some(false),
+            Some("top-right".into()),
+            None,
+            None,
+            None,
+            Some("".into()),
+            None,
+            Some("socks5://127.0.0.1:1080".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "REMOTE_ACCESS_TARGET_INVALID");
+        assert_eq!(s.get().unwrap(), before, "置空目标被拒时其他字段一律不变");
     }
 
     /// chromePath：默认空（= 自动探测）→ 已存在文件可写入并去空白 → 目录/不存在路径

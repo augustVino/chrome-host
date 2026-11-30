@@ -77,7 +77,7 @@ pub enum Commands {
     },
     /// 页面控制（snap 拿 @eN 引用 → click/fill/press 操作 → 变化后重 snap）
     Page {
-        /// page 子命令（snap/click/fill/press/wait/dialogs/eval/html/clickxy/loadall/type）
+        /// page 子命令（30+ 个，迭代频繁；清单见 `chrome-host page --help`）
         #[command(subcommand)]
         command: page::PageCommands,
     },
@@ -87,9 +87,9 @@ pub enum Commands {
         #[command(subcommand)]
         command: extension::ExtensionCommands,
     },
-    /// 登录态生命周期管理（launch → 人工登录 → capture 捕获快照 → create 的实例自动克隆）
+    /// 登录态生命周期管理（人工登录 → capture 捕获快照 → create 的实例自动克隆）
     LoginProfile {
-        /// login-profile 子命令（list/get/launch/capture/reset）
+        /// login-profile 子命令（list/get/capture/reset）
         #[command(subcommand)]
         command: login_profile::LoginProfileCommands,
     },
@@ -282,6 +282,8 @@ mod tests {
 
     /// 非 TTY 且无 --yes：直接拒绝（exit 2 语义），不读输入。
     /// 真实进程中该分支来自 `stdin().is_terminal()`（管道 / CI 恒为 false）。
+    /// 不在此调用真实的 `confirm_or_yes`：它按进程 stdin 判 TTY，开发者在本机终端里跑
+    /// `cargo test` 时 stdin 就是 TTY，会打印提示并阻塞等输入（整套测试挂起）
     #[test]
     fn non_tty_without_yes_is_rejected() {
         let err = confirm(false, false, "").unwrap_err();
@@ -289,8 +291,6 @@ mod tests {
             matches!(&err, CliError::Local(m) if m.contains("--yes")),
             "应提示需要 --yes，实际 {err:?}"
         );
-        let err = confirm_or_yes(&globals(false), "确认?").unwrap_err();
-        assert!(matches!(err, CliError::Local(_)));
     }
 
     /// TTY 交互分支（输入注入）：y/yes 放行，其余含空行（默认 N）一律取消。

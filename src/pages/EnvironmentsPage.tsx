@@ -22,7 +22,7 @@ import {
 } from '../components/ui';
 import { Odometer } from '../components/Odometer';
 import { gsap, Flip, useGSAP } from '../motion/gsap';
-import { qMode } from '../motion/quality';
+import { AMB, qMode } from '../motion/quality';
 import { enterDelay, useFlipOnChange, useGhostList, usePageEnter, useTilt, type GhostItem } from '../motion/hooks';
 import { markLaunch, setPendingFlip } from '../motion/launch';
 
@@ -108,7 +108,7 @@ function EnvCard({ g, instances, loaded, busy, onNew, onDelete, onRelease }: {
     },
     { dependencies: [g.leaving], scope: li },
   );
-  // 运行中：描边光环旋转
+  // 运行中：描边光环旋转（无限 tween 挂 AMB：失焦 / 隐藏 / static 随常驻时间线暂停，DESIGN §3.2）
   useGSAP(
     () => {
       const c = card.current;
@@ -116,7 +116,7 @@ function EnvCard({ g, instances, loaded, busy, onNew, onDelete, onRelease }: {
       if (!c || !e) return;
       if (run > 0) {
         gsap.to(e, { autoAlpha: 1, duration: 0.7 });
-        if (qMode() !== 'static') gsap.fromTo(c, { '--ang': '0deg' }, { '--ang': '360deg', duration: 7, repeat: -1, ease: 'none' });
+        if (qMode() !== 'static') AMB.fromTo(c, { '--ang': '0deg' }, { '--ang': '360deg', duration: 7, repeat: -1, ease: 'none' }, 0);
       } else {
         gsap.to(e, { autoAlpha: 0, duration: 0.7 });
       }
@@ -362,9 +362,10 @@ export default function EnvironmentsPage() {
   };
 
   const remove = async (id: string, name: string, running: number) => {
+    // 计数用后端 list_summary 的 runningInstances（已含 starting）；执行体无条件 stop-all
     if (!(await confirmDeleteEnv(name, running))) return;
     try {
-      await deleteEnv(id, running);
+      await deleteEnv(id);
       showToast('ok', '环境已删除');
     } catch (e) {
       showToast('err', errorText(e));
@@ -548,6 +549,14 @@ export default function EnvironmentsPage() {
       </div>
 
       <Modal open={creating} title="Add Environment" onClose={() => setCreating(false)}>
+        {/* 包 form：名称框按 Enter 即可提交（隐式提交），与鼠标点「创建」等价 */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!form.name.trim() || submitting) return;
+            void submit();
+          }}
+        >
         <Field label="名称">
           <input
             className={inputCls}
@@ -594,13 +603,14 @@ export default function EnvironmentsPage() {
           </Field>
         )}
         <div className="mf">
-          <button className={btnGhost} onClick={() => setCreating(false)}>
+          <button type="button" className={btnGhost} onClick={() => setCreating(false)}>
             取消
           </button>
-          <button className={btnPrimary} disabled={!form.name.trim() || submitting} onClick={submit}>
+          <button type="submit" className={btnPrimary} disabled={!form.name.trim() || submitting}>
             {submitting ? '创建中…' : '创建'}
           </button>
         </div>
+        </form>
       </Modal>
     </div>
   );

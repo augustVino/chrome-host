@@ -1,8 +1,9 @@
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
+use super::query::AppQuery;
 use serde_json::json;
 
 use crate::error::AppError;
@@ -161,7 +162,9 @@ pub struct ConsoleQuery {
     pub level: Option<String>,
     /// 缺省 100，上限 1000
     pub limit: Option<usize>,
-    /// 按 tab 过滤（targetId，由 GET tabs 获得）；环中存在无归属条目时降级全量
+    /// 按 tab 过滤（targetId，由 GET tabs 获得）；环中存在无归属条目时降级全量。
+    /// 只匹配该 target 自身：跨域 iframe（OOPIF）是独立子 target，其 console/network
+    /// 需不带 tab 全量查
     pub tab: Option<String>,
 }
 
@@ -169,7 +172,7 @@ pub struct ConsoleQuery {
 pub async fn console(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<ConsoleQuery>,
+    AppQuery(q): AppQuery<ConsoleQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let view = state
         .diagnostics
@@ -183,7 +186,9 @@ pub struct NetworkQuery {
     #[serde(rename = "failedOnly", default)]
     pub failed_only: bool,
     pub limit: Option<usize>,
-    /// 按 tab 过滤（targetId，由 GET tabs 获得）；环中存在无归属条目时降级全量
+    /// 按 tab 过滤（targetId，由 GET tabs 获得）；环中存在无归属条目时降级全量。
+    /// 只匹配该 target 自身：跨域 iframe（OOPIF）是独立子 target，其 console/network
+    /// 需不带 tab 全量查
     pub tab: Option<String>,
 }
 
@@ -191,7 +196,7 @@ pub struct NetworkQuery {
 pub async fn network(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<NetworkQuery>,
+    AppQuery(q): AppQuery<NetworkQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let view = state
         .diagnostics
@@ -213,7 +218,7 @@ pub struct NetworkBodyQuery {
 pub async fn network_body(
     State(state): State<ApiState>,
     Path((id, request_id)): Path<(String, String)>,
-    Query(q): Query<NetworkBodyQuery>,
+    AppQuery(q): AppQuery<NetworkBodyQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let view = state
         .diagnostics
@@ -233,7 +238,7 @@ pub struct MetricsQuery {
 pub async fn metrics(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<MetricsQuery>,
+    AppQuery(q): AppQuery<MetricsQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let view = state.diagnostics.metrics(&id, q.tab.as_deref()).await?;
     Ok(Json(view))

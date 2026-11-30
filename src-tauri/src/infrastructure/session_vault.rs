@@ -10,16 +10,23 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
+/// tmp 文件名序号（P3 并发双写修复）：stop 主路径与 reconciler 关窗/stop-all
+/// 可对同一实例并发导出，固定 tmp 名会让败者的清理删掉胜者刚 rename 好的导出
+/// （详见 write_instance_export）
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// 保险库历史保留代数
 pub const MAX_GENERATIONS: usize = 5;
 
-/// CDP Cookie 记录（Storage.getCookies 返回项的最小子集；
-/// 字段与 Storage.setCookies 入参同构，注入时原样回传）
+/// CDP Cookie 记录（Storage.getCookies 返回项；
+/// 字段与 Storage.setCookies 入参同构，注入时原样回传）。
+/// 容器级 `default`：旧保险库文件缺新增字段时走 Default，反序列化不失败
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CookieRecord {
@@ -27,13 +34,23 @@ pub struct CookieRecord {
     pub value: String,
     pub domain: String,
     pub path: String,
-    /// CDP 语义：unix 秒；-1 = 会话 Cookie（仅存在于内存，正是文件层拿不到的部分）
-    pub expires: f64,
+    /// CDP 语义：unix 秒；-1 = 会话 Cookie（仅存在于内存，正是文件层拿不到的部分）。
+    /// CDP 文档注明可为 null（±Inf），serde 对显式 null 报错——旧实现为 f64 时该条被
+    /// filter_map 静默丢弃；改 Option 后 null → None → 注入时省略 expires（与会话 cookie 同路径）
+    pub expires: Option<f64>,
     pub http_only: bool,
     pub secure: bool,
     pub session: bool,
     /// "Strict" | "Lax" | "None"
     pub same_site: Option<String>,
+    /// CHIPS 分区 cookie 的分区键（`{ topLevelSite, hasCrossSiteAncestor }`）；丢弃会把分区 cookie
+    /// 注入成非分区（作用域被放大或被拒）
+    pub partition_key: Option<serde_json::Value>,
+    /// "Low" | "Medium" | "High"
+    pub priority: Option<String>,
+    /// "Unset" | "NonSecure" | "Secure"
+    pub source_scheme: Option<String>,
+    pub source_port: Option<i64>,
 }
 
 /// 保险库内容（当前版本与历史代同构）
@@ -72,8 +89,9 @@ pub fn parse_cdp_cookies(result: &serde_json::Value) -> Vec<CookieRecord> {
 /// CookieRecord → Storage.setCookies 的 CookieParam（纯函数）。
 /// 两个协议差异（真机实测）：
 /// - `session` 是 getCookies 的输出字段，CookieParam 不接受，必须剔除；
-/// - 会话 cookie（expires ≤ 0）应**省略 expires 字段**，传 -1 会被拒 -32602；
+/// - 会话 cookie（expires ≤ 0 / null）应**省略 expires 字段**，传 -1 会被拒 -32602；
 /// - sameSite "Unspecified" 不在 CookieParam 枚举内，剔除。
+/// 保真回传：partitionKey / priority / sourceScheme / sourcePort 原样透传（CookieParam 均接受）。
 pub fn to_set_cookie_params(cookies: &[CookieRecord]) -> Vec<serde_json::Value> {
     cookies
         .iter()
@@ -86,13 +104,27 @@ pub fn to_set_cookie_params(cookies: &[CookieRecord]) -> Vec<serde_json::Value> 
                 "secure": c.secure,
                 "httpOnly": c.http_only,
             });
-            if c.expires > 0.0 {
-                v["expires"] = serde_json::json!(c.expires);
+            if let Some(e) = c.expires {
+                if e > 0.0 {
+                    v["expires"] = serde_json::json!(e);
+                }
             }
             if let Some(s) = &c.same_site {
                 if s != "Unspecified" && !s.is_empty() {
                     v["sameSite"] = serde_json::json!(s);
                 }
+            }
+            if let Some(pk) = &c.partition_key {
+                v["partitionKey"] = pk.clone();
+            }
+            if let Some(p) = &c.priority {
+                v["priority"] = serde_json::json!(p);
+            }
+            if let Some(s) = &c.source_scheme {
+                v["sourceScheme"] = serde_json::json!(s);
+            }
+            if let Some(port) = c.source_port {
+                v["sourcePort"] = serde_json::json!(port);
             }
             v
         })
@@ -196,7 +228,9 @@ pub fn restore(env_dir: &Path, generation: i64) -> Result<SessionVault, AppError
     write_new(env_dir, restored.cookies, restored.source_instance_id)
 }
 
-/// 实例私有导出读写
+/// 实例私有导出写入：tmp + rename 原子落盘（与 write_new 同纪律）。stop 主路径与 reconciler
+/// 关窗检测 / stop-all 并发时两条路径各写一次，truncate 直写会让 read_instance_export 在半写
+/// 窗口解析失败 → 按「无导出」静默跳过 promote
 pub fn write_instance_export(path: &Path, instance_id: &str, cookies: &[CookieRecord]) -> Result<(), AppError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?; // 实例目录正常已存在，防御性创建
@@ -207,7 +241,26 @@ pub fn write_instance_export(path: &Path, instance_id: &str, cookies: &[CookieRe
         cookies: cookies.to_vec(),
     };
     let bytes = serde_json::to_vec(&export)?;
-    write_0600(path, &bytes)?;
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    // tmp 名带进程内唯一序号（P3 并发双写修复）：固定名下 A 写 tmp → B 截断重写
+    // 同一 tmp → A rename 成功 → B rename ENOENT → B 的失败收尾按路径删
+    // "残留"——删掉的是 A 刚落好的本轮导出，promote 无导出跳过（session cookie
+    // 丢失）。唯一名保证败者只清自己的 tmp
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.tmp",
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    // 唯一 tmp 名失去旧固定名的「下写者截断重写」自愈性——写失败也必须清自己的
+    // 残留（0600 含 Cookie 文件），否则随失败次数永久累积
+    if let Err(e) = write_0600(&tmp, &bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        // 清理自己的 tmp（路径唯一，不会误删并发写者的文件）；错误细节经 #[from] 保留
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -216,11 +269,18 @@ pub fn read_instance_export(path: &Path) -> Option<InstanceCookieExport> {
     serde_json::from_str(&data).ok()
 }
 
-/// 清空保险库（当前 + 全部历史）。best-effort：不存在视为成功。
+/// 清空保险库（当前 + 全部历史）。不存在视为成功；其它 IO 错误（权限 / 目录被占用）
+/// 如实上报——静默吞掉会「报成功但历史代（旧凭据）残留」
 pub fn clear(env_dir: &Path) -> Result<(), AppError> {
-    let _ = std::fs::remove_file(env_dir.join("session-vault.json"));
-    let _ = std::fs::remove_file(env_dir.join(".session-vault.json.tmp"));
-    let _ = std::fs::remove_dir_all(env_dir.join("session-vault-history"));
+    let ignore_not_found = |r: std::io::Result<()>| -> Result<(), AppError> {
+        match r {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    };
+    ignore_not_found(std::fs::remove_file(env_dir.join("session-vault.json")))?;
+    ignore_not_found(std::fs::remove_file(env_dir.join(".session-vault.json.tmp")))?;
+    ignore_not_found(std::fs::remove_dir_all(env_dir.join("session-vault-history")))?;
     Ok(())
 }
 
@@ -271,6 +331,54 @@ mod tests {
         assert_eq!(out[0].name, "a");
         assert!(out[0].http_only);
         assert_eq!(out[0].same_site.as_deref(), Some("Lax"));
+        assert_eq!(out[0].expires, Some(123.0));
+    }
+
+    /// CDP 文档：expires 可为 null（±Inf）。旧实现 f64 对 null 反序列化失败 → 该条被静默丢弃；
+    /// Option 后 null → None，Cookie 不丢，注入时省略 expires
+    #[test]
+    fn parse_keeps_cookie_with_null_expires() {
+        let result = serde_json::json!({ "cookies": [
+            { "name": "n", "value": "1", "domain": "a.com", "path": "/",
+              "expires": null, "httpOnly": false, "secure": false, "session": true },
+            { "name": "neg", "value": "1", "domain": "a.com", "path": "/", "expires": -1 },
+        ]});
+        let out = parse_cdp_cookies(&result);
+        assert_eq!(out.len(), 2, "expires null / -1 都不得丢条");
+        assert_eq!(out[0].expires, None);
+        assert_eq!(out[1].expires, Some(-1.0));
+        let params = to_set_cookie_params(&out);
+        assert!(params[0].get("expires").is_none(), "null expires 注入时省略");
+        assert!(params[1].get("expires").is_none(), "-1（会话）注入时省略");
+    }
+
+    /// 字段保真：partitionKey / priority / sourceScheme / sourcePort 解析保留并原样回传；
+    /// 旧保险库文件缺这些字段时按 Default 解析不失败
+    #[test]
+    fn extra_fields_roundtrip_and_legacy_file_still_parses() {
+        let result = serde_json::json!({ "cookies": [
+            { "name": "p", "value": "1", "domain": "a.com", "path": "/", "expires": 200.0,
+              "partitionKey": { "topLevelSite": "https://top.example", "hasCrossSiteAncestor": true },
+              "priority": "High", "sourceScheme": "Secure", "sourcePort": 443 }
+        ]});
+        let out = parse_cdp_cookies(&result);
+        assert_eq!(out[0].priority.as_deref(), Some("High"));
+        assert_eq!(out[0].source_scheme.as_deref(), Some("Secure"));
+        assert_eq!(out[0].source_port, Some(443));
+        assert_eq!(out[0].partition_key.as_ref().unwrap()["topLevelSite"], "https://top.example");
+        let p = &to_set_cookie_params(&out)[0];
+        assert_eq!(p["partitionKey"]["hasCrossSiteAncestor"], true);
+        assert_eq!(p["priority"], "High");
+        assert_eq!(p["sourceScheme"], "Secure");
+        assert_eq!(p["sourcePort"], 443);
+
+        // 旧格式文件（仅 9 字段）仍可读
+        let legacy = serde_json::json!({ "generation": 1, "exportedAt": 1, "sourceInstanceId": null,
+            "cookies": [ { "name": "old", "value": "v", "domain": "a.com", "path": "/", "expires": 1.0,
+                           "httpOnly": false, "secure": false, "session": false, "sameSite": null } ] });
+        let vault: SessionVault = serde_json::from_value(legacy).unwrap();
+        assert_eq!(vault.cookies[0].name, "old");
+        assert!(vault.cookies[0].partition_key.is_none());
     }
 
     /// 原子落盘（P1）：写后 tmp 不残留、当前文件完整可读
@@ -349,9 +457,9 @@ mod tests {
     #[test]
     fn to_set_cookie_params_matches_cdp_contract() {
         let mut session_cookie = cookie("sess");
-        session_cookie.session = true; // expires=-1 默认
+        session_cookie.session = true; // expires 默认 None（会话）
         let mut persistent = cookie("perm");
-        persistent.expires = 1893456000.0;
+        persistent.expires = Some(1893456000.0);
         persistent.same_site = Some("Lax".into());
         let mut unspecified = cookie("uns");
         unspecified.same_site = Some("Unspecified".into());
@@ -382,5 +490,33 @@ mod tests {
         assert_eq!(export.instance_id, "ins_1");
         assert_eq!(export.cookies.len(), 1);
         assert!(read_instance_export(&dir.join("missing.json")).is_none());
+        // tmp+rename：写后不残留 tmp，且覆盖写仍完整可读
+        assert!(!dir.join(".chrome-host-cookies.json.tmp").exists(), "tmp 已 rename 消费");
+        write_instance_export(&path, "ins_1", &[cookie("a"), cookie("b")]).unwrap();
+        assert_eq!(read_instance_export(&path).unwrap().cookies.len(), 2);
+        assert!(!dir.join(".chrome-host-cookies.json.tmp").exists());
+    }
+
+    /// clear：不存在视为成功（首次 reset）；非 NotFound 的 IO 错误不得被吞（否则历史代旧凭据残留
+    /// 却报成功）。用只读目录制造 PermissionDenied
+    #[cfg(unix)]
+    #[test]
+    fn clear_tolerates_missing_but_surfaces_io_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_dir();
+        clear(&dir).unwrap(); // 什么都不存在：Ok
+
+        write_new(&dir, vec![cookie("a")], None).unwrap();
+        write_new(&dir, vec![cookie("b")], None).unwrap(); // 产生 history
+        let hist = dir.join("session-vault-history");
+        let guarded = hist.join("locked");
+        std::fs::create_dir_all(&guarded).unwrap();
+        std::fs::write(guarded.join("f"), b"x").unwrap();
+        std::fs::set_permissions(&guarded, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = clear(&dir);
+        // 恢复权限以便清理（断言前先做，避免失败时留下不可删目录）
+        std::fs::set_permissions(&guarded, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err(), "删除受保护目录失败必须上报，不得静默报成功");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

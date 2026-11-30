@@ -49,7 +49,8 @@ pub enum LoginProfileCommands {
     Capture {
         /// 环境 id
         env_id: String,
-        /// 从指定实例捕获（实例即登录源；实例须已停止）。缺省 = 传统母本捕获
+        /// 从指定实例捕获（实例即登录源；实例须已停止）。缺省 = 传统母本捕获（兼容保留：母本
+        /// 自我固化，不产生新登录态；母本为空 → 409 SESSION_CAPTURE_FAILED）
         #[arg(long, value_name = "INS_ID")]
         from: Option<String>,
         /// 跳过确认（非交互环境必需）
@@ -235,8 +236,9 @@ fn capture(
         confirm_or_yes(
             globals,
             &format!(
-                "捕获将覆盖现有快照（当前版本 {}），继续?",
-                current.snapshot_version
+                "母本自我固化（不产生新登录态，兼容保留；推荐 capture --from）：版本 {} → {}，继续?",
+                current.snapshot_version,
+                current.snapshot_version + 1
             ),
         )?;
     }

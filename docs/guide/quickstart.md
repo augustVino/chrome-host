@@ -33,14 +33,15 @@ GUI 与 CLI 均可完成：
 
 1. **创建环境**：可选填 hosts 配置源（`http(s)://` URL，实例启动时现拉）
 2. **在环境中创建实例并启动**：弹出完全隔离的 Chrome 窗口（独立 Profile + 独立 CDP 端口）
-3. **（可选）开启登录态快照**：环境先登录一次并捕获快照，之后创建的实例免登录，详见[核心概念](./concepts#登录态快照)
+3. **（可选）开启登录态快照**：在实例里登录一次后关闭实例即自动保存，之后创建的实例免登录，详见[核心概念](./concepts#登录态快照-login-profile)
 4. **CLI 编排**（示例）：
 
 ```bash
-chrome-host status                 # 探活（应用运行中？）
-chrome-host env list               # 环境列表
-chrome-host instance create <envId> --json
-chrome-host instance start <insId>
+chrome-host status                                      # 探活（应用运行中？exit 8 = 未运行）
+chrome-host env list                                    # 环境列表（取一个 <envId>）
+INS_ID=$(chrome-host instance create <envId> --quiet)    # 创建即启动，--quiet 输出实例 id（已运行，无需再 start）
+chrome-host instance status "$INS_ID"                    # running
+chrome-host page snap "$INS_ID"                         # 可访问性树 + @eN 引用（页面操控起点）
 ```
 
 完整命令、`--json` / `--quiet` 输出模式与退出码契约见 [CLI 手册](/reference/cli)。

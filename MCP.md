@@ -8,7 +8,7 @@
 
 - [连接配置](#连接配置)
 - [通用行为约定](#通用行为约定)
-- [工具总览（70 个）](#工具总览70-个)
+- [工具总览（70 个）](#工具总览-70-个)
 - [内核](#内核)
 - [环境](#环境)
 - [实例](#实例)
@@ -65,9 +65,9 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 3. **时间戳**为 Unix epoch 毫秒。
 4. **内核 = 本机 Google Chrome**（自动探测或 Settings `chromePath` 指定）——找不到时 `create_instance` 返回 `KERNEL_NOT_READY`，复杂任务可先调 `kernel_status` 预判。
 5. 扩展启停只影响**之后启动的实例**；实例创建非幂等（每次新增一个）。可选 `name` 在同环境内唯一——重名创建会得到 409，可先 `list_instances` 查名再建。
-6. **MCP 不暴露 Settings**（`upstreamProxy` / `chromePath` 等）：改上游代理请走 REST `PUT /api/v1/settings`、CLI `settings update` 或 GUI。hosts 文本的修改也只有 REST `PATCH /environments/{id}` / CLI `env update`（`refresh_hosts` 只重拉不改文本）。
+6. **MCP 不暴露 Settings**（`upstreamProxy` / `chromePath` 等）：改上游代理请走 REST `PUT /api/v1/settings`、CLI `settings update` 或 GUI。hosts 文本的修改也只有 REST `PATCH /environments/{id}` / CLI `env update`（`refresh_hosts` 只重拉不改文本）。MCP 亦不暴露会话级 Fetch 拦截（REST `page/intercept` / CLI `page intercept-set/get`）：需要 mock / block / setHeaders 走 REST 或 CLI。
 
-- [工具总览（70 个）](#工具总览70-个)
+## 工具总览（70 个）
 
 | 分组 | 工具 |
 |---|---|
@@ -76,7 +76,6 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | 实例（9） | `create_instance` · `list_instances` · `get_instance` · `start_instance` · `stop_instance` · `restart_instance` · `delete_instance` · `get_cdp` · `create_cdp_session` |
 | 常驻诊断（6） | `get_console` · `get_network` · `get_network_body` · `get_metrics` · `get_screenshot` · `get_har` |
 | 标签页（3） | `list_tabs` · `open_tab` · `navigate` |
-- [工具总览（70 个）](#工具总览70-个)
 | 页面控制（35） | `page_snap` · `page_click` · `page_fill` · `page_press` · `page_hover` · `page_scroll` · `page_drag` · `page_select` · `page_check` · `page_tap` · `page_wait` · `page_dialogs` · `page_eval` · `page_raw` · `page_html` · `page_clickxy` · `page_loadall` · `page_type` · `page_navigate` · `page_back` · `page_forward` · `page_reload` · `page_screenshot` · `page_pdf` · `page_diff` · `page_diff_shot` · `page_profiler_start` · `page_profiler_stop` · `page_record_start` · `page_record_stop` · `page_emulate` · `page_extract` · `page_download_wait` · `page_downloads` · `page_upload` |
 | 登录态（2） | `login_profile`（action: get / capture / reset） · `session_status` |
 | 扩展（7） | `list_extensions` · `get_extension` · `register_extension` · `set_extension_enabled` · `delete_extension` · `get_extension_config` · `set_extension_config` |
@@ -100,7 +99,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `set_keep_alive` | `environmentId`, `keepAlive: bool` | 实例意外退出自动重启（60s 窗口 3 次熔断） |
 | `stop_all_for_environment` | `environmentId` | 停止环境全部运行中实例（删除环境前置操作），返回停止的 id 列表 |
 | `refresh_hosts` | `environmentId` | 重拉 remote 源 hosts 并**热更新**该环境带代理的运行中实例（刷新页面即生效，无需重启；启动时无 hosts 的实例没有代理，不在 `updatedInstances` 内，需重启实例）；返回 `{environmentId, rules, updatedInstances, skippedInstances}`（`skippedInstances` = 启动时无 hosts、没有代理的运行中实例，新规则对它们不生效，需 `restart_instance`）。local 源 → 400 `HOSTS_SOURCE_INVALID`；拉取失败 → `HOSTS_FETCH_FAILED`，运行中实例保持旧规则 |
-| `activity` | `environmentId`；可选 `limit`（默认 50） | 环境最近事件流（创建/启动/停止/hosts 解析/快照等审计记录） |
+| `activity` | `environmentId`；可选 `limit`（默认 50，有效范围 1–200，超出被钳制） | 环境最近事件流（创建/启动/停止/hosts 解析/快照等审计记录） |
 
 ## 实例
 
@@ -115,12 +114,12 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `delete_instance` | `instanceId` | 删除实例（运行中 → 409，须先停止） |
 | `create_cdp_session` | `instanceId` | 发放 CDP 会话（远程/代理访问用，30 分钟有效）→ `{ sessionId, baseUrl, expiresAt }`。远程客户端以 baseUrl 代理访问 CDP（`/json/version` 与 `/devtools/*` WS，webSocketDebuggerUrl 已改写）；本地直连场景优先 `get_cdp` |
 | `get_cdp` | `instanceId` | CDP endpoint（含 WebSocket URL，可直接连 Chrome DevTools Protocol 做页面自动化） |
-| `get_console` | `instanceId`；可选 `level`、`limit` | 常驻 console 环（500 条，进程内态重启即清）：console API + 页面日志。响应 meta 带证据边界（dropped/capacity/since/live） |
-| `get_network` | `instanceId`；可选 `failedOnly`、`limit` | 常驻请求环（1000 条，完成/失败时入环，进行中不可见——meta `scope:"completed"`）。完整时序用 `get_har` |
+| `get_console` | `instanceId`；可选 `level`、`tab`、`limit` | 常驻 console 环（500 条，进程内态重启即清）：console API + 未捕获异常/unhandledrejection（`source: "exception"`）+ 页面日志。`tab` 只匹配该 target 自身（跨域 iframe/OOPIF 是独立子 target，需不带 tab 全量查）；响应 meta 带证据边界（dropped/capacity/since/live） |
+| `get_network` | `instanceId`；可选 `failedOnly`、`tab`、`limit` | 常驻请求环（1000 条，完成/失败时入环，进行中不可见——meta `scope:"completed"`；`tab` 边界同 get_console）。完整时序用 `get_har` |
 | `get_network_body` | `instanceId`, `requestId`；可选 `offset`、`limit` | 分页读响应体（脱敏后；UTF-16 单位计量不劈代理对，limit 缺省 8192/上限 65536，truncated=true 时 offset+=returned 续读）。仅 bodyState available/partial 可读：404 = requestId 不在环（进程内态重启即清）；409 = 状态不可读（message 携带 bodyState/bodyReason，如 mime/timeout/no-data/not-text/not-finished/redact-failed/evicted） |
-| `get_screenshot` | `instanceId` | 当前页面 png 截图（base64，复用常驻连接；未运行/未就绪/无 http 页 → 409） |
+| `get_screenshot` | `instanceId` | 当前页面 png 截图（base64，复用常驻连接；已停止/错误/未就绪/无 http 页/后台页 5s 未渲染超时 → 409） |
 | `get_har` | `instanceId` | 请求环生成 HAR 1.2 文档（`_targetUrl` 标注归属页面；未采集字段按规范占位，语义见顶层 `_meta.uncollected`） |
-| `get_metrics` | `instanceId`；可选 `tab`（targetId） | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，相对导航起点，未发生的键不出现；查询时经页内 Performance API 现查），按标签页分组返回 `tabs[]`（每项 `targetId/targetUrl/metrics`）；多页面全部返回，不臆造当前页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；未运行 → 409 `DIAGNOSTICS_UNAVAILABLE` |
+| `get_metrics` | `instanceId`；可选 `tab`（targetId） | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，相对导航起点，未发生的键不出现；查询时经页内 Performance API 现查），按标签页分组返回 `tabs[]`（每项 `targetId/targetUrl/metrics`）；多页面全部返回，不臆造当前页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；已停止/错误 → 409 `DIAGNOSTICS_UNAVAILABLE` |
 
 ## 标签页
 
@@ -147,52 +146,61 @@ iframe 内可交互元素（@eN 跨 frame 连续编号），click 走坐标投�
 不受影响）；CSS 选择器仍只查主 frame；帧内 hover 标记不适用（迭代边界）。
 对话框（alert/confirm/prompt/beforeunload）自动
 accept，命令期间新弹的附在成功响应 `dialogs_seen`，历史查 `page_dialogs`。
-`page_eval`/`page_html`/`page_clickxy`/`page_loadall`/`page_type` 为兑底
+`page_eval`/`page_html`/`page_clickxy`/`page_loadall`/`page_type` 为兜底
 五件：eval 是高权限原语（可执行任意 JS——仅在 page 原语不够用时使用）；跨域 iframe（OOPIF）内元素已支持：snap 在 Iframe 节点行下内嵌帧内容、@eN 跨 frame 连续编号，click/fill/press 对帧内 @eN 直接可用（kit 解析链帧会话路由）；CSS 选择器仍只查主 frame，帧内坐标级兜底仍可用（`page_clickxy` 点入获得焦点 → `page_type` 输入）。
 `page_navigate`/`page_back`/`page_forward`/`page_reload` 为导航四件套：同一
 标签的 page session 内导航/历史回退/重载，**保留历史**（实例级 `navigate` 的
 new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → 响应 `loaded:false`
-（已开始而非失败，用 `page_snap`/`page_wait` 观察）。SPA 路由切换（pushState）
+（已开始而非失败，用 `page_snap`/`page_wait` 观察）。若导航触发的是下载而非
+页面加载，页面不会 load——`loaded:false` 且下载在后台进行，改用
+`page_download_wait`。SPA 路由切换（pushState）
 不触发 load，同文档历史条目以历史索引 + readyState 为完成信号。
 
 | 工具 | 输入 | 说明 |
 |---|---|---|
-| `page_snap` | `instanceId`；可选 `tab`、`compact`、`interactive`、`depth`、`urls`、`selector` | AX 树快照（v0.7+ kit 管线）：上游风格文本树（`- button "Buy" @e1`）+ `refs_count` + `generation` + `removedRefs`（有旧引用消失时）+ hover 感知（行尾 `[hover]` = hover 触发器 / `[hover-reveal]` = hover 后才变化；meta `hoverScan`：ok/truncated(预算截断 32 表/2MiB/256 规则)/skipped(无 hover 规则)/error）；跨域 iframe 内容内嵌在 Iframe 节点行下 |
+| `page_snap` | `instanceId`；可选 `tab`、`compact`、`interactive`、`depth`、`urls`、`selector` | AX 树快照（v0.7+ kit 管线）：上游风格文本树（`- button "Buy" @e1`）+ `refs_count` + `generation` + `removedRefs`（有旧引用消失时）+ `cursorScan`（ok / skipped=任一帧（含跨域 iframe）元素 >20000 时 cursor 扫描整段跳过，连带不提升隐藏 input 的 label）+ `hintsTruncated`（hint 节点 >200 被截断时）+ hover 感知（行尾 `[hover]` = hover 触发器 / `[hover-reveal]` = hover 后才变化；meta `hoverScan`：ok/truncated(预算截断 32 表/2MiB/256 规则)/skipped(无 hover 规则)/error）；`-d/-i/-c/selector` 只影响输出、不降低采集成本，`selector` 只裁剪渲染输出（@eN 表仍为全树）；跨域 iframe 内容内嵌在 Iframe 节点行下 |
 | `page_click` | `instanceId`, `target`；可选 `double`, `right`, `tab` | 原生输入点击（v0.7+ kit 内核：settle + 可见/启用/遮挡校验全开 + 对话框竞速）；target 支持 @eN 引用（durable：同文档更新仍可用，报 409 `PAGE_REF_STALE` 时重 snap）与 CSS 选择器；double=true 双击、right=true 右键 |
 | `page_fill` | `instanceId`, `target`, `value`；可选 `tab` | 聚焦→清空→输入→回读校验；空 value = 仅清空 |
-| `page_press` | `instanceId`, `key`；可选 `target`, `tab` | 键盘事件（keyDown+keyUp，组合键如 Control+A）；target 先聚焦 |
-| `page_hover` | `instanceId`, `target`；可选 `tab` | 悬停（mouseMoved 到元素中心）：菜单类页面展开 hover 菜单，展开后重 `page_snap` 拿新引用 |
+| `page_press` | `instanceId`, `key`；可选 `target`, `tab` | 键盘事件（keyDown+keyUp，可打印键带 text；F1-F12 带正确 keyCode（页面 JS 可识别；浏览器级快捷键如 F5 刷新不被 CDP 合成键触发，用 page_reload），多字节单字符可输入；组合键如 Control+A）；target 先聚焦；未知键名 → 400 PAGE_KEY_UNKNOWN |
+| `page_hover` | `instanceId`, `target`；可选 `tab` | 悬停（mouseMoved 到元素中心）：菜单类页面展开 hover 菜单，展开后重 `page_snap` 拿新引用；目标不可见/disabled → 422 PAGE_ELEMENT_NOT_VISIBLE / PAGE_ELEMENT_DISABLED；被遮挡 → 409 PAGE_ELEMENT_BLOCKED |
 | `page_scroll` | `instanceId`, `dx`, `dy`；可选 `target`, `tab` | 滚动：有 target（@eN/选择器）滚该元素，省略滚整页；dx/dy 单位 CSS 像素可负 |
 | `page_drag` | `instanceId`, `from`, `to`；可选 `tab` | 拖拽（滑块/排序/拖放）：人类化弧线轨迹；两端点须同帧（跨帧 → 422 `PAGE_DRAG_CROSS_FRAME`） |
-| `page_select` | `instanceId`, `target`, `value`；可选 `tab` | 下拉选择：value 按 option 的 value 或可见文本任一匹配；原生 `<select>` 与 role=combobox/listbox 组件；未命中 → 422 `PAGE_SELECT_NO_OPTION`（message 列可用项） |
-| `page_check` | `instanceId`, `target`；可选 `uncheck`, `tab` | 勾选复选框/单选钮（uncheck=true 取消）；已处于目标态 no-op 成功（结果串明示 already） |
-| `page_tap` | `instanceId`, `target`；可选 `tab` | 触摸轻点（touchStart/touchEnd）：移动端仿真页只响应 touch 事件的控件用它替代 click |
-| `page_wait` | `instanceId`, `selector`；可选 `state`, `timeout`, `tab` | 轮询等待（250ms）；timeout 如 `"10s"`（裸数字 = ms），缺省 10s |
+| `page_select` | `instanceId`, `target`, `value`；可选 `tab` | 下拉选择：value 按 option 的 value 或可见文本任一匹配；原生 `<select>` 与 role=combobox/listbox 组件；未命中 → 422 `PAGE_SELECT_NO_OPTION`（message 列可用项）；多候选 → 409 `PAGE_SELECT_AMBIGUOUS` |
+| `page_check` | `instanceId`, `target`；可选 `uncheck`, `tab` | 勾选复选框/单选钮（uncheck=true 取消）；已处于目标态 no-op 成功（结果串明示 already）；目标不可指针点击（display:none 的原生 input）时走 DOM click 回退（结果串明示 via DOM click）；disabled 目标 → 422 PAGE_ELEMENT_DISABLED |
+| `page_tap` | `instanceId`, `target`；可选 `tab` | 触摸轻点（touchStart/touchEnd）：移动端仿真页只响应 touch 事件的控件用它替代 click；目标不可见/disabled → 422 PAGE_ELEMENT_NOT_VISIBLE / PAGE_ELEMENT_DISABLED；被遮挡 → 409 PAGE_ELEMENT_BLOCKED |
+| `page_wait` | `instanceId`, `selector`；可选 `state`, `timeout`, `tab` | 轮询等待（250ms）；timeout 如 `"10s"`（裸数字 = ms），缺省 10s；选择器语法非法 → 立即 400 INVALID_REQUEST（不轮询到超时）；超时 → 409 PAGE_WAIT_TIMEOUT |
 | `page_dialogs` | `instanceId`；可选 `tab`, `since` | 已自动应答的对话框日志（cursor + entries；since 游标增量拉取，缓冲 32 条） |
-| `page_eval` | `instanceId`, `expression`；可选 `tab` | ⚠ 高权限：任意 JS 求值，仅在 page 原语不够用时用；对象结果 = pretty JSON 字符串；页面抛错 → 500 `PAGE_EVAL_FAILED` |
-| `page_raw` | `instanceId`, `method`；可选 `params`（对象，缺省 {}）、`tab`、`browser`（bool，true = browser 级） | 任意 CDP 命令透传（⚠ 最高权限逃生舱）：返回 CDP 原始 result。仅 page 原语不够用时使用 |
+| `page_eval` | `instanceId`, `expression`；可选 `tab` | ⚠ 高权限：任意 JS 求值，仅在 page 原语不够用时用；普通对象/数组 = pretty JSON 字符串；BigInt/NaN/Infinity/-0 → 原样（`10n`/`NaN`）；`Symbol` 等 Chrome 拒绝按值返回的值 → `CDP_COMMAND_FAILED`（message 为 CDP 原文）；DOM 节点 / Map / Set / Date / RegExp / Promise 等宿主对象 Chrome 以 `{}` 返回（与空对象不可区分——已知边界，需要时取其可序列化字段）；`[unserializable type/subtype: description]` 标记仅当 Chrome 提供 subtype/description 时出现；页面抛错 → 500 `PAGE_EVAL_FAILED`（message 为异常描述） |
+| `page_raw` | `instanceId`, `method`；可选 `params`（对象，缺省 {}）、`tab`、`browser`（bool，true = browser 级） | 任意 CDP 命令透传（⚠ 最高权限逃生舱）：返回 CDP 原始 result。browser=true 不依赖 tab（tab 可省或不存在也不报错，响应 targetId 为 null）；CDP 拒绝/透传失败 → 500 `PAGE_RAW_FAILED`（message 附方法名与原文）。仅 page 原语不够用时使用 |
 | `page_html` | `instanceId`；可选 `selector`, `tab` | 读 outerHTML（selector 缺省 = 整文档；未命中 → 404）；大页面响应很大，优先 snap 定位后缩小范围 |
 | `page_clickxy` | `instanceId`, `x`, `y`；可选 `tab` | 视口坐标点击（CSS 像素；无定位/遮挡校验，坐标即意图）；跨域 iframe 元素兜底 |
 | `page_loadall` | `instanceId`, `selector`；可选 `interval`, `maxClicks`, `tab` | 循环点击直到消失（interval 缺省 `"1500ms"`，maxClicks 缺省 200）；达上限仍未消失时结果明示 still present |
-| `page_type` | `instanceId`, `text`；可选 `tab` | 向当前焦点元素直接输入（无定位无校验）；跨域 iframe 内坐标级兜底（@eN 已支持帧直达，selector 不可达帧内时先 `page_clickxy` 点入）；空文本 → 400 |
-- [工具总览（70 个）](#工具总览70-个)
-| `page_download_wait` | `instanceId`；可选 `timeoutMs`（缺省 30000）、`tab` | 等待**下一次**下载完成（命令式：先调本工具再另行 `page_click` 触发；等待期不阻塞其他命令）。返回 filePath/fileName/bytes（落盘在实例 profile 的 downloads/）；失败/取消 → 500 PAGE_DOWNLOAD_FAILED；超时 → 409 PAGE_DOWNLOAD_TIMEOUT |
-| `page_downloads` | `instanceId`；可选 `tab` | 下载终态记录环（最近 20 条，含已消费——matched 区分；并发下载未被等待者拿走的在此可查） |
+| `page_type` | `instanceId`, `text`；可选 `tab` | 向当前焦点元素直接输入（整段一次 insertText，不逐字符往返；`\n`/`\r`/`\t` 走真按键事件 Enter/Tab；无定位无校验）；跨域 iframe 内坐标级兜底（@eN 已支持帧直达，selector 不可达帧内时先 `page_clickxy` 点入）；空文本 → 400 |
+| `page_navigate` | `instanceId`, `url`；可选 `tab` | 页内导航（同一 tab 的 page session 上 Page.navigate，保留历史——区别于实例级 `navigate` 的 new+close 组合近似）：等待 load 事件至多 25s，窗口内未见 → `loaded:false`（导航已开始而非失败，用 page_snap/wait 观察）；若导航触发的是下载而非页面加载，页面不会 load——`loaded:false` 且下载在后台进行，改用 `page_download_wait`；同文档导航（#fragment）不触发 load，立即 `loaded:true`；导航失败（net::ERR_*）→ 500 `PAGE_NAV_FAILED`；URL 非法 → 400 |
+| `page_back` | `instanceId`；可选 `tab` | 导航历史后退一步：已在最早条目 → 409 `PAGE_NAV_NO_HISTORY`。新文档条目等 load 事件；同文档（SPA pushState）条目以历史索引提交 + readyState 为完成信号 |
+| `page_forward` | `instanceId`；可选 `tab` | 导航历史前进一步：已在最新条目 → 409 `PAGE_NAV_NO_HISTORY`。完成信号双轨同 `page_back` |
+| `page_reload` | `instanceId`；可选 `ignoreCache`、`tab` | 重载当前页（Page.reload）：ignoreCache=true 跳过缓存；等待 load 事件至多 25s，窗口内未见 → `loaded:false`（重载已开始而非失败，用 page_snap/wait 观察） |
+| `page_screenshot` | `instanceId`；可选 `target`、`full`、`tab` | png 截图三形态：target 省略 = 当前视口整幅；target 为 @eN 引用或 CSS 选择器时截该元素（不滚动页面，clip 文档坐标 + captureBeyondViewport）；full=true 截发起时刻的整文档（懒加载/虚拟列表未加载内容不在图——响应 documentHeight 供判断；单边超 16384 设备像素 ÷ DPR **截断**并标 `truncated`）。响应 data 为 base64 png；未命中 → 404 `PAGE_ELEMENT_NOT_FOUND`，full 与 target 同给 → 400；**元素区域超光栅面上限（超高长表格）→ 422 `PAGE_SCREENSHOT_TOO_LARGE`**（元素路径不截断、诚实报错；全页路径超限是截断 + `truncated`，语义不同——缩小选择器范围或改用 full） |
+| `page_pdf` | `instanceId`；可选 `landscape`、`printBackground`、`paperWidth`、`paperHeight`、`tab` | 整页 PDF（Page.printToPDF）：landscape 缺省纵向、printBackground 缺省 true、纸张缺省 Letter 8.5×11 英寸（paperWidth/paperHeight 可调，如 A4 = 8.27×11.69）。响应 data 为 base64 pdf |
+| `page_download_wait` | `instanceId`；可选 `timeoutMs`（缺省 30000）、`tab` | 等待**下一次**下载完成（命令式：先调本工具再另行 `page_click` 触发；等待期不阻塞其他命令；只接收归属该 tab 的下载终态——按 frameId 归属，归属未知时不过滤）。返回 filePath/fileName/bytes（落盘在实例 profile 的 downloads/；filePath 优先取 Chrome 真实落盘路径，重名时含 ` (1)`）；失败/取消 → 500 PAGE_DOWNLOAD_FAILED；超时 → 409 PAGE_DOWNLOAD_TIMEOUT |
+| `page_downloads` | `instanceId`；可选 `tab` | 下载终态记录环（最近 20 条，含已消费——matched 区分；按 tab 归属过滤，只列归属该 tab 或归属未知的条目；并发下载未被等待者拿走的在此可查） |
 | `page_upload` | `instanceId`, `target`, `filePath`；可选 `tab` | 主机文件设入 input[type=file]（触发原生 change；React 受控表单同常收到）。filePath 绝对路径且拒符号链接（422，macOS /tmp 类软链拒绝）、不存在 → 404、超 100MB → 422；非 file input → 422 PAGE_TARGET_NOT_FILE_INPUT |
 | `page_extract` | `instanceId`；可选 `target`（@eN / CSS，缺省 = 最大表格自动发现）、`tab` | 表格 → 结构化 JSON：columns（name/path/source）/rows（null = 被合并覆盖，"" = 真实空单元格）/meta（spans 锚点）/coverage（datasetComplete 只有 unknown/incomplete，永不装作取全）。非表格目标 → 422 PAGE_EXTRACT_NOT_A_TABLE |
 | `page_diff` | `instanceId`；可选 `tab`、`selector`、`compact`、`depth`、`baseline` | 快照文本 diff：当前 snap（与 page_snap 同管线，@eN 正常演进）↔ 基线的行级 unified diff。无 baseline = 与该 tab 上次 diff 的快照（滚动基线）比较并更新之；有 = 只比较不更新。响应 `{changed, added[], removed[], counts, diff, baselineCleared?}`；@eN 记号不剥（记号漂移即真实变化）；首次无基线 = 全部 added；快照超 2MiB 不入基线并标 baselineCleared |
 | `page_diff_shot` | `instanceId`, `baseline`（base64 png，必填）；可选 `tab`、`full` | 像素 diff：基线 png ↔ 当前截图（full=true 全页，缺省视口；与 page_screenshot 同管线）。响应 `{differing, ratio（差异像素百分比）, image?（差异图 base64：红标 + 灰阶，仅 differing）, dimensionMismatch?（尺寸不一致，此时 ratio=100）}`；颜色距离阈值 0.1（容忍抗锯齿噪声） |
-| `page_profiler_start` | `instanceId`；可选 `tab`、`categories`（数组） | 启动性能采样（Chrome tracing ReportEvents + 采样；常驻不占实例串行锁，采样期间其他 page 命令正常）。categories 缺省 = 全家桶（devtools.timeline/v8/blink 等）。同一实例同时只允许一个：重复 → 409 PAGE_PROFILER_ALREADY_ACTIVE |
-| `page_profiler_stop` | `instanceId`；可选 `out`（app 主机落盘路径，缺省 <实例id>-trace.json） | 停止采样并落盘（按 start 锚点路由，无需 tab）。事件收集至多 30s → traceEvents JSON。响应 `{result, path, eventCount}`；无运行中 → 409 PAGE_PROFILER_NOT_RUNNING；收集超时 → 504 可重试（tracing 仍 active） |
-| `page_record_start` | `instanceId`, `file`（app 主机路径，必填）；可选 `fps`（1-60，缺省 30）、`cursor`、`tab` | 启动页录屏（screencast 帧流 → ffmpeg 编码；常驻不占实例串行锁，录制期间其他 page 命令正常）。file 扩展名定容器（.webm/.mp4/.mov…，无扩展名 → 400）；cursor=true 合成光标（页内覆盖层动画 + click/drag/clickxy 输入采样帧间插值）；重复 → 409 PAGE_RECORD_ALREADY_ACTIVE；无 ffmpeg → 422 PAGE_RECORD_NO_FFMPEG（message 带安装提示） |
+| `page_profiler_start` | `instanceId`；可选 `tab`、`categories`（数组） | 启动性能采样（Chrome tracing ReportEvents + 采样；常驻不占实例串行锁，采样期间其他 page 命令正常）。categories 缺省 = 全家桶（devtools.timeline/v8/blink 等）。同一实例同时只允许一个：重复 → 409 PAGE_PROFILER_ALREADY_ACTIVE；**与录屏互斥**：录制进行中 → 409 PAGE_RECORD_ALREADY_ACTIVE（screencast 帧流会让 trace 收集溢出） |
+| `page_profiler_stop` | `instanceId`；可选 `out`（app 主机落盘路径，缺省 <实例id>-trace.json） | 停止采样并落盘（按 start 锚点路由，无需 tab）。事件收集至多 30s → traceEvents JSON。响应 `{result, path, eventCount, warning?, lagged?}`——`warning`（事件超 50 万上限丢弃）/ `lagged`（事件总线溢出跳过条数）任一存在即 trace 残缺；无运行中 → 409 PAGE_PROFILER_NOT_RUNNING；收集超时 → 504 PAGE_TOOL_TIMEOUT 可重试（tracing 仍 active）；事件流溢出吞掉完成信号 → 504 PAGE_PROFILER_INCOMPLETE（本地状态已终结，重新 start 即可） |
+| `page_record_start` | `instanceId`, `file`（app 主机路径，必填）；可选 `fps`（1-60，缺省 30）、`cursor`、`tab` | 启动页录屏（screencast 帧流 → ffmpeg 编码；常驻不占实例串行锁，录制期间其他 page 命令正常）。file 扩展名定容器（.webm/.mp4/.mov…，无扩展名 → 400）；cursor=true 合成光标（页内覆盖层动画 + click/drag/clickxy 输入采样帧间插值；大视口/高 DPR 下 CPU 不足会报 encoder lag 失败——降 fps / 缩视口 / 关 cursor）；重复 → 409 PAGE_RECORD_ALREADY_ACTIVE（启动中调 stop 同码「录制正在启动」）；**与 profiler 互斥**：采样进行中 → 409 PAGE_PROFILER_ALREADY_ACTIVE；无 ffmpeg → 422 PAGE_RECORD_NO_FFMPEG（message 带安装提示与已搜索路径） |
 | `page_record_stop` | `instanceId`；可选 `status` | 停止录屏并结算产物（按 start 锚点路由，无需 tab；编码收尾可能数秒）。响应 `{result, path, frames, capturedFrames, fps}`；status=true 附 kit 完整终态（capture 模式/设备缩放）；无运行中 → 409 PAGE_RECORD_NOT_RUNNING（含连接重建/锚点 tab 关闭致废弃，message 披露） |
+| `page_emulate` | `instanceId`；可选 `preset`、`viewport`（`{width, height}`）、`userAgent`、`mobile`、`touch`、`off`、`tab` | 设备仿真：preset（iphone-14/iphone-se/pixel-7/galaxy-s23/ipad-air/desktop-1080p，自带真实 UA 与 mobile/touch；未知 → 422 `PAGE_EMULATE_UNKNOWN_PRESET`）或 viewport+可选 userAgent/mobile/touch；off=true 恢复。只作用于该 tab 的 page session；同一 tab 重复 emulate = 覆盖（未给字段恢复默认）；连接重建/实例重启自然清除；仿真后 viewport 截图尺寸随之变化，page_pdf 输出也按仿真视口排页 |
 
 `tab` = targetId 或唯一前缀（`list_tabs` 获得）；省略 = 唯一页面标签自动选中，
 多标签 409 并在 message 列出全部 targetId。错误处置看 code 分支：`PAGE_REF_STALE`/
 `PAGE_REF_NOT_FOUND` 重 snap；`PAGE_ELEMENT_BLOCKED` 先处理遮挡；
 `PAGE_FILL_VALUE_MISMATCH` 写入可能已部分生效，先观察再决定；
 `PAGE_DISPATCH_FAILED` 附 effect_state（none 可重试 / unknown 禁盲目重试
-——kit click/drag 链一律 conservative unknown）；`PAGE_SELECT_NO_OPTION`
+——kit click/drag 链一律 conservative unknown）；`PAGE_RAW_FAILED` 是 raw
+透传被 Chrome 拒绝/发送失败（500，原文透传，无 effect_state）；`PAGE_SELECT_NO_OPTION`
 检查选项值/文本拼写（message 列出可用项）；`PAGE_DRAG_CROSS_FRAME` 两端
 点改同帧目标。
 
@@ -200,13 +208,13 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 
 ### `login_profile`
 
-输入：`environmentId` + `action`（四选一）。环境登录态生命周期管理：
+输入：`environmentId` + `action`（三选一）。环境登录态生命周期管理：
 
 | action | 行为 | 前置/错误 |
 |---|---|---|
 | `get` | 查状态/快照版本/实例引用数 | — |
-| `capture` | 显式固化快照（主路径「实例里登录→关闭→自动保存」无需 capture；可选 `fromInstanceId` 从已停止实例捕获） | 快照操作进行中或遗留浏览器运行中 → 409 PROFILE_IN_USE |
-| `reset` | 清空快照回到 not_configured | — |
+| `capture` | 显式固化快照（主路径「实例里登录→关闭→自动保存」无需 capture；可选 `fromInstanceId` 从已停止实例捕获）。**缺省（无 `fromInstanceId`）= 传统母本自我固化，不产生新登录态**（兼容保留，不推荐） | 快照操作进行中或遗留浏览器运行中 → 409 PROFILE_IN_USE；无 `fromInstanceId` 且母本为空 / 从未保存过 → 409 SESSION_CAPTURE_FAILED（不改任何状态）；带 `fromInstanceId` 时实例无导出 / 导出为空 → 409 SESSION_CAPTURE_FAILED |
+| `reset` | 清空快照回到 not_configured（先清文件层再清保险库；失败时报错且保险库不会被半清） | 快照操作进行中或遗留浏览器运行中 → 409 PROFILE_IN_USE |
 
 > 母本 `launch` 登录浏览器 action 已于 0.3.0 移除（breaking；登录主路径 = 实例即登录源）。
 
@@ -223,11 +231,11 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 |---|---|---|
 | `list_extensions` | — | 已注册扩展（status: ready/missing/invalid；type: system=内置锁定 / user=用户注册） |
 | `get_extension` | `extensionId` | manifest 元数据详情 |
-| `register_extension` | `path`（**绝对路径**，须含合法 manifest.json） | 注册用户扩展；安全边界：只接受显式注册，无按任意路径加载 |
+| `register_extension` | `path`（**绝对路径**，须含合法 manifest.json） | 注册用户扩展；安全边界：只接受显式注册，无按任意路径加载。内置目录 → 400 INVALID_REQUEST；同目录已注册（含已禁用行）→ 409 `EXTENSION_ALREADY_EXISTS` |
 | `set_extension_enabled` | `extensionId`, `enabled: bool` | 启停（system → 403 EXTENSION_SYSTEM_LOCKED；只影响之后启动的实例） |
 | `delete_extension` | `extensionId` | 移除注册项（不删源文件；system → 403） |
-| `get_extension_config` | `extensionId`；可选 `environmentId` | 读运行时配置（未配置 → `config: null`；省略 `environmentId` = 全局默认） |
-| `set_extension_config` | `extensionId`, `config`（JSON 对象）；可选 `environmentId` | 写运行时配置（整体覆盖，对新启动实例生效）。仅 `configurable: true` 的 system 扩展（0.8.0 起内置扩展均不可配置，该工具为用户自注册的物化型扩展预留）；非法 → 400 `EXTENSION_CONFIG_INVALID` |
+| `get_extension_config` | `extensionId`；可选 `environmentId` | 读运行时配置（未配置 → `config: null`；省略 `environmentId` = 全局默认；未知 environmentId → 404）。仅 `configurable: true` 的扩展可读（见下） |
+| `set_extension_config` | `extensionId`, `config`（JSON 对象）；可选 `environmentId` | 写运行时配置（整体覆盖，对新启动实例生效）。仅内置 system 扩展且声明 `configFile` 才可配置——**当前内置扩展均未声明，暂无任何扩展可配置**；用户注册的扩展为 Direct Mode，`configurable` 恒为 `false`。非法 → 400 `EXTENSION_CONFIG_INVALID`（含对不可配置扩展调用） |
 
 ## 典型编排闭环
 

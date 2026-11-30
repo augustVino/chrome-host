@@ -4,13 +4,28 @@
 // CHROME-HOST ADAPTATIONS (M0 机械 vendor): import 路径改写到 browser_kit 模块布局，其余未改。
 // 后续适配改动须在本文件继续登记。
 // - 运行时字符串治理：默认输出目录 ~/.agent-browser|<tmp>/agent-browser → chrome-host（本项目集成恒传显式 out 路径，此默认仅兜底）。
+// - profiler_stop/trace_stop（review F-G-03）：broadcast Lagged 不再当作「收集完成」——记 lagged 后 continue 等 tracingComplete；
+//   叠加「无进展超时」（距最后一次收到任何事件 > NO_PROGRESS_TIMEOUT → Err，文案固定形态供集成层映射 PAGE_PROFILER_INCOMPLETE）；
+//   返回 JSON 增 "lagged"（有则写）。
+// - profiler_stop（review F-G-06）：to_string + fs::write 包 spawn_blocking（大 trace 落盘不阻塞 runtime）。
+// - MAX_PROFILE_EVENTS（review F-G-05）：5_000_000 → 500_000（内存护栏，warning 文案带 eventCount 与上限）。
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
 use crate::application::browser_kit::client::CdpClient;
 
-const MAX_PROFILE_EVENTS: usize = 5_000_000;
+const MAX_PROFILE_EVENTS: usize = 500_000;
+
+/// stop 收集期的「无进展超时」（F-G-03）：距最后一次收到**任何**事件超过此时长
+/// 即判事件流溢出吞掉了 tracingComplete——返回 Err 而非等满 30s（tracingComplete
+/// 正常应在 Tracing.end 后数百 ms 内到达）。
+const NO_PROGRESS_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(5);
+
+/// stop 收集「无进展超时」的错误文案（集成层按 contains("事件流溢出") 映射
+/// PAGE_PROFILER_INCOMPLETE——改动文案需同步 page_service/profiler.rs）。
+pub const PROFILER_INCOMPLETE_MSG: &str =
+    "Profiler stop: 事件流溢出，trace 不完整；请重新 profiler-start";
 
 const DEFAULT_PROFILER_CATEGORIES: &[&str] = &[
     "devtools.timeline",
@@ -94,15 +109,20 @@ pub async fn trace_stop(
 
     // Collect trace data with timeout
     let mut trace_events: Vec<Value> = Vec::new();
-    let mut stream_handle: Option<String> = None;
+    // 唯一的 break 路径（tracingComplete）必然赋值；其余路径全部 return
+    let stream_handle: Option<String>;
+    let mut lagged: u64 = 0;
 
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
+    let mut last_progress = tokio::time::Instant::now();
 
     loop {
-        let result = tokio::time::timeout_at(deadline, rx.recv()).await;
+        let wait_until = deadline.min(last_progress + NO_PROGRESS_TIMEOUT);
+        let result = tokio::time::timeout_at(wait_until, rx.recv()).await;
 
         match result {
             Ok(Ok(event)) => {
+                last_progress = tokio::time::Instant::now();
                 if event.session_id.as_deref() != Some(session_id) {
                     continue;
                 }
@@ -123,8 +143,19 @@ pub async fn trace_stop(
                     _ => {}
                 }
             }
-            Ok(Err(_)) => break,
+            // 慢订阅者丢旧帧：不等于收集完成（tracingComplete 可能仍在途），继续等
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                lagged = lagged.saturating_add(n as u64);
+            }
+            // 发送端已 drop（Watched 死亡）：不会再有 tracingComplete
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                return Err(PROFILER_INCOMPLETE_MSG.to_string());
+            }
             Err(_) => {
+                if last_progress.elapsed() >= NO_PROGRESS_TIMEOUT {
+                    // 无进展：事件流溢出大概率吞掉了 tracingComplete
+                    return Err(PROFILER_INCOMPLETE_MSG.to_string());
+                }
                 return Err("Tracing stop timed out after 30s".to_string());
             }
         }
@@ -179,12 +210,17 @@ pub async fn trace_stop(
     };
 
     let trace_json = json!({ "traceEvents": trace_events });
+    let event_count = trace_events.len();
     let json_str = serde_json::to_string(&trace_json)
         .map_err(|e| format!("Failed to serialize trace: {}", e))?;
     std::fs::write(&save_path, json_str)
         .map_err(|e| format!("Failed to write trace to {}: {}", save_path, e))?;
 
-    Ok(json!({ "path": save_path, "eventCount": trace_events.len() }))
+    let mut result = json!({ "path": save_path, "eventCount": event_count });
+    if lagged > 0 {
+        result.as_object_mut().unwrap().insert("lagged".to_string(), json!(lagged));
+    }
+    Ok(result)
 }
 
 pub async fn profiler_start(
@@ -243,13 +279,17 @@ pub async fn profiler_stop(
 
     let mut events: Vec<Value> = Vec::new();
     let mut dropped = false;
+    let mut lagged: u64 = 0;
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
+    let mut last_progress = tokio::time::Instant::now();
 
     loop {
-        let result = tokio::time::timeout_at(deadline, rx.recv()).await;
+        let wait_until = deadline.min(last_progress + NO_PROGRESS_TIMEOUT);
+        let result = tokio::time::timeout_at(wait_until, rx.recv()).await;
 
         match result {
             Ok(Ok(event)) => {
+                last_progress = tokio::time::Instant::now();
                 if event.session_id.as_deref() != Some(session_id) {
                     continue;
                 }
@@ -269,13 +309,26 @@ pub async fn profiler_stop(
                     _ => {}
                 }
             }
-            Ok(Err(_)) => break,
+            // 慢订阅者丢旧帧（如录屏帧洪峰）：不等于收集完成——tracingComplete
+            // 可能仍在途，记 lagged 后继续等；交给无进展超时兜底
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                lagged = lagged.saturating_add(n as u64);
+            }
+            // 发送端已 drop（Watched 死亡）：不会再有 tracingComplete
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                return Err(PROFILER_INCOMPLETE_MSG.to_string());
+            }
             Err(_) => {
+                if last_progress.elapsed() >= NO_PROGRESS_TIMEOUT {
+                    // 无进展：事件流溢出大概率吞掉了 tracingComplete
+                    return Err(PROFILER_INCOMPLETE_MSG.to_string());
+                }
                 return Err("Profiler stop timed out after 30s".to_string());
             }
         }
     }
 
+    // 先终结本地状态再落盘（spawn_blocking 失败也不悬置）
     tracing_state.active = false;
 
     let save_path = match path {
@@ -302,24 +355,46 @@ pub async fn profiler_stop(
             .insert("metadata".to_string(), json!({ "clock-domain": cd }));
     }
 
-    let json_str = serde_json::to_string(&profile)
-        .map_err(|e| format!("Failed to serialize profile: {}", e))?;
-    std::fs::write(&save_path, json_str)
-        .map_err(|e| format!("Failed to write profile to {}: {}", save_path, e))?;
+    let event_count = event_count_of(&profile);
+    let save_path_for_task = save_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let json_str = serde_json::to_string(&profile)
+            .map_err(|e| format!("Failed to serialize profile: {}", e))?;
+        std::fs::write(&save_path_for_task, json_str).map_err(|e| {
+            format!(
+                "Failed to write profile to {}: {}",
+                save_path_for_task, e
+            )
+        })?;
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("profile write task failed: {}", e))??;
 
-    let event_count = events.len();
     let mut result = json!({ "path": save_path, "eventCount": event_count });
     if dropped {
         result.as_object_mut().unwrap().insert(
             "warning".to_string(),
             Value::String(format!(
-                "Events exceeded {} limit; some dropped",
+                "Events exceeded {} limit; some dropped (eventCount={event_count})",
                 MAX_PROFILE_EVENTS
             )),
         );
     }
+    if lagged > 0 {
+        result.as_object_mut().unwrap().insert("lagged".to_string(), json!(lagged));
+    }
 
     Ok(result)
+}
+
+/// profile JSON 的 traceEvents 条数（events 已 move 进 profile 后的计数来源）
+fn event_count_of(profile: &Value) -> usize {
+    profile
+        .get("traceEvents")
+        .and_then(|v| v.as_array())
+        .map(Vec::len)
+        .unwrap_or(0)
 }
 
 /// Read all data from a CDP IO stream handle.

@@ -19,7 +19,7 @@ curl -s --max-time 3 "$BASE/environments" >/dev/null || { echo "Agent API 未就
 
 echo "[0/10] 内核状态 + MCP"
 KS=$(curl -s "$BASE/kernel/status" | jqpy "d['version'] if d.get('found') else ''")
-[ -n "$KS" ] && ok "kernel/status: 系统 Chrome $KS（$(curl -s "$BASE/kernel/status" | jqpy "d['source']")）" || bad "kernel/status 未找到 Chrome"
+[ -n "$KS" ] && ok "kernel/status: 系统 Chrome ${KS}（$(curl -s "$BASE/kernel/status" | jqpy "d['source']")）" || bad "kernel/status 未找到 Chrome"
 # MCP over Streamable HTTP：initialize 握手（响应为 SSE 帧，提取 data 行）
 MCP_NAME=$(curl -s -X POST http://127.0.0.1:17890/mcp -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' | python3 -c "
@@ -72,6 +72,13 @@ check "$NSYS" "1" "内置 system 扩展种子（environment-label；net-rules/pa
 # 按任意路径注册非法目录应 400（服务端校验 manifest）
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/extensions" -H 'content-type: application/json' -d '{"path":"/nonexistent/ext-dir"}')
 check "$CODE" "400" "非法路径注册 → 400"
+# 同目录重复注册 → 409 EXTENSION_ALREADY_EXISTS（I 域契约，exit 4 的服务端来源）
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/extensions" -H 'content-type: application/json' -d "{\"path\":\"${EXT_DIR}\"}")
+check "$CODE" "409" "同目录重复注册 → 409"
+# 清理注册项（不清理会在列表里累积为 invalid：临时目录随运行结束被删）
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/extensions/$EXT_ID")
+check "$CODE" "200" "移除冒烟扩展注册（不残留）"
+rm -rf "${EXT_DIR}"
 
 echo "[3/10] 创建 Instance（hosts 现拉注入）"
 INS=$(curl -s --max-time 900 -X POST "$BASE/environments/$ENV_ID/instances")
@@ -144,15 +151,22 @@ check "$KA" "1" "PATCH keepAlive 生效"
 ACT=$(curl -s "$BASE/environments/$ENV_ID/activity?limit=10" | jqpy "len(d)")
 [ "$ACT" -ge 1 ] && ok "Activity 流有事件（$ACT 条）" || bad "Activity 流为空"
 
-echo "[9/10] Login Profile：惰性建行 → capture → reset → launch → 409"
+echo "[9/10] Login Profile：惰性建行 → 空母本 capture → 409 → capture --from 空实例 → 409 → reset"
 LP=$(curl -s "$BASE/environments/$ENV_ID/login-profile")
 ST=$(echo "$LP" | jqpy "d['status']")
 check "$ST" "not_configured" "login-profile 惰性建行"
+# 空母本不再被标成 ready v1（此前会永久阻塞 first-login）：传统 capture → 409 SESSION_CAPTURE_FAILED
 LP=$(curl -s --max-time 30 -X POST "$BASE/environments/$ENV_ID/login-profile/capture")
+CODE=$(echo "$LP" | jqpy "d.get('error',{}).get('code')")
+check "$CODE" "SESSION_CAPTURE_FAILED" "capture 空母本 → 409 SESSION_CAPTURE_FAILED（不再假 ready）"
+LP=$(curl -s "$BASE/environments/$ENV_ID/login-profile")
 ST=$(echo "$LP" | jqpy "d['status']")
-V=$(echo "$LP" | jqpy "d['snapshotVersion']")
-check "$ST" "ready" "capture 空母本 → ready"
-check "$V" "1" "snapshotVersion 前进到 1"
+check "$ST" "not_configured" "被拒后状态不变（仍 not_configured）"
+# 从已停止但未登录的实例捕获：导出 Cookie 为空 → 同码拒绝
+LP=$(curl -s --max-time 30 -X POST "$BASE/environments/$ENV_ID/login-profile/capture" -H 'content-type: application/json' \
+  -d "{\"fromInstanceId\":\"$INS_ID\"}")
+CODE=$(echo "$LP" | jqpy "d.get('error',{}).get('code')")
+check "$CODE" "SESSION_CAPTURE_FAILED" "capture --from 空实例（无 Cookie）→ 409"
 LP=$(curl -s -X POST "$BASE/environments/$ENV_ID/login-profile/reset")
 ST=$(echo "$LP" | jqpy "d['status']")
 V=$(echo "$LP" | jqpy "d['snapshotVersion']")
@@ -160,14 +174,16 @@ check "$ST,$V" "not_configured,0" "reset 归零回 not_configured"
 # 母本 launch 登录浏览器子系统已于 0.3.0 移除（AGENT-API「登录态」章，breaking）——
 # 现行契约：实例即登录源（实例登录→关闭→自动保存→create 克隆），capture/reset 见上
 
-echo "[10/10] start（已停止实例重启）+ 快照克隆 + 删除"
+echo "[10/10] start（已停止实例重启）+ 克隆判定（not_configured → 不克隆）+ 删除"
 STATUS=$(curl -s --max-time 120 -X POST "$BASE/instances/$INS_ID/start" | jqpy "d['status']")
 check "$STATUS" "running" "start 重启成功"
 curl -s -X POST "$BASE/instances/$INS_ID/stop" > /dev/null
 INS2=$(curl -s --max-time 120 -X POST "$BASE/environments/$ENV_ID/instances")
 INS2_ID=$(echo "$INS2" | jqpy "d.get('id','')")
 LPID=$(echo "$INS2" | jqpy "d.get('loginProfileId','')")
-[ -n "$LPID" ] && ok "快照 ready 后新建实例克隆登录态（loginProfileId=${LPID}）" || bad "新实例未克隆快照"
+# 第 9 段已 reset 回 not_configured：clone_for_instance 对非 Ready 母本返回 None（不克隆），
+# 新实例 loginProfileId 必为 null（「ready 后克隆」的正向断言需真实 Cookie 母本，交给 evals 真机 case）
+[ "$LPID" = "None" ] && ok "reset 后新建实例不克隆登录态（loginProfileId=null，与 not_configured 一致）" || bad "not_configured 环境的新实例不应带 loginProfileId，实际=${LPID}"
 curl -s -X POST "$BASE/instances/$INS2_ID/stop" > /dev/null
 curl -s -X DELETE "$BASE/instances/$INS2_ID" > /dev/null
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/instances/$INS_ID")
@@ -193,9 +209,8 @@ check "$CODE" "400" "变更类端点不代理 → 400"
 curl -s -X POST "$BASE/instances/$RA_INS/stop" > /dev/null
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/instances/$RA_INS/cdp/sessions")
 check "$CODE" "409" "实例停止后发放 → 409"
-curl -s -X DELETE "$BASE/instances/$RA_INS" > /dev/null
-curl -s -X DELETE "$BASE/environments/$RA_ENV" > /dev/null
-ok "代理冒烟资源已清理"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/environments/$RA_ENV")
+check "$CODE" "200" "代理冒烟环境已删除（实例级联）——资源已清理"
 
 if [ -n "${REMOTE_TOKEN:-}" ]; then
   echo "[10.6/10] 17891 鉴权监听器（REMOTE_TOKEN 已提供）"
@@ -205,6 +220,9 @@ if [ -n "${REMOTE_TOKEN:-}" ]; then
   check "$CODE" "200" "正确 token → 200"
   CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer wrong" "http://127.0.0.1:17891/api/v1/settings")
   check "$CODE" "401" "错误 token → 401"
+  # 17891 已就绪（上面 200 已证）→ 隧道状态的 landingReady 必为 true（监听器与隧道状态联动，防脱节）
+  LR=$(curl -s -H "Authorization: Bearer $REMOTE_TOKEN" "http://127.0.0.1:17891/api/v1/remote-access/status" | jqpy "d['landingReady']")
+  check "$LR" "True" "remote-access/status landingReady == true（17891 就绪）"
 else
   echo "[10.6/10] 跳过（可选：REMOTE_TOKEN=<令牌> 时验证 17891 三态）"
 fi

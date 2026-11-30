@@ -66,7 +66,6 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
-use tokio::sync::oneshot;
 
 use crate::domain::fetch_rules::{cdp_patterns, compile_rules, Action};
 use crate::domain::instance::InstanceStatus;
@@ -254,6 +253,14 @@ fn download_failed(state: &str, file_name: &str) -> AppError {
     )
 }
 
+/// 工具命令的 tab 路由模式（[`PageService::command_routed`]）：Required = 路由
+/// 失败即 404/409（缺省）；Optional = 失败忽略，tid 取空串（browser 级 raw）。
+#[derive(Clone, Copy)]
+enum TabRoute {
+    Required,
+    Optional,
+}
+
 pub struct PageService {
     watched: Arc<Mutex<HashMap<String, Arc<Watched>>>>,
     repo: Arc<InstanceRepository>,
@@ -339,8 +346,15 @@ impl PageService {
         //（session=None）：downloadWillBegin/Progress 事件因此无 session 维度，
         // 由 handle_event 直接分派。目录创建失败 = establish 失败（不静默
         // 降级：缺目录时 download-wait 会永远等不到事件，宁可建连期暴露）。
+        // 错误归 409 PAGE_SERVICE_UNAVAILABLE（与本函数其它前置失败同码；
+        // 裸 io::Error 会落 500 INTERNAL_ERROR/exit 1，调用方无法归因）。
         let dl_dir = std::path::Path::new(profile_dir).join("downloads");
-        std::fs::create_dir_all(&dl_dir)?;
+        std::fs::create_dir_all(&dl_dir).map_err(|e| {
+            unavailable(format!(
+                "downloads 目录不可创建 {}: {e}",
+                dl_dir.display()
+            ))
+        })?;
         cdp_send(
             &conn,
             "Browser.setDownloadBehavior",
@@ -381,21 +395,53 @@ impl PageService {
         // 下载运行态同理重建：新连接重发 setDownloadBehavior + 新目录；
         // 等待者被 drop → 各自 download_wait 的 rx Err 分支诚实报「等待失效」
         watched.downloads.lock().unwrap().reset(dl_dir);
+        // 新连接的停滞计数从零开始（旧连接积攒的连续超时不得带过来）
+        watched.timeout_streak.store(0, Ordering::Relaxed);
         *watched.conn.lock().unwrap() = Some(Arc::clone(&conn));
+        // watch_loop 持 Weak（F-E-10/F-E-16c）：槽位清空后连接随最后一个 Arc
+        // 死亡、loop 随 reader 关闭自然退场（见 watch_loop 文档）
         tauri::async_runtime::spawn(watch_loop(
             ins_id.to_string(),
             Arc::clone(&self.watched),
             Arc::clone(watched),
-            conn,
+            Arc::downgrade(&conn),
             rx,
             gen,
         ));
         Ok(())
     }
 
+    /// 实例删除时丢弃其 page 运行态（F-E-16c）：从登记表移除 Watched + 清空
+    /// 连接槽（配合 watch_loop 的 Weak 让其退场）。由 InstanceService::delete
+    /// 调用——delete 已要求实例非存活，跨 stop/delete 的在途命令各自持
+    /// Arc<Watched> 走完自己的超时分支，无害；此后该 id 不会再有命令通过
+    /// ensure 的 Running 检查。幂等。
+    pub fn forget(&self, ins_id: &str) {
+        let removed = self.watched.lock().unwrap().remove(ins_id);
+        if let Some(watched) = removed {
+            // profiler 运行态随实例废弃：连接尚活，best-effort 停掉 Chrome 侧
+            // tracing（与 drop_tab 同款，见 events::discard_profiler）
+            discard_profiler(&watched, |_| true);
+            *watched.conn.lock().unwrap() = None;
+            watched.generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// 工具命令的统一骨架：预算超时 → ensure → tab 路由 → 对话框游标打标
     /// → 执行 → 组装响应（instanceId/targetId + dialogs_seen）。
     /// 错误响应不带 dialogs_seen（AppError 无扩展字段，见模块注释偏差项）。
+    ///
+    /// 连接停滞自愈（F-E-10）：WS「停滞但不死」时 watch_loop 收不到关闭信号、
+    /// `conn` 永不置 None，同实例全部 page 命令逐条 15s 超时且无自愈。这里
+    /// 在 `run` **之前**记下本次使用的连接 `before`；`run` 失败且 message 为
+    /// ws.rs 内建超时的固定形态「CDP 命令 …超时（N ms）」（前缀 + 形态双条件，
+    /// 覆盖 kit 路径——kit 把 AppError 抽成 String 再经 map_kit_error，错误码不是
+    /// CDP_COMMAND_FAILED，只剩文案可辨——与 cdp_send 直发路径；前缀条件为
+    /// P2 误判修复，见下方停滞计数注释），且错误码不是 `PAGE_EVAL_FAILED`（eval 的
+    /// message 是页面抛出的任意文案，页面异常不是连接停滞）则连续计数 +1，成功
+    /// 归零；连续达 [`TIMEOUT_STREAK_INVALIDATE`] 时，
+    /// **仅当槽位仍是 `before`**（一条慢命令期间若已被他处重建，不得误清新
+    /// 连接）才置 None 并代际 +1（让旧 loop 退场、下一条命令走 establish 重建）。
     async fn command<F, Fut>(
         &self,
         budget: Duration,
@@ -408,10 +454,37 @@ impl PageService {
         F: FnOnce(Arc<Watched>, String, String) -> Fut,
         Fut: Future<Output = Result<Value, AppError>>,
     {
+        self.command_routed(budget, tool, ins_id, tab, TabRoute::Required, run)
+            .await
+    }
+
+    /// [`Self::command`] 的 tab 路由可配置变体（`_serial` 守卫活到 async 块尾）。
+    /// [`TabRoute::Optional`]：路由失败不报错，tid 取空串（工具自行决定语义；
+    /// 响应 targetId 空串 → null）。仅 raw --browser 使用。
+    async fn command_routed<F, Fut>(
+        &self,
+        budget: Duration,
+        tool: &str,
+        ins_id: &str,
+        tab: &str,
+        route: TabRoute,
+        run: F,
+    ) -> Result<Value, AppError>
+    where
+        F: FnOnce(Arc<Watched>, String, String) -> Fut,
+        Fut: Future<Output = Result<Value, AppError>>,
+    {
         let tool = tool.to_string();
         within_budget(budget, &tool, async move {
             let (watched, _serial) = self.ensure(ins_id).await?;
-            let (tid, sid) = resolve_target(&watched.tabs.lock().unwrap(), tab)?;
+            let before = watched.conn.lock().unwrap().clone();
+            let (tid, sid) = match route {
+                TabRoute::Required => resolve_target(&watched.tabs.lock().unwrap(), tab)?,
+                TabRoute::Optional => {
+                    resolve_target(&watched.tabs.lock().unwrap(), tab)
+                        .unwrap_or_default()
+                }
+            };
             let cursor = watched
                 .dialogs
                 .lock()
@@ -419,7 +492,44 @@ impl PageService {
                 .get(&tid)
                 .map(|b| b.cursor())
                 .unwrap_or(0);
-            let mut resp = run(Arc::clone(&watched), tid.clone(), sid).await?;
+            let run_result = run(Arc::clone(&watched), tid.clone(), sid).await;
+            // 停滞计数：成功归零；失败且为 CDP 超时文案 +1 → 连续达阈值则失效
+            // 本连接（仅在槽位仍是本次用的那条时）。只认 ws.rs 内建超时的固定形态
+            // 「CDP 命令 …超时（N ms）」（前缀双条件，P2 误判修复）：单靠「超时（…ms）」
+            // 可被页面可控文本误触发——PAGE_FILL_VALUE_MISMATCH 的回读值
+            // 「got "…"」、PAGE_SELECT_NO_OPTION 透传的页面选项列表，都可能在
+            // 页面恰含「连接超时（5000ms）」类文案时命中，连续 3 次会静默整清连接
+            // （intercept 规则/下载等待者/录制运行态全丢）。ws.rs 生成的文案恒带
+            // 「CDP 命令」前缀且跨 kit 透传保留；另排除 PAGE_EVAL_FAILED：eval 的
+            // message 是页面抛出的任意文案（如「请求超时」），页面异常不是连接
+            // 停滞——计入会让连续 3 次此类 eval 误判停滞、无谓重建连接并清空会话级状态。
+            match &run_result {
+                Ok(_) => watched.timeout_streak.store(0, Ordering::Relaxed),
+                Err(e)
+                    if e.code() != "PAGE_EVAL_FAILED"
+                        && e.to_string().contains("CDP 命令 ")
+                        && e.to_string().contains("超时（")
+                        && e.to_string().contains("ms）") =>
+                {
+                    let streak = watched.timeout_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                    if streak >= TIMEOUT_STREAK_INVALIDATE {
+                        let mut slot = watched.conn.lock().unwrap();
+                        if slot
+                            .as_ref()
+                            .zip(before.as_ref())
+                            .is_some_and(|(cur, before)| Arc::ptr_eq(cur, before))
+                        {
+                            tracing::warn!(
+                                "[page] 实例 {ins_id} 连续 {streak} 次命令超时，判定连接停滞：丢弃当前连接，下一条命令重建"
+                            );
+                            *slot = None;
+                            watched.generation.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            let mut resp = run_result?;
             let seen: Vec<Value> = watched
                 .dialogs
                 .lock()
@@ -434,7 +544,12 @@ impl PageService {
                 .unwrap_or_default();
             // 内部工具恒返回 json!({...}) 对象，Index 赋值安全
             resp["instanceId"] = json!(ins_id);
-            resp["targetId"] = json!(tid);
+            // 空串 tid = 未路由到 tab（browser 级 raw）：null 而非空串
+            resp["targetId"] = if tid.is_empty() {
+                Value::Null
+            } else {
+                json!(tid)
+            };
             if !seen.is_empty() {
                 resp["dialogs_seen"] = Value::Array(seen);
             }
@@ -607,7 +722,10 @@ impl PageService {
     }
 
     /// raw <tab> <method> [params]：任意 CDP 命令透传（逃生舱）。browser=true
-    /// 发 browser 级（sid 置 None）。
+    /// 发 browser 级（sid 置 None），此时 tab 路由失败**忽略**（browser 级命令
+    /// 不依赖 tab：实例刚启动/所有 tab 已关闭时仍可 Target.getTargets /
+    /// Target.createTarget；传了有效 tab 则回显），响应 targetId 为 null；
+    /// 非 browser 模式照常 404。
     pub async fn raw(
         &self,
         ins_id: &str,
@@ -616,11 +734,16 @@ impl PageService {
         params: Value,
         browser: bool,
     ) -> Result<Value, AppError> {
-        self.command(
+        self.command_routed(
             TOOL_TIMEOUT,
             "raw",
             ins_id,
             tab,
+            if browser {
+                TabRoute::Optional
+            } else {
+                TabRoute::Required
+            },
             |w, _tid, sid| async move { raw_tool(&w, &sid, method, params, browser).await },
         )
         .await
@@ -635,7 +758,10 @@ impl PageService {
     /// - 超时 → PAGE_DOWNLOAD_TIMEOUT（无终态证据；in_flight 非空时披露
     ///   「进行中未完成」）；连接重建 → 等待登记被清，诚实报失效可重试；
     /// - 并发下载（罕见）：多个等待者按终态到达序先到先得；无等待者的
-    ///   终态留在环形记录（GET /page/downloads 可查）。
+    ///   终态留在环形记录（GET /page/downloads 可查）；
+    /// - **按 tab 归属过滤**：等待者绑定发起命令的 tab，只接收记录 `tab` 等于
+    ///   该 tab 的终态（归属 = WillBegin.frameId → 帧登记表；归属未知时不过滤）；
+    ///   其它 tab 的下载终态只入环，等待者继续等。
     pub async fn download_wait(
         &self,
         ins_id: &str,
@@ -650,8 +776,11 @@ impl PageService {
         // 关键：释放实例串行锁再等——触发下载的 click/fill 正是等待期间
         // 要执行的命令（与 command() 骨架的差异点，见方法注释）
         drop(serial);
-        let (tx, rx) = oneshot::channel();
-        watched.downloads.lock().unwrap().waiters.push_back(tx);
+        let rx = watched
+            .downloads
+            .lock()
+            .unwrap()
+            .register_waiter(&tid);
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(mut record))) => {
                 record["instanceId"] = json!(ins_id);
@@ -672,17 +801,18 @@ impl PageService {
     }
 
     /// downloads <tab>：终态记录环查询（最近 MAX_DOWNLOAD_HISTORY
-    /// 条，含被等待者消费的——审计面；matched 字段区分）。
+    /// 条，含被等待者消费的——审计面；matched 字段区分）。按 tab 归属过滤：
+    /// 只列记录 `tab` == 该 tab 或归属未知（tab 为 null）的条目。
     pub async fn downloads_list(&self, ins_id: &str, tab: &str) -> Result<Value, AppError> {
         self.command(
             TOOL_TIMEOUT,
             "downloads",
             ins_id,
             tab,
-            |w, _tid, _sid| async move {
+            |w, tid, _sid| async move {
                 let st = w.downloads.lock().unwrap();
                 Ok(json!({
-                    "downloads": st.history.iter().cloned().collect::<Vec<_>>(),
+                    "downloads": st.history_for_tab(&tid),
                     "capacity": MAX_DOWNLOAD_HISTORY,
                 }))
             },
@@ -786,7 +916,7 @@ impl PageService {
 
     /// loadall <tab> <sel> [--interval] [--max-clicks]：循环点击直到选择器
     /// 消失或达上限（点击层走 kit click 的 selector 路径）。预算 =
-    /// interval × max-clicks + 工具兑底
+    /// interval × max-clicks + 工具兜底
     /// （默认 200 × 1500ms = 5min + 30s）。
     pub async fn loadall(
         &self,
@@ -817,8 +947,8 @@ impl PageService {
         .await
     }
 
-    /// type <tab> <text>：对当前焦点元素输入（kit
-    /// type_text_into_active_context——逐字符派发，\n/\t 走真按键事件；
+    /// type <tab> <text>：对当前焦点元素输入（按 \n/\r/\t 切段：控制符走
+    /// kit press_key 真按键事件，其余段整段一次 Input.insertText——
     /// 无定位、无校验）——跨域 iframe 输入的唯一路径（eval/fill 的
     /// selector 均不可达跨域 frame，先 clickxy 点入获得焦点）。空文本 →
     /// 400。
@@ -1129,7 +1259,7 @@ async fn within_budget<T, F: Future<Output = Result<T, AppError>>>(
 
 /// attach 握手窗口：短轮询 tabs 表至首个 page target 入表，或窗口
 ///（300ms）耗尽——先到者为准。超时不报错：保留现有 PAGE_TAB_NOT_FOUND 的
-/// retry shortly 语义兑底（无 tab 开着 / attach 事件丢失都落到这里）。
+/// retry shortly 语义兜底（无 tab 开着 / attach 事件丢失都落到这里）。
 /// 只在 ensure 的建连分支调用（连接已在位 = 已有命令在跑，不经过这里）。
 async fn wait_first_attach(watched: &Watched) {
     let deadline = Instant::now() + ATTACH_HANDSHAKE_WINDOW;
@@ -1182,8 +1312,12 @@ fn resolve_target(tabs: &TabTable, input: &str) -> Result<(String, String), AppE
         many => Err(AppError::conflict(
             "PAGE_TAB_AMBIGUOUS",
             format!(
-                "Ambiguous prefix \"{input}\" — matches {} targets. Use more characters.",
-                many.len()
+                "Ambiguous prefix \"{input}\" — matches {} targets [{}]. Use more characters.",
+                many.len(),
+                many.iter()
+                    .map(|(t, _)| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         )),
     }

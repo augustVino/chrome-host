@@ -4,9 +4,9 @@ use crate::application::page_service::dialogs::on_dialog_opening;
 use crate::application::page_service::downloads::{on_download_begin, on_download_progress};
 use crate::application::page_service::intercept::on_request_paused;
 use crate::application::page_service::snap::reset_sheet_registry;
-use crate::application::page_service::state::Watched;
+use crate::application::page_service::state::{ProfilerState, Watched};
 use crate::domain::page_control::{DialogBuffer, DialogInfo};
-use crate::infrastructure::cdp::page_cdp::SharedPageConn;
+use crate::infrastructure::cdp::page_cdp::{PageCdp, SharedPageConn};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -21,11 +21,18 @@ use tokio::sync::mpsc::UnboundedReceiver;
 /// diagnostics 同信号）。退出时清理：连接槽置 None（仅当槽里仍是自己的
 /// 连接）+ 从登记表移除（仅当仍是当前代且登记表仍指向本 Watched——双守卫
 /// 防旧代误删新代状态：同 Watched 重建靠 generation，整体替换靠 ptr_eq）。
+///
+/// `my_conn` 持 **Weak**（F-E-10/F-E-16c）：连接的强引用只在槽位与在途
+/// 命令手里。槽位被置 None（停滞自愈 / forget）后最后一个 Arc drop →
+/// `CdpConnection::drop` abort reader → `tx` drop → `rx.recv()` None →
+/// 本 loop 自然退场；若 loop 自己持 Arc，连接永远不会死、loop 永远不退。
+/// 槽位身份核对改为 upgrade 后 ptr_eq（upgrade 失败 = 自己的连接已死，
+/// 槽里必然不是自己，不清）。
 pub(crate) async fn watch_loop(
     ins_id: String,
     registry: Arc<Mutex<HashMap<String, Arc<Watched>>>>,
     watched: Arc<Watched>,
-    my_conn: SharedPageConn,
+    my_conn: std::sync::Weak<dyn PageCdp>,
     mut rx: UnboundedReceiver<Value>,
     gen: u64,
 ) {
@@ -42,8 +49,11 @@ pub(crate) async fn watch_loop(
             let _ = watched.event_bus.send(ev);
         }
     }
+    // 核对与置空必须在同一锁窗口内：分两次加锁的话，中间若 establish 装入了
+    // 新连接，会被本 loop 误清
+    let mine = my_conn.upgrade();
     let mut slot = watched.conn.lock().unwrap();
-    if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &my_conn)) {
+    if mine.is_some_and(|m| slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &m))) {
         *slot = None;
     }
     drop(slot);
@@ -63,7 +73,12 @@ pub(crate) async fn handle_event(watched: &Watched, event: &Value) {
     let Some(method) = event.get("method").and_then(Value::as_str) else {
         return;
     };
-    let params = event.get("params").cloned().unwrap_or(Value::Null);
+    // 借用而非 clone：录制期 screencast 帧（~30fps × 数百 KB）等本层不处理
+    // 的事件占绝大多数，match 前无条件 clone 是纯浪费；各分支只读，需要
+    // owned 时在分支内局部 clone（F-E-13）。广播侧 cdp_event_from_frame 仍
+    // 做一次 clone。
+    const NULL: Value = Value::Null;
+    let params = event.get("params").unwrap_or(&NULL);
     match method {
         // attach 映射 + OOPIF 帧登记
         "Target.attachedToTarget" => on_attached(watched, &params).await,
@@ -251,6 +266,11 @@ fn is_capture_session(watched: &Watched, tid: &str, sid: &str) -> bool {
 /// type=iframe 登记 OOPIF 帧会话（enable 复用同一套——fill/press/
 /// eval 的 DOM/Runtime 命令将路由到 frame session）。best-effort：enable/
 /// 探测失败只缺对应能力，不影响命令路径。
+/// 已知边界（P3 诚实化）：enable 链（含探测 + 逐域 enable + 根帧补登记）在
+/// 事件流内串行 await，单域最坏 15s 超时、整链最坏分钟级——renderer 挂死时
+/// 会拖住同实例其它 tab 的事件消费（对话框黄金窗口/intercept 放行延迟）。
+/// 不改造为锁外 spawn：enable 与 tabs 登记的顺序性是路由正确性的前提，
+/// 异步化引入的竞态面大于收益（diagnostics 侧同类问题已有独立注释）。
 async fn on_attached(watched: &Watched, params: &Value) {
     let ty = params
         .pointer("/targetInfo/type")
@@ -315,8 +335,9 @@ async fn on_attached(watched: &Watched, params: &Value) {
 
 /// per-session 域启用（page 与 iframe attach 共用）：
 /// 对话框盲探测先行（悬挂对话框时唯一不被阻塞的命令）→ Page/DOM/CSS
-/// enable。`is_page`：仅 page target 记 css_since（hover 结算窗口起点）——
-/// frame target 不记（hover 扫描不进 frame，其样式表事件无 tab 可归属）。
+/// enable → session 级 setAutoAttach。`is_page`：仅 page target 记 css_since
+/// （hover 结算窗口起点）并补登记根帧（下载归属）——frame target 不记
+/// （hover 扫描不进 frame，其样式表事件无 tab 可归属）。
 pub(crate) async fn enable_session_domains(
     watched: &Watched,
     conn: &SharedPageConn,
@@ -369,6 +390,45 @@ pub(crate) async fn enable_session_domains(
             .lock()
             .unwrap()
             .insert(tid.to_string(), Instant::now());
+    }
+    // 根帧补登记（仅 page 会话）：`frames[tid].root` 平日只在根帧
+    // frameNavigated 时写入，attach 前已加载完成的 tab、以及导航触发下载
+    // （下载不产生 frameNavigated）的 tab 都没有 root → 主帧发起的下载归属不到
+    // tab（记录 tab:null，download-wait/downloads 的按 tab 过滤退化为不过滤）。
+    // 这里向帧树要一次根帧 id，仅在 root 尚未登记时写入（不覆盖已有——根导航
+    // 重建的表以 frameNavigated 为准）。best-effort：失败只 debug 日志。
+    if is_page && !tid.is_empty() {
+        register_root_frame(watched, conn, tid, sid).await;
+    }
+}
+
+/// attach 时补登记根帧：`Page.getFrameTree` 取 `frameTree.frame.id`，当
+/// `frames[tid].root` 尚为空时写入。不覆盖已有登记；命令失败/响应形态异常
+/// 一律静默（best-effort，归属仍可能未知——记录诚实留 tab:null）。
+async fn register_root_frame(
+    watched: &Watched,
+    conn: &SharedPageConn,
+    tid: &str,
+    sid: &str,
+) {
+    let resp = match cdp_send(conn, "Page.getFrameTree", json!({}), Some(sid)).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!("[page] tab {tid} attach 后 Page.getFrameTree 失败（root 未补登记）: {e}");
+            return;
+        }
+    };
+    let Some(fid) = resp.pointer("/frameTree/frame/id").and_then(Value::as_str) else {
+        tracing::debug!("[page] tab {tid} Page.getFrameTree 响应无 frameTree.frame.id（root 未补登记）");
+        return;
+    };
+    if fid.is_empty() {
+        return;
+    }
+    let mut tables = watched.frames.lock().unwrap();
+    let table = tables.entry(tid.to_string()).or_default();
+    if table.root.is_none() {
+        table.root = Some(fid.to_string());
     }
 }
 
@@ -501,11 +561,19 @@ pub(crate) fn drop_tab(watched: &Watched, tid: &str) {
     watched.sheets.lock().unwrap().remove(tid);
     watched.css_since.lock().unwrap().remove(tid);
     watched.frames.lock().unwrap().remove(tid);
+    // Fetch 拦截运行态随 tab 摘除（F-E-16a）：on_request_paused /
+    // intercept_get 均按 tid 查表，tab 已死时本就落空，残留只会占内存
+    // （≤32 规则 + 200 条 journal）
+    watched.intercept.lock().unwrap().remove(tid);
     // diff 滚动基线随 tab 摘除；profiler 锚点匹配时废弃（session 死后
     // 事件流无处可收，trace 不可回收——stop 将报 NOT_RUNNING 并在 message
     // 披露废弃原因，不装作可继续）
     watched.last_snap.lock().unwrap().remove(tid);
-    watched.profiler.lock().unwrap().take_if(|p| p.tid == tid);
+    // profiler 锚点匹配时废弃（session 死后事件流无处可收，trace 不可回收——
+    // stop 将报 NOT_RUNNING 并在 message 披露废弃原因，不装作可继续）。
+    // Chrome tracing 是 browser 级资源，tab 关闭不会自动停——补发 best-effort
+    // Tracing.end（review F-G-04，见 discard_profiler）
+    discard_profiler(watched, |p| p.tid == tid);
     // 录制随锚点 tab 关闭废弃（同 profiler 语义——capture session 死于
     // 同一 target，帧流不可回收，保留只会让 stop 报误导性错误）。锁内同步
     // best-effort：发 cancel 让常驻任务自行收尾（stopScreencast/detach 由
@@ -521,6 +589,33 @@ pub(crate) fn drop_tab(watched: &Watched, tid: &str) {
         .lock()
         .unwrap()
         .retain(|_, anchor| anchor.as_str() != tid);
+}
+
+/// 废弃 profiler 运行态并 best-effort 停掉 Chrome 侧 tracing（锚点 tab
+/// 关闭 / 实例删除共用）。Tracing 是 **browser 级**资源：tab 关闭不会自动
+/// 停，不发 Tracing.end 会让高频类别（cpu_profiler.hires 等）一直跑到实例
+/// 退出。take 后 spawn 一个 best-effort 任务：**browser 级直发** Tracing.end
+///（session=None——start 经锚点 page session 发只是路由，Tracing.end 不依赖
+/// 该 session；drop_tab 的调用时机是 target 已销毁、flattened session 已不
+/// 存在，带该 session 发会被 CDP 路由拒绝、修复形同虚设，review F-G-04
+/// 二轮；连接已死则发不出，忽略结果）；trace 本就不可回收，不等事件收集。
+/// `pred` 按锚点匹配（drop_tab 传 `|p| p.tid == tid`，forget 传 `|_| true`）。
+/// 锁内不 await（模块纪律）。
+pub(crate) fn discard_profiler(watched: &Watched, pred: impl Fn(&ProfilerState) -> bool) {
+    let taken = watched
+        .profiler
+        .lock()
+        .unwrap()
+        .take_if(|p| pred(p));
+    if taken.is_none() {
+        return;
+    }
+    let Ok(conn) = super::require_conn(watched) else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let _ = super::cdp_send(&conn, "Tracing.end", json!({}), None).await;
+    });
 }
 
 /// frame session → (tab tid, frame tid)；未登记返回 None

@@ -4,6 +4,23 @@
 // CHROME-HOST ADAPTATIONS (M0 机械 vendor): import 路径改写到 browser_kit 模块布局，其余未改。
 // 后续适配改动须在本文件继续登记。
 
+// - 运行时字符串治理：CDP objectGroup 名 "agent-browser" → "chrome-host"（RemoteObject 组标签，无行为影响）。
+// CHROME-HOST ADAPTATIONS (review E, F-E-01): named_key_info 补 F1–F12（上游缺失，vk=0 导致
+//   Chrome 快捷键不匹配）；named_key_info/key_text 的单字符判定由 UTF-8 字节数（len()==1）
+//   改为 Unicode 标量数（chars().count()==1）——多字节单字符（press 你）此前落 vk=0 且
+//   key_text 为 None（不产生任何字符）。
+// CHROME-HOST ADAPTATIONS (review E, F-E-07): select_option 原生 <select> 路径首轮回配多候选
+//   时报 "Multiple options matched"（上游仅 whitespace 回退分支检查；value 与另一选项可见
+//   文本重合时此前静默多选/错选）。
+// CHROME-HOST ADAPTATIONS (review E, F-E-08): hover/tap_touch/check/uncheck 的元素解析改为
+//   require_actionable=true——隐藏元素（display:none 等）此前解析到点击点 (0,0) 并派发真实
+//   鼠标/触摸事件；改后 422 PAGE_ELEMENT_NOT_VISIBLE。check/uncheck 对 "is not visible" /
+//   "outside the viewport" 回退 js_click_checkbox（DOM click），返回值增 js_fallback 标记。
+// CHROME-HOST ADAPTATIONS (review E 遗留 N-01): check/uncheck 的 DOM click 回退判据扩为
+//   "is not visible" **或** "outside the viewport"（CLICK_POINT_JS 两次 scrollIntoView 后仍
+//   滚不进视口的目标——overflow:hidden 裁剪区等——此前被 422 拦截，而 DOM click 对视口外
+//   元素本就有效）；disabled（DOM click 同样无效）仍 422 原样传播。
+
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -113,7 +130,7 @@ pub async fn hover(
         ref_map,
         selector_or_ref,
         iframe_sessions,
-        false,
+        true,
     )
     .await?;
     let offset =
@@ -581,6 +598,12 @@ pub async fn select_option(
                     const available = options.map(o => o.value + ' ("' + normalize(o.label) + '")').join(', ');
                     return { error: 'No option matched ' + JSON.stringify(vals) + '. Available options: ' + available };
                 }
+                // chrome-host: value 命中与可见文本命中落在不同 option 上时必须报歧义
+                // （如 <option value="1">一</option><option value="a">1</option>），
+                // 否则单选 select 被后者静默覆盖、多选 select 两个都被选。
+                if (matches.length > 1) {
+                    return { error: 'Multiple options matched ' + JSON.stringify(value) };
+                }
                 for (const opt of matches) wanted.add(opt);
             }
             if (wanted.size === 0) {
@@ -639,8 +662,9 @@ pub async fn check(
     ref_map: &RefMap,
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
-) -> Result<Option<(f64, f64)>, String> {
+) -> Result<(Option<(f64, f64)>, bool), String> {
     let mut position = None;
+    let mut js_fallback = false;
     let is_checked = super::element::is_element_checked(
         client,
         session_id,
@@ -650,17 +674,27 @@ pub async fn check(
     )
     .await?;
     if !is_checked {
-        let result = click_element(
+        match click_element(
             client,
             session_id,
             ref_map,
             selector_or_ref,
             ClickSpec::default(),
             iframe_sessions,
-            false,
+            true,
         )
-        .await?;
-        position = Some(result.position);
+        .await
+        {
+            Ok(result) => position = Some(result.position),
+            // chrome-host: 目标不可指针点击（自定义复选框常把原生 input
+            // display:none，坐标点击会落到 (0,0)）→ 走 DOM click 回退；视口外
+            // （滚不进视口）同理——DOM click 对视口外元素有效。其它错误（遮挡/
+            // disabled）DOM click 同样无效，原样传播。
+            Err(e) if checkbox_click_falls_back_to_dom(&e) => {
+                js_fallback = true;
+            }
+            Err(e) => return Err(e),
+        }
 
         // Verify the click changed the state (Playwright parity: _setChecked re-checks).
         // If the coordinate-based click missed (e.g. hidden input, overlay), retry
@@ -682,9 +716,10 @@ pub async fn check(
                 iframe_sessions,
             )
             .await?;
+            js_fallback = true;
         }
     }
-    Ok(position)
+    Ok((position, js_fallback))
 }
 
 pub async fn uncheck(
@@ -693,8 +728,9 @@ pub async fn uncheck(
     ref_map: &RefMap,
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
-) -> Result<Option<(f64, f64)>, String> {
+) -> Result<(Option<(f64, f64)>, bool), String> {
     let mut position = None;
+    let mut js_fallback = false;
     let is_checked = super::element::is_element_checked(
         client,
         session_id,
@@ -704,17 +740,23 @@ pub async fn uncheck(
     )
     .await?;
     if is_checked {
-        let result = click_element(
+        match click_element(
             client,
             session_id,
             ref_map,
             selector_or_ref,
             ClickSpec::default(),
             iframe_sessions,
-            false,
+            true,
         )
-        .await?;
-        position = Some(result.position);
+        .await
+        {
+            Ok(result) => position = Some(result.position),
+            Err(e) if checkbox_click_falls_back_to_dom(&e) => {
+                js_fallback = true;
+            }
+            Err(e) => return Err(e),
+        }
 
         // Same verify-and-retry as check().
         if super::element::is_element_checked(
@@ -734,9 +776,20 @@ pub async fn uncheck(
                 iframe_sessions,
             )
             .await?;
+            js_fallback = true;
         }
     }
-    Ok(position)
+    Ok((position, js_fallback))
+}
+
+/// check/uncheck 的 DOM click 回退判据（chrome-host）：kit `not_actionable_error`
+/// 的文案 `Element 'x' is <reason>, so the click would not reach it`，reason 取
+/// not visible / disabled / outside the viewport 三者之一。只认前两者中 DOM click
+/// 能生效的——not visible 与 outside the viewport；disabled 走 DOM click 同样无效，
+/// 必须原样上抛（422 PAGE_ELEMENT_DISABLED），不得吞掉。
+fn checkbox_click_falls_back_to_dom(err: &str) -> bool {
+    err.ends_with("is not visible, so the click would not reach it")
+        || err.ends_with("is outside the viewport, so the click would not reach it")
 }
 
 /// Fallback for when the coordinate-based CDP click did not toggle the
@@ -1057,7 +1110,7 @@ pub async fn tap_touch(
         ref_map,
         selector_or_ref,
         iframe_sessions,
-        false,
+        true,
     )
     .await?;
 
@@ -1278,6 +1331,9 @@ pub async fn dispatch_pending_release(
     Ok(())
 }
 
+/// 单字符 → (key, code, windowsVirtualKeyCode)。非 ASCII 且不在 US 布局标点表内的
+/// 字符（如 `你`）code 为**空串**、vk 为 0，text 仍为该字符（见 key_text）：页面 JS 按
+/// `event.key` 判键正常，按 `event.code` 判键会落空（`KeyboardEvent.code === ""`）。
 fn char_to_key_info(ch: char) -> (String, String, i32) {
     match ch {
         '\n' | '\r' => ("Enter".to_string(), "Enter".to_string(), 13),
@@ -1348,8 +1404,9 @@ fn key_text(key_name: &str) -> Option<String> {
         "Tab" => Some("\t".to_string()),
         " " => Some(" ".to_string()),
         _ => {
-            // Single printable characters carry themselves as text.
-            if key_name.len() == 1 {
+            // Single printable characters carry themselves as text（按 Unicode
+            // 标量计：多字节单字符同样是单字符，与 named_key_info 对称）。
+            if key_name.chars().count() == 1 {
                 Some(key_name.to_string())
             } else {
                 None
@@ -1374,8 +1431,20 @@ fn named_key_info(key: &str) -> (String, String, i32) {
         "pageup" => ("PageUp".to_string(), "PageUp".to_string(), 33),
         "pagedown" => ("PageDown".to_string(), "PageDown".to_string(), 34),
         "space" | " " => (" ".to_string(), "Space".to_string(), 32),
+        "f1" => ("F1".to_string(), "F1".to_string(), 112),
+        "f2" => ("F2".to_string(), "F2".to_string(), 113),
+        "f3" => ("F3".to_string(), "F3".to_string(), 114),
+        "f4" => ("F4".to_string(), "F4".to_string(), 115),
+        "f5" => ("F5".to_string(), "F5".to_string(), 116),
+        "f6" => ("F6".to_string(), "F6".to_string(), 117),
+        "f7" => ("F7".to_string(), "F7".to_string(), 118),
+        "f8" => ("F8".to_string(), "F8".to_string(), 119),
+        "f9" => ("F9".to_string(), "F9".to_string(), 120),
+        "f10" => ("F10".to_string(), "F10".to_string(), 121),
+        "f11" => ("F11".to_string(), "F11".to_string(), 122),
+        "f12" => ("F12".to_string(), "F12".to_string(), 123),
         _ => {
-            if key.len() == 1 {
+            if key.chars().count() == 1 {
                 let ch = key.chars().next().unwrap();
                 char_to_key_info(ch)
             } else {
@@ -1531,5 +1600,60 @@ mod tests {
         assert_eq!(key_text("ArrowUp"), None);
         assert_eq!(key_text("Backspace"), None);
         assert_eq!(key_text("Delete"), None);
+    }
+
+    /// F 键（上游缺失）：vk = 112..=123，code 与 key 同为 "F<n>"；不带 text。
+    #[test]
+    fn test_named_key_info_function_keys_carry_windows_vk() {
+        for (i, n) in (1..=12).enumerate() {
+            let (key, code, vk) = named_key_info(&format!("f{n}"));
+            assert_eq!(key, format!("F{n}"));
+            assert_eq!(code, format!("F{n}"));
+            assert_eq!(vk, 112 + i as i32);
+        }
+        assert_eq!(named_key_info("F5").2, 116, "大小写不敏感");
+        assert_eq!(key_text("F5"), None, "功能键不带 text");
+    }
+
+    /// 多字节单字符（press 你）：按 Unicode 标量计为单字符，key_text 必须给出
+    /// 该字符（此前 UTF-8 字节数判定 → None → 不产生任何字符）。
+    #[test]
+    fn test_multibyte_single_char_is_a_single_key_with_text() {
+        let (key, code, vk) = named_key_info("你");
+        assert_eq!((key.as_str(), code.as_str(), vk), ("你", "", 0));
+        assert_eq!(key_text("你"), Some("你".to_string()));
+        assert_eq!(key_text("é"), Some("é".to_string()));
+        // 多字符仍不是单键
+        assert_eq!(key_text("ab"), None);
+    }
+
+    /// N-01：check/uncheck 的 DOM click 回退判据——not visible 与 outside the viewport
+    /// （kit `not_actionable_error` 文案）均回退；disabled 与遮挡文案不得被吞。
+    #[test]
+    fn checkbox_dom_click_fallback_covers_not_visible_and_outside_viewport_only() {
+        let fallback = |reason: &str| {
+            checkbox_click_falls_back_to_dom(&format!(
+                "Element '#cb' is {reason}, so the click would not reach it"
+            ))
+        };
+        assert!(fallback("not visible"), "display:none 的原生 input 走 DOM click");
+        assert!(
+            fallback("outside the viewport"),
+            "滚不进视口的目标走 DOM click（此前被 422 拦截，N-01）"
+        );
+        assert!(
+            !fallback("disabled"),
+            "disabled 的 DOM click 同样无效，必须 422 原样传播"
+        );
+        assert!(
+            !checkbox_click_falls_back_to_dom(
+                "Element '#cb' is covered by <div> at its click point, so the input would land on that element instead."
+            ),
+            "遮挡文案不回退（409 语义不变）"
+        );
+        assert!(
+            !checkbox_click_falls_back_to_dom("Element not found: #cb"),
+            "not found 文案不回退"
+        );
     }
 }

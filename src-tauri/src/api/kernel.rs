@@ -9,6 +9,14 @@ use serde_json::json;
 use super::server::ApiState;
 
 /// GET /api/v1/kernel/status
+/// status() 含 fork（`--version`）与 fs stat，经 spawn_blocking 移出 tokio worker；
+/// locator 内部 10s TTL 缓存，轮询场景不会反复 fork
 pub async fn status(State(state): State<ApiState>) -> Json<serde_json::Value> {
-    Json(json!(state.chrome.status()))
+    let chrome = state.chrome.clone();
+    let status = tokio::task::spawn_blocking(move || chrome.status()).await;
+    match status {
+        Ok(s) => Json(json!(s)),
+        // JoinError（panic/取消）如实汇报为未找到，保持响应形状
+        Err(_) => Json(json!({ "found": false, "path": null, "version": null, "source": null })),
+    }
 }

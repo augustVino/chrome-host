@@ -29,12 +29,17 @@ use super::activity::Activity;
 use super::diagnostics_service::DiagnosticsService;
 use super::extension_service::ExtensionService;
 use super::keep_alive::KeepAliveWatcher;
+use super::page_service::PageService;
 use super::profile_service::ProfileService;
 use super::reconciler::Reconciler;
 use super::session_service::SessionService;
 use super::settings_service::SettingsService;
 
 const CDP_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// create 路径等待母本在途固化的上限：超过则不再等、按 clone_for_instance 的 try_lock 降级，
+/// 并记 Activity warn `login-clone-degraded`（gate 卡死时「实例永远能创建」的承诺仍成立）
+const LOGIN_CLONE_WAIT: Duration = Duration::from_secs(60);
 
 /// CDP endpoint 视图
 #[derive(Debug, Serialize)]
@@ -76,6 +81,10 @@ pub struct InstanceService {
     extension_configs: Arc<ExtensionConfigRepository>,
     settings: Arc<SettingsService>,
     paths: AppPaths,
+    /// page 控制运行态登记表：实例删除时同步丢弃其 Watched（F-E-16c），
+    /// 否则反复建/删实例会让 PageService 的登记表缓慢累积（含 4096 容量
+    /// 事件通道与命令锁）。main 里 page 先于本服务构造，无 Arc 循环。
+    page: Arc<PageService>,
 }
 
 /// hosts 热更新结果：`updated` = 规则表已替换的存活实例；`skipped` = 存活但没有代理的实例
@@ -104,6 +113,7 @@ impl InstanceService {
         extension_configs: Arc<ExtensionConfigRepository>,
         settings: Arc<SettingsService>,
         paths: AppPaths,
+        page: Arc<PageService>,
     ) -> Self {
         InstanceService {
             envs,
@@ -121,12 +131,13 @@ impl InstanceService {
             extension_configs,
             settings,
             paths,
+            page,
         }
     }
 
     /// 创建并启动 Instance。创建非幂等：每调用一次新增一个 Instance。
     /// name 可选（校验见 domain::normalize_name）；同环境内唯一，
-    /// 先查后插预检 + DB 唯一索引兑底双路径。
+    /// 先查后插预检 + DB 唯一索引兜底双路径。
     pub async fn create(&self, env_id: &str, name: Option<&str>) -> Result<Instance, AppError> {
         let env = self.envs.get(env_id)?;
         let name = instance_domain::normalize_name(name)?;
@@ -151,13 +162,26 @@ impl InstanceService {
 
         // 2. 实例独立 profile 目录+ 登录态克隆（端口分配后、hosts 解析前）。
         //    未配置/未就绪/降级 → None，实例照常创建。
+        //    克隆前等母本上的在途固化（capture/reset/promote 的文件复制）完成，而不是 try_lock
+        //    立即降级成空登录态；带 60s 上限兜底（gate 卡死时不能让「实例永远能创建」失效），
+        //    超时则走 clone_for_instance 原有 try_lock 降级并留痕
+        if tokio::time::timeout(LOGIN_CLONE_WAIT, self.profiles.wait_idle()).await.is_err() {
+            tracing::warn!("[clone] 母本固化长时间未结束，实例 {id} 不再等待（克隆按 try_lock 降级）");
+            self.activity.record(
+                "warn",
+                "login-clone-degraded",
+                Some(env_id),
+                Some(&id),
+                "等待母本在途固化超时（60s），登录态克隆可能降级为空登录态",
+            );
+        }
         let login_profile_id = self.profiles.clone_for_instance(env_id, &id)?;
         let profile_dir = self.paths.instance_profile(env_id, &id);
         std::fs::create_dir_all(&profile_dir)?;
 
         // 3. 先落 starting 审计记录，后续步骤失败可见
         let now = chrono::Utc::now().timestamp_millis();
-        let draft = Instance {
+        let mut draft = Instance {
             id: id.clone(),
             name,
             environment_id: env.id.clone(),
@@ -174,20 +198,40 @@ impl InstanceService {
             created_at: now,
             updated_at: now,
         };
+        // 3.5 落库前的端口预检（与 start 路径同构）：CDP 端口被外部进程占用 → 409，此时 draft
+        //     未 insert、不留 error 行（并发 create 撞号 / 外部抢占是重试即好的瞬时错误，409 响应体
+        //     已含原因）；代理端口被占 / 与回环上游冲突 → 重分配。注意重分配分支调的 update_runtime
+        //     对未插入的行是 no-op（UPDATE 匹配 0 行不报错），新端口靠 `&mut draft` 带回，随后的 insert 用新值
+        if let Err(e) = self.ensure_port_ready(&mut draft).await {
+            // 行未插入：没有任何实例行引用步骤 2 已落盘的 profile 克隆——回滚目录，避免孤儿
+            //（含复制的登录态，可达数十 MB；prune 逻辑按 instances 表扫描，不会清它）
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            return Err(e);
+        }
         if let Err(e) = self.instances.insert(&draft) {
-            // 兑底：并发创建同名实例漏过预检窗口时由 DB 唯一索引拦下，
+            // 兜底：并发创建同名实例漏过预检窗口时由 DB 唯一索引拦下，
             // 统一映射 409（实例表仅 PK 与 env+name 两个唯一约束，PK 为 uuid
             // 生成不可能碰撞，可安全归类）
+            // 行未插入：与上方 ensure_port_ready 失败分支对齐回滚步骤 2 已落盘的 profile 克隆，
+            // 否则含登录态（Cookie / localStorage token）的目录永久残留且用户不可见
+            let _ = std::fs::remove_dir_all(&profile_dir);
             return Err(map_insert_unique_violation(e, &draft.name));
         }
         self.emit("instance-created", &id);
 
         // 4. 公共启动流程（内核 → hosts → spawn → CDP）
         let running = self.launch_and_wait(&env, &draft).await?;
-        if env.keep_alive {
+        if self.keep_alive_enabled(&running.environment_id) {
             self.keep_alive.register(&running.id);
         }
         Ok(running)
+    }
+
+    /// 启动完成后决定是否注册 keepAlive 监控：重读环境当前值而不是启动开始时的快照——
+    /// launch 可能耗时数十秒，期间用户可能已关闭开关（关闭会对全部实例 cancel，此时本实例
+    /// 尚未注册、cancel 为 no-op，若仍按快照注册就会出现「开关已关却被拉起」）
+    fn keep_alive_enabled(&self, env_id: &str) -> bool {
+        self.envs.get(env_id).map(|e| e.keep_alive).unwrap_or(false)
     }
 
     /// start 前的端口预检：被占时先尝试清理本实例残留进程/代理并等待释放（Chrome 退出、
@@ -207,11 +251,15 @@ impl InstanceService {
                     self.process.terminate(pid)?;
                 }
             }
-            for _ in 0..30 {
-                if port_allocator::is_free(port).await {
-                    return Ok(());
+            // 等待释放只对「本实例有旧进程」有意义（start 路径）；create 路径的 draft 尚无 pid，
+            // 被占即外部进程抢占，不必空等 3s
+            if ins.pid.is_some() {
+                for _ in 0..30 {
+                    if port_allocator::is_free(port).await {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             return Err(AppError::conflict(
                 "CDP_PORT_UNAVAILABLE",
@@ -247,13 +295,15 @@ impl InstanceService {
                 // 永久 409（proxy_port 对用户不可见，没有"必须保留"的理由）
                 let reason = if reserved == Some(proxy_port) { "与上游代理端口冲突" } else { "被占用" };
                 let mut used = self.instances.used_proxy_ports()?;
-                used.insert(port); // 占用者未必登记在表里（外部进程），显式排除
+                used.insert(proxy_port); // 被占的旧代理端口未必登记在表里（外部进程），显式排除，否则 allocate 可能把它原样分回
                 used.extend(reserved);
                 let fresh = port_allocator::allocate(port_allocator::PROXY_START_PORT, &used).await?;
                 tracing::info!(
                     "[start] 代理端口 {proxy_port} {reason}，实例 {} 改用 {fresh}",
                     ins.id
                 );
+                // create 路径在 insert 之前调用：行尚未插入时 UPDATE 匹配 0 行、不报错（no-op），
+                // 新端口靠 `&mut ins` 带回给随后的 insert；start 路径行已存在则正常落库
                 self.instances.update_runtime(
                     &ins.id,
                     RuntimeUpdate {
@@ -313,10 +363,28 @@ impl InstanceService {
         }
 
         let env = self.envs.get(&ins.environment_id)?;
-        // 清残留 pid + 标 starting（pid 必须显式置 NULL，见 mark_starting 注释）
-        self.instances.mark_starting(id)?;
+        // 清残留 pid + 标 starting（pid 必须显式置 NULL，见 mark_starting 注释）。
+        // CAS：只有非存活态能进入 starting——用户 start 与 keepAlive 自动恢复同时通过上方
+        // 门卫时，只有一方拿到启动权（另一方 409），防双 spawn 同一 profile
+        if !self.instances.mark_starting(id)? {
+            let fresh = self.instances.get(id)?;
+            return Err(AppError::conflict(
+                "INSTANCE_ALREADY_RUNNING",
+                if fresh.status == InstanceStatus::Starting {
+                    format!("实例 {id} 启动流程进行中，稍后重试")
+                } else {
+                    format!("实例 {id} 已在运行")
+                },
+            ));
+        }
 
-        self.launch_and_wait(&env, &ins).await
+        let running = self.launch_and_wait(&env, &ins).await?;
+        if self.keep_alive_enabled(&running.environment_id) {
+            // start 路径统一注册监控（restart / 手动 start / 熔断后再 start）；keepAlive monitor
+            // 内部重启时 register 命中已存在 entry 为 no-op，熔断计数得以保留
+            self.keep_alive.register(&running.id);
+        }
+        Ok(running)
     }
 
     /// 公共启动流程：内核定位 → hosts 解析注入 → spawn → 等 CDP。
@@ -327,6 +395,12 @@ impl InstanceService {
         env: &Environment,
         ins: &Instance,
     ) -> Result<Instance, AppError> {
+        // 等在途登录态保存完成（P1 竞态修复，方案 D）：stop 返回后 watcher 的 promote 可能仍在
+        // 异步复制本实例 profile → 母本，此时 spawn 同一 profile_dir 的新 Chrome 会撕裂母本；
+        // 放在内核定位 / hosts 解析之前——那两步最长可达 30s，白等期间 promote 早已完成
+        self.sessions.wait_idle().await;
+        self.profiles.wait_idle().await;
+
         // 0. 内核定位最先做：Chrome 未安装 / 路径无效时不必先等 hosts 拉取（最长 30s）
         let executable = match self.chrome.locate() {
             Ok(path) => path,
@@ -345,13 +419,17 @@ impl InstanceService {
             }
         };
         if let Some(rules) = &rules {
-            self.instances.update_runtime(
+            if let Err(e) = self.instances.update_runtime(
                 &ins.id,
                 RuntimeUpdate {
                     host_rules: Some(rules.to_snapshot_json()),
                     ..Default::default()
                 },
-            )?;
+            ) {
+                // 代理尚未启动、进程尚未 spawn：只需置 error 留痕，无资源可回收
+                self.mark_error(&ins.id, &e);
+                return Err(e);
+            }
             self.emit_with(
                 "hosts-resolved",
                 &ins.id,
@@ -448,6 +526,19 @@ impl InstanceService {
             extra_args,
         };
 
+        // 清上轮导出残留（P0-3）：export 文件生命周期 = 本轮实例——崩溃场景（无新导出）
+        // 不会把上轮 Cookie 当本轮新代提升。放在 spawn 之前：Starting 阶段进程死亡时退出
+        // watcher 也会走 promote 判定，此时上轮 stop 留下的 export 必须已不存在
+        let stale = self.paths.instance_cookies(&ins.environment_id, &ins.id);
+        match std::fs::remove_file(&stale) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                "[session] 清理上轮导出残留失败（忽略）: {} - {e}",
+                stale.display()
+            ),
+        }
+
         // 4. spawn（detached，pid 落库）+ 挂退出监听（事件驱动的退出检测）
         let pid = match self.process.launch(&spec) {
             Ok(pid) => pid,
@@ -457,6 +548,23 @@ impl InstanceService {
             }
         };
         self.attach_exit_watcher(&ins.id, pid);
+        // spawn 后复查：用户在 spawn 之前（starting 且无 pid 的窗口）调用了 stop——
+        // 不再推进，否则会把用户刚停掉的实例复活成 running。回收刚起的进程（watcher 已挂，
+        // 可回收），不置 error（用户意图是 stopped）
+        match self.instances.get(&ins.id) {
+            Ok(row) if row.status == InstanceStatus::Starting => {}
+            Ok(_) => {
+                let _ = self.process.terminate(pid);
+                return Err(AppError::conflict(
+                    "INSTANCE_NOT_RUNNING",
+                    format!("实例 {} 在启动过程中已被停止", ins.id),
+                ));
+            }
+            Err(e) => {
+                let _ = self.process.terminate(pid);
+                return Err(e);
+            }
+        }
         if let Err(e) = self
             .instances
             .update_runtime(
@@ -518,7 +626,7 @@ impl InstanceService {
                                 "extension-load-failed",
                                 Some(ins.environment_id.as_str()),
                                 Some(ins.id.as_str()),
-                                &r.path.to_string_lossy(),
+                                &format!("{}: {err}", r.path.display()),
                             );
                         }
                     }
@@ -552,7 +660,9 @@ impl InstanceService {
             return Err(err);
         }
 
-        self.instances.update_runtime(
+        // 置 running 是启动流程最后一步，但同样可能失败（DB 写失败）：此时 Chrome 已起、
+        // 代理在跑、watcher 已挂，不能带着活进程返回 Err 留下无主实例——与 CDP 超时分支同款回收
+        let marked = self.instances.update_runtime(
             &ins.id,
             RuntimeUpdate {
                 status: Some(InstanceStatus::Running),
@@ -560,19 +670,13 @@ impl InstanceService {
                 browser_version: Some(version.browser),
                 ..Default::default()
             },
-        )?;
-        self.emit("instance-started", &ins.id);
-        // 清上轮导出残留（P0-3）：export 文件生命周期 = 本轮实例——
-        // 崩溃场景（无新导出）不会把上轮 Cookie 当本轮新代提升
-        let stale = self.paths.instance_cookies(&ins.environment_id, &ins.id);
-        match std::fs::remove_file(&stale) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(
-                "[session] 清理上轮导出残留失败（忽略）: {} - {e}",
-                stale.display()
-            ),
+        );
+        if let Err(e) = marked {
+            let _ = self.process.terminate(pid);
+            self.cleanup_failed_launch(&ins.id, &e).await;
+            return Err(e);
         }
+        self.emit("instance-started", &ins.id);
         // 常驻诊断 watcher：置 running 后 spawn，不阻塞启动返回路径；
         // 只订阅不操作，与外部 agent 的 CDP 会话共存
         self.diagnostics.spawn(&ins.id, cdp_port);
@@ -630,12 +734,21 @@ impl InstanceService {
             }
         }
 
+        // 用户显式 stop：先取消 keepAlive 监控（与 stop_all_for_env 同位置）——monitor 新语义下
+        // 「未被 cancel 却不在 running」即视为崩溃拉起，cancel 必须先于 terminate 触发的退出 watcher
+        self.keep_alive.cancel(id);
         // 停代理（停 accept；已建立连接不动，Chrome 退出自然断）。在 terminate 之前：
         // stop 语义已定，无需再为将退出的 Chrome 接受新连接
         self.proxies.shutdown(id).await;
-        if let Some(pid) = ins.pid {
+        if ins.pid.is_some() {
             // 身份层挂钩 A：terminate 前经 CDP 导出实例 Cookie（尽力而为，不阻塞停止）
             self.sessions.on_instance_stopping(&ins).await;
+        }
+        // 预登记（方案 D）：有 pid 才会有退出 watcher 竞争；terminate 之后进程随时可能退出，
+        // watcher 赢得 CAS 后 spawn 异步 promote。登记必须早于「进程可能退出」，guard 保证
+        // terminate 的 `?` 早退也注销
+        let inflight = ins.pid.map(|_| self.sessions.begin_promote(id));
+        if let Some(pid) = ins.pid {
             self.process.terminate(pid)?;
         }
         // CAS 停止置位：退出 watcher 可能已抢先（terminate 后 reaper 回调先到），
@@ -650,6 +763,13 @@ impl InstanceService {
             self.sessions
                 .on_instance_stopped(&ins.environment_id, id)
                 .await;
+        } else if let Some(g) = inflight {
+            // CAS 输给退出 watcher：promote 在其 spawn 的任务里异步进行。**先注销自己的
+            // 预登记再等待**——顺序反了会等到自己的登记，永久挂起；等完再返回，
+            // 调用方（restart / start / delete / CLI 脚本）不会撞上仍在复制的母本
+            drop(g);
+            self.sessions.wait_idle().await;
+            self.profiles.wait_idle().await;
         }
         Ok(self.instances.get(id)?)
     }
@@ -666,8 +786,10 @@ impl InstanceService {
             self.keep_alive.cancel(&ins.id);
             self.proxies.shutdown(&ins.id).await;
             // 身份层挂钩（同 stop：导出 → 停止 → 策略升级）；CAS 置位防与
-            // 退出 watcher 双 promote（见 stop 的注释）
+            // 退出 watcher 双 promote（见 stop 的注释）。预登记 + CAS 输则等待的顺序
+            // 与 stop 完全同构（方案 D）
             self.sessions.on_instance_stopping(&ins).await;
+            let inflight = ins.pid.map(|_| self.sessions.begin_promote(&ins.id));
             if let Some(pid) = ins.pid {
                 self.process.terminate(pid)?;
             }
@@ -679,6 +801,11 @@ impl InstanceService {
                 self.sessions
                     .on_instance_stopped(&ins.environment_id, &ins.id)
                     .await;
+            } else if let Some(g) = inflight {
+                // 先注销自己的预登记再等待（顺序反了会等自己）
+                drop(g);
+                self.sessions.wait_idle().await;
+                self.profiles.wait_idle().await;
             }
             stopped.push(ins.id);
         }
@@ -698,6 +825,9 @@ impl InstanceService {
         let Some(port) = ins.cdp_port else {
             return Ok(());
         };
+        // 读保险库前等在途 promote 落库：否则本实例会注入旧代（launch 开头已等过一次，
+        // 这里是 CDP 就绪后的第二次——期间不应再有 promote，保留作为读前刷新，无害）
+        self.sessions.wait_idle().await;
         let env_dir = self.paths.environment_dir(&ins.environment_id);
         let Some(vault) = session_vault::read_current(&env_dir) else {
             return Ok(()); // 从未捕获：空身份，正常路径
@@ -852,6 +982,38 @@ impl InstanceService {
         self.keep_alive.cancel(id);
         // 代理随实例删除（停实例时已 shutdown；此处兼底 error/stopped 残留）
         self.proxies.shutdown(id).await;
+        // 删 profile 之前等在途登录态保存完成（P1 竞态修复，方案 D）：promote 正从本目录
+        // 同步复制到母本，抢先 remove_dir_all 会让 copier 中途 NotFound → 固化早退 → profile 置 error
+        self.sessions.wait_idle().await;
+        self.profiles.wait_idle().await;
+        // wait_idle 是全局等待：其它实例在途 promote（秒级到十秒级）会让本实例在「已判 stopped」
+        // 状态下挂起这段时间，期间并发 start(同一实例) 可通过 mark_starting 并 spawn Chrome 到
+        // 同一 profile_dir。等待返回后、删目录前再查一次：存活则 409（与开头同码），
+        // 不得删掉正在运行的 Chrome 的 profile
+        if self.instances.get(id)?.status.is_alive_status() {
+            return Err(AppError::conflict(
+                "INSTANCE_ALREADY_RUNNING",
+                format!("实例 {id} 运行中，必须先停止再删除"),
+            ));
+        }
+
+        // 条件删行（P1-1 竞态修复）**先于文件删除**（R3 二次修复）：CAS 在删目录之前
+        // 落定输赢——赢 = 行已删，keepAlive monitor / 并发 start 的 mark_starting 必
+        // 匹配 0 行（行都不在了），不会 spawn Chrome 到即将被清空的目录；输 = 409
+        // 且文件未动。先删后 CAS 的旧顺序里，输家拿到 409 时 profile 已被清空、
+        // monitor 赢家随后 spawn 出登录态为空的实例——「响亮失败」却已静默丢登录态。
+        // SQLite 写串行下不存在双双通过
+        if !self.instances.delete_if_not_alive(id)? {
+            let fresh = self.instances.get(id)?; // 行已被并发路径删除 → INSTANCE_NOT_FOUND 原样上抛
+            return Err(AppError::conflict(
+                "INSTANCE_ALREADY_RUNNING",
+                if fresh.status == InstanceStatus::Starting {
+                    format!("实例 {id} 启动流程进行中，稍后重试")
+                } else {
+                    format!("实例 {id} 已在运行")
+                },
+            ));
+        }
 
         let dir = std::path::Path::new(&ins.profile_dir);
         if let Err(e) = std::fs::remove_dir_all(dir) {
@@ -864,17 +1026,27 @@ impl InstanceService {
         }
         // 物化扩展目录同步清理（与 profile 同生命周期；路径拼接与写入点同源）
         self.paths.remove_instance_generated_extensions(id);
-        // 事件先于行删除：Activity 按 target_id 回填 environment_id，
-        // 行已删则查不到（instance-deleted 的 environmentId 恒 null 的旧 bug）
-        self.emit("instance-deleted", id);
-        self.instances.delete(id)?;
+        // 行已删，显式携带 environment_id：原顺序是「事件先于行删除」靠 Activity 按
+        // target_id 查行回填（environmentId 恒 null 的旧 bug）；条件删行后行已不在，
+        // 改为显式传值，回填语义不回归。emit 与 activity.record 同点（emit 只是薄壳），
+        // 落库 + app.emit + SSE broadcast 均由 record 内部完成
+        self.activity.record(
+            "info",
+            "instance-deleted",
+            Some(&ins.environment_id),
+            Some(id),
+            "",
+        );
+        // page 控制运行态随实例丢弃（F-E-16c）：此前 establish 失败/实例删除后
+        // Watched 永久残留在 PageService 登记表直到进程退出
+        self.page.forget(id);
         tracing::info!("实例已删除: {id}");
         Ok(())
     }
 
-    /// 启动对账兑底：清 generated-extensions 下不在 instances 表的孤儿目录
+    /// 启动对账兜底：清 generated-extensions 下不在 instances 表的孤儿目录
     /// （删除编排补齐前的历史残留）。main 启动编排（reconcile_all 后）调用；
-    /// 表读失败仅告警（对账兑底不应阻断启动）
+    /// 表读失败仅告警（对账兜底不应阻断启动）
     pub fn prune_orphan_generated_extensions(&self) {
         let live: Vec<String> = match self.instances.list_all() {
             Ok(rows) => rows.into_iter().map(|i| i.id).collect(),
@@ -1112,14 +1284,17 @@ impl InstanceService {
             pid,
             Box::new(move |_code| {
                 let Ok(row) = instances.get(&id) else { return };
-                if row.pid == Some(pid) && row.status == InstanceStatus::Running {
+                // Starting 阶段同样生效：spawn 到置 running 之间（CDP 等待 / 注入 / 扩展加载 /
+                // 启动页）进程死掉也要立即收尾（关代理 + 置 stopped），否则要等满 CDP 超时
+                if row.pid == Some(pid) && row.status.is_alive_status() {
                     // 实例已死：停本实例代理（停 accept），否则 listener 残留到应用退出
-                    // （Chrome 已不在，无人再连）。keepAlive 重启路径会在同端口重新 bind
-                    let proxies = proxies.clone();
-                    let id3 = id.clone();
-                    tauri::async_runtime::spawn(async move {
-                        proxies.shutdown(&id3).await;
-                    });
+                    // （Chrome 已不在，无人再连）。keepAlive 重启路径会在同端口重新 bind。
+                    // 同步 block_on 而非 spawn：spawn 只入队，若后续 start 先于 worker 取走任务执行
+                    // remove，注册表里还是旧 handle，新 Chrome 进程会吃到崩溃前的旧 hosts 表。
+                    // 代价是本回调最多多等 1s（RELEASE_WAIT_ATTEMPTS×STEP 的端口释放等待），
+                    // 下方的 CAS 置 stopped 与 instance-stopped 事件相应推迟 ≤1s；stop 主路径
+                    // 不依赖 watcher，不受影响。reaper 是独立 std 线程，不在 runtime 内，可 block_on
+                    tauri::async_runtime::block_on(proxies.shutdown(&id));
                     let env_id = row.environment_id.clone();
                     // CAS 抢置位权：正常 stop 主路径可能已抢先（此时静默退场，
                     // 事件/promote 由主路径持有）；抢到 = 崩溃/用户关窗场景
@@ -1129,6 +1304,8 @@ impl InstanceService {
                         return;
                     };
                     if !won {
+                        // CAS 输：不碰计数——预登记属于 stop 主路径，由它自己注销并等待；
+                        // 若这里代为注销，会在 stop 内联 promote 尚未拿锁时打开窗口
                         return;
                     }
                     // 事件统一走 Activity.record（SSE/落库/Tauri 三路同点；
@@ -1145,10 +1322,14 @@ impl InstanceService {
                     // 进程已死无法导出；旧 export 已在实例启动时清除（见 launch_and_wait），
                     // 此处读到文件必为本轮 stop 主路径刚写的（正常停止），promote 照常；
                     // 崩溃场景无 export 自然跳过。reaper 同步回调经 async_runtime 调度。
-                    let sessions = sessions.clone();
+                    // 登记必须在 spawn 之前同步完成（方案 D）：spawn 只入队、worker 何时取走
+                    // 不定，若在任务体内才 begin，stop 注销自己的预登记到任务被调度之间
+                    // 计数为空，等待方会直接通过——窗口重现。guard 随任务 move、任务末 drop 注销
+                    let inflight = sessions.begin_promote(&id);
                     let env_id2 = row.environment_id.clone();
                     let id2 = id.clone();
                     tauri::async_runtime::spawn(async move {
+                        let _inflight = inflight;
                         sessions.on_instance_stopped(&env_id2, &id2).await;
                     });
                 }
@@ -1160,16 +1341,18 @@ impl InstanceService {
     }
 
     /// 启动失败落库 + 日志 + Activity（error 级，`CODE: message`）。原因必须带上：
-    /// CLI/API 只拿到本次调用的错误，Activity/日志是事后排查「实例为什么起不来」的唯一线索
+    /// CLI/API 只拿到本次调用的错误，Activity/日志是事后排查「实例为什么起不来」的唯一线索。
+    /// 落库为 CAS（仅 starting → error）：用户在启动过程中 stop 抢先置的 stopped 不被覆盖
     fn mark_error(&self, id: &str, reason: &AppError) {
-        let _ = self.instances.update_runtime(
-            id,
-            RuntimeUpdate {
-                status: Some(InstanceStatus::Error),
-                ..Default::default()
-            },
-        );
+        let marked = self
+            .instances
+            .mark_error_if_starting(id)
+            .unwrap_or(false);
         tracing::warn!("[instance] 启动失败 {id}: {} {}", reason.code(), reason);
+        if !marked {
+            // 实例已被用户停止/其它路径处置：失败原因只留日志，不记 error 级事件误导排查
+            return;
+        }
         self.activity.record(
             "error",
             "instance-error",
@@ -1199,7 +1382,7 @@ impl InstanceService {
 }
 
 /// insert 唯一约束错误 → 409 INSTANCE_NAME_CONFLICT（冻结契约码）。
-/// 独立成色函数供单测：并发竞态兑底语义不依赖完整服务装配即可验证。
+/// 独立成色函数供单测：并发竞态兜底语义不依赖完整服务装配即可验证。
 fn map_insert_unique_violation(e: AppError, name: &Option<String>) -> AppError {
     match &e {
         AppError::Db(rusqlite::Error::SqliteFailure(err, _))
@@ -1271,6 +1454,78 @@ mod tests {
         }
         assert!(body.contains("from_snapshot_json"), "重挂必须只用 DB 快照");
         assert!(body.contains("spawn"), "刷新必须在后台任务里");
+    }
+
+    /// 架构守卫（方案 D 的死锁关键顺序）：stop / stop_all_for_env / 退出 watcher 回调里
+    /// 「预登记」必须早于「进程可能退出」（terminate / spawn 之后由 watcher 登记），
+    /// CAS 输者必须「先注销（drop guard）再 wait_idle」——反了会等自己永久挂起；
+    /// watcher 回调里 begin_promote 必须在 spawn 之前（spawn 只入队，任务体内才登记会开窗口）。
+    /// 这些顺序靠 review 记性很容易在后续改动中被破坏，用源码文本锁住
+    #[test]
+    fn stop_paths_register_before_terminate_and_unregister_before_wait() {
+        let src = include_str!("instance_service.rs");
+        let body = |start: &str, end: &str| {
+            let s = src.find(start).unwrap_or_else(|| panic!("{start} 存在"));
+            let body = &src[s..];
+            let e = body.find(end).expect("函数边界存在");
+            &body[..e]
+        };
+        for (name, start, end) in [
+            ("stop", "pub async fn stop(", "pub async fn stop_all_for_env("),
+            ("stop_all_for_env", "pub async fn stop_all_for_env(", "pub async fn restart("),
+        ] {
+            let f = body(start, end);
+            let begin = f.find("begin_promote").expect("terminate 前预登记");
+            let terminate = f.find("terminate(pid)").expect("terminate");
+            assert!(begin < terminate, "{name}: 预登记必须早于 terminate");
+            let cas = f.find("mark_stopped_if_alive").unwrap();
+            let drop_guard = f.find("drop(").unwrap();
+            let wait = f.find("wait_idle()").unwrap();
+            assert!(cas < drop_guard, "{name}: 先 CAS 判定输赢");
+            assert!(drop_guard < wait, "{name}: CAS 输者必须先注销自己的预登记再 wait_idle（反了会等自己）");
+            assert!(f.matches("wait_idle()").count() >= 2, "{name}: sessions 与 profiles 两个 wait_idle 都要等");
+            // `drop(g)` 只能出现在 CAS 输的 else-if 分支里，且只出现一次：若有人在 CAS 赢的分支
+            // （内联 on_instance_stopped 持 vault_lock 期间）误加 drop(g)，上方「第一个 drop( 在 wait 之前」
+            // 照样成立，但等待方会在内联 promote 拿锁前通过——窗口重现
+            let else_if = f.find("else if let Some(g) = inflight").expect("{name}: CAS 输的 else-if 分支存在");
+            assert_eq!(f.matches("drop(g)").count(), 1, "{name}: drop(g) 只允许出现一次");
+            assert!(else_if < f.find("drop(g)").unwrap(), "{name}: drop(g) 必须在 CAS 输的 else-if 分支内，CAS 赢的分支不得注销");
+        }
+        // 退出 watcher 回调：begin_promote 在 spawn 之前；CAS 输的分支直接 return、不碰登记
+        let watcher = body("fn attach_exit_watcher(", "fn mark_error(");
+        let cas_lost_return = watcher.find("if !won").unwrap();
+        let begin = watcher.find("begin_promote").unwrap();
+        let spawn = watcher.find("tauri::async_runtime::spawn").unwrap();
+        assert!(cas_lost_return < begin, "watcher: CAS 输的分支在登记之前 return（不注销 stop 的预登记）");
+        assert!(begin < spawn, "watcher: 登记必须同步早于 spawn");
+        // reconciler：预登记早于 terminate，且只注销不等待
+        let reconciler = include_str!("reconciler.rs");
+        let s = reconciler.find("async fn check_tabs_closed(").unwrap();
+        let f = &reconciler[s..];
+        let e = f[1..].find("fn mark_dead(").map(|i| i + 1).unwrap();
+        let f = &f[..e];
+        assert!(f.find("begin_promote").unwrap() < f.find("terminate(pid)").unwrap(), "reconciler: 预登记早于 terminate");
+        assert!(!f.contains("wait_idle()"), "reconciler 在 GET 读路径里只注销、不等待");
+        assert!(f.contains("drop(inflight)"), "reconciler: 结束前注销预登记");
+        // launch_and_wait / delete：wait_idle 在内核定位 / remove_dir_all 之前
+        let launch = body("async fn launch_and_wait(", "pub async fn get(");
+        assert!(launch.find("wait_idle()").unwrap() < launch.find("chrome.locate()").unwrap(), "launch_and_wait: 等待在内核定位之前");
+        let delete = body("pub async fn delete(", "pub fn prune_orphan_generated_extensions(");
+        assert!(delete.find("wait_idle()").unwrap() < delete.find("remove_dir_all(dir)").unwrap(), "delete: 等待在删目录之前");
+        // 环境删除是另一条删实例 profile 目录的路径（F-D-01 覆盖缺口）：reconciler 关窗路径在
+        // 内联 promote 之前就已 CAS 置 stopped，三项预检全过时 promote 可能仍在复制。
+        // wait_idle 必须在 count_running_by_env 预检之前（预检看到的是等待后的状态）且早于 remove_dir_all；
+        // 函数必须是 async——同步 fn 里的 wait_idle 没有 .await 等于没等
+        let env_service = include_str!("environment_service.rs");
+        let s = env_service.find("pub async fn delete(").expect("environment_service::delete 必须是 async fn");
+        let env_delete = &env_service[s..];
+        let e = env_delete[1..].find("fn emit(").map(|i| i + 1).expect("delete 之后的函数边界存在");
+        let env_delete = &env_delete[..e];
+        let sessions_wait = env_delete.find("sessions.wait_idle().await").expect("env delete: 等在途 promote");
+        let profiles_wait = env_delete.find("profiles.wait_idle().await").expect("env delete: 等在途固化");
+        assert!(sessions_wait < env_delete.find("count_running_by_env").unwrap(), "env delete: 等待必须在 count_running_by_env 预检之前");
+        assert!(profiles_wait < env_delete.find("remove_dir_all").unwrap(), "env delete: 等待在删实例目录之前");
+        assert!(env_delete.matches("remove_dir_all").count() >= 2, "env delete: 实例 profile 目录与环境根目录都要删（边界识别正确）");
     }
     use crate::infrastructure::db::client::{init_pool, DbPool};
     use crate::infrastructure::db::schema::init_schema;
@@ -1394,7 +1649,7 @@ mod tests {
         assert_eq!(json["name"], serde_json::Value::Null, "未命名实例 name 序列化为 null");
     }
 
-    /// 兑底映射：唯一约束错误 → 409 INSTANCE_NAME_CONFLICT；
+    /// 兜底映射：唯一约束错误 → 409 INSTANCE_NAME_CONFLICT；
     /// 非约束的 DB 错误原样透传（不吞错、不误归类）。
     #[test]
     fn insert_unique_violation_maps_to_409_conflict() {

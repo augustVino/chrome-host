@@ -5,7 +5,8 @@
 //!
 //! - [`normalize_ref`]：@eN 键归一化（ref 表本体为 browser_kit
 //!   element::RefMap，durable refs 由 kit 自管）；
-//! - [`parse_key`]/[`KeyPress`]：键名 → CDP Input.dispatchKeyEvent 三段序列；
+//! - [`parse_key`]/[`KeyPress`]：键名 → CDP Input.dispatchKeyEvent 三段序列
+//!   （`dispatch_sequence` 为参考实现，生产路径走 browser_kit 两段键序，见其文档）；
 //! - [`parse_duration`]/[`observed_matches_state`]：wait 轮询的参数与状态机；
 //! - `*_expr` 表达式生成器：locate/hit-test/fill 检查/wait 观测的内嵌 JS
 //!   ——selector 一律经 [`json_escape`]（JSON.stringify 等价）转义后嵌入，
@@ -191,6 +192,22 @@ impl PageControlError {
             format!(
                 "{} — 安装后重试: brew install ffmpeg (macOS) / apt install ffmpeg (Debian/Ubuntu)",
                 detail.into()
+            ),
+        )
+    }
+
+    /// 422：元素截图被 CDP 拒绝（review F-G-14）。全页截图超限走截断 + truncated
+    /// 披露（见 capture.rs 保留层），元素截图 kit 无截断入口——诚实报 422 而非 500
+    /// 裸错误。注意归因（P3 措辞修复）：CDP 对零面积 clip（隐藏/零尺寸元素）返回
+    /// 同一文案，并非只有「超限」一种原因，message 必须中性列出两种可能，避免
+    /// agent 把「选到隐藏元素」误归因为「元素太高」而错过正确处置（换 target）。
+    /// detail = CDP 原文。
+    pub fn screenshot_too_large(detail: &str) -> Self {
+        Self::business(
+            422,
+            "PAGE_SCREENSHOT_TOO_LARGE",
+            format!(
+                "CDP 拒绝元素截图（区域为零面积或超过 Chrome 光栅面上限 16384 设备像素 ÷ DPR；先确认选择器未选到隐藏/零尺寸元素，超高长表格/列表请缩小选择器范围或改用 --full 全页截断）：{detail}"
             ),
         )
     }
@@ -468,6 +485,10 @@ impl KeyPress {
     /// rawKeyDown →（可选 char）→ keyUp 三段序列（绝不发
     /// 裸 keyDown：char 单独发且不带 vk，文本插入显式且可抑制）。
     /// 文本抑制：ctrl/meta/alt 组合不发 char（Ctrl+A 不能打出 "a"）；shift 不抑制。
+    ///
+    /// **参考实现，生产路径未使用**：`page press` 走 browser_kit
+    /// `interaction::press_key(_with_modifiers)`（keyDown+keyUp 两段，可打印键
+    /// keyDown 带 text）。本方法及其单测保留为键表正确性的对照规格。
     pub fn dispatch_sequence(&self) -> Vec<KeyDispatch> {
         let suppress_text = self.modifiers & (MOD_ALT | MOD_CTRL | MOD_META) != 0;
         let mut seq = Vec::with_capacity(3);
@@ -848,7 +869,7 @@ fn split_top_level(s: &str, seps: &[char]) -> Vec<(char, String)> {
 /// 组块整体跳过；@import/@charset 等顶层语句按 ';' 忽略）。不追求完美
 /// CSS 解析（CSS 嵌套的内层规则以「最近 ';' 后的段」近似提取，丢失外层
 /// & 上下文——扫描是启发式增强，不是规则引擎；误报由 querySelectorAll
-/// 求值兑底：查不到元素的选择器自然无命中）。
+/// 求值兜底：查不到元素的选择器自然无命中）。
 fn style_rule_selectors(css: &str) -> Vec<String> {
     #[derive(PartialEq)]
     enum Block {
@@ -1224,9 +1245,13 @@ pub fn fill_fillable_check_expr() -> String {
 /// wait 单次观测脚本：detached / visible / hidden 三态判定。
 /// 可见性语义与 locate_expr 的检查同源：非零 rect 且非 display:none /
 /// visibility:hidden（display:none 祖先也会把 rect 归零，查元素自身即够）。
+/// 选择器语法错误（querySelector 抛 SyntaxError）不冒充 detached：
+/// try/catch 后返回 `{ error: String(e) }`，由 wait_tool 映射 400。
 pub fn wait_observe_expr(selector: &str) -> String {
     const TEMPLATE: &str = r#"(function() {
-  const el = document.querySelector(__SEL__);
+  let el;
+  try { el = document.querySelector(__SEL__); }
+  catch (e) { return JSON.stringify({ error: String(e) }); }
   if (!el) return JSON.stringify({ observed: 'detached' });
   const rect = el.getBoundingClientRect();
   const style = getComputedStyle(el);
@@ -2083,6 +2108,12 @@ mod tests {
         assert!(expr.contains("style.display !== 'none'"));
         assert!(expr.contains("style.visibility !== 'hidden'"));
         assert!(expr.contains("detached"));
+        // F-E-04：选择器非法时的异常必须被捕获为 { error }（编排层直接
+        // 400），而不是让 eval 抛异常被当作 detached 轮询到超时
+        assert!(
+            expr.contains("catch (e) { return JSON.stringify({ error: String(e) }); }"),
+            "{expr}"
+        );
     }
 
     /// 状态判定矩阵：visible 只认可见；detached 只认缺席；attached 认一切已挂载；

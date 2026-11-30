@@ -12,12 +12,12 @@ use std::io::IsTerminal;
 use clap::Subcommand;
 
 use super::confirm_or_yes;
-use super::output::{OutputCtx, TableRow};
+use super::output::{OutputCtx, PageOut, TableRow, print_out};
 use super::GlobalArgs;
 use crate::client::AgentClient;
 use crate::error::CliError;
 use crate::model::{
-    CdpEndpoint, CdpTarget, Instance, InstanceStatus, InstanceStatusView,
+    CdpEndpoint, CdpSessionView, CdpTarget, Instance, InstanceStatus, InstanceStatusView,
     InstanceView,
 };
 
@@ -131,8 +131,8 @@ pub enum InstanceCommands {
         limit: Option<usize>,
     },
 
-    /// 创建实例（创建即启动；首次运行可能阻塞于内核下载）
-    #[command(about = "创建实例（创建即启动；首次运行可能阻塞于内核下载）")]
+    /// 创建实例（创建即启动；需拉起本机 Google Chrome，稍慢属正常，无下载）
+    #[command(about = "创建实例（创建即启动；需拉起本机 Google Chrome，稍慢属正常，无下载）")]
     Create {
         /// 环境 id
         env_id: String,
@@ -448,6 +448,8 @@ fn status(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), Cl
 /// `chrome-host instance console <ID> [--level] [--tab] [--limit]`：console 环渲染。
 /// table：LEVEL SOURCE TEXT 列表（TEXT 截断到 80 列，json 模式完整保留）；
 /// quiet：每行一条 `level\ttext`；tab 过滤条件在列表前标注（仅 table 模式）。
+/// 三态分流收敛在 [`console_out`]（F-J-01）：json = 服务端完整响应（含 meta
+/// 证据边界 dropped/capacity/since/live），不再只输出 entries 数组。
 fn console(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -459,20 +461,37 @@ fn console(
     let out = OutputCtx::from(globals);
     let id = resolve_instance_ref(client, id)?;
     let resp = client.instance_console(&id, level, tab, limit)?;
+    print_out(&out, console_out(&resp, &out));
+    Ok(())
+}
+
+/// console 三态纯函数：quiet = `level\ttext` 逐行；json = 响应原样；table = tab 过滤
+/// 标注行 + LEVEL/SOURCE/TEXT 表（TEXT 截断 80 列，json 模式完整保留）。
+fn console_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
     let entries = resp
         .get("entries")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
     if out.quiet {
-        for e in &entries {
-            out.print_id(&format!(
-                "{}\t{}",
-                e.get("level").and_then(|v| v.as_str()).unwrap_or("?"),
-                e.get("text").and_then(|v| v.as_str()).unwrap_or("")
-            ));
-        }
-        return Ok(());
+        return PageOut::Quiet(
+            entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{}\t{}",
+                        e.get("level").and_then(|v| v.as_str()).unwrap_or("?"),
+                        // 页面可控字段逐字段清洗（\t→空格、\n 转义、剥 ESC）：保住
+                        // `level\ttext` 分列契约；整行出口清洗会把分隔符当内容（P1 回归）
+                        crate::cli::output::sanitize_line(e.get("text").and_then(|v| v.as_str()).unwrap_or(""))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    if out.json {
+        return PageOut::Json(resp.clone());
     }
     let rows: Vec<TableRow> = entries
         .iter()
@@ -496,15 +515,24 @@ fn console(
             json: e.clone(),
         })
         .collect();
-    print_tab_filter_note(&out, &resp);
-    out.render_list(&["LEVEL", "SOURCE", "TEXT"], &rows);
-    Ok(())
+    let mut text = String::new();
+    if let Some(note) = tab_filter_note(resp) {
+        text.push_str(&note);
+        text.push('\n');
+    }
+    text.push_str(&super::output::list_table_string(
+        &["LEVEL", "SOURCE", "TEXT"],
+        &rows,
+    ));
+    PageOut::Text(text)
 }
 
 /// `chrome-host instance network <ID> [--failed-only] [--tab] [--limit]`：请求环渲染。
 /// table：METHOD STATUS URL BODY 列表（BODY = bodyState，缺省 `-` 兼容旧服务端，
 /// unavailable 时附 reason 如 `unavailable(mime)`；v0.6+ 列集）；quiet：每行
 /// `status\turl\trequestId`（requestId 供 network-body 取用）；tab 过滤条件同 console。
+/// 三态分流收敛在 [`network_out`]（F-J-01）：json = 服务端完整响应（含 meta，
+/// 另含 `scope:"completed"`）。
 fn network(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -516,58 +544,79 @@ fn network(
     let out = OutputCtx::from(globals);
     let id = resolve_instance_ref(client, id)?;
     let resp = client.instance_network(&id, failed_only, tab, limit)?;
+    print_out(&out, network_out(&resp, &out));
+    Ok(())
+}
+
+/// network 三态纯函数：quiet = `status\turl\trequestId` 逐行；json = 响应原样；
+/// table = tab 过滤标注行 + METHOD/STATUS/URL/BODY 表（URL 截断 60 列）。
+fn network_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
     let entries = resp
         .get("entries")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
     if out.quiet {
-        for e in &entries {
-            out.print_id(&format!(
-                "{}\t{}\t{}",
-                e.get("status")
-                    .and_then(|v| v.as_i64())
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "FAIL".into()),
-                e.get("url").and_then(|v| v.as_str()).unwrap_or(""),
-                e.get("requestId").and_then(|v| v.as_str()).unwrap_or(""),
-            ));
-        }
-        return Ok(());
+        return PageOut::Quiet(
+            entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{}\t{}\t{}",
+                        e.get("status")
+                            .and_then(|v| v.as_i64())
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "FAIL".into()),
+                        // url 防御性清洗（合法 URL 字符不动，仅中和控制符）
+                        crate::cli::output::sanitize_line(e.get("url").and_then(|v| v.as_str()).unwrap_or("")),
+                        e.get("requestId").and_then(|v| v.as_str()).unwrap_or(""),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    if out.json {
+        return PageOut::Json(resp.clone());
     }
     let rows: Vec<TableRow> = entries
         .iter()
-        .map(|e| {
-            TableRow {
-                id: e
-                    .get("ts")
+        .map(|e| TableRow {
+            id: e
+                .get("ts")
+                .and_then(|v| v.as_i64())
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            cells: vec![
+                e.get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+                e.get("status")
                     .and_then(|v| v.as_i64())
                     .map(|v| v.to_string())
-                    .unwrap_or_default(),
-                cells: vec![
-                    e.get("method")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("?")
-                        .to_string(),
-                    e.get("status")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| {
-                            e.get("error")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("FAIL")
-                                .to_string()
-                        }),
-                    truncate(e.get("url").and_then(|v| v.as_str()).unwrap_or(""), 60),
-                    body_state_cell(e),
-                ],
-                json: e.clone(),
-            }
+                    .unwrap_or_else(|| {
+                        e.get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("FAIL")
+                            .to_string()
+                    }),
+                truncate(e.get("url").and_then(|v| v.as_str()).unwrap_or(""), 60),
+                body_state_cell(e),
+            ],
+            json: e.clone(),
         })
         .collect();
-    print_tab_filter_note(&out, &resp);
-    out.render_list(&["METHOD", "STATUS", "URL", "BODY"], &rows);
-    Ok(())
+    let mut text = String::new();
+    if let Some(note) = tab_filter_note(resp) {
+        text.push_str(&note);
+        text.push('\n');
+    }
+    text.push_str(&super::output::list_table_string(
+        &["METHOD", "STATUS", "URL", "BODY"],
+        &rows,
+    ));
+    PageOut::Text(text)
 }
 
 /// BODY 列单元格：bodyState（旧服务端无此字段 → `-`）；unavailable 附归因
@@ -586,11 +635,9 @@ fn body_state_cell(e: &serde_json::Value) -> String {
 
 /// tab 过滤条件标注（仅 table 模式；json 模式响应原样含 meta，quiet 保持纯行输出）。
 /// 服务端过滤降级（存在无归属条目）时明确告知，避免「过滤了但没完全过滤」的误读。
-fn print_tab_filter_note(out: &OutputCtx, resp: &serde_json::Value) {
-    let Some(m) = resp.get("meta") else { return };
-    if out.quiet || out.json {
-        return;
-    }
+/// 返回 None = 无 meta 或无过滤条件，调用方不输出标注行。
+fn tab_filter_note(resp: &serde_json::Value) -> Option<String> {
+    let m = resp.get("meta")?;
     let tab = m
         .get("filteredByTab")
         .and_then(|v| v.as_str())
@@ -599,11 +646,11 @@ fn print_tab_filter_note(out: &OutputCtx, resp: &serde_json::Value) {
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        out.render_text(format!("tab 过滤 {tab} 不可用（存在无归属条目），返回全量"));
+        Some(format!("tab 过滤 {tab} 不可用（存在无归属条目），返回全量"))
     } else {
         let before = m.get("before").and_then(|v| v.as_u64()).unwrap_or(0);
         let after = m.get("after").and_then(|v| v.as_u64()).unwrap_or(0);
-        out.render_text(format!("tab 过滤 {tab}：{before} → {after} 条"));
+        Some(format!("tab 过滤 {tab}：{before} → {after} 条"))
     }
 }
 
@@ -876,6 +923,166 @@ mod tests {
         assert!(match_by_name(&views, "").is_empty(), "空串不匹配任何（含未命名）");
     }
 
+    /// F-J-07/F-J-11：cdp-session kv 拼装——fullUrl = base + baseUrl（baseUrl 自带前导 /
+    /// 不重复补）；expiresInMin 钳位 ≥ 0（本地时钟快于服务端时不为负）、正常值取整分。
+    #[test]
+    fn cdp_session_kv_pairs_clamps_expires_in_and_joins_full_url() {
+        let view = CdpSessionView {
+            session_id: "sess_1".into(),
+            base_url: "/cdp/abc".into(),
+            expires_at: 1_700_000_000_000,
+        };
+        fn get<'p>(pairs: &'p [(String, String)], k: &str) -> &'p str {
+            pairs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+                .expect("键存在")
+        }
+        // 30 分钟后过期
+        let pairs = cdp_session_kv_pairs(&view, "http://127.0.0.1:17890", 1_700_000_000_000 - 30 * 60_000);
+        assert_eq!(get(&pairs, "fullUrl"), "http://127.0.0.1:17890/cdp/abc");
+        assert_eq!(get(&pairs, "expiresInMin"), "30");
+        assert_eq!(get(&pairs, "sessionId"), "sess_1");
+        assert_eq!(get(&pairs, "expiresAt"), "1700000000000");
+        // 本地时钟快于服务端（NTP 偏差）→ 负值钳位为 0，不输出负数
+        let pairs = cdp_session_kv_pairs(&view, "http://h", 1_700_000_000_000 + 5 * 60_000);
+        assert_eq!(get(&pairs, "expiresInMin"), "0");
+        assert_eq!(expires_in_min(0, 1_000_000), 0);
+        assert_eq!(expires_in_min(60_000, 0), 1);
+        assert_eq!(cdp_session_full_url("http://h", "/x"), "http://h/x");
+    }
+
+    /// F-J-01：console/network 的 --json 必须是服务端完整响应（含 meta 证据边界
+    /// dropped/capacity/since/live/scope），不能只输出 entries 数组；table 仍带
+    /// tab 过滤标注行；quiet 仍逐行。
+    #[test]
+    fn console_out_and_network_out_json_keeps_meta() {
+        let json_mode = OutputCtx {
+            json: true,
+            quiet: false,
+        };
+        let table_mode = OutputCtx {
+            json: false,
+            quiet: false,
+        };
+        let quiet_mode = OutputCtx {
+            json: false,
+            quiet: true,
+        };
+
+        let console_resp = json!({
+            "instanceId": "ins_x",
+            "entries": [
+                { "ts": 1, "level": "error", "text": "boom", "source": "console" },
+                { "ts": 2, "level": "warning", "text": "w", "source": "network" }
+            ],
+            "meta": { "dropped": 3, "capacity": 500, "since": 10, "live": true }
+        });
+        match console_out(&console_resp, &json_mode) {
+            PageOut::Json(v) => {
+                assert_eq!(v, console_resp, "json = 服务端完整响应");
+                assert_eq!(v["meta"]["dropped"], 3, "meta.dropped 是 SKILL 证据完整性的判定依据");
+                assert_eq!(v["meta"]["live"], true);
+                assert!(v["entries"].is_array());
+            }
+            other => panic!("{other:?}"),
+        }
+        match console_out(&console_resp, &quiet_mode) {
+            PageOut::Quiet(lines) => assert_eq!(lines, "error\tboom\nwarning\tw"),
+            other => panic!("{other:?}"),
+        }
+
+        // P2 字段级清洗：页面可控字段（console text / network url）内的 \t/\n/ESC
+        // 被中和，但 quiet 的分列（\t）与逐行（\n）分隔符原样保留——整行出口清洗
+        // 会把分隔符当内容（P1 回归：`level\ttext` 分列被破坏、pretty JSON 被单行化）
+        let hostile = json!({
+            "instanceId": "ins_x",
+            "entries": [
+                { "ts": 1, "level": "error", "text": "a\tb\tc\u{1b}]0;pwned\u{07}\nx", "source": "console" }
+            ],
+            "meta": { "dropped": 0, "capacity": 500, "since": 10, "live": true }
+        });
+        match console_out(&hostile, &quiet_mode) {
+            PageOut::Quiet(lines) => {
+                let row = lines.lines().next().expect("单行");
+                let cols: Vec<&str> = row.split('\t').collect();
+                assert_eq!(cols.len(), 2, "分列契约保持：{row:?}");
+                assert_eq!(cols[0], "error");
+                assert_eq!(cols[1], "a b c]0;pwned\\nx", "字段内 \t→空格、ESC/C0 剥除、\\n→字面两字符");
+            }
+            other => panic!("{other:?}"),
+        }
+        let hostile_net = json!({
+            "instanceId": "ins_x",
+            "entries": [
+                { "status": 200, "url": "https://x.test/a\tb?c=\u{1b}[31m1", "requestId": "r1" }
+            ],
+            "meta": { "dropped": 0, "capacity": 1000, "since": 10, "live": true }
+        });
+        match network_out(&hostile_net, &quiet_mode) {
+            PageOut::Quiet(lines) => {
+                let cols: Vec<&str> = lines.split('\t').collect();
+                assert_eq!(cols.len(), 3, "三列契约保持：{lines:?}");
+                assert_eq!(cols[0], "200");
+                assert_eq!(cols[1], "https://x.test/a b?c=[31m1", "url 控制符被中和、合法字符不动");
+                assert_eq!(cols[2], "r1");
+            }
+            other => panic!("{other:?}"),
+        }
+        match console_out(&console_resp, &table_mode) {
+            PageOut::Text(t) => {
+                // meta 存在但无 filteredByTab → 原行为：标注行用 ? 占位（保持不变）
+                assert!(t.starts_with("tab 过滤 ?：0 → 0 条\n"), "{t}");
+                assert!(t.contains("SOURCE") && t.contains("boom"), "{t}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // 无 meta（旧服务端）：table 无标注行
+        let no_meta = json!({ "entries": [{ "ts": 1, "level": "error", "text": "x", "source": "s" }] });
+        match console_out(&no_meta, &table_mode) {
+            PageOut::Text(t) => assert!(!t.contains("tab 过滤"), "{t}"),
+            other => panic!("{other:?}"),
+        }
+
+        let network_resp = json!({
+            "instanceId": "ins_x",
+            "meta": { "dropped": 0, "capacity": 1000, "live": true, "scope": "completed",
+                      "filteredByTab": "TAB9F", "before": 5, "after": 1 },
+            "entries": [
+                { "ts": 1, "requestId": "r1", "method": "GET", "url": "https://a/404", "status": 404, "bodyState": "available" },
+                { "ts": 2, "requestId": "r2", "method": "GET", "url": "https://a/x", "error": "net::ERR", "bodyState": "unavailable", "bodyReason": "mime" }
+            ]
+        });
+        match network_out(&network_resp, &json_mode) {
+            PageOut::Json(v) => {
+                assert_eq!(v, network_resp);
+                assert_eq!(v["meta"]["scope"], "completed", "scope 不得丢失（区分进行中不可见与无请求）");
+                assert_eq!(v["meta"]["capacity"], 1000);
+            }
+            other => panic!("{other:?}"),
+        }
+        match network_out(&network_resp, &quiet_mode) {
+            PageOut::Quiet(lines) => {
+                assert_eq!(lines, "404\thttps://a/404\tr1\nFAIL\thttps://a/x\tr2", "{lines}")
+            }
+            other => panic!("{other:?}"),
+        }
+        match network_out(&network_resp, &table_mode) {
+            PageOut::Text(t) => {
+                assert!(t.starts_with("tab 过滤 TAB9F：5 → 1 条\n"), "{t}");
+                assert!(t.contains("unavailable(mime)"), "{t}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // 空环 quiet 静默（空串）
+        let empty = json!({ "entries": [] });
+        assert!(matches!(
+            network_out(&empty, &quiet_mode),
+            PageOut::Quiet(s) if s.is_empty()
+        ));
+    }
+
     /// metrics 渲染：单页面不加前缀、固定键序（服务端键序不保证，输出需可 diff）；
     /// 多页面每行加 [tabId] 前缀；已退役键（NavigationStart）不渲染；未发生键不脑补；
     /// tabs 空按 meta.live 区分原因；meta.unreadable 在 table 里可见
@@ -965,7 +1172,8 @@ fn start(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), Cli
     render_mutated(globals, instance)
 }
 
-/// `chrome-host instance stop <id|name>`：优雅退出，常规超时内完成。
+/// `chrome-host instance stop <id|name>`：优雅退出，长操作（服务端等 Cookie 导出 +
+/// profile 文件固化，走 long 客户端，与 client.rs instance_stop 一致）。
 fn stop(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), CliError> {
     let id = resolve_instance_ref(client, id)?;
     let instance = client.instance_stop(&id)?;
@@ -1100,31 +1308,49 @@ fn cdp(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), CliEr
 /// `chrome-host instance cdp-session <id>`：发放 CDP 会话。
 /// **quiet 新契约**：输出完整代理 URL（base + baseUrl 路径，供 `CDP_BASE=$(...)` 直接捕获；
 /// render_kv 的 quiet 对单对象无冻结语义，此处按变更类命令 print_id 先例显式定义）。
-/// json 模式在服务端 DTO 基础上补 fullUrl 字段，与 kv 无信息差。
+/// json 模式在服务端 DTO 基础上补 fullUrl 字段，与 kv 无信息差。kv 的拼装收敛在
+/// [`cdp_session_kv_pairs`]（纯函数供单测）。
 fn cdp_session(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
     let id = resolve_instance_ref(client, id)?;
     let view = client.instance_cdp_session(&id)?;
-    let full_url = format!("{}{}", client.base_url(), view.base_url);
+    let full_url = cdp_session_full_url(client.base_url(), &view.base_url);
     if out.quiet {
         out.print_id(&full_url);
         return Ok(());
     }
     let mut value = serde_json::to_value(&view).expect("纯数据 DTO 的序列化不会失败");
     value["fullUrl"] = serde_json::Value::String(full_url);
-    out.render_kv(
-        &[
-            ("sessionId".into(), view.session_id.clone()),
-            ("baseUrl".into(), view.base_url.clone()),
-            ("expiresAt".into(), view.expires_at.to_string()),
-            (
-                "expiresInMin".into(),
-                ((view.expires_at - chrono_now_ms()) / 60_000).to_string(),
-            ),
-        ],
-        value,
-    );
+    out.render_kv(&cdp_session_kv_pairs(&view, client.base_url(), chrono_now_ms()), value);
     Ok(())
+}
+
+/// cdp-session 的 kv 对（F-J-07/F-J-11）：sessionId/baseUrl/expiresAt 原值；fullUrl =
+/// base + baseUrl（缺 `/` 不补——服务端 baseUrl 自带前导 `/`，此处仅拼接）；
+/// expiresInMin = (expiresAt - now) / 60_000 并 **钳位 ≥ 0**（远程接入时云桌面与主机
+/// NTP 不同步，本地时钟减服务端 expiresAt 可为负）。json 模式无 expiresInMin（派生键，
+/// fullUrl 已在 json 补齐）。
+fn cdp_session_kv_pairs(view: &CdpSessionView, base_url: &str, now_ms: i64) -> Vec<(String, String)> {
+    vec![
+        ("sessionId".into(), view.session_id.clone()),
+        ("baseUrl".into(), view.base_url.clone()),
+        ("expiresAt".into(), view.expires_at.to_string()),
+        (
+            "expiresInMin".into(),
+            expires_in_min(view.expires_at, now_ms).to_string(),
+        ),
+        ("fullUrl".into(), cdp_session_full_url(base_url, &view.base_url)),
+    ]
+}
+
+/// 剩余分钟（钳位 ≥ 0；F-J-11）。毫秒级 i64 相减不会溢出，无需 saturating_sub。
+fn expires_in_min(expires_at: i64, now_ms: i64) -> i64 {
+    ((expires_at - now_ms) / 60_000).max(0)
+}
+
+/// 完整代理 URL = 客户端可达基地址 + 服务端代理路径前缀（F-J-07：提成纯函数供单测）。
+fn cdp_session_full_url(base_url: &str, base_url_path: &str) -> String {
+    format!("{base_url}{base_url_path}")
 }
 
 /// 当前时刻（epoch ms）。CLI 侧只为呈现「剩余分钟」，精度无要求。
@@ -1159,6 +1385,13 @@ fn cdp_kv_pairs(endpoint: &CdpEndpoint) -> Vec<(String, String)> {
 /// - 交互 TTY：增量确认「实例运行中，先停止并删除?」后 stop → 重试；
 /// - 非 TTY 无 `--yes`：已在第一步确认流被拦（exit 2），此分支兜底防御，绝不静默级联；
 /// - stop 或重试 DELETE 失败 → 错误原样上抛（保留 409/运行时语义，绝不 SIGKILL 兜底）。
+///
+/// 顺序（F-J-12）：**只读解析先于授权**——`resolve_instance_ref` 对 `ins_` 前缀零请求，
+/// 对 name 只发一次 GET /instances（无副作用）；交互用户输入 y 之前就知道 name 不唯一
+/// （exit 2 列候选）/不存在（exit 3），不再「问一次 y 后才被告知」；确认文案带解析后的
+/// 真实 id。写请求（DELETE/stop）仍在授权之后。非 TTY 无 `--yes` 的副作用：name 不存在
+/// 从 exit 2「需要 --yes」变为 exit 3「重新 list 核对 id」——name 错是资源问题而非授权
+/// 问题，语义更准（CLI.md 已注明）。
 fn delete(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -1169,14 +1402,19 @@ fn delete(
     // 子命令级 --yes 与全局 --yes 等效：任一放行即跳过确认流
     let yes = sub_yes || globals.yes;
 
-    // 顺序决策同 env delete（why 确认在请求之前）：若先 DELETE 再在 409 分支补确认，
+    // 只读解析在确认之前（理由见函数注释）；确认文案带解析后的 id
+    let id = resolve_instance_ref(client, id)?;
+
+    // 顺序决策同 env delete（why 确认在写请求之前）：若先 DELETE 再在 409 分支补确认，
     // 交互用户会被连问两次（「删除?」→ 409 →「停止并删除?」），体验割裂；先确认 +
-    // 缺 --yes 即拦（exit 2）保证请求发出前完成全部授权，409 后的二次确认只承载
+    // 缺 --yes 即拦（exit 2）保证写请求发出前完成全部授权，409 后的二次确认只承载
     // 「停止实例」这一增量语义，不重复问删除。
     if !yes {
-        confirm_or_yes(globals, "删除实例将同时删除其 profile 数据，继续?")?;
+        confirm_or_yes(
+            globals,
+            &format!("删除实例 {id} 将同时删除其 profile 数据，继续?"),
+        )?;
     }
-    let id = resolve_instance_ref(client, id)?;
 
     match client.instance_delete(&id) {
         Ok(()) => {}

@@ -74,13 +74,15 @@ pub fn read_bundle_meta(dir: &Path) -> Result<ExtensionBundleMeta, AppError> {
 /// 文件）+ 写入单个配置文件。`.js` 写 `self.__CHROME_HOST_CONFIG__ = {...};` 赋值
 /// （content script 与 service worker 均可同步读全局变量，无 fetch 异步闪烁；
 /// 不进 web_accessible_resources——扩展配置可能含敏感值），其他扩展名写原始 JSON。
-/// out_dir = `<app_data>/generated-extensions/<ins_id>/<目录名>`，每次启动覆盖重写。
+/// out_dir = `<app_data>/generated-extensions/<ins_id>/<目录名>`，每次启动先清空再重写
+/// （模板在新版本删除的文件不会残留在副本里；不存在时 remove_dir_all 的 NotFound 忽略）。
 pub fn materialize_with_config(
     templates_dir: &Path,
     out_dir: &Path,
     config_file: &str,
     config: &serde_json::Value,
 ) -> Result<PathBuf, AppError> {
+    let _ = std::fs::remove_dir_all(out_dir);
     std::fs::create_dir_all(out_dir)?;
     copy_dir_recursive(templates_dir, out_dir)?;
     let payload = if config_file.ends_with(".js") {
@@ -231,6 +233,32 @@ mod tests {
         let text = std::fs::read_to_string(out.join("rules.json")).unwrap();
         assert!(!text.contains("__CHROME_HOST_CONFIG__"), "原始 JSON: {text}");
         assert_eq!(text, r#"[{"id":1}]"#);
+    }
+
+    /// 重新物化先清空 out_dir（F-I-11）：模板在新版本删掉的文件不得残留在副本里；
+    /// 副本内旧 config 也被新值覆盖；out_dir 不存在时首次物化照常
+    #[test]
+    fn rematerialize_clears_stale_files() {
+        let tmp = std::env::temp_dir().join(format!("cem-ext-stale-{}", uuid::Uuid::new_v4()));
+        write_template(&tmp);
+        std::fs::write(tmp.join("old-feature.js"), "// gone in next version").unwrap();
+        let out = std::env::temp_dir().join(format!("cem-ext-staleout-{}", uuid::Uuid::new_v4()));
+
+        // 首次物化（out_dir 不存在）
+        materialize_with_config(&tmp, &out, "config.js", &serde_json::json!({"v": 1})).unwrap();
+        assert!(out.join("old-feature.js").exists(), "首次拷贝含当时的全部文件");
+        assert!(out.join("icons").join("icon.png").exists());
+
+        // 模拟升级：模板删掉 old-feature.js 与 icons/，再物化到同一 out_dir
+        std::fs::remove_file(tmp.join("old-feature.js")).unwrap();
+        std::fs::remove_dir_all(tmp.join("icons")).unwrap();
+        materialize_with_config(&tmp, &out, "config.js", &serde_json::json!({"v": 2})).unwrap();
+
+        assert!(!out.join("old-feature.js").exists(), "模板已删的文件不得残留");
+        assert!(!out.join("icons").exists(), "模板已删的子目录不得残留");
+        assert!(out.join("manifest.json").exists(), "仍在模板内的文件保留");
+        let js = std::fs::read_to_string(out.join("config.js")).unwrap();
+        assert!(js.contains("\"v\":2"), "config 被新值覆盖: {js}");
     }
 
     /// 元数据读取：缺文件 = Static；合法解析（含 configFile）；非法 JSON 显式报错

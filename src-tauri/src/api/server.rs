@@ -377,9 +377,15 @@ fn routes(state: ApiState) -> Router {
                 .patch(crate::api::extensions::patch)
                 .delete(crate::api::extensions::delete),
         )
+        // config PUT：路由级 body 上限 = 64KB + 1（配合 handler 的 Bytes 判长，让
+        // 「恰好超限」的 body 也能进 handler 返回统一形状的 400 EXTENSION_CONFIG_INVALID，
+        // 而不是 axum 默认 2MB 的 413 纯文本；再大的 body 由本层拦下，不读入内存）。
+        // layer 挂在 MethodRouter 上，只作用于本 route 的两个方法（GET 无 body 不受影响）
         .route(
             "/api/v1/extensions/{id}/config",
-            get(crate::api::extensions::get_config).put(crate::api::extensions::put_config),
+            get(crate::api::extensions::get_config)
+                .put(crate::api::extensions::put_config)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 + 1)),
         )
         .route(
             "/api/v1/environments/{id}/activity",
@@ -461,11 +467,20 @@ pub async fn serve(state: ApiState) -> bool {
 
 /// 启动隧道落地监听器（127.0.0.1:17891）。失败 → false：仅远程接入不可用，
 /// 本地 17890 不受影响（独立降级）。
+/// 与隧道状态联动：绑定成功即置 `landing_ready=true`（否则隧道 connected 时远端流量
+/// 会落到本机其它进程而 status/doctor 仍显示正常）；serve 退出（任何原因）置回 false。
 pub async fn serve_remote(state: ApiState) -> bool {
     let Some(listener) = bind_with_retry(REMOTE_API_PORT).await else {
         return false;
     };
     tracing::info!("远程接入监听器已启动: http://127.0.0.1:{REMOTE_API_PORT}（需 Bearer token）");
-    let _ = axum::serve(listener, remote_router(state)).await;
+    let tunnel = state.tunnel.clone();
+    tunnel.set_landing_ready(true);
+    if let Err(e) = axum::serve(listener, remote_router(state)).await {
+        tracing::error!("远程接入监听器异常退出: {e}");
+    }
+    // serve 已返回（正常或异常）：监听器不复存在，标记同步回落，
+    // health/状态行不再把「隧道已连但落地口已失守」误报为正常
+    tunnel.set_landing_ready(false);
     true
 }

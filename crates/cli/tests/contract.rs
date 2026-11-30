@@ -922,6 +922,36 @@ fn fixture_router() -> Router {
                     "instanceId": "ins_x", "targetId": "TAB9F" }))
             }),
         )
+        // —— intercept（F-G-01）：set 的 body 形状锁（rules 数组 + tab 恒发）；get 正常样本 ——
+        .route(
+            "/api/v1/instances/ins_pg/page/intercept",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                match body.as_ref() {
+                    Some(Json(v)) if v.get("rules").is_some_and(|r| r.is_array()) && v.get("tab").is_some() => {
+                        axum::response::IntoResponse::into_response(Json(json!({ "result": "intercept active", "rules": v["rules"].as_array().unwrap().len(), "echo": v })))
+                    }
+                    _ => axum::response::IntoResponse::into_response((
+                        StatusCode::BAD_REQUEST,
+                        Json(error_body("ECHO_SHAPE_MISMATCH")),
+                    ))
+                }
+            })
+            .get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                Json(json!({
+                    "rules": [
+                        { "id": "r1", "urlPattern": "https://api.foo.com/v1/*", "action": {"type":"mock","status":200},
+                          "times": 1, "hits": 1, "remaining": 0, "active": false },
+                        { "id": "r2", "urlPattern": "*://*.foo.com/*", "action": {"type":"block"},
+                          "times": 0, "hits": 0, "remaining": null, "active": true }
+                    ],
+                    "journal": [
+                        { "requestId": "req-1", "url": "https://a.com/x", "rule": "r1", "outcome": "mocked", "detail": "", "ts": 1 }
+                    ],
+                    "liveSince": 1700000000000i64,
+                    "meta": { "tab": q.get("tab") }
+                }))
+            }),
+        )
         // 错误样本：page 族四类代表映射（404→3 / 409→5 / 422→7 / 504→5 运行时码表）
         .route(
             "/api/v1/instances/err_tab/page/click",
@@ -943,6 +973,151 @@ fn fixture_router() -> Router {
                 (
                     StatusCode::from_u16(504).unwrap(),
                     Json(error_body("PAGE_TOOL_TIMEOUT")),
+                )
+            }),
+        )
+        // —— F-J-07：v0.7 新增 18 个 page 方法 + cdp-session 的请求形状锁 ——
+        // echo 路由：请求体原样回显（同 ins_pg 先例），每个方法一条断言见
+        // page_v07_body_shapes（服务端改字段名时 CI 先红）
+        .route(
+            "/api/v1/instances/ins_pg/page/hover",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/scroll",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/drag",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/select",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/check",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/tap",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/navigate",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/back",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/forward",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/reload",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/pdf",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/diff",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/diff-shot",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/profiler/start",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/profiler/stop",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/record/start",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/record/stop",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/emulate",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_pg/page/raw",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                Json(json!({ "echo": body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null) }))
+            }),
+        )
+        // cdp-session：锁 CdpSessionView 字段名（sessionId/baseUrl/expiresAt）
+        .route(
+            "/api/v1/instances/ins_pg/cdp/sessions",
+            post(|| async {
+                Json(json!({ "sessionId": "sess_pg", "baseUrl": "/cdp/sess_pg", "expiresAt": 1700001800000i64 }))
+            }),
+        )
+        // F-J-07 错误路径：非 2xx 且非 JSON（反向代理 502 HTML 页）→ send() Protocol exit 1
+        .route(
+            "/api/v1/instances/non_json_502",
+            get(|| async {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    [("content-type", "text/html")],
+                    "<html><body><h1>502 Bad Gateway</h1></body></html>",
+                )
+            }),
+        )
+        // F-J-07 错误路径：401 UNAUTHORIZED ErrorBody → exit 10
+        .route(
+            "/api/v1/instances/unauth",
+            get(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(error_body("UNAUTHORIZED")),
                 )
             }),
         )
@@ -1434,6 +1609,10 @@ fn kernel_status_and_health_decode() {
     assert_eq!(report.counts.instances, 2);
     assert_eq!(report.counts.running, 1);
     assert_eq!(report.counts.extensions, 1);
+    // F-J-07：fixture 无 hostId/dataDir（旧服务端形态）→ serde default 得 None，
+    // diag::same_host 据此落 None（不做同机判定），不得因缺键而反序列化失败
+    assert!(report.host_id.is_none(), "无 hostId 应为 None");
+    assert!(report.data_dir.is_none(), "无 dataDir 应为 None");
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,7 +1713,7 @@ fn settings_get_and_update_contract() {
     assert_eq!(view.env_label_position, "top-left");
     assert_eq!(view.env_label_color, "red");
     assert_eq!(view.default_start_url, "https://example.com/");
-    // 0.8.0 新增字段：服务端未返回时 serde default 兑底为空（不破 decode）
+    // 0.8.0 新增字段：服务端未返回时 serde default 兜底为空（不破 decode）
     assert_eq!(view.chrome_path, "");
     assert_eq!(view.upstream_proxy, "");
 
@@ -1625,7 +1804,7 @@ fn login_profile_endpoints_contract() {
     );
 }
 
-/// LoginProfileStatus 的 snake_case 四值 + 未知值 #[serde(other)] 兑底回归
+/// LoginProfileStatus 的 snake_case 四值 + 未知值 #[serde(other)] 兜底回归
 #[test]
 fn login_profile_status_snake_case_and_unknown_fallback() {
     for (raw, expected) in [
@@ -1638,9 +1817,9 @@ fn login_profile_status_snake_case_and_unknown_fallback() {
             serde_json::from_value(json!(raw)).expect("snake_case 值应可解码");
         assert_eq!(decoded, expected, "值 {raw} 应解码为 {expected:?}");
     }
-    // 未知值兑底：服务端新增状态时旧 CLI 反序列化为 Unknown 而不是报错
+    // 未知值兜底：服务端新增状态时旧 CLI 反序列化为 Unknown 而不是报错
     let unknown: LoginProfileStatus =
-        serde_json::from_value(json!("migrating")).expect("未知值应落入兑底变体");
+        serde_json::from_value(json!("migrating")).expect("未知值应落入兜底变体");
     assert_eq!(unknown, LoginProfileStatus::Unknown);
 }
 
@@ -1907,13 +2086,13 @@ fn page_endpoints_contract() {
         .unwrap_err();
     assert_eq!(exit::from_cli_error(&err).as_u8(), 5);
 
-    // 422 元素不可见 → exit 7（未知 4xx → VALIDATION 兑底）
+    // 422 元素不可见 → exit 7（未知 4xx → VALIDATION 兜底）
     let err = client
         .page_click("err_vis", ".x", false, false, None)
         .unwrap_err();
     assert_eq!(exit::from_cli_error(&err).as_u8(), 7);
 
-    // 504 工具预算超时 → exit 5（RUNTIME_ERROR_CODES 显式条目，非 GENERAL 兑底）
+    // 504 工具预算超时 → exit 5（RUNTIME_ERROR_CODES 显式条目，非 GENERAL 兜底）
     let err = client
         .page_click("err_busy", ".x", false, false, None)
         .unwrap_err();
@@ -1924,6 +2103,203 @@ fn page_endpoints_contract() {
         other => panic!("应为 Api 变体: {other:?}"),
     }
     assert_eq!(exit::from_cli_error(&err).as_u8(), 5);
+}
+
+/// intercept（F-G-01）：set 的 body 形状 = `{ rules: <数组>, tab }`（tab 恒发，
+/// null = 缺省）；规则 JSON 原样嵌入（wire 形态 id + match 嵌套由服务端校验）；
+/// get 解析规则表（hits/remaining null）与 journal。
+#[test]
+fn page_intercept_set_get_contract() {
+    let client = test_client();
+    let rules = r#"[{"id":"r1","match":{"urlPattern":"https://api.foo.com/v1/*"},"action":{"type":"mock","status":200,"headers":{"content-type":"application/json"},"body":"{\"ok\":true}"}}]"#;
+    let resp = client
+        .page_intercept_set("ins_pg", Some("TAB"), rules)
+        .expect("intercept set 应成功");
+    assert_eq!(resp["rules"], 1);
+    assert_eq!(resp["echo"]["tab"], "TAB");
+    assert_eq!(
+        resp["echo"]["rules"][0]["match"]["urlPattern"],
+        "https://api.foo.com/v1/*",
+        "规则 JSON 原样嵌入（wire 形态透传）"
+    );
+    // tab 缺省 → null（恒发键，不缺键）
+    let resp = client
+        .page_intercept_set("ins_pg", None, "[]")
+        .expect("清空形态应成功");
+    assert_eq!(resp["echo"]["tab"], serde_json::json!(null));
+
+    let got = client
+        .page_intercept_get("ins_pg", Some("TAB"))
+        .expect("intercept get 应成功");
+    assert_eq!(got["meta"]["tab"], "TAB");
+    assert_eq!(got["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(got["rules"][0]["hits"], 1);
+    assert_eq!(got["rules"][0]["remaining"], 0);
+    assert_eq!(got["rules"][1]["remaining"], serde_json::json!(null));
+    assert_eq!(got["journal"][0]["outcome"], "mocked");
+}
+
+// ---------------------------------------------------------------------------
+// F-J-07：v0.7 新增 page 方法 + cdp-session 的请求形状锁（此前零契约覆盖）
+// ---------------------------------------------------------------------------
+
+/// v0.7 新增 18 个 page 方法的 body 形状逐一锁定（camelCase 键名、Option 恒发 null、
+/// 布尔显式序列化）——服务端改字段名时 CI 先红，而非静默错解为 400。
+#[test]
+fn page_v07_body_shapes() {
+    let client = test_client();
+    // 统一取 echo 体的辅助：每个方法调用返回 `{"echo": body}`
+    let echo = |r: Result<serde_json::Value, CliError>| -> serde_json::Value {
+        r.expect("ins_pg echo 应成功")["echo"].clone()
+    };
+    let null = serde_json::json!(null);
+
+    // hover：{target, tab}
+    let e = echo(client.page_hover("ins_pg", "@e1", Some("TAB")));
+    assert_eq!(e, json!({ "target": "@e1", "tab": "TAB" }));
+    let e = echo(client.page_hover("ins_pg", "#x", None));
+    assert_eq!(e["tab"], null, "tab 缺省序列化为 null 而非省略");
+
+    // scroll：{target?, dx, dy, tab}——有目标三参 / 无目标两参（target=null）
+    let e = echo(client.page_scroll("ins_pg", Some("@e2"), 0.0, -600.0, None));
+    assert_eq!(e, json!({ "target": "@e2", "dx": 0.0, "dy": -600.0, "tab": null }));
+    let e = echo(client.page_scroll("ins_pg", None, 120.5, 0.0, Some("T")));
+    assert_eq!(e["target"], null, "无目标滚动 target=null（整页滚动）");
+    assert_eq!(e["dx"], json!(120.5));
+    assert_eq!(e["tab"], "T");
+
+    // drag：{from, to, tab}
+    let e = echo(client.page_drag("ins_pg", "#a", "#b", None));
+    assert_eq!(e, json!({ "from": "#a", "to": "#b", "tab": null }));
+
+    // select：{target, value, tab}
+    let e = echo(client.page_select("ins_pg", "#s", "opt-1", Some("T")));
+    assert_eq!(e, json!({ "target": "#s", "value": "opt-1", "tab": "T" }));
+
+    // check：{target, uncheck, tab}（布尔显式序列化，false 亦发）
+    let e = echo(client.page_check("ins_pg", "#c", false, None));
+    assert_eq!(e, json!({ "target": "#c", "uncheck": false, "tab": null }));
+    let e = echo(client.page_check("ins_pg", "#c", true, None));
+    assert_eq!(e["uncheck"], true);
+
+    // tap：{target, tab}
+    let e = echo(client.page_tap("ins_pg", "#t", None));
+    assert_eq!(e, json!({ "target": "#t", "tab": null }));
+
+    // navigate：{url, tab}
+    let e = echo(client.page_navigate("ins_pg", "https://a.example/next", Some("T")));
+    assert_eq!(e, json!({ "url": "https://a.example/next", "tab": "T" }));
+
+    // back / forward：{tab}
+    let e = echo(client.page_back("ins_pg", Some("T")));
+    assert_eq!(e, json!({ "tab": "T" }));
+    let e = echo(client.page_forward("ins_pg", None));
+    assert_eq!(e, json!({ "tab": null }));
+
+    // reload：{ignoreCache, tab}
+    let e = echo(client.page_reload("ins_pg", true, None));
+    assert_eq!(e, json!({ "ignoreCache": true, "tab": null }));
+
+    // pdf：{tab, landscape, printBackground, paperWidth, paperHeight}（纸张可空）
+    let e = echo(client.page_pdf("ins_pg", Some("T"), true, false, Some(8.5), Some(11.0)));
+    assert_eq!(
+        e,
+        json!({ "tab": "T", "landscape": true, "printBackground": false, "paperWidth": 8.5, "paperHeight": 11.0 })
+    );
+    let e = echo(client.page_pdf("ins_pg", None, false, true, None, None));
+    assert_eq!(e["paperWidth"], null, "纸张缺省 null（服务端 Letter 缺省）");
+    assert_eq!(e["paperHeight"], null);
+    assert_eq!(e["printBackground"], true);
+
+    // diff：{tab, selector, compact, depth, baseline}
+    let e = echo(client.page_diff("ins_pg", Some("T"), Some("#main"), true, Some(3), Some("- a\n- b")));
+    assert_eq!(
+        e,
+        json!({ "tab": "T", "selector": "#main", "compact": true, "depth": 3, "baseline": "- a\n- b" })
+    );
+    let e = echo(client.page_diff("ins_pg", None, None, false, None, None));
+    assert_eq!(e["baseline"], null, "无显式基线 → null（服务端滚动基线）");
+
+    // diff-shot：{tab, full, baseline}（baseline = png base64）
+    let e = echo(client.page_diff_shot("ins_pg", None, false, "iVBORw0KGgo="));
+    assert_eq!(e, json!({ "tab": null, "full": false, "baseline": "iVBORw0KGgo=" }));
+
+    // profiler start：{tab, categories}（categories 数组或 null）
+    let e = echo(client.page_profiler_start("ins_pg", Some("T"), Some(vec!["devtools.timeline".into(), "disabled-by-default-v8.cpu_profile".into()])));
+    assert_eq!(
+        e,
+        json!({ "tab": "T", "categories": ["devtools.timeline", "disabled-by-default-v8.cpu_profile"] })
+    );
+    let e = echo(client.page_profiler_start("ins_pg", None, None));
+    assert_eq!(e["categories"], null, "缺省分类 null（服务端全家桶）");
+
+    // profiler stop：{out}
+    let e = echo(client.page_profiler_stop("ins_pg", Some("/abs/x-trace.json")));
+    assert_eq!(e, json!({ "out": "/abs/x-trace.json" }));
+    let e = echo(client.page_profiler_stop("ins_pg", None));
+    assert_eq!(e["out"], null);
+
+    // record start：{file, fps, cursor, tab}
+    let e = echo(client.page_record_start("ins_pg", "/abs/a.webm", Some(60), true, Some("T")));
+    assert_eq!(e, json!({ "file": "/abs/a.webm", "fps": 60, "cursor": true, "tab": "T" }));
+    let e = echo(client.page_record_start("ins_pg", "/abs/b.webm", None, false, None));
+    assert_eq!(e["fps"], null, "fps 缺省 null（服务端 30）");
+    assert_eq!(e["cursor"], false);
+
+    // record stop：{status}
+    let e = echo(client.page_record_stop("ins_pg", true));
+    assert_eq!(e, json!({ "status": true }));
+
+    // emulate：CLI 侧按形态组装 body（preset / viewport+UA+mobile+touch / off），tab 恒发
+    let e = echo(client.page_emulate("ins_pg", json!({ "preset": "iphone-14", "tab": "T" })));
+    assert_eq!(e, json!({ "preset": "iphone-14", "tab": "T" }), "emulate 原样透传（形态在 cli/page.rs 组装）");
+
+    // raw：{method, params, tab, browser}
+    let e = echo(client.page_raw("ins_pg", "DOM.getDocument", json!({ "depth": 1 }), Some("T"), false));
+    assert_eq!(e, json!({ "method": "DOM.getDocument", "params": { "depth": 1 }, "tab": "T", "browser": false }));
+    let e = echo(client.page_raw("ins_pg", "Target.getTargets", json!({}), None, true));
+    assert_eq!(e["browser"], true);
+    assert_eq!(e["tab"], null);
+}
+
+/// F-J-07：cdp-session 解码锁 CdpSessionView 字段名（sessionId/baseUrl/expiresAt）；
+/// fullUrl 拼接在 cli/instance.rs 纯函数单测，此处只锁 wire 形状。
+#[test]
+fn instance_cdp_session_decodes_view() {
+    let view = test_client()
+        .instance_cdp_session("ins_pg")
+        .expect("cdp-session 应成功");
+    assert_eq!(view.session_id, "sess_pg");
+    assert_eq!(view.base_url, "/cdp/sess_pg");
+    assert_eq!(view.expires_at, 1700001800000);
+}
+
+/// F-J-07：非 2xx 且非 JSON（反向代理 502 HTML 页 / SSH 隧道对端非 HTTP 服务）
+/// → send() 层 Protocol（exit 1），此前该分支零 HTTP 级覆盖（只有 2xx 纯文本样本）。
+#[test]
+fn non_json_error_is_protocol() {
+    let client = test_client();
+    let err = client.instance_get("non_json_502").unwrap_err();
+    assert!(
+        matches!(err, CliError::Protocol(_)),
+        "502 HTML 应得 Protocol，实际 {err:?}"
+    );
+    assert_eq!(exit::from_cli_error(&err).as_u8(), 1);
+}
+
+/// F-J-07：401 UNAUTHORIZED ErrorBody 经 HTTP 路径 → Api{401} → exit 10
+///（exit.rs 码表已有，但此前无请求级覆盖）。
+#[test]
+fn unauthorized_exit_10() {
+    let client = test_client();
+    let err = client.instance_get("unauth").unwrap_err();
+    match &err {
+        CliError::Api { status, code, .. } => {
+            assert_eq!((*status, code.as_str()), (401, "UNAUTHORIZED"));
+        }
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
+    assert_eq!(exit::from_cli_error(&err).as_u8(), 10, "401 → exit 10");
 }
 
 // ---------------------------------------------------------------------------

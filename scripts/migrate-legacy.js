@@ -3,7 +3,7 @@
  * 旧版 chrome-host 数据迁移（P4 DoD-6，PRD §11）
  *
  * 用法：
- *   node scripts/migrate-legacy.js <旧 chrome-host.db 路径> [--api http://127.0.0.1:17890/api/v1] [--host https://a.example.com]
+ *   node scripts/migrate-legacy.js <旧 chrome-host.db 路径> [--api http://127.0.0.1:17890/api/v1]
  *
  * 行为：
  *   1. 读取旧库 hosts 表（name / host_url）
@@ -12,7 +12,7 @@
  *
  * 边界（PRD §11/§16）：
  *   - 旧库 host 字段（hosts 映射 JSON）不迁移——新模型在实例启动时现拉最新配置
- *   - 新环境启动页 host 使用 --host 参数值（默认 https://a.example.com），可自行 PATCH
+ *   - 起始页由全局 settings.defaultStartUrl 决定（chrome-host settings update --start-url），不随环境迁移
  *   - 需要 Node ≥ 22.13（node:sqlite）
  */
 
@@ -23,11 +23,9 @@ const args = process.argv.slice(2);
 const dbPath = args.find((a, i) => i === 0 && !a.startsWith('--'));
 const apiFlag = args.indexOf('--api');
 const API = apiFlag >= 0 ? args[apiFlag + 1] : 'http://127.0.0.1:17890/api/v1';
-const hostFlag = args.indexOf('--host');
-const DEFAULT_HOST = hostFlag >= 0 ? args[hostFlag + 1] : 'https://a.example.com';
 
 if (!dbPath) {
-  console.error('用法: node scripts/migrate-legacy.js <旧 chrome-host.db 路径> [--api URL] [--host 起始页]');
+  console.error('用法: node scripts/migrate-legacy.js <旧 chrome-host.db 路径> [--api URL]');
   process.exit(1);
 }
 
@@ -75,7 +73,6 @@ for (const row of rows) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       name,
-      host: DEFAULT_HOST,
       hostsSourceUrl: row.host_url || null,
     }),
   });
@@ -89,4 +86,5 @@ for (const row of rows) {
 }
 
 console.log(`\n完成：新建 ${created}，跳过 ${skipped}，共 ${rows.length} 条。`);
-console.log('提示：旧 hosts 映射 JSON 不迁移；实例启动时会按 hostsSourceUrl 现拉最新配置。');
+console.log('提示：旧 hosts 映射 JSON 不迁移；hostsSourceUrl 非空的环境实例启动时现拉最新配置，为 null 的环境不注入 hosts。');
+console.log('起始页由全局 settings.defaultStartUrl 决定：chrome-host settings update --start-url <URL>。');

@@ -20,6 +20,7 @@ const ERROR_TEXT: Record<string, string> = {
   INSTANCE_ALREADY_RUNNING: '实例已在运行',
   INSTANCE_NOT_RUNNING: '实例未在运行',
   ENVIRONMENT_HAS_RUNNING_INSTANCES: '环境仍有运行中的实例，请先停止',
+  ENVIRONMENT_NOT_FOUND: '环境不存在（可能已被其它入口删除，请刷新）',
   PROFILE_IN_USE: '登录浏览器运行中，请先关闭再操作',
   PROFILE_SNAPSHOT_FAILED: '快照捕获失败',
   EXTENSION_SYSTEM_LOCKED: '系统扩展不可修改',
@@ -28,6 +29,7 @@ const ERROR_TEXT: Record<string, string> = {
   INVALID_REQUEST: '请求参数不合法',
   UNAUTHORIZED: '远程访问令牌缺失或不正确（Bearer token）',
   REMOTE_ACCESS_TARGET_INVALID: 'SSH 目标不能为空，且不能以 - 开头或包含空白字符',
+  CLIENT_TIMEOUT: '请求超时，请重试',
 };
 
 export function errorText(e: unknown): string {
@@ -38,15 +40,42 @@ export function errorText(e: unknown): string {
   return String(e);
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`${BASE}${path}`, {
-    headers: { 'content-type': 'application/json' },
-    ...init,
-  });
-  const body = await resp.json().catch((): null => null);
-  if (!resp.ok) {
-    const err = (body as { error?: ApiError })?.error;
-    throw new RequestError(err ?? { code: 'INTERNAL_ERROR', message: `HTTP ${resp.status}` });
+/** 默认请求超时 15s：对账型 GET 在 CDP 探活卡住时不无限挂起（否则 busy 态永久锁死）；长操作调用处显式传 timeoutMs */
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+/** request 的扩展参数：timeoutMs 覆盖默认超时；signal 为外部取消信号（与内部超时信号链接：任一 abort 即中止，外部取消透传 AbortError、不误报超时） */
+type RequestOptions = RequestInit & { timeoutMs?: number };
+
+async function request<T>(path: string, { timeoutMs = DEFAULT_TIMEOUT_MS, ...init }: RequestOptions = {}): Promise<T> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const external = init.signal;
+  external?.addEventListener('abort', () => ctl.abort(), { once: true });
+  let body: unknown;
+  try {
+    const resp = await fetch(`${BASE}${path}`, {
+      headers: { 'content-type': 'application/json' },
+      ...init,
+      signal: ctl.signal,
+    });
+    // 2xx 空 body（如 DELETE 返回 204）→ null 当作成功；非 JSON 的 4xx/5xx 退化为 INTERNAL_ERROR。
+    // body 读取阶段同样受 signal 约束：AbortError 不能被当成空 body 吞掉，需透传到下方超时判定
+    body = await resp.json().catch((e: unknown): null => {
+      if (ctl.signal.aborted) throw e;
+      return null;
+    });
+    if (!resp.ok) {
+      const err = (body as { error?: ApiError } | null)?.error;
+      throw new RequestError(err ?? { code: 'INTERNAL_ERROR', message: `HTTP ${resp.status}` });
+    }
+  } catch (e) {
+    // 超时 abort 抛的是 DOMException（AbortError），不是 RequestError：转成统一错误对象供 errorText 映射文案
+    if (e instanceof RequestError) throw e;
+    if (external?.aborted) throw e; // 调用方主动取消：透传 AbortError
+    if (ctl.signal.aborted) throw new RequestError({ code: 'CLIENT_TIMEOUT', message: '请求超时，请重试' });
+    throw e;
+  } finally {
+    clearTimeout(timer);
   }
   return body as T;
 }
@@ -70,22 +99,22 @@ export const api = {
       startupArgs: string | null;
     }>,
   ) => request<Environment>(`/environments/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
-  deleteEnvironment: (id: string) => request(`/environments/${id}`, { method: 'DELETE' }),
+  deleteEnvironment: (id: string) => request(`/environments/${id}`, { method: 'DELETE', timeoutMs: 120_000 }),
   envStatus: (id: string) => request(`/environments/${id}/status`),
-  stopAll: (id: string) => request<{ environmentId: string; stopped: string[] }>(`/environments/${id}/stop-all`, { method: 'POST' }),
+  stopAll: (id: string) => request<{ environmentId: string; stopped: string[] }>(`/environments/${id}/stop-all`, { method: 'POST', timeoutMs: 120_000 }),
   /** 重拉 remote hosts（local 源 → 400 HOSTS_SOURCE_INVALID） */
   refreshHosts: (id: string) => request<HostsRefreshResult>(`/environments/${id}/hosts/refresh`, { method: 'POST' }),
 
   // instances
   listInstances: (envId: string) => request(`/environments/${envId}/instances`),
-  createInstance: (envId: string) => request(`/environments/${envId}/instances`, { method: 'POST' }),
+  createInstance: (envId: string) => request(`/environments/${envId}/instances`, { method: 'POST', timeoutMs: 120_000 }),
   getInstance: (id: string) => request(`/instances/${id}`),
-  startInstance: (id: string) => request(`/instances/${id}/start`, { method: 'POST' }),
-  stopInstance: (id: string) => request(`/instances/${id}/stop`, { method: 'POST' }),
-  restartInstance: (id: string) => request(`/instances/${id}/restart`, { method: 'POST' }),
+  startInstance: (id: string) => request(`/instances/${id}/start`, { method: 'POST', timeoutMs: 120_000 }),
+  stopInstance: (id: string) => request(`/instances/${id}/stop`, { method: 'POST', timeoutMs: 120_000 }),
+  restartInstance: (id: string) => request(`/instances/${id}/restart`, { method: 'POST', timeoutMs: 120_000 }),
   focusInstance: (id: string) => request(`/instances/${id}/focus`, { method: 'POST' }),
   cdpEndpoint: (id: string) => request(`/instances/${id}/cdp`),
-  deleteInstance: (id: string) => request(`/instances/${id}`, { method: 'DELETE' }),
+  deleteInstance: (id: string) => request(`/instances/${id}`, { method: 'DELETE', timeoutMs: 120_000 }),
 
   // login profile
   getLoginProfile: (envId: string) => request(`/environments/${envId}/login-profile`),

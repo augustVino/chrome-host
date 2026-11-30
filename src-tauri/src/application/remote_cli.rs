@@ -27,7 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::activity::Activity;
 use super::settings_service::SettingsService;
-use super::tunnel::refresh_tunnel_config;
+use super::tunnel::{refresh_tunnel_config, tail_chars};
 use crate::infrastructure::proxy::parse_upstream;
 
 /// Release 产物下载基址（与 updater 同仓库；产物命名见 release.yml cli-binaries）。
@@ -44,7 +44,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// 产物下载超时。
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
-/// stderr 尾部上限（诊断够用，避免错误文案撑爆 Toast）。
+/// stderr 尾部上限（字节；诊断够用，避免错误文案撑爆 Toast）。截取走 tunnel::tail_chars（字符边界安全）
 const STDERR_TAIL: usize = 500;
 
 /// 对外状态快照（Tauri command 返回值，camelCase）。
@@ -249,15 +249,6 @@ pub(crate) fn ssh_command_args(target: &str, config: Option<&Path>, script: &str
     args
 }
 
-fn stderr_tail(stderr: &str) -> String {
-    let text = stderr.trim();
-    if text.len() > STDERR_TAIL {
-        text[text.len() - STDERR_TAIL..].to_string()
-    } else {
-        text.to_string()
-    }
-}
-
 /// 远端脚本的阶段标记 → 用户可读文案。
 fn marker_message(marker: &str) -> Option<&'static str> {
     Some(match marker {
@@ -286,7 +277,7 @@ fn remote_failure(stderr: &str, code: Option<i32>) -> String {
             return msg.to_string();
         }
     }
-    let tail = stderr_tail(stderr);
+    let tail = tail_chars(stderr.trim(), STDERR_TAIL);
     let tail = if tail.is_empty() { "（无输出）".to_string() } else { tail };
     match code {
         Some(255) => format!("SSH 连接失败：{tail}"),
@@ -666,6 +657,19 @@ mod tests {
         let ssh_err = remote_failure("user@example.com: Permission denied (publickey).\n", Some(255));
         assert!(ssh_err.starts_with("SSH 连接失败") && ssh_err.contains("Permission denied"), "{ssh_err}");
         assert!(remote_failure("", Some(255)).contains("无输出"));
+    }
+
+    /// stderr 尾部截取不得切在多字节字符中间（旧 `stderr_tail` 按字节切片会 panic，
+    /// 在 #[tauri::command] 内被捕获成 "TODO: panic" 丢失真实诊断）。远端登录 banner / 
+    /// ERR_VERSION 的 `--version` 输出均可含非 ASCII
+    #[test]
+    fn failure_tail_never_splits_multibyte_char() {
+        let stderr = format!("{}{}", "a".repeat(10), "中".repeat(200));
+        assert!(!stderr.trim().is_char_boundary(stderr.trim().len() - STDERR_TAIL), "样本前提：切点非边界");
+        let msg = remote_failure(&stderr, Some(255));
+        assert!(msg.starts_with("SSH 连接失败："));
+        let tail = msg.strip_prefix("SSH 连接失败：").unwrap();
+        assert!(tail.starts_with('中') && tail.len() <= STDERR_TAIL, "首字符完整且不超限");
     }
 
     /// 在本机以隔离环境（HOME / PATH 指向临时目录）真跑脚本：验证 POSIX 合法性与安装语义——

@@ -5,10 +5,15 @@
 // 后续适配改动须在本文件继续登记。
 // - 运行时字符串治理：光标清理表达式 globalThis.__agentBrowserRecordingCursorCleanup → __chromeHostRecordingCursorCleanup（与 recording-cursor.js 同步）。
 // - 运行时字符串治理：光标覆盖层隔离世界名前缀 agent-browser-recording- → chrome-host-recording-（页面进程可见的标识）。
+// - ffmpeg 解析（review F-G-07）：Command::new("ffmpeg") 改为 resolve_ffmpeg()——PATH 探测 → 候选目录（/opt/homebrew/bin 等，
+//   macOS GUI 启动的 app 进程 PATH 不含 brew 目录）→ Windows：PATH 扫描（等价 where）+ %USERPROFILE% 候选；成功结果 OnceLock 缓存，失败不缓存（装后免重启）；
+//   check_ffmpeg_available 失败文案附已搜索路径。encode_stream 的 spawn 同源走 ffmpeg_command()。
+// - --cursor 像素合成（review F-G-09）：encode_stream 的 tick 分支 render_cursor_frame 调用包 spawn_blocking（decoded 缓存
+//   随闭包 move 进/出，避免每 tick 重解码）；MAX_ENCODER_LAG 500ms 报错语义保留（vendored 设计），错误文案附处置提示。
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -63,6 +68,9 @@ const WEBM_BITRATE_KBPS: u32 = 8000;
 /// the recording instead of silently degrading it into held frames.
 const ENCODER_FRAME_BUFFER: usize = 16;
 const MAX_ENCODER_LAG: Duration = Duration::from_millis(500);
+/// encoder lag 失败文案（vendored 语义保留：CPU 跟不上即失败，不静默降帧）；
+/// 附处置提示（--cursor 大视口/高 DPR 下 CPU 不足的常见排障方向）。
+const ENCODER_LAG_MSG: &str = "Recording encoder fell more than 500 ms behind capture (lower --fps, shrink viewport, or disable --cursor)";
 const ENCODER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Upper bound on waiting for Chrome to acknowledge screencast teardown.
@@ -735,8 +743,65 @@ fn frame_scale(image_data: &[u8], css_width: f64) -> Option<f64> {
     (css_width.is_finite() && css_width > 0.0).then(|| width as f64 / css_width)
 }
 
+/// ffmpeg 可执行文件解析（F-G-07）。顺序：PATH（which 语义；Windows 上 PATH
+/// 扫描等价 where，不另起 where 进程）→ 候选目录（含 HOME / %USERPROFILE% 下
+/// ~/.linuxbrew/bin 等）。只缓存成功结果（OnceLock）：找不到时每次重新
+/// 探测，用户装好 ffmpeg 后无需重启 app。
+fn resolve_ffmpeg() -> Option<&'static PathBuf> {
+    static CELL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(p) = CELL.get() {
+        return Some(p);
+    }
+    let found = ffmpeg_search_candidates()
+        .into_iter()
+        .find(|p| p.is_file())?;
+    // 并发首次解析：set 失败 = 另一线程已写入，返回它的值即可
+    let _ = CELL.set(found);
+    CELL.get()
+}
+
+/// ffmpeg 搜索候选（纯函数，单测覆盖）：PATH 各目录下的 ffmpeg(.exe) 在前，
+/// 然后是常见包管理器目录。顺序即优先级；重复项去重。
+fn ffmpeg_search_candidates() -> Vec<PathBuf> {
+    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |d: PathBuf| {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            push_dir(dir);
+        }
+    }
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/snap/bin"] {
+        push_dir(PathBuf::from(dir));
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        for rel in [".linuxbrew/bin", ".local/bin", "bin"] {
+            push_dir(PathBuf::from(&home).join(rel));
+        }
+    }
+    dirs.into_iter().map(|d| d.join(exe)).collect()
+}
+
+/// 搜索路径描述（422 文案用）：「PATH、/opt/homebrew/bin、…」
+fn ffmpeg_searched_dirs_desc() -> String {
+    ffmpeg_search_candidates()
+        .iter()
+        .filter_map(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
 fn ffmpeg_command() -> tokio::process::Command {
-    let cmd = tokio::process::Command::new("ffmpeg");
+    // 找到绝对路径则用之；找不到仍以裸名构造（保持原 spawn 失败路径与文案）
+    let program: std::ffi::OsString = match resolve_ffmpeg() {
+        Some(p) => p.as_os_str().to_os_string(),
+        None => "ffmpeg".into(),
+    };
+    let cmd = tokio::process::Command::new(program);
     #[cfg(windows)]
     let cmd = {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1409,8 +1474,9 @@ pub async fn detach_capture_session(client: &CdpClient, capture_session: &str) {
 
 fn ffmpeg_launch_error(error: impl std::fmt::Display) -> String {
     format!(
-        "ffmpeg not found or failed to execute: {}. Install ffmpeg to enable recording.",
-        error
+        "ffmpeg not found or failed to execute: {}. Install ffmpeg to enable recording (searched: {}).",
+        error,
+        ffmpeg_searched_dirs_desc()
     )
 }
 
@@ -2068,7 +2134,7 @@ async fn encode_stream(
             frame = frames.recv() => {
                 let Some(frame) = frame else { break };
                 if frame.captured_at.elapsed() > MAX_ENCODER_LAG {
-                    return Err("Recording encoder fell more than 500 ms behind capture".to_string());
+                    return Err(ENCODER_LAG_MSG.to_string());
                 }
                 if latest.is_none() {
                     interval.reset_at(frame.captured_at);
@@ -2077,7 +2143,7 @@ async fn encode_stream(
             }
             tick = interval.tick() => {
                 if tick.elapsed() > MAX_ENCODER_LAG && latest.is_some() {
-                    return Err("Recording encoder fell more than 500 ms behind capture".to_string());
+                    return Err(ENCODER_LAG_MSG.to_string());
                 }
                 let Some(frame) = latest.as_ref() else { continue };
                 let output_timestamp = cursor_timestamp();
@@ -2086,9 +2152,25 @@ async fn encode_stream(
                     .map(|history| history.clone())
                     .unwrap_or_default();
                 if cursor {
-                    let bytes =
-                        render_cursor_frame(frame, &history, output_timestamp, &mut decoded)?;
-                    write_encoder_bytes(&mut stdin, &bytes).await?;
+                    // 像素合成（PNG 解码 + 整帧 clone + 多边形光栅化 + PPM
+                    // 编码）是 CPU 密集同步工作，放到 blocking 池——不占 worker
+                    // 线程（同 runtime 的 watch_loop/page 命令不受阻）。decoded
+                    // 缓存随闭包 move 进/出，跨 tick 复用不重解码。
+                    let frame_clone = frame.clone();
+                    let joined = tokio::task::spawn_blocking(move || {
+                        let mut decoded = decoded;
+                        let bytes = render_cursor_frame(
+                            &frame_clone,
+                            &history,
+                            output_timestamp,
+                            &mut decoded,
+                        );
+                        (bytes, decoded)
+                    })
+                    .await
+                    .map_err(|e| format!("cursor render task failed: {}", e))?;
+                    decoded = joined.1;
+                    write_encoder_bytes(&mut stdin, &joined.0?).await?;
                 } else {
                     write_encoder_bytes(&mut stdin, &frame.image_data).await?;
                 }
@@ -3130,6 +3212,31 @@ mod tests {
         let args_str: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
         assert!(args_str.contains(&"libvpx"));
         assert!(!args_str.contains(&"libx264"));
+    }
+
+    /// F-G-07：搜索候选 = PATH 各目录（去重）在前 + 包管理器常见目录在后 +
+    /// $HOME 下用户级目录；重复路径不重复出现（PATH 与固定目录重叠时）。
+    #[test]
+    fn ffmpeg_search_candidates_dedups_and_orders_path_first() {
+        let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let dirs: Vec<_> = ffmpeg_search_candidates()
+            .iter()
+            .map(|p| p.parent().unwrap().to_path_buf())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for d in &dirs {
+            assert!(seen.insert(d.clone()), "重复目录 {d:?}");
+        }
+        assert!(
+            dirs.iter().any(|d| d == Path::new("/opt/homebrew/bin")),
+            "固定候选含 homebrew"
+        );
+        assert!(
+            dirs.iter().any(|d| d == Path::new("/usr/local/bin")),
+            "固定候选含 /usr/local/bin"
+        );
+        // 所有候选都以 ffmpeg 可执行名结尾
+        assert!(ffmpeg_search_candidates().iter().all(|p| p.ends_with(exe)));
     }
 
     #[test]

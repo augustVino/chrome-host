@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { api, RequestError } from './api/client';
+import { api, RequestError, errorText } from './api/client';
 import type {
   AppSettings,
   EnvironmentSummary,
@@ -73,7 +73,7 @@ export const useStore = create<AppStore>((set, get) => ({
         envsFetchFailed: false,
       }));
     } catch (e) {
-      if (!get().envsFetchFailed) get().showToast('err', `环境列表加载失败: ${String(e)}`);
+      if (!get().envsFetchFailed) get().showToast('err', `环境列表加载失败: ${errorText(e)}`);
       set({ envsFetchFailed: true, envsLoading: false });
     }
   },
@@ -97,7 +97,7 @@ export const useStore = create<AppStore>((set, get) => ({
         });
         return;
       }
-      if (!get().instancesFetchFailed) get().showToast('err', `实例列表加载失败: ${String(e)}`);
+      if (!get().instancesFetchFailed) get().showToast('err', `实例列表加载失败: ${errorText(e)}`);
       set({ instancesFetchFailed: true });
     }
   },
@@ -125,7 +125,7 @@ export const useStore = create<AppStore>((set, get) => ({
       set({ settings: (await api.updateSettings(patch)) as AppSettings });
       return true;
     } catch (e) {
-      get().showToast('err', String(e));
+      get().showToast('err', errorText(e));
       return false;
     }
   },
@@ -141,8 +141,9 @@ export const useStore = create<AppStore>((set, get) => ({
   initEvents: async () => {
     const unlistens: UnlistenFn[] = [];
     const refreshAll = () => {
+      // 遍历全部环境（而非 instancesByEnv 已有 key）：首拉失败的环境没有 key，否则永远不会被重试
       get().fetchEnvs();
-      Object.keys(get().instancesByEnv).forEach((envId) => get().fetchInstances(envId));
+      get().envs.forEach((e) => get().fetchInstances(e.id));
     };
     for (const evt of [
       'instance-created',

@@ -20,10 +20,10 @@ export async function confirmDeleteEnv(name: string, runningInstances: number): 
   });
 }
 
-/** 确认后的执行体：有运行实例先 stop-all（后端 DELETE 会拒绝运行中环境） */
-export async function deleteEnv(envId: string, runningInstances: number): Promise<void> {
-  if (runningInstances > 0) {
-    await api.stopAll(envId);
-  }
+/** 确认后的执行体：先无条件 stop-all（后端 DELETE 会拒绝有存活实例的环境；stop-all 对无存活实例的环境幂等返回空）。
+ *  环境本身已不存在（如被 CLI 删掉）时 stop-all 会 404 ENVIRONMENT_NOT_FOUND，由调用方的 fetchEnvs() 兜底切到空态。
+ *  不再由前端判定 running 数：前端只数 running 会漏掉 starting，与后端预检（running + starting）不一致导致 409 */
+export async function deleteEnv(envId: string): Promise<void> {
+  await api.stopAll(envId);
   await api.deleteEnvironment(envId);
 }

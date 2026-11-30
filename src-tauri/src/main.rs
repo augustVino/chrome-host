@@ -192,9 +192,9 @@ fn main() {
                 process.clone(),
                 activity.clone(),
             ));
-            // CLI 健康检查：聚合仓储计数与路径探测，
-            // 仓储以 Arc 直传（服务层不反向依赖其他服务）；env_repo 随后 move 进
-            // InstanceService，必须在此之前装配
+            // CLI 健康检查：聚合仓储计数与路径探测，仓储以 Arc 直传（服务层不反向依赖其他服务）；
+            // 扩展面经 ExtensionService（status 惰性刷新，与 extension list / doctor 同口径）；
+            // env_repo 随后 move 进 InstanceService，必须在此之前装配
             let app_version = handle.package_info().version.to_string();
 
             // 常驻诊断（M6）：实例级 watcher 注册表，仅作诊断查询面
@@ -211,7 +211,7 @@ fn main() {
                 paths.clone(),
                 env_repo.clone(),
                 ins_repo.clone(),
-                Arc::new(ExtensionRepository::new(service_pool.clone())),
+                extension_service.clone(),
                 app_version,
                 tunnel.clone(),
             ));
@@ -220,6 +220,7 @@ fn main() {
                 ins_repo.clone(),
                 reconciler.clone(),
                 profile_service.clone(),
+                session_service.clone(),
                 Arc::new(ExtensionConfigRepository::new(service_pool.clone())),
                 activity.clone(),
                 keep_alive.clone(),
@@ -241,6 +242,7 @@ fn main() {
                 Arc::new(ExtensionConfigRepository::new(service_pool.clone())),
                 settings_service.clone(),
                 paths.clone(),
+                page.clone(),
             ));
 
             // 打破 Arc 循环：watcher 通过 Weak 回引服务执行重启

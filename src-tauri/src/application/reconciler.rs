@@ -25,10 +25,11 @@ use crate::infrastructure::process::ProcessManager;
 /// 如应用在内核下载期间崩溃；给足内核下载时间）
 const STARTING_NO_PID_TIMEOUT_MS: i64 = 300_000;
 
-/// starting 且已写入 pid 的在途宽限：start() 持续推进会刷 updated_at（mark_starting/pid 写入），
-/// 期间一次探活失败不判死（探活失败≠死亡，防快速 stop→start 时状态闪“异常”）。
-/// 覆盖 hosts 拉取(~3s) + CDP 等待超时(10s) + 余量
-const STARTING_PID_IN_FLIGHT_MS: i64 = 20_000;
+/// starting 且已写入 pid 的在途宽限：pid 落库后启动流程还要走 CDP 等待(≤10s) + Cookie 注入 +
+/// 扩展逐个 loadUnpacked + 启动页，期间不再刷 updated_at；一次探活失败不判死（探活失败≠死亡，
+/// 防慢机 / 远程 hosts 源下状态闪“异常”，或用户此时点 start 二次 launch 同 profile）。
+/// 覆盖上界 60s；Starting 阶段进程真正死亡由退出 watcher 事件驱动即时收尾，宽限只是兜底
+const STARTING_PID_IN_FLIGHT_MS: i64 = 60_000;
 
 /// 启动缓冲期：CDP 就绪后初始 tab 未必立即可见，此窗口内不做关窗判定
 const TAB_CHECK_GRACE_MS: i64 = 10_000;
@@ -61,6 +62,9 @@ impl Reconciler {
     /// 单实例对账：以真实进程状态回写 DB，返回对账后的最新视图。
     pub async fn reconcile(&self, ins: &Instance) -> Instance {
         if !ins.status.is_alive_status() {
+            // 已停止/失败的实例不再进入关窗检测：清掉可能残留的「首次读到空」时间戳
+            //（stop 落在 2.5s 确认窗口内时留下的 key 否则永不清理）
+            EMPTY_TAB_SINCE.lock().unwrap().remove(&ins.id);
             return ins.clone();
         }
 
@@ -122,8 +126,8 @@ impl Reconciler {
         }
         // 补充防线：pid 已写入（spawn 完成）但 CDP 未就绪的在途窗口，
         // 一次探活毛刺（ps 竞态 / ps spawn 失败 Err→false）不可判死——start() 在途
-        // 会持续推进（mark_starting/pid 写入都刷 updated_at），宽限 20s > hosts 拉取
-        // (~3s) + CDP 超时(10s) + 余量。否则快速 stop→start 衔接时会闪“异常”再变
+        // 会持续推进（mark_starting/pid 写入都刷 updated_at），宽限覆盖 CDP 超时(10s)
+        // + 注入 + 扩展加载 + 启动页。否则快速 stop→start 衔接时会闪“异常”再变
         // “运行中”（用户实证，日志见 [reconcile] starting 兕底判失败）
         if ins.pid.is_some() && now - ins.updated_at < STARTING_PID_IN_FLIGHT_MS {
             return ins.clone();
@@ -179,8 +183,27 @@ impl Reconciler {
         tracing::info!("[reconcile] 实例 {} 的全部窗口已关闭（连续确认），优雅终止进程", ins.id);
         // 身份层挂钩：导出 Cookie 后再终止（进程活着 CDP 才可达）
         self.sessions.on_instance_stopping(ins).await;
+        // 预登记（与 stop 同构，方案 D）：terminate 之前登记，guard 在本函数末尾注销；
+        // CAS 输给退出 watcher 时**只注销、不等待**——本函数在 GET 读路径（对账）里执行，
+        // 等待会让读请求阻塞数秒到十数秒；等待由后续的 start/create/delete 自己做
+        let inflight = ins.pid.map(|_| self.sessions.begin_promote(&ins.id));
         if let Some(pid) = ins.pid {
-            let _ = self.process.terminate(pid);
+            // terminate 失败且探活仍活时不得 CAS 置 stopped（P3 修复）：DB=stopped 但
+            // Chrome 活着会让 keepAlive 拉起第二个 Chrome 共用同一 profile_dir（Cookies
+            // SQLite 并发写撕裂）——与 stop 主路径的 terminate 早退纪律对齐
+            if self.process.terminate(pid).is_err()
+                && self
+                    .process
+                    .is_alive(pid, Path::new(&ins.profile_dir))
+                    .unwrap_or(false)
+            {
+                tracing::warn!(
+                    "[reconcile] 实例 {} 关窗终止失败且进程仍存活，本轮跳过置位（避免双 Chrome 共用 profile）",
+                    ins.id
+                );
+                drop(inflight);
+                return;
+            }
         }
         // CAS 置位：与 stop 主路径/退出 watcher 防双 promote（同 instance_service）
         if self
@@ -191,6 +214,7 @@ impl Reconciler {
             self.emit("instance-stopped", &ins.id);
             self.sessions.on_instance_stopped(&ins.environment_id, &ins.id).await;
         }
+        drop(inflight);
     }
 
     /// 确认死亡：running → stopped；带 started_at 的按用户关闭语义记 stopped_at

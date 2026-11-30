@@ -9,9 +9,10 @@
 //! target 时自动选中；多 target → 409 `PAGE_TAB_AMBIGUOUS`，message 列出全部
 //! targetId 供显式指定（不猜活跃 tab，避免取错页面）。
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::Json;
 use serde::Deserialize;
+use super::query::AppQuery;
 use serde_json::Value;
 
 use crate::error::AppError;
@@ -125,7 +126,8 @@ pub struct FillBody {
     pub tab: Option<String>,
 }
 
-/// POST /api/v1/instances/{id}/page/press —— 键盘三段序列（rawKeyDown/char/keyUp）。
+/// POST /api/v1/instances/{id}/page/press —— 键盘事件（keyDown+keyUp 两段，
+/// 可打印键 keyDown 带 text；Ctrl/Meta 组合抑制 text）。
 #[derive(Deserialize)]
 pub struct PressBody {
     /// 键名：Enter/Tab/单字符/组合键（Control+A 等）；未知 → 400 PAGE_KEY_UNKNOWN
@@ -244,7 +246,7 @@ pub struct ScreenshotBody {
 }
 
 /// POST /api/v1/instances/{id}/page/pdf —— 整页 PDF。
-/// 蛇形纸张参数（paperWidth/paperHeight 英寸），缺省 Letter 8.5×11。
+/// camelCase 纸张参数（paperWidth/paperHeight 英寸），缺省 Letter 8.5×11。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfBody {
@@ -573,7 +575,7 @@ pub async fn wait(
 pub async fn dialogs(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<DialogsQuery>,
+    AppQuery(q): AppQuery<DialogsQuery>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -596,7 +598,7 @@ pub async fn eval(
 
 /// POST /api/v1/instances/{id}/page/raw —— 任意 CDP 命令透传（逃生舱）。
 /// ⚠ 最高权限：可发任意 CDP 命令（含 Input/Emulation 等域），仅排查未覆盖
-/// 场景时使用。
+/// 场景时使用。CDP 拒绝/透传失败 → 500 PAGE_RAW_FAILED（原文透传）。
 #[derive(Deserialize)]
 pub struct RawBody {
     /// CDP 方法名（如 "Emulation.setDeviceMetricsOverride"）
@@ -604,7 +606,8 @@ pub struct RawBody {
     /// 命令参数；缺省 = 空对象
     pub params: Option<Value>,
     pub tab: Option<String>,
-    /// true = 发 browser 级（Target.getTargets 等）；缺省 false = tab 的 page session
+    /// true = 发 browser 级（Target.getTargets 等）；缺省 false = tab 的 page session。
+    /// browser 级不依赖 tab：tab 可省或不存在也不报错（响应 targetId 为 null）
     #[serde(default)]
     pub browser: bool,
 }
@@ -695,7 +698,7 @@ pub struct InterceptQuery {
 pub async fn intercept_get(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<InterceptQuery>,
+    AppQuery(q): AppQuery<InterceptQuery>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -977,7 +980,7 @@ pub async fn download_wait(
 pub async fn downloads(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<DownloadsQuery>,
+    AppQuery(q): AppQuery<DownloadsQuery>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page

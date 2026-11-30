@@ -182,13 +182,16 @@ pub(crate) async fn diff_shot_tool(
 
 /// unified diff 文本 → (added 行, removed 行)。行内容剥去 diff 前缀符号
 ///（快照行本身以 "- " 开头：removed 行在 diff 文本中形如 "-- button …"，
-/// 剥一个前缀还原原行）。跳过 `---`/`+++` 文件头与 `@@` hunk 头；上下文
-/// 行（前导空格）不进列表。纯函数，单测覆盖。
+/// 剥一个前缀还原原行）。文件头 `--- `/`+++ ` 只在**前两行**识别
+///（kit diff_snapshots 输出固定以 `--- a\n+++ b\n@@` 开头；节点 name 以
+/// `-- ` 开头的 removed 行形如 `--- link "--x"` 不再被误跳，F-G-16）；`@@`
+/// hunk 头按行首匹配；上下文行（前导空格）不进列表。纯函数，单测覆盖。
 pub(crate) fn parse_unified_lines(diff: &str) -> (Vec<String>, Vec<String>) {
     let mut added = Vec::new();
     let mut removed = Vec::new();
-    for line in diff.lines() {
-        if line.starts_with("---") || line.starts_with("+++") || line.starts_with("@@") {
+    for (i, line) in diff.lines().enumerate() {
+        let is_file_header = i < 2 && (line.starts_with("--- ") || line.starts_with("+++ "));
+        if is_file_header || line.starts_with("@@") {
             continue;
         }
         if let Some(rest) = line.strip_prefix('+') {
@@ -226,5 +229,16 @@ mod tests {
     fn parse_unified_lines_empty_diff_yields_empty_lists() {
         let (added, removed) = parse_unified_lines("");
         assert!(added.is_empty() && removed.is_empty());
+    }
+
+    /// F-G-16：节点 name 以 `-- ` 开头的 removed 行（diff 文本 `--- link "--x"`）
+    /// 不得被当成文件头误跳——文件头只在前两行识别。
+    #[test]
+    fn parse_unified_lines_keeps_removed_line_that_starts_with_dash_dash() {
+        // 节点 `- link "--help" @e3` 的 removed 行 = "-" + 原行 = `--- link "--help" @e3`
+        let diff = "--- before\n+++ after\n@@ -1,2 +1,2 @@\n--- link \"--help\" @e3\n+- link \"Docs\" @e3\n";
+        let (added, removed) = parse_unified_lines(diff);
+        assert_eq!(removed, vec!["-- link \"--help\" @e3".to_string()]);
+        assert_eq!(added, vec!["- link \"Docs\" @e3".to_string()]);
     }
 }

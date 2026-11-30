@@ -68,8 +68,9 @@ impl TabTable {
 ///（DOM.getFrameOwner，挂接渲染与坐标投影用），解析后缓存。
 #[derive(Default, Clone)]
 pub(crate) struct FrameTable {
-    /// 根 frame 的 frameId（frameNavigated 无 parentId 路径记录；
-    /// 投影链的终止判定用）
+    /// 根 frame 的 frameId（frameNavigated 无 parentId 路径记录；attach 时
+    /// 经 Page.getFrameTree 补登记——根导航重建的表以 frameNavigated 为准；
+    /// 投影链的终止判定与下载归属用）
     pub(crate) root: Option<String>,
     /// frameId（== targetId）→ 信息
     pub(crate) frames: HashMap<String, FrameInfo>,
@@ -106,6 +107,11 @@ pub(crate) struct RecordingSlot {
     /// start 时的 tab（targetId）：drop_tab 废弃判定 + 锚点披露。sid 锚点
     /// 不入槽：capture session 与采集任务均自带会话句柄，stop 无需再路由
     pub(crate) tid: String,
+    /// 占位标志（review F-G-08）：互斥检查与占槽在同一锁窗口完成，占位后
+    /// 才做 ffmpeg 预检/attach 等异步步骤；占位期间 stop → 409「录制正在
+    /// 启动」（而不是取走空壳 slot 报 500 "No frames captured"），任何失败
+    /// 路径 discard 清槽。
+    pub(crate) starting: bool,
 }
 
 /// 一个实例的全部 page 控制运行态。
@@ -186,6 +192,15 @@ pub(crate) struct Watched {
     /// 代际计数：每次建连 +1。旧代 watch_loop 在清理点核对代际，新一代已
     /// 接管时不动登记表/连接槽（防僵尸 loop 误删新代状态）。
     pub(crate) generation: AtomicU64,
+    /// 连续超时计数（F-E-10 连接停滞自愈）：command() 骨架里每次工具失败
+    /// 且 message 带 ws.rs 内建超时固定形态「CDP 命令 …超时（N ms）」——
+    /// 前缀 + 形态双条件（P2 误判修复：单看「超时（…ms）」可被页面可控
+    /// 文本误触发），且不是 PAGE_EVAL_FAILED（页面异常文案不是连接停滞）
+    /// +1，成功归零；连续达
+    /// TIMEOUT_STREAK_INVALIDATE 时把连接槽置 None + 代际 +1，下一条命令走
+    /// establish 重建。WS「停滞但不死」（renderer 挂死 / TCP 半开）时 watch_loop
+    /// 收不到关闭信号，这是唯一的自愈路径。
+    pub(crate) timeout_streak: std::sync::atomic::AtomicU32,
     /// 事件总线（browser_kit 能力层的订阅面）：watch_loop 在 handle_event
     /// 后逐事件转发广播。生命周期与 Watched 相同（跨建连代存活：新一代
     /// loop 接管后继续转发）；订阅者需容忍重连间隙——旧连接的 sessionId
@@ -193,9 +208,14 @@ pub(crate) struct Watched {
     pub(crate) event_bus: tokio::sync::broadcast::Sender<crate::application::browser_kit::CdpEvent>,
 }
 
-/// 事件总线容量：鎴屏帧流（~30fps）+常规事件并发的安全余量。
+/// 事件总线容量：录屏帧流（~30fps）+常规事件并发的安全余量。
 /// broadcast 慢订阅者收 Lagged 丢旧帧（能力层语义容忍，如 screencast）。
-const EVENT_BUS_CAPACITY: usize = 4096;
+pub(crate) const EVENT_BUS_CAPACITY: usize = 4096;
+
+/// 连续超时多少次判定连接停滞（F-E-10）：单命令内建 15s 超时，连续 3 次
+/// = 45s 内同一连接零响应——个别慢命令（页面忙、alert 阻塞）不会连中三次，
+/// 阈值取 3 兼顾「不误杀慢连接」与「停滞连接 45s 内自愈」。
+pub(crate) const TIMEOUT_STREAK_INVALIDATE: u32 = 3;
 
 impl Watched {
     pub(crate) fn new() -> Self {
@@ -218,6 +238,7 @@ impl Watched {
             recording: Mutex::new(None),
             capture_sessions: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
+            timeout_streak: std::sync::atomic::AtomicU32::new(0),
             event_bus: tokio::sync::broadcast::channel(EVENT_BUS_CAPACITY).0,
         }
     }

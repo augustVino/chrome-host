@@ -28,7 +28,7 @@ const EVIDENCE_DRAIN_MS = 250;
 
 export class FrameworkError extends Error {}
 
-/** CLI 二进制探测：--cli 覆盖 > $CARGO_TARGET_DIR/debug/chrome-host > PATH */
+/** CLI 二进制探测：--cli 覆盖 > $CARGO_TARGET_DIR/debug/chrome-host > <repo>/target/debug/chrome-host > PATH */
 export function findCliBin(override) {
   if (override) {
     if (!fs.existsSync(override)) throw new FrameworkError(`--cli 指定的路径不存在：${override}`);
@@ -38,12 +38,15 @@ export function findCliBin(override) {
     const p = path.join(process.env.CARGO_TARGET_DIR, 'debug', 'chrome-host');
     if (fs.existsSync(p)) return p;
   }
+  // 仓库默认 target（cargo build -p chrome-host-cli 不设 CARGO_TARGET_DIR 时的产物位置）
+  const repoTarget = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'target', 'debug', 'chrome-host');
+  if (fs.existsSync(repoTarget)) return repoTarget;
   for (const dir of (process.env.PATH ?? '').split(':')) {
     const p = path.join(dir, 'chrome-host');
     if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
   }
   throw new FrameworkError(
-    '找不到 chrome-host CLI：设置 CARGO_TARGET_DIR、传 --cli <路径>，或把 chrome-host 放进 PATH',
+    '找不到 chrome-host CLI：先 cargo build -p chrome-host-cli（产物在 target/debug/chrome-host，自动探测），或传 --cli <路径>，或把 chrome-host 放进 PATH',
   );
 }
 

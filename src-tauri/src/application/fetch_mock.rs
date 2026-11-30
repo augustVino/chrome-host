@@ -39,8 +39,9 @@ pub struct MockSpec {
 
 pub struct MockUpstream {
     port: u16,
-    /// token → spec（一次性：listener 消费即移除；无人消费的 token 随连接
-    /// 重建/规则替换过期——常驻个位数条目，无需 GC）
+    /// token → spec（一次性：listener 消费即移除；无人消费的 token 会留存至进程
+    /// 退出——无过期/GC 机制，已知边界：loopback 进程级单例，页面在 continueRequest
+    /// 改写后、命中 mock 前中止请求才泄漏一条，量级个位数，不为此引入过期机制）
     specs: Mutex<HashMap<String, MockSpec>>,
 }
 
@@ -149,30 +150,63 @@ fn inferred_content_type(headers: &[(String, String)], body: &[u8]) -> Option<&'
         .then_some("application/json")
 }
 
+/// 读 HTTP 请求头的超时（F-G-11：对端连上后不发不关不得挂死任务）
+const READ_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// 请求 body drain 上限（F-G-11：mock 响应不依赖请求体，drain 只为让 Chrome
+/// 把请求发完——超过此值不再读，直接回响应；64KB 丢弃缓冲循环，不积累）
+const BODY_DRAIN_LIMIT: usize = 1024 * 1024;
+/// chunked body drain 超时（无 Content-Length 时读到结束标记或此时长）
+const CHUNKED_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// chunked 结束标记扫描器的单行上限（chunk-size 行 / trailer 行）：超过视为
+/// 畸形流，停止识别、退回超时兜底（行缓冲不积累）
+const CHUNKED_LINE_MAX: usize = 8 * 1024;
+
 /// listener 主循环：逐连接 spawn（mock 并发量 = 页面并发请求，个位数量级）。
+/// accept 失败退避（F-G-12）：100ms 起步，连续 ≥10 次失败退避到 1s（EMFILE /
+/// listener fd 失效时不忙循环刷日志），成功后归零。
 async fn listener_loop(listener: tokio::net::TcpListener, upstream: Arc<MockUpstream>) {
+    let mut streak: u32 = 0;
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!("[fetch-mock] accept 失败（继续）: {e}");
+                streak = streak.saturating_add(1);
+                let backoff = if streak >= 10 {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_millis(100)
+                };
+                tracing::warn!(
+                    "[fetch-mock] accept 失败（连续 {streak} 次，{backoff:?} 后重试）: {e}"
+                );
+                tokio::time::sleep(backoff).await;
                 continue;
             }
         };
+        streak = 0;
         tauri::async_runtime::spawn(handle_conn(stream, Arc::clone(&upstream)));
     }
 }
 
-/// 单连接处理：读一个 HTTP/1.1 请求头（body 不读——mock 响应不依赖请求体，
-/// 连接随响应关闭），回 spec 后 Connection: close。
+/// 单连接处理：读一个 HTTP/1.1 请求头（5s 超时）→ 按 Content-Length /
+/// chunked 把请求 body 读完（F-G-11：不读 body 即回响应并关闭，POST 大 body
+/// 时 Chrome 可能判连接失败；drain 上限见 [`BODY_DRAIN_LIMIT`]，超限
+/// `shutdown(Write)` 后仍回规则 status——不回 413 污染 mock 语义；chunked
+/// 读到结束标记即回响应，不等超时，F-G-11 二轮），回 spec 后 Connection: close。
 async fn handle_conn(mut stream: tokio::net::TcpStream, upstream: Arc<MockUpstream>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
+    // 读头：窗口 = 首字节起到头结束的整体上限（对端慢速发头不超过此时长）
+    let head_deadline = tokio::time::Instant::now() + READ_HEAD_TIMEOUT;
     loop {
-        match stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => {
+        let left = head_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        match tokio::time::timeout(left, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(n)) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
                     break;
@@ -195,7 +229,22 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, upstream: Arc<MockUpstre
     let origin_hdr = header("origin");
     let acrh = header("access-control-request-headers");
 
+    // 请求 body drain：头之后已到达的字节先算在内，再按 Content-Length /
+    // chunked 继续读。超限或对端停滞即放弃 drain（回响应照常）。
+    let body_truncated = drain_request_body(
+        &mut stream,
+        &buf,
+        header("content-length").as_deref(),
+        header("transfer-encoding").as_deref(),
+    )
+    .await;
+
     let token = path.strip_prefix("/m/").unwrap_or_default().to_string();
+    if body_truncated {
+        // 请求 body 超过 drain 上限（未读完即回响应）：trace 日志披露。journal
+        // 条目在 continueRequest 改写时刻写入（早于上游 drain），拿不到该标志
+        tracing::warn!("[fetch-mock] 请求 body 超过 {BODY_DRAIN_LIMIT} 字节未读完即响应（token 已脱敏）");
+    }
     let (status, headers, body, delay_ms) = if method == "OPTIONS" {
         // CORS preflight 统一 204 空体放行（跨源改写 + 自定义请求头必经）；
         // token 在册且声明 allowOrigin 时同口径收紧（Origin 不匹配则
@@ -270,6 +319,169 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, upstream: Arc<MockUpstre
     let resp = http_response(status, &headers, &body);
     let _ = stream.write_all(&resp).await;
     let _ = stream.shutdown().await;
+}
+
+/// 请求 body drain（F-G-11）。`head_buf` 是读头阶段已收到的全部字节（含
+/// 头结束后到达的 body 前缀）。Content-Length：按声明长度读满（受
+/// [`BODY_DRAIN_LIMIT`] 封顶）；chunked：按 RFC 7230 逐 chunk 推进识别结束
+/// 标记（last-chunk `0\r\n` + 空行，兼容 trailer 形态 `0\r\nX-Trailer: v\r\n\r\n`，
+/// 见 [`ChunkedEndScanner`]），读到即返回，不等 [`CHUNKED_DRAIN_TIMEOUT`]；
+/// 无两者：视为无 body。固定 64KB 丢弃缓冲循环，**不积累**。返回是否因超限
+/// 放弃（true = 超限：Content-Length 超上限，或 chunked 读满上限仍未见结束
+/// 标记；对端停滞/超时不算）。
+async fn drain_request_body(
+    stream: &mut tokio::net::TcpStream,
+    head_buf: &[u8],
+    content_length: Option<&str>,
+    transfer_encoding: Option<&str>,
+) -> bool {
+    use tokio::io::AsyncReadExt;
+    let head_end = head_buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .unwrap_or(head_buf.len());
+    let already = head_buf.len().saturating_sub(head_end);
+    let chunked = transfer_encoding
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    // 本连接要 drain 的字节数（声明长度 / chunked 无上限 → 取 drain 上限）
+    let declared = match content_length.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) if !chunked => n,
+        None if !chunked => return false,
+        _ => BODY_DRAIN_LIMIT,
+    };
+    if declared > BODY_DRAIN_LIMIT {
+        return true;
+    }
+    let mut remaining = declared.saturating_sub(already);
+    let deadline = tokio::time::Instant::now() + CHUNKED_DRAIN_TIMEOUT;
+    let mut sink = [0u8; 64 * 1024];
+    // chunked：结束标记扫描器（跨 read 边界的半行 / 半 chunk 由其状态拼接）。
+    // 读头阶段随头到达的 body 前缀先喂入——结束标记可能已在其中
+    let mut scanner = chunked.then(ChunkedEndScanner::default);
+    if scanner
+        .as_mut()
+        .is_some_and(|sc| sc.feed(&head_buf[head_end..]))
+    {
+        return false;
+    }
+    while remaining > 0 {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, stream.read(&mut sink)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                remaining = remaining.saturating_sub(n);
+                if scanner
+                    .as_mut()
+                    .is_some_and(|sc| sc.feed(&sink[..n]))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    // chunked 读满上限仍未见结束标记 = 超限放弃（Content-Length 读满声明长度
+    // = 已读完，不算）；EOF/错误/超时提前退出也不算
+    chunked && remaining == 0
+}
+
+/// chunked 结束标记增量扫描器（F-G-11 二轮）。按 RFC 7230 §4.1 逐 chunk 推进：
+/// chunk-size 行（十六进制，`;` 后的扩展忽略）→ 按计数跳过 chunk 数据与尾
+/// CRLF → size==0（last-chunk）后进入 trailer 段，逐行读到空行即结束（兼容
+/// `0\r\nX-Trailer: v\r\n\r\n`）。**不积累 body**：行缓冲只收 size/trailer 行
+///（超过 [`CHUNKED_LINE_MAX`] 视为畸形 → 停止识别，drain 退回超时兜底），
+/// chunk 数据按计数跳过；半行 / 半 chunk 跨 read 边界由状态保留拼接（含
+/// 上一 read 末尾孤立 `\r` 与下一 read 开头 `\n` 拼成 CRLF）。
+#[derive(Default)]
+struct ChunkedEndScanner {
+    /// 当前未收尾的 size/trailer 行（不含 CRLF）
+    line: Vec<u8>,
+    /// 当前 chunk 剩余字节数（数据 + 尾 CRLF）
+    data_left: usize,
+    /// 已读到 last-chunk（size==0）：此后逐行找空行
+    last_chunk: bool,
+    /// 已见到结束（last-chunk 后的空行）
+    done: bool,
+    /// 畸形（size 行不可解析 / 行超长）：不再识别
+    broken: bool,
+    /// 是否已开始解析 chunk（容忍 head 后的游离空行——RFC 7230 禁止但个别
+    /// 客户端会发）
+    started: bool,
+    /// 上一 read 末尾是孤立的 `\r`（可能是跨 read 的 CRLF 前半），暂不入行
+    pending_cr: bool,
+}
+
+impl ChunkedEndScanner {
+    /// 喂入新收到的字节；返回 true = 已见到结束标记
+    fn feed(&mut self, mut buf: &[u8]) -> bool {
+        while !buf.is_empty() && !self.done && !self.broken {
+            if self.data_left > 0 {
+                let n = buf.len().min(self.data_left);
+                buf = &buf[n..];
+                self.data_left -= n;
+                continue;
+            }
+            if self.pending_cr {
+                self.pending_cr = false;
+                if buf[0] == b'\n' {
+                    buf = &buf[1..];
+                    self.on_line();
+                    continue;
+                }
+                // 孤立 CR 不是行结束：归入行内容
+                self.line.push(b'\r');
+            }
+            match buf.windows(2).position(|w| w == b"\r\n") {
+                Some(pos) => {
+                    self.line.extend_from_slice(&buf[..pos]);
+                    buf = &buf[pos + 2..];
+                    self.on_line();
+                }
+                None => {
+                    // 末尾若为 `\r`，留到下一 read 再判定是否 CRLF
+                    let (body, cr) = match buf.last() {
+                        Some(b'\r') => (&buf[..buf.len() - 1], true),
+                        _ => (buf, false),
+                    };
+                    self.line.extend_from_slice(body);
+                    self.pending_cr = cr;
+                    if self.line.len() > CHUNKED_LINE_MAX {
+                        self.broken = true;
+                    }
+                    break;
+                }
+            }
+        }
+        self.done
+    }
+
+    /// 一个完整行（不含 CRLF）到达：size 行 → 跳过 chunk 数据 / 进入 trailer
+    /// 段；trailer 段的空行 = 结束
+    fn on_line(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        if self.last_chunk {
+            if line.is_empty() {
+                self.done = true;
+            }
+            return;
+        }
+        if line.is_empty() && !self.started {
+            return;
+        }
+        self.started = true;
+        let size_part = line.split(|b| *b == b';').next().unwrap_or_default();
+        match std::str::from_utf8(size_part)
+            .ok()
+            .and_then(|s| usize::from_str_radix(s, 16).ok())
+        {
+            Some(0) => self.last_chunk = true,
+            Some(n) => self.data_left = n.saturating_add(2),
+            None => self.broken = true,
+        }
+    }
 }
 
 /// 极简 HTTP/1.1 响应拼装（字节精确：body 原样字节，头值防御性剔除 CR/LF
@@ -719,6 +931,194 @@ mod tests {
         assert!(
             resp4.contains("Access-Control-Allow-Origin: https://any.example"),
             "{resp4}"
+        );
+    }
+
+    // ---------------- 请求 body drain（F-G-11 / 二轮 N-1）----------------
+
+    /// 测试用 loopback TCP 连接对：(client, server)
+    async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    /// drain 结束后 stream 无残留字节（声明长度 / 结束标记内的字节已全部消费）：
+    /// 短超时读应超时而非读到数据
+    async fn assert_no_leftover(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut probe = [0u8; 16];
+        let r = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut probe)).await;
+        assert!(r.is_err(), "drain 后仍有残留字节未消费: {r:?}");
+    }
+
+    const CHUNKED_HEAD: &[u8] =
+        b"POST /m/x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    /// 结束标记到达后 drain 的返回时限（远小于 2s 超时兜底：旧实现无结束标记
+    /// 识别，每个 chunked 请求固定等满 2s）
+    const DRAIN_BUDGET: Duration = Duration::from_millis(1500);
+
+    /// ① 单个 read 含完整结束标记（`5\r\nhello\r\n0\r\n\r\n`）→ 立即返回，
+    /// 不等 2s 超时；全部字节被消费
+    #[tokio::test]
+    async fn drain_chunked_end_marker_in_single_read_returns_without_waiting() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tcp_pair().await;
+        client.write_all(b"5\r\nhello\r\n0\r\n\r\n").await.unwrap();
+        let t0 = Instant::now();
+        let truncated = tokio::time::timeout(
+            DRAIN_BUDGET,
+            drain_request_body(&mut server, CHUNKED_HEAD, None, Some("chunked")),
+        )
+        .await
+        .expect("结束标记已到达，drain 不得等到 2s 超时");
+        assert!(!truncated);
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert_no_leftover(&mut server).await;
+    }
+
+    /// ② 结束标记跨 read 边界：A. last-chunk 行半截 `0\r` 随头到达、`\n\r\n`
+    /// 下一 read 到达（孤立 CR 拼接）；B. chunk 数据半截跨 read（按计数跳过）
+    /// ——扫描器均能拼接识别，不等 2s
+    #[tokio::test]
+    async fn drain_chunked_end_marker_split_across_reads_is_stitched() {
+        use tokio::io::AsyncWriteExt;
+        // 场景 A：head_buf 已含 `5\r\nhello\r\n0\r`，stream 送 `\n\r\n`
+        let (mut client, mut server) = tcp_pair().await;
+        let mut head = CHUNKED_HEAD.to_vec();
+        head.extend_from_slice(b"5\r\nhello\r\n0\r");
+        client.write_all(b"\n\r\n").await.unwrap();
+        let truncated = tokio::time::timeout(
+            DRAIN_BUDGET,
+            drain_request_body(&mut server, &head, None, Some("chunked")),
+        )
+        .await
+        .expect("跨 read 的 CRLF 须拼接识别，不得等到 2s 超时");
+        assert!(!truncated);
+        assert_no_leftover(&mut server).await;
+        // 场景 B：head_buf 含 `5\r\nhe`，stream 送 `llo\r\n0\r\n\r\n`
+        let (mut client, mut server) = tcp_pair().await;
+        let mut head = CHUNKED_HEAD.to_vec();
+        head.extend_from_slice(b"5\r\nhe");
+        client.write_all(b"llo\r\n0\r\n\r\n").await.unwrap();
+        let truncated = tokio::time::timeout(
+            DRAIN_BUDGET,
+            drain_request_body(&mut server, &head, None, Some("chunked")),
+        )
+        .await
+        .expect("chunk 数据半截跨 read 须按计数跳过，不得等到 2s 超时");
+        assert!(!truncated);
+        assert_no_leftover(&mut server).await;
+    }
+
+    /// ③ trailer 形态 `0\r\nX-Trailer: v\r\n\r\n`：读到 last-chunk 行后继续读到
+    /// 空行即结束，不等 2s
+    #[tokio::test]
+    async fn drain_chunked_end_marker_with_trailers_returns_without_waiting() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tcp_pair().await;
+        client
+            .write_all(b"3\r\nabc\r\n0\r\nX-Trailer: v\r\n\r\n")
+            .await
+            .unwrap();
+        let truncated = tokio::time::timeout(
+            DRAIN_BUDGET,
+            drain_request_body(&mut server, CHUNKED_HEAD, None, Some("chunked")),
+        )
+        .await
+        .expect("trailer 后的空行即结束，不得等到 2s 超时");
+        assert!(!truncated);
+        assert_no_leftover(&mut server).await;
+    }
+
+    /// ④ 超限截断：无结束标记的 chunked body 超过 1MB → 读满上限即放弃并
+    /// 如实返回 true（超限；不等 2s、不等对端发完）。旧实现此时返回 false
+    ///（读满上限却按「未超限」披露，与 Content-Length 分支及函数文档相悖）
+    #[tokio::test]
+    async fn drain_chunked_over_limit_is_truncated_and_reported() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tcp_pair().await;
+        // 对端持续发送 64KB chunk 不结束（总量 >1MB + 余量）；写入放后台任务
+        //（服务端读满 1MB 后不再读，剩余字节留在内核缓冲，不得阻塞测试）
+        let writer = tokio::spawn(async move {
+            let chunk = format!("{:x}\r\n{}\r\n", 64 * 1024, "x".repeat(64 * 1024));
+            for _ in 0..20 {
+                if client.write_all(chunk.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            let _ = client.shutdown().await;
+        });
+        let t0 = Instant::now();
+        let truncated = tokio::time::timeout(
+            DRAIN_BUDGET,
+            drain_request_body(&mut server, CHUNKED_HEAD, None, Some("chunked")),
+        )
+        .await
+        .expect("读满上限即返回，不等 2s");
+        assert!(truncated, "chunked 读满 1MB 仍未见结束标记 = 超限放弃，须如实返回");
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        writer.abort();
+    }
+
+    /// ⑤ Content-Length 上游 POST：按声明长度读满即返回（未超限），字节全部消费
+    #[tokio::test]
+    async fn drain_content_length_post_reads_declared_bytes() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tcp_pair().await;
+        let head = b"POST /m/x HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\n";
+        client.write_all(b"hello world").await.unwrap();
+        let truncated = tokio::time::timeout(
+            DRAIN_BUDGET,
+            drain_request_body(&mut server, head, Some("11"), None),
+        )
+        .await
+        .expect("声明长度读满即返回");
+        assert!(!truncated);
+        assert_no_leftover(&mut server).await;
+    }
+
+    /// ⑥ 端到端：经真实 listener 的 chunked POST mock 请求，结束标记到达即回
+    /// 规则 status（旧实现每个 chunked mock 请求固定 +2s）
+    #[tokio::test]
+    async fn mock_upstream_answers_chunked_post_without_drain_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let upstream = MockUpstream::shared().await.unwrap();
+        let url = upstream.register(MockSpec {
+            status: 200,
+            headers: vec![],
+            body: b"{}".to_vec(),
+            delay_ms: 0,
+            allow_origin: None,
+        });
+        let token = url.rsplit('/').next().unwrap();
+        let port = upstream.port();
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s.write_all(
+            format!(
+                "POST /m/{token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let t0 = Instant::now();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        assert!(
+            buf.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&buf[..buf.len().min(40)])
+        );
+        assert!(
+            t0.elapsed() < DRAIN_BUDGET,
+            "结束标记到达即响应，不得等满 2s: {:?}",
+            t0.elapsed()
         );
     }
 }

@@ -4,7 +4,8 @@
 //! - **守尸包裹**：ssh 经 `/bin/sh` 包裹 spawn，stdin 是 socketpair（app 持另一端）。
 //!   app 无论怎么死（含 SIGKILL），内核关闭其 fd → 包裹层 `cat` 读到 EOF → kill ssh
 //!   → 孤儿不产生。这是内核 fd 生命周期保证，与信号、清理代码无关。
-//! - **状态机** disabled / connecting / connected / reconnecting，退避 3/6/12/30s 无限重试。
+//! - **状态机** disabled / connecting / connected / reconnecting，退避 3/6/12/30s 无限重试；
+//!   非 unix 主机（Windows）无法运行守尸包裹，收敛为 `unsupported`（不 spawn、不重试）。
 //! - **判活推理**：BatchMode（无交互挂起）+ ConnectTimeout（无 TCP 挂起）+
 //!   ExitOnForwardFailure（无半通）⇒ 子进程存活 >20s 即 established。
 //! - **启动对账**：spawn 前 pgrep 特征串清理孤儿（守尸机制之外的人祸兜底）。
@@ -91,6 +92,9 @@ pub struct TunnelStatus {
     pub pid: Option<u32>,
     /// 重连次数（本次 enabled 会话累计）
     pub restarts: u32,
+    /// 本机落地监听器 17891 是否已就绪（api::server::serve_remote 维护）。
+    /// 隧道 connected 但此值为 false 时，远端流量会落到本机其它进程而非本应用
+    pub landing_ready: bool,
 }
 
 #[derive(Debug)]
@@ -122,6 +126,8 @@ struct Shared {
     #[cfg(not(unix))]
     pipe: Mutex<Option<()>>,
     shutdown: AtomicBool,
+    /// 落地监听器 17891 就绪标记（serve_remote 绑定成功置 true、serve 退出置 false）
+    landing_ready: AtomicBool,
     stderr_ring: Mutex<Vec<u8>>,
     /// 守护的子进程程序名（生产 "ssh"；测试注入 sleep 等）
     child_program: String,
@@ -131,10 +137,14 @@ struct Shared {
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn new_shared(child_program: &str) -> Arc<Shared> {
-    new_shared_with_dir(child_program, None)
+    new_shared_with_dir(child_program, None, true)
 }
 
-fn new_shared_with_dir(child_program: &str, data_dir: Option<std::path::PathBuf>) -> Arc<Shared> {
+fn new_shared_with_dir(
+    child_program: &str,
+    data_dir: Option<std::path::PathBuf>,
+    landing_ready: bool,
+) -> Arc<Shared> {
     Arc::new(Shared {
         desired: Mutex::new(Desired { enabled: false, target: String::new(), generation: 0 }),
         current: Mutex::new(Current {
@@ -147,10 +157,24 @@ fn new_shared_with_dir(child_program: &str, data_dir: Option<std::path::PathBuf>
         pgid: Mutex::new(None),
         pipe: Mutex::new(None),
         shutdown: AtomicBool::new(false),
+        landing_ready: AtomicBool::new(landing_ready),
         stderr_ring: Mutex::new(Vec::new()),
         child_program: child_program.to_string(),
         data_dir,
     })
+}
+
+/// 取文本末尾至多 `max_bytes` 字节的片段，起点落在字符边界上（字节切片切在
+/// 多字节字符中间会 panic——ssh stderr 的远端 banner / 本地化输出常含非 ASCII）。
+/// `len <= max_bytes` 原样返回。`take_stderr_tail` 与 remote_cli 的 `stderr_tail` 共用。
+pub(crate) fn tail_chars(text: &str, max_bytes: usize) -> String {
+    let start = text.len().saturating_sub(max_bytes);
+    if start == 0 {
+        return text.to_string();
+    }
+    // start 不是边界则向后（len 方向）退到最近边界（最多 +3 字节；len 处恒为边界，必命中）
+    let start = (start..=text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+    text[start..].to_string()
 }
 
 /// 组装 ssh 参数（不含程序名；target 恒为最后一个参数）。纯函数便于单测。
@@ -189,19 +213,32 @@ fn strip_forward_lines(text: &str) -> String {
 /// 调用方：隧道每次 spawn 前；remote_cli 的一次性会话（同一份配置，别名/密钥解析一致）。
 pub(crate) fn refresh_tunnel_config(data_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     let dir = data_dir?;
+    // 同进程内两处调用（supervise 每次 spawn 前 / remote_cli 一次性会话前）在不同 worker 上
+    // 真并发时会共用同一个 tmp-<pid>：后 rename 者失败、降级不带 -F。串行化整个写+rename
+    static REFRESH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serialized = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").ok()?;
     let source = std::path::Path::new(&home).join(".ssh").join("config");
     let text = std::fs::read_to_string(&source).ok()?;
     let dest = std::path::Path::new(dir).join("ssh-tunnel-config");
     let filtered = strip_forward_lines(&text);
-    if std::fs::write(&dest, filtered).is_err() {
-        tracing::warn!("[tunnel] 净化配置写入失败，降级直用用户 ssh 配置");
+    // 同目录临时文件 + rename 原子替换：并发调用方（supervise spawn 前 / remote_cli 会话前）
+    // 与正在读取配置的 ssh 之间不会读到半写/空文件；临时名带 pid，并发调用各写各的
+    let tmp = std::path::Path::new(dir).join(format!("ssh-tunnel-config.tmp-{}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, filtered.as_bytes()) {
+        tracing::warn!("[tunnel] 净化配置写入失败，降级直用用户 ssh 配置: {e}");
         return None;
     }
+    // 权限在 rename 之前收紧：目标路径上不存在宽权限窗口（rename 保留权限）
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!("[tunnel] 净化配置替换失败，降级直用用户 ssh 配置: {e}");
+        return None;
     }
     Some(dest)
 }
@@ -225,18 +262,20 @@ impl TunnelService {
             activity.record("info", "tunnel_state_change", None, None, msg);
         });
         TunnelService {
-            shared: new_shared_with_dir("ssh", Some(data_dir)),
+            shared: new_shared_with_dir("ssh", Some(data_dir), false),
             notify: Arc::new(Notify::new()),
             sink,
             supervisor_started: AtomicBool::new(false),
         }
     }
 
-    /// 注入自定义事件回调的构造（测试/诊断用：无 Activity 依赖）
+    /// 注入自定义事件回调的构造（测试/诊断用：无 Activity 依赖）。
+    /// 落地监听器标记默认 true：测试不经 serve_remote，按「无监听器也视为就绪」语义，
+    /// 否则 connected 场景的 health 判定会被误判为未就绪（生产走 `new()`，默认 false）
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_sink(sink: EventSink) -> Self {
         TunnelService {
-            shared: new_shared("ssh"),
+            shared: new_shared_with_dir("ssh", None, true),
             notify: Arc::new(Notify::new()),
             sink,
             supervisor_started: AtomicBool::new(false),
@@ -246,28 +285,55 @@ impl TunnelService {
     /// 应用目标配置（幂等收敛）：同值 no-op；变化 → 杀旧子进程按新配置重启。
     /// 调用点：main.rs 启动装配、api::settings PUT 成功后（全项目唯一设置写路径的薄壳编排）。
     pub fn apply(&self, enabled: bool, target: &str) {
-        let wake = {
+        // 先释放 desired 守卫再拿 current（不嵌套，与 status 的锁序一致）
+        let (wake, was_disabled) = {
             let mut d = self.shared.desired.lock().unwrap();
             if d.enabled == enabled && d.target == target {
-                false
+                (false, false)
             } else {
+                let was_disabled = !d.enabled;
                 d.enabled = enabled;
                 d.target = target.to_string();
                 d.generation += 1;
-                true
+                (true, was_disabled)
             }
         };
-        if enabled
-            && !self.supervisor_started.swap(true, Ordering::SeqCst)
-        {
-            tauri::async_runtime::spawn(supervise(
-                self.shared.clone(),
-                self.notify.clone(),
-                self.sink.clone(),
-            ));
+        // restarts 语义是「本次 enabled 会话累计」：关闭再开启归零；
+        // 同一会话内改 target 触发的重连不清零（仍是同一会话）
+        if wake && was_disabled && enabled {
+            self.shared.current.lock().unwrap().restarts = 0;
         }
-        if wake {
-            self.notify.notify_one();
+        #[cfg(not(unix))]
+        {
+            // 守尸包裹依赖 /bin/sh + socketpair + 进程组，Windows 主机无法运行：
+            // 如实报告不可用，不 spawn、不进入无限重连（设置写路径已拒绝开启，
+            // 此处兼容数据目录迁移带来的 enabled=true）
+            if enabled {
+                set_state(
+                    &self.shared,
+                    &self.sink,
+                    "unsupported",
+                    None,
+                    Some("当前平台不支持远程接入隧道（仅 macOS/Linux 主机）".into()),
+                    false,
+                );
+            } else {
+                set_state(&self.shared, &self.sink, "disabled", None, None, false);
+            }
+            return;
+        }
+        #[cfg(unix)]
+        {
+            if enabled && !self.supervisor_started.swap(true, Ordering::SeqCst) {
+                tauri::async_runtime::spawn(supervise(
+                    self.shared.clone(),
+                    self.notify.clone(),
+                    self.sink.clone(),
+                ));
+            }
+            if wake {
+                self.notify.notify_one();
+            }
         }
     }
 
@@ -283,7 +349,27 @@ impl TunnelService {
             since: c.since,
             pid: c.pid,
             restarts: c.restarts,
+            landing_ready: self.shared.landing_ready.load(Ordering::SeqCst),
         }
+    }
+
+    /// 落地监听器 17891 就绪标记（api::server::serve_remote 调用：绑定成功置 true，serve 退出置 false）。
+    pub fn set_landing_ready(&self, ready: bool) {
+        self.shared.landing_ready.store(ready, Ordering::SeqCst);
+    }
+
+    /// 测试钩子：直接写状态机（supervise 需 tauri runtime，health 判定分支单测不经它）
+    #[cfg(test)]
+    pub(crate) fn force_state_for_test(&self, state: &str, error: Option<String>) {
+        set_state(&self.shared, &self.sink, state, None, error, false);
+    }
+
+    /// 测试钩子：直接置 enabled/target（不走 apply，不启动 supervise）
+    #[cfg(test)]
+    pub(crate) fn force_enabled_for_test(&self, target: &str) {
+        let mut d = self.shared.desired.lock().unwrap();
+        d.enabled = true;
+        d.target = target.to_string();
     }
 
     /// 应用退出路径（RunEvent::ExitRequested）：置停机标记并**同步**杀进程组。
@@ -504,8 +590,8 @@ fn spawn_wrapped(
 
     // stderr 排水线程：环形缓冲保留最近诊断信息（bind 失败/auth 失败都在 stderr）
     if let Some(stderr) = child.stderr.take() {
-        let shared = Arc::clone(shared);
-        std::thread::Builder::new()
+        let shared_for_ring = Arc::clone(shared);
+        if let Err(e) = std::thread::Builder::new()
             .name("tunnel-stderr".into())
             .spawn(move || {
                 use std::io::Read;
@@ -515,7 +601,7 @@ fn spawn_wrapped(
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let mut ring = shared.stderr_ring.lock().unwrap();
+                            let mut ring = shared_for_ring.stderr_ring.lock().unwrap();
                             if ring.len() + n > STDERR_RING_CAP {
                                 let overflow = ring.len() + n - STDERR_RING_CAP;
                                 ring.drain(..overflow);
@@ -525,7 +611,22 @@ fn spawn_wrapped(
                     }
                 }
             })
-            .map_err(|e| format!("stderr 排水线程启动失败: {e}"))?;
+        {
+            // 线程创建失败时 child 已 spawn、pgid/pipe 已登记——调用方按 spawn 失败
+            // 处理不会 terminate 它。child.kill() 只杀守尸 sh（WRAPPER_SCRIPT fork
+            // ssh 后 wait），组内 ssh 与子 shell 仍存活——补整组 SIGKILL；残余由
+            // 下一轮 kill_tracked（drop app_end → EOF → 子 shell 杀 ssh）+
+            // reconcile_orphans 特征串兜底收敛
+            let pgid = *shared.pgid.lock().unwrap();
+            if let Some(p) = pgid {
+                signal_group(p as i32, SIG_KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "stderr 排水线程启动失败（已杀守尸 sh 并整组 SIGKILL，残余 ssh 由对账回收）: {e}"
+            ));
+        }
     }
     tracing::info!("[tunnel] ssh 已启动: pid={pid} target 见状态");
     Ok(child)
@@ -554,14 +655,9 @@ fn kill_tracked(shared: &Shared) {
 fn take_stderr_tail(shared: &Shared) -> String {
     let mut ring = shared.stderr_ring.lock().unwrap();
     let text = String::from_utf8_lossy(&ring).trim().to_string();
-    // 仅保留最后 ~500 字符：诊断够用，避免 lastError 过长撑爆状态响应
-    let tail = if text.len() > 500 {
-        text[text.len() - 500..].to_string()
-    } else {
-        text
-    };
     ring.clear();
-    tail
+    // 仅保留最后 ~500 字节：诊断够用，避免 lastError 过长撑爆状态响应
+    tail_chars(&text, 500)
 }
 
 /// 启动对账：清理特征串命中的孤儿 ssh（守尸包裹之外的人祸兜底）。
@@ -818,7 +914,112 @@ mod tests {
         let shared = new_shared("ssh");
         shared.stderr_ring.lock().unwrap().extend_from_slice(&vec![b'a'; 2000]);
         let tail = take_stderr_tail(&shared);
-        assert!(tail.len() <= 500, "截取后不超过 500 字符");
+        assert!(tail.len() <= 500, "截取后不超过 500 字节");
         assert!(shared.stderr_ring.lock().unwrap().is_empty(), "取后清空");
+    }
+
+    /// 字节切片回归：尾部 500 字节窗口内含多字节字符且 `len - 500` 落在字符中间时，
+    /// 旧实现 `text[len-500..]` 直接 panic（杀掉 supervise 任务，隧道永久失联）。
+    /// 样本：10 ASCII + 200 个「中」（610 字节），`610 - 500 = 110` 落在第 34 个「中」内部。
+    #[test]
+    fn tail_chars_never_splits_multibyte_char() {
+        let text = format!("{}{}", "a".repeat(10), "中".repeat(200));
+        assert_eq!(text.len(), 610);
+        assert!(!text.is_char_boundary(110), "样本前提：110 不是字符边界");
+        let tail = tail_chars(&text, 500);
+        assert!(tail.len() <= 500);
+        assert!(tail.starts_with('中'), "首字符必须完整：{:?}", &tail[..3]);
+        assert!(tail.chars().all(|c| c == '中'), "不得混入残缺字节");
+        // 原样路径
+        assert_eq!(tail_chars("abc", 500), "abc");
+        assert_eq!(tail_chars("", 500), "");
+        // 恰好等长：原样
+        assert_eq!(tail_chars("日本語", 9), "日本語");
+        // take_stderr_tail 走同一路径（环形缓冲 → lossy → trim → tail_chars）
+        let shared = new_shared("ssh");
+        shared.stderr_ring.lock().unwrap().extend_from_slice(text.as_bytes());
+        let tail = take_stderr_tail(&shared);
+        assert!(tail.starts_with('中') && tail.len() <= 500);
+    }
+
+    /// restarts 语义「本次 enabled 会话累计」：关闭再开启归零；同一会话内改 target 不清零。
+    /// 预先置停机标记：apply 启动的 supervise 首轮即退出，不 spawn 真实 ssh；
+    /// 以 set_state 模拟重连计数
+    #[cfg(unix)]
+    #[test]
+    fn restarts_reset_only_on_disabled_to_enabled() {
+        let svc = TunnelService::with_sink(Arc::new(|_: &str| {}));
+        svc.shared.shutdown.store(true, Ordering::SeqCst);
+        let bump = |n: u32| {
+            for _ in 0..n {
+                set_state(&svc.shared, &svc.sink, "reconnecting", None, None, true);
+            }
+        };
+        svc.apply(true, "user@example.com");
+        bump(3);
+        assert_eq!(svc.status().restarts, 3);
+        // 同一会话内改 target：不归零
+        svc.apply(true, "other@host");
+        assert_eq!(svc.status().restarts, 3, "同一会话内重连计数保留");
+        // 关闭 → 开启：归零
+        svc.apply(false, "other@host");
+        assert_eq!(svc.status().restarts, 3, "关闭本身不清零");
+        svc.apply(true, "other@host");
+        assert_eq!(svc.status().restarts, 0, "新会话从 0 开始");
+    }
+
+    /// 落地监听器标记：new() 默认 false（生产由 serve_remote 置位）；with_sink 测试默认 true；
+    /// set_landing_ready 双向可写并经 status 透出
+    #[test]
+    fn landing_ready_flag_roundtrip() {
+        let svc = TunnelService::with_sink(Arc::new(|_: &str| {}));
+        assert!(svc.status().landing_ready, "测试构造默认就绪");
+        svc.set_landing_ready(false);
+        assert!(!svc.status().landing_ready);
+        svc.set_landing_ready(true);
+        assert!(svc.status().landing_ready);
+        // 生产构造：需要 Activity（DB），这里只验证 with_sink 之外的默认值来源
+        assert!(new_shared_with_dir("ssh", None, false).landing_ready.load(Ordering::SeqCst) == false);
+        assert!(new_shared_with_dir("ssh", None, true).landing_ready.load(Ordering::SeqCst));
+    }
+
+    /// 净化配置原子写：目标文件 0600、内容为剔除转发后的文本、不残留临时文件
+    #[cfg(unix)]
+    #[test]
+    fn refresh_tunnel_config_writes_atomically_with_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("ch-tunnel-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let home = base.join("home/.ssh");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config"),
+            "Host yun\n  HostName 10.0.0.1\n  RemoteForward 7890 127.0.0.1:7890\n",
+        )
+        .unwrap();
+        // refresh_tunnel_config 读 HOME 环境变量：测试内临时改写（单测进程串行跑 tunnel 模块，
+        // 结束后恢复）
+        let prev = std::env::var("HOME").ok();
+        std::env::set_var("HOME", base.join("home"));
+        let dest = refresh_tunnel_config(Some(&data_dir));
+        if let Some(p) = &prev {
+            std::env::set_var("HOME", p);
+        }
+        let dest = dest.expect("应生成净化配置");
+        assert_eq!(dest, data_dir.join("ssh-tunnel-config"));
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(text.contains("Host yun") && !text.contains("RemoteForward"));
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "权限须在 rename 前收紧");
+        let leftovers: Vec<String> = std::fs::read_dir(&data_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("ssh-tunnel-config.tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "不得残留临时文件：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

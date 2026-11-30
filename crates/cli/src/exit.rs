@@ -51,6 +51,9 @@ const RUNTIME_ERROR_CODES: &[&str] = &[
     "CDP_PORT_UNAVAILABLE",
     "CDP_CONNECTION_FAILED",
     "HOSTS_FETCH_FAILED",
+    // 实例本地代理 bind 失败（服务端 500 形态；409 形态与上游端口冲突走 status 分支）：
+    // 与 CDP_PORT_UNAVAILABLE 同族，不能落到 GENERAL（exit 1）
+    "PROXY_PORT_UNAVAILABLE",
     // hosts 源为空（Local 文本无有效行 / Remote 返回空 body）：环境配置问题而非内部错误，
     // 与 HOSTS_FETCH_FAILED 同属「可修配置后重试」的运行时错误
     "HOSTS_EMPTY",
@@ -64,7 +67,16 @@ const RUNTIME_ERROR_CODES: &[&str] = &[
     // 下载已开始但终态失败/取消（与 PAGE_DOWNLOAD_TIMEOUT 超时=无
     // 终态严格区分；后者 409 走 status 分支 → 5，无需入表）
     "PAGE_DOWNLOAD_FAILED",
+    // page raw 透传命令被 Chrome 拒绝或发送失败（原文透传，非 Input 派发
+    // 语义——独立于 PAGE_DISPATCH_FAILED）
+    "PAGE_RAW_FAILED",
     "CDP_COMMAND_FAILED",
+    // page profiler stop 事件流溢出（504）：trace 不完整的运行时故障，本地状态
+    // 已终结不回填——与 PAGE_TOOL_TIMEOUT 同族，不落 GENERAL 兜底
+    "PAGE_PROFILER_INCOMPLETE",
+    // 登录态文件层固化失败（母本自我固化 / 从实例固化时换名回滚、复制 IO 失败）：
+    // 运行时故障而非内部错误，与 INSTANCE_START_FAILED 同族，不落 GENERAL 兜底
+    "PROFILE_SNAPSHOT_FAILED",
 ];
 
 /// 预留的「资源已存在」错误码后缀：命中即 → 4，优先级高于 status 分支
@@ -260,8 +272,13 @@ mod tests {
                 ExitCode::RUNTIME,
             ),
             (
-                "409 PROXY_PORT_UNAVAILABLE（代理端口被占；按 409 族归类）",
+                "409 PROXY_PORT_UNAVAILABLE（代理端口与上游冲突；按 409 族归类）",
                 api(409, "PROXY_PORT_UNAVAILABLE"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "500 PROXY_PORT_UNAVAILABLE（代理端口 bind 失败；按运行时码表归类）",
+                api(500, "PROXY_PORT_UNAVAILABLE"),
                 ExitCode::RUNTIME,
             ),
             // —— page 控制族：按 status 归类（404→3 / 409→5 / 400·422→7）——
@@ -366,7 +383,7 @@ mod tests {
                 api(409, "PAGE_DOWNLOAD_TIMEOUT"),
                 ExitCode::RUNTIME,
             ),
-            // —— page 控制族：5xx 运行时码表（非 GENERAL 兑底）——
+            // —— page 控制族：5xx 运行时码表（非 GENERAL 兜底）——
             (
                 "500 PAGE_DISPATCH_FAILED（Input 派发失败，附 effect_state）",
                 api(500, "PAGE_DISPATCH_FAILED"),
@@ -382,10 +399,36 @@ mod tests {
                 api(500, "PAGE_DOWNLOAD_FAILED"),
                 ExitCode::RUNTIME,
             ),
+            // —— 登录态：固化失败按运行时码表归类（非 GENERAL 兜底）；409 族按 status ——
+            (
+                "500 PROFILE_SNAPSHOT_FAILED（登录态文件层固化失败）",
+                api(500, "PROFILE_SNAPSHOT_FAILED"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "409 SESSION_CAPTURE_FAILED（来源无登录数据 / 实例无导出）",
+                api(409, "SESSION_CAPTURE_FAILED"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "500 PAGE_RAW_FAILED（page raw 透传被 Chrome 拒绝/发送失败）",
+                api(500, "PAGE_RAW_FAILED"),
+                ExitCode::RUNTIME,
+            ),
             (
                 "504 PAGE_TOOL_TIMEOUT（工具预算超时）",
                 api(504, "PAGE_TOOL_TIMEOUT"),
                 ExitCode::RUNTIME,
+            ),
+            (
+                "504 PAGE_PROFILER_INCOMPLETE（profiler stop 事件总线溢出，trace 不完整）",
+                api(504, "PAGE_PROFILER_INCOMPLETE"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "422 PAGE_SCREENSHOT_TOO_LARGE（元素截图超光栅面上限）",
+                api(422, "PAGE_SCREENSHOT_TOO_LARGE"),
+                ExitCode::VALIDATION,
             ),
             // —— Api 500：INTERNAL_ERROR / 未知 5xx 兜底 → 1 ——
             (

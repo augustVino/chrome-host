@@ -49,10 +49,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// 常规请求总超时：GET / DELETE 等读操作的安全上限。
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 长操作总上限兜底：create/start/restart/stop/stop-all 与登录态保存类请求正常耗时随机器
+/// 与 profile 体积而变（IndexedDB 可达数百 MB），不受 30s 约束；但不能完全无上限。
+const LONG_OP_CEILING: Duration = Duration::from_secs(10 * 60);
+
 
 /// Agent API 客户端。内部持有两个底层 HTTP 客户端，按次选用：
 /// - `default_http`：带 30s 总超时，常规读写操作用；
-/// - `long_op_http`：无总超时，长操作（instance create/start/restart）用。
+/// - `long_op_http`：10 分钟总上限兜底，长操作（instance create/start/restart/stop、登录态保存）用。
 pub struct AgentClient {
     /// 基地址，形如 `http://127.0.0.1:17890`（构造时去除尾部斜杠，拼接 path 永远安全）。
     base_url: String,
@@ -63,14 +67,14 @@ pub struct AgentClient {
     token: Option<String>,
     /// 常规操作客户端（30s 总超时）。
     default_http: reqwest::blocking::Client,
-    /// 长操作客户端（无总超时）。
+    /// 长操作客户端（10 分钟总上限兜底）。
     long_op_http: reqwest::blocking::Client,
 }
 
 impl AgentClient {
-    /// 基础构造：同时准备「常规 30s 总超时」与「长操作无总超时」两个底层客户端。
+    /// 基础构造：同时准备「常规 30s 总超时」与「长操作 10 分钟上限」两个底层客户端。
     ///
-    /// 为什么长操作不能设总超时：`instance create` 是「创建即启动」的复合语义，
+    /// 为什么长操作不能用 30s 总超时：`instance create` 是「创建即启动」的复合语义，
     /// 服务端要现拉 hosts、spawn 浏览器并等 CDP 就绪，耗时随网络与机器而变，
     /// 30s 总超时会把慢启动误判为失败。是否用长超时由每次调用的 `long` 参数决定。
     /// （历史缘由是首次调用可能阻塞于 CfT 内核下载；0.8.0 换系统 Chrome 后该因素消失）
@@ -117,6 +121,10 @@ impl AgentClient {
     /// CDP 客户端（infrastructure/cdp/client.rs）的 no_proxy 取舍同源。
     /// 另：reqwest 若因 workspace 特性合并启用 macos-system-configuration，会读系统代理，
     /// 此行是唯一可靠防线（tests/contract.rs 的 Unreachable 用例即靶点）。
+    ///
+    /// 长操作客户端设 10 分钟总上限兜底：服务端的登录态保存会等母本在途固化完成
+    /// （见 InstanceService 的 wait_idle），极端情况下（固化卡死）不能让 stop / stop-all
+    /// 在客户端无限挂起；10 分钟远大于正常「串行导出 + terminate + 文件复制」耗时
     fn build_http(with_total_timeout: bool) -> Result<reqwest::blocking::Client, CliError> {
         let builder = reqwest::blocking::Client::builder()
             .no_proxy()
@@ -124,7 +132,7 @@ impl AgentClient {
         let builder = if with_total_timeout {
             builder.timeout(DEFAULT_TIMEOUT)
         } else {
-            builder
+            builder.timeout(LONG_OP_CEILING)
         };
         // 固定参数构造失败仅可能是 TLS 后端等环境级问题，归为本地失败（exit 2）
         builder
@@ -141,7 +149,8 @@ impl AgentClient {
     /// - 响应非合法 JSON，或非 2xx 却无标准错误形状 → `CliError::Protocol`（exit 1）；
     /// - 2xx 且无错误形状 → 原样返回 JSON。
     ///
-    /// `long`: 是否走无总超时客户端。GET/DELETE 传 false；create/start/restart 传 true。
+    /// `long`: 是否走长操作客户端。GET/DELETE 与轻量写传 false；create/start/restart/stop 与
+    /// 登录态保存类（stop-all / capture --from / reset / restore）传 true。
     fn send(
         &self,
         method: Method,
@@ -167,6 +176,10 @@ impl AgentClient {
 
         // 本机 HTTP 传输层只有「连不上」一种合理归类，统一按不可达处理（exit 8）。
         // verbose 行在错误解包**之前**打印：传输失败恰恰是 verbose 最该诊断的时刻。
+        // F-J-10：reqwest::Error 的 Display 含完整 URL，`--api-url` 若带 userinfo
+        //（`http://user:pass@proxy`）密码会随文案进 stderr/stdout（--json）/Activity；
+        // `without_url()` 去掉 URL 后仍保留 kind 前缀与 source 链（connection refused /
+        // operation timed out），exit 8 文案可读性不变。
         let start = std::time::Instant::now();
         let response = request.send();
         if self.verbose {
@@ -176,12 +189,14 @@ impl AgentClient {
             let elapsed = start.elapsed();
             eprintln!("{}", verbose_line(&method_str, path, elapsed));
         }
-        let response = response.map_err(|e| CliError::Unreachable(e.to_string()))?;
+        let response = response.map_err(|e| CliError::Unreachable(transport_error_message(e)))?;
         let status = response.status().as_u16();
 
-        let text = response
-            .text()
-            .map_err(|e| CliError::Protocol(format!("读取响应体失败: {e}")))?;
+        let text = response.text().map_err(|e| {
+            // 与 send 失败路径同纪律：reqwest Display 含 " for url (...)"，--api-url 带
+            // userinfo 时会把凭证打进输出（F-J-10 只堵了 send 一条路，这里是残留路径）
+            CliError::Protocol(format!("读取响应体失败: {}", transport_error_message(e)))
+        })?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| CliError::Protocol(format!("响应不是合法 JSON: {e}")))?;
 
@@ -221,18 +236,25 @@ impl AgentClient {
     }
 }
 
+/// 传输层错误 → `Unreachable` 文案（F-J-10）：去掉 reqwest Display 尾部的
+/// ` for url (…)`（`--api-url` 可带 userinfo 密码），其余 kind 前缀与 source 链原样
+///（`error sending request` / `connection refused` / `operation timed out`）。
+fn transport_error_message(e: reqwest::Error) -> String {
+    e.without_url().to_string()
+}
+
 /// extension config 端点路径：可选 environmentId query（env id 为 `env_` 前缀安全字符集，
 /// 无需 URL 编码；同 activity 的 limit 直拼先例）
-fn config_path(id: &str, env: Option<&str>) -> String {
-    match env {
+fn config_path(id: &str, env: Option<&str>) -> String {    match env {
         Some(e) => format!("/api/v1/extensions/{id}/config?environmentId={e}"),
         None => format!("/api/v1/extensions/{id}/config"),
     }
 }
 
 /// 可选 query 参数拼接：任一 Some → `?a=x&b=y`，全 None → 空串。
-/// 参数值为非敏感标识（level/tab/limit，同 activity 的直拼先例，无需 URL 编码）；
-/// verbose 请求行的 query 剥离纪律由 [`verbose_line`] 统一守护。
+/// 参数值需先经 [`q`] 编码（诊断命令的 level/tab/requestId 为用户输入）；数字类
+/// （limit/offset/since）为 usize/u64 格式化，天然安全。verbose 请求行的 query 剥离
+/// 纪律由 [`verbose_line`] 统一守护。
 fn join_query(parts: [Option<String>; 3]) -> String {
     let joined: Vec<String> = parts.into_iter().flatten().collect();
     if joined.is_empty() {
@@ -240,6 +262,22 @@ fn join_query(parts: [Option<String>; 3]) -> String {
     } else {
         format!("?{}", joined.join("&"))
     }
+}
+
+/// query / path 段的 percent-encode（RFC 3986 unreserved：alphanumeric / `-._~` 原样，
+/// 其余按 UTF-8 字节 `%XX`）。用户输入的 `--level "error&limit=1"` 直拼会被服务端
+/// 拆成两个参数；requestId 在 path 段，若含 `/` 会路由到别的端点
+fn q(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// verbose 请求行的纯格式化：`→ {method} {path} ({ms}ms)`。
@@ -284,6 +322,47 @@ mod tests {
         );
         assert_eq!(line, "→ GET /api/v1/environments/env_1/activity (12ms)");
     }
+
+    #[test]
+    fn q_percent_encodes_reserved_and_non_ascii() {
+        // unreserved 原样（targetId hex / requestId 数字.数字 / level 枚举不受影响）
+        assert_eq!(q("error"), "error");
+        assert_eq!(q("ABCDEF1234.-_~"), "ABCDEF1234.-_~");
+        // 分隔符/保留字：`&`/`=` 不再能拆解 query，`/` 不再能穿越 path 段
+        assert_eq!(q("error&limit=1"), "error%26limit%3D1");
+        assert_eq!(q("a/b?c#d"), "a%2Fb%3Fc%23d");
+        assert_eq!(q("a b"), "a%20b");
+        // 非 ASCII 按 UTF-8 字节编码
+        assert_eq!(q("错"), "%E9%94%99");
+        assert_eq!(q(""), "");
+    }
+
+    /// F-J-10：传输层失败的 Unreachable 文案不得含 URL（`--api-url` 可带 userinfo 密码）。
+    /// 经真实连接拒绝路径取 reqwest::Error（随机已释放端口），断言文案既无 `http://`
+    /// 也无密码片段，且仍保留 kind/source 可读信息。
+    #[test]
+    fn unreachable_message_drops_url_and_credentials() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("探针端口绑定失败")
+            .local_addr()
+            .expect("探针 local_addr 失败")
+            .port();
+        let client = AgentClient::new(&format!("http://user:s3cret-pass@127.0.0.1:{port}"))
+            .expect("构造应成功");
+        let err = client.env_list().unwrap_err();
+        match &err {
+            CliError::Unreachable(msg) => {
+                assert!(!msg.contains("http://"), "文案不得含 URL: {msg}");
+                assert!(!msg.contains("s3cret-pass"), "文案不得含密码: {msg}");
+                assert!(!msg.contains("127.0.0.1"), "文案不得含 host:port: {msg}");
+                assert!(
+                    msg.contains("error sending request"),
+                    "仍保留 reqwest kind 前缀（exit 8 文案可读性）: {msg}"
+                );
+            }
+            other => panic!("连接拒绝应得 Unreachable，实际 {other:?}"),
+        }
+    }
 }
 
 impl AgentClient {
@@ -323,13 +402,15 @@ impl AgentClient {
     }
 
     /// POST /api/v1/environments/{id}/hosts/refresh —— 响应 `{environmentId, rules, updatedInstances}`。
-    /// remote 源现拉一次，服务端最多 10s 连接 + 30s 总超时，走默认客户端。
+    /// remote 源现拉一次，服务端最多 10s 连接 + 30s 总超时。**long = true**（F-J-05）：
+    /// 服务端 fetch 自身 30s 总超时与 30s 默认客户端恰好相等，CLI 时钟先启动必先
+    /// 超时（边界下误报 exit 8）；热更新本身是 O(1) 指针交换，改 long 只消除该竞速。
     pub fn env_hosts_refresh(&self, id: &str) -> Result<HostsRefreshResult, CliError> {
         Self::decode(self.send(
             Method::POST,
             &format!("/api/v1/environments/{id}/hosts/refresh"),
             None,
-            false,
+            true,
         ))
     }
 
@@ -345,24 +426,28 @@ impl AgentClient {
     }
 
     /// DELETE /api/v1/environments/{id} —— 响应 `{"ok": true}`，CLI 契约只关心成败，body 丢弃。
+    /// **long = true**：服务端 delete 先等在途 promote（wait_idle，秒级到十秒级）再删整个
+    /// profile 目录，30s 总超时会把它误判为传输层超时（exit 8「应用未运行」）——与 stop
+    /// / stop-all 的修复同因
     pub fn env_delete(&self, id: &str) -> Result<(), CliError> {
         self.send(
             Method::DELETE,
             &format!("/api/v1/environments/{id}"),
             None,
-            false,
+            true,
         )?;
         Ok(())
     }
 
     /// POST /api/v1/environments/{id}/stop-all —— 响应 `{environmentId, stopped: [instanceId]}`，
-    /// CLI 只消费 `stopped`（env delete 409 编排流用）。
+    /// CLI 只消费 `stopped`（env delete 409 编排流用）。**long = true**：服务端串行 stop 每个实例，
+    /// 且 stop 返回即登录态已按策略保存完毕（含 profile 文件复制，大 IndexedDB 可达数十秒）
     pub fn env_stop_all(&self, id: &str) -> Result<Vec<String>, CliError> {
         let value = self.send(
             Method::POST,
             &format!("/api/v1/environments/{id}/stop-all"),
             None,
-            false,
+            true,
         )?;
         let stopped = value
             .get("stopped")
@@ -397,7 +482,7 @@ impl AgentClient {
     }
 
     /// POST /api/v1/environments/{environment_id}/instances —— 创建即启动的复合语义，
-    /// 首次可能阻塞于内核下载，**long = true**（无总超时，见 [`AgentClient::new`]）。
+    /// 首次可能阻塞于内核下载，**long = true**（长操作客户端，见 [`AgentClient::new`]）。
     /// body `{"name": <name>}`（None 序列化为 null = 不命名；无 body 也兼容，
     /// 这里恒发 body 保证形状稳定）。409 INSTANCE_NAME_CONFLICT → exit 5。
     pub fn instance_create(&self, env_id: &str, name: Option<&str>) -> Result<Instance, CliError> {
@@ -420,13 +505,15 @@ impl AgentClient {
         ))
     }
 
-    /// POST /api/v1/instances/{id}/stop —— 优雅退出，常规超时内可完成（long = false）。
+    /// POST /api/v1/instances/{id}/stop —— 优雅退出。**long = true**（0.8.x 修复）：服务端 stop
+    /// 返回即登录态已按策略保存完毕（等待 promote 的 profile 文件复制，大 IndexedDB 可达数十秒），
+    /// 30s 总超时会把它误判为传输层超时（exit 8「应用未运行」，误导）
     pub fn instance_stop(&self, id: &str) -> Result<Instance, CliError> {
         Self::decode(self.send(
             Method::POST,
             &format!("/api/v1/instances/{id}/stop"),
             None,
-            false,
+            true,
         ))
     }
 
@@ -441,12 +528,14 @@ impl AgentClient {
     }
 
     /// DELETE /api/v1/instances/{id} —— 运行中实例服务端返回 409（env delete 编排流据此先 stop 再 delete）。
+    /// **long = true**：服务端 delete 先等在途 promote（wait_idle）再删 profile 目录，
+    /// 30s 总超时会误判为 exit 8「应用未运行」（与 env_delete 同因）
     pub fn instance_delete(&self, id: &str) -> Result<(), CliError> {
         self.send(
             Method::DELETE,
             &format!("/api/v1/instances/{id}"),
             None,
-            false,
+            true,
         )?;
         Ok(())
     }
@@ -584,8 +673,8 @@ impl AgentClient {
     }
 
     /// GET /api/v1/instances/{id}/console —— 常驻订阅 console 环。
-    /// query：可选 level（精确匹配）、tab（targetId 归属过滤）、limit；均为非敏感
-    /// 标识，同 activity 的直拼先例。
+    /// query：可选 level（精确匹配）、tab（targetId 归属过滤）、limit；level/tab 为
+    /// 用户输入经 [`q`] 编码
     pub fn instance_console(
         &self,
         id: &str,
@@ -594,8 +683,8 @@ impl AgentClient {
         limit: Option<usize>,
     ) -> Result<serde_json::Value, CliError> {
         let query = join_query([
-            level.map(|l| format!("level={l}")),
-            tab.map(|t| format!("tab={t}")),
+            level.map(|l| format!("level={}", q(l))),
+            tab.map(|t| format!("tab={}", q(t))),
             limit.map(|n| format!("limit={n}")),
         ]);
         Self::decode(self.send(
@@ -607,7 +696,7 @@ impl AgentClient {
     }
 
     /// GET /api/v1/instances/{id}/network —— 常驻订阅请求环
-    /// （failedOnly / tab / limit 可选 query，同上非敏感）
+    /// （failedOnly / tab / limit 可选 query；tab 经 [`q`] 编码）
     pub fn instance_network(
         &self,
         id: &str,
@@ -617,7 +706,7 @@ impl AgentClient {
     ) -> Result<serde_json::Value, CliError> {
         let query = join_query([
             (failed_only).then(|| "failedOnly=true".to_string()),
-            tab.map(|t| format!("tab={t}")),
+            tab.map(|t| format!("tab={}", q(t))),
             limit.map(|n| format!("limit={n}")),
         ]);
         Self::decode(self.send(
@@ -645,7 +734,7 @@ impl AgentClient {
         ]);
         Self::decode(self.send(
             Method::GET,
-            &format!("/api/v1/instances/{id}/network/{request_id}/body{query}"),
+            &format!("/api/v1/instances/{id}/network/{}/body{query}", q(request_id)),
             None,
             false,
         ))
@@ -672,13 +761,13 @@ impl AgentClient {
     }
 
     /// GET /api/v1/instances/{id}/metrics —— Performance 指标水位（自由形状 JSON：
-    /// 白名单键 → 整数 ms，不建 DTO，同 diagnostics 先例）；tab 可选 query。
+    /// 白名单键 → 整数 ms，不建 DTO，同 diagnostics 先例）；tab 可选 query（经 [`q`] 编码）。
     pub fn instance_metrics(
         &self,
         id: &str,
         tab: Option<&str>,
     ) -> Result<serde_json::Value, CliError> {
-        let query = join_query([tab.map(|t| format!("tab={t}")), None, None]);
+        let query = join_query([tab.map(|t| format!("tab={}", q(t))), None, None]);
         Self::decode(self.send(
             Method::GET,
             &format!("/api/v1/instances/{id}/metrics{query}"),
@@ -773,7 +862,9 @@ impl AgentClient {
         ))
     }
 
-    /// POST /api/v1/environments/{id}/login-profile/capture —— 停机捕获快照。
+    /// POST /api/v1/environments/{id}/login-profile/capture —— 传统母本自我固化
+    /// （不产生新登录态，兼容保留）。**long = true**：对 ready v>0 母本仍执行完整白名单文件复制
+    /// （含 IndexedDB，可达数百 MB）且 gate 要等在途固化，与 `--from` 路径耗时同量级。
     /// 409 PROFILE_IN_USE 有多个子场景（登录浏览器运行中 / 捕获已在进行），
     /// 服务端 message 由命令层**原样透传不覆写**（统一翻译会误导）。
     pub fn login_profile_capture(&self, env_id: &str) -> Result<LoginProfileView, CliError> {
@@ -781,23 +872,24 @@ impl AgentClient {
             Method::POST,
             &format!("/api/v1/environments/{env_id}/login-profile/capture"),
             None,
-            false,
+            true,
         ))
     }
 
     /// POST /api/v1/environments/{id}/login-profile/reset —— 清空母本
-    /// （破坏性，命令层总是确认）。
+    /// （破坏性，命令层总是确认）。**long = true**：文件层清空 + 保险库清空。
     pub fn login_profile_reset(&self, env_id: &str) -> Result<LoginProfileView, CliError> {
         Self::decode(self.send(
             Method::POST,
             &format!("/api/v1/environments/{env_id}/login-profile/reset"),
             None,
-            false,
+            true,
         ))
     }
 
     /// POST /api/v1/environments/{id}/login-profile/capture {fromInstanceId}
     /// —— 从已停止实例捕获登录态（实例即登录源；实例须已停止，运行中 → 409）。
+    /// **long = true**：文件层固化要复制实例 profile（IndexedDB 可达数百 MB）。
     pub fn login_profile_capture_from(
         &self,
         env_id: &str,
@@ -807,7 +899,7 @@ impl AgentClient {
             Method::POST,
             &format!("/api/v1/environments/{env_id}/login-profile/capture"),
             Some(serde_json::json!({ "fromInstanceId": ins_id })),
-            false,
+            true,
         ))
     }
 
@@ -822,7 +914,8 @@ impl AgentClient {
     }
 
     /// POST /api/v1/environments/{id}/session/restore {generation}
-    /// —— 回滚 Cookie 保险库到指定历史代（仅 Cookie 层；文件快照保留当前）。
+    /// —— 回滚 Cookie 保险库到指定历史代（仅 Cookie 层；文件快照保留当前）。**long = true**：
+    /// 与 reset 同族的登录态写操作，与 vault_lock / gate 串行化，极端情况下等待在途固化
     pub fn session_restore(
         &self,
         env_id: &str,
@@ -832,7 +925,7 @@ impl AgentClient {
             Method::POST,
             &format!("/api/v1/environments/{env_id}/session/restore"),
             Some(serde_json::json!({ "generation": generation })),
-            false,
+            true,
         ))
     }
 
@@ -840,7 +933,7 @@ impl AgentClient {
     // page 命令组
     // -----------------------------------------------------------------------
 
-    /// page 命令族统一 **long = true（无总超时）**，why：服务端有自己的预算
+    /// page 命令族统一 **long = true（长操作客户端）**，why：服务端有自己的预算
     /// （工具 30s；wait = 用户 timeout + 5s，可远超 30s），客户端 30s 总超时
     /// 与服务端预算赛跑会在边界把 PAGE_TOOL_TIMEOUT 误判成传输层超时
     /// （reqwest 总超时归类 Unreachable → exit 8「应用未运行」，误导）；
@@ -1036,7 +1129,7 @@ impl AgentClient {
         since: Option<u64>,
     ) -> Result<serde_json::Value, CliError> {
         let query = join_query([
-            tab.map(|t| format!("tab={t}")),
+            tab.map(|t| format!("tab={}", q(t))),
             since.map(|n| format!("since={n}")),
             None,
         ]);
@@ -1284,7 +1377,7 @@ impl AgentClient {
         id: &str,
         tab: Option<&str>,
     ) -> Result<serde_json::Value, CliError> {
-        let query = join_query([tab.map(|t| format!("tab={t}")), None, None]);
+        let query = join_query([tab.map(|t| format!("tab={}", q(t))), None, None]);
         Self::decode(self.send(
             Method::GET,
             &format!("{}{query}", Self::page_path(id, "downloads")),
@@ -1415,5 +1508,46 @@ impl AgentClient {
             Some(body),
             true,
         ))
+    }
+
+    /// POST /api/v1/instances/{id}/page/intercept —— body `{ rules: [...], tab? }`
+    ///（Fetch 会话层拦截规则集整表替换；空数组 = 清空；rules_json 原样嵌入——
+    /// 形态校验在服务端 domain 层）
+    pub fn page_intercept_set(
+        &self,
+        id: &str,
+        tab: Option<&str>,
+        rules_json: &str,
+    ) -> Result<serde_json::Value, CliError> {
+        let rules: serde_json::Value = serde_json::from_str(rules_json).map_err(|e| {
+            CliError::Local(format!("--rules 不是合法 JSON 数组: {e}"))
+        })?;
+        if !rules.is_array() {
+            return Err(CliError::Local(
+                "--rules 必须是 JSON 数组（清空传 '[]'）".into(),
+            ));
+        }
+        let body = serde_json::json!({ "rules": rules, "tab": tab });
+        Self::decode(self.send(
+            Method::POST,
+            &Self::page_path(id, "intercept"),
+            Some(body),
+            // long = true（P3 契约修复）：服务端工具预算 30s，客户端时钟先启动（含连接
+            // 建立）——30s 总超时会先到，把服务端 504 PAGE_TOOL_TIMEOUT（exit 5，正确
+            // 语义）吞成 exit 8「应用未运行」（与 page 族其余命令的 long=true 同因）
+            true,
+        ))
+    }
+
+    /// GET /api/v1/instances/{id}/page/intercept?tab= —— 规则命中/剩余/活跃 +
+    /// 干预记录环 + liveSince
+    pub fn page_intercept_get(
+        &self,
+        id: &str,
+        tab: Option<&str>,
+    ) -> Result<serde_json::Value, CliError> {
+        let query = join_query([tab.map(|t| format!("tab={}", q(t))), None, None]);
+        let path = format!("{}{query}", Self::page_path(id, "intercept"));
+        Self::decode(self.send(Method::GET, &path, None, false))
     }
 }

@@ -134,7 +134,7 @@ struct SetKeepAliveArgs {
 #[serde(rename_all = "camelCase")]
 struct ActivityArgs {
     environment_id: String,
-    #[schemars(description = "返回条数，默认 50")]
+    #[schemars(description = "返回条数，默认 50，有效范围 1–200（超出被钳制）")]
     limit: Option<i64>,
 }
 
@@ -162,7 +162,7 @@ struct LoginProfileArgs {
     #[schemars(description = "get=查状态/快照版本; capture=捕获快照; reset=清空快照")]
     action: LoginProfileAction,
     #[schemars(
-        description = "capture 可选：从指定实例捕获登录态（实例即登录源，实例须已停止）。缺省 = 传统母本捕获"
+        description = "capture 可选：从指定实例捕获登录态（实例即登录源，实例须已停止）。缺省 = 传统母本自我固化（不产生新登录态，兼容保留，不推荐；母本为空 → 409 SESSION_CAPTURE_FAILED）"
     )]
     from_instance_id: Option<String>,
 }
@@ -199,7 +199,7 @@ struct ConsoleArgs {
     #[schemars(description = "级别过滤：error/warning/info/debug/log；省略全量")]
     level: Option<String>,
     #[schemars(
-        description = "按标签页过滤（targetId，由 tabs 获得）；环中存在无归属条目时不过滤并以 meta.tabFilterUnavailable 标注"
+        description = "按标签页过滤（targetId，由 tabs 获得）；环中存在无归属条目时不过滤并以 meta.tabFilterUnavailable 标注。只匹配该 target 自身：跨域 iframe（OOPIF）是独立子 target，其 console/network 需不带 tab 全量查"
     )]
     tab: Option<String>,
     #[schemars(description = "尾部条数；缺省 100，上限 1000")]
@@ -225,7 +225,7 @@ struct NetworkArgs {
     #[schemars(description = "true = 只看失败请求或 HTTP≥400")]
     failed_only: Option<bool>,
     #[schemars(
-        description = "按标签页过滤（targetId，由 tabs 获得）；环中存在无归属条目时不过滤并以 meta.tabFilterUnavailable 标注"
+        description = "按标签页过滤（targetId，由 tabs 获得）；环中存在无归属条目时不过滤并以 meta.tabFilterUnavailable 标注。只匹配该 target 自身：跨域 iframe（OOPIF）是独立子 target，其 console/network 需不带 tab 全量查"
     )]
     tab: Option<String>,
     #[schemars(description = "尾部条数；缺省 100，上限 1000")]
@@ -290,14 +290,14 @@ struct PageSnapArgs {
     tab: Option<String>,
     #[schemars(description = "压缩输出（kit compact_tree：去掉空行/冗余层级），默认 false")]
     compact: Option<bool>,
-    #[schemars(description = "只保留可交互节点（带 @eN 引用的行），默认 false")]
+    #[schemars(description = "只保留可交互节点（带 @eN 引用的行），默认 false。只影响输出，不降低采集成本")]
     interactive: Option<bool>,
-    #[schemars(description = "渲染深度上限（缩进层级），默认不限")]
+    #[schemars(description = "渲染深度上限（缩进层级），默认不限。只影响输出，不降低采集成本")]
     depth: Option<usize>,
     #[schemars(description = "link 节点附 url= 属性，默认 false")]
     urls: Option<bool>,
     #[schemars(
-        description = "只快照该 CSS 选择器命中子树（未命中 → 500 PAGE_ACTION_FAILED 带原因）"
+        description = "只快照该 CSS 选择器命中子树（选择器语法非法 → 400 INVALID_REQUEST；合法但未命中 → 500 PAGE_ACTION_FAILED 带原因）"
     )]
     selector: Option<String>,
 }
@@ -622,11 +622,11 @@ struct PageDiffArgs {
     instance_id: String,
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
-    #[schemars(description = "只快照该 CSS 选择器命中子树（与 page_snap 的 selector 同源）")]
+    #[schemars(description = "只快照该 CSS 选择器命中子树（与 page_snap 的 selector 同源）。只裁剪渲染输出：@eN 表仍为全树，子树外的引用保持可用")]
     selector: Option<String>,
     #[schemars(description = "压缩快照输出（与 page_snap 的 compact 同源），默认 false")]
     compact: Option<bool>,
-    #[schemars(description = "渲染深度上限（缩进层级），默认不限")]
+    #[schemars(description = "渲染深度上限（缩进层级），默认不限。只影响输出，不降低采集成本")]
     depth: Option<usize>,
     #[schemars(
         description = "显式基线快照文本：给定则只比较不更新服务端滚动基线；省略 = 与该 tab 上次 diff 的快照（滚动基线）比较并更新之。首次无基线 → 与空比较（全部计为 added）"
@@ -657,7 +657,7 @@ struct PageProfilerStartArgs {
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
     #[schemars(
-        description = "追踪分类数组；缺省 = 全家桶（devtools.timeline/v8.execute/blink/latencyInfo 等，kit 默认）。同一实例同时只允许一个 profiler，重复 start → 409 PAGE_PROFILER_ALREADY_ACTIVE"
+        description = "追踪分类数组；缺省 = 全家桶（devtools.timeline/v8.execute/blink/latencyInfo 等，kit 默认）。同一实例同时只允许一个 profiler，重复 start → 409 PAGE_PROFILER_ALREADY_ACTIVE；与录屏互斥（录制进行中 → 409 PAGE_RECORD_ALREADY_ACTIVE）"
     )]
     categories: Option<Vec<String>>,
 }
@@ -668,7 +668,7 @@ struct PageProfilerStopArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
     #[schemars(
-        description = "traceEvents JSON 落盘路径（app 主机；缺省 <实例id>-trace.json）。停止按 start 时的 tab 路由，无需 tab 参数；无运行中 profiler → 409 PAGE_PROFILER_NOT_RUNNING"
+        description = "traceEvents JSON 落盘路径（app 主机；缺省 <实例id>-trace.json）。停止按 start 时的 tab 路由，无需 tab 参数；无运行中 profiler → 409 PAGE_PROFILER_NOT_RUNNING；收集超时 → 504 PAGE_TOOL_TIMEOUT 可重试（tracing 仍 active）；事件流溢出吞掉完成信号 → 504 PAGE_PROFILER_INCOMPLETE（本地状态已终结，重新 start 即可）；响应 warning?/lagged? 任一存在即 trace 残缺"
     )]
     out: Option<String>,
 }
@@ -831,7 +831,14 @@ impl ChromeHostMcp {
     /// create_instance 的前置判断：未找到系统 Chrome 时实例创建会失败（KERNEL_NOT_READY）
     #[tool(description = "查询浏览器内核状态（系统 Google Chrome 是否可定位：版本/路径/来源）")]
     async fn kernel_status(&self) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| Ok(self.state.chrome.status()))
+        // status() 阻塞（fork --version），移出 tokio worker；JoinError → INTERNAL_ERROR 语义
+        let chrome = self.state.chrome.clone();
+        run(|| async move {
+            tokio::task::spawn_blocking(move || chrome.status())
+                .await
+                .map_err(|e| AppError::internal(format!("内核状态探测任务异常终止: {e}")))
+        })
+        .await
     }
 
     // ── 环境 ────────────────────────────────────────────────────────────
@@ -871,12 +878,8 @@ impl ChromeHostMcp {
                 .instance_service
                 .update_hosts_runtime(&a.environment_id, &rules)
                 .await;
-            Ok(serde_json::json!({
-                "environmentId": env.id,
-                "rules": rules.len(),
-                "updatedInstances": rt.updated,
-                "skippedInstances": rt.skipped,
-            }))
+            // 与 REST handler 共用同一响应组装（api 层纯函数），不手拼第二份 JSON
+            Ok(super::environments::refresh_hosts_response(&env, &rules, &rt))
         })
         .await
     }
@@ -886,7 +889,7 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<EnvironmentArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| self.state.env_service.delete(&a.environment_id))
+        run(|| self.state.env_service.delete(&a.environment_id)).await
     }
 
     #[tool(description = "设置环境 keepAlive：实例意外退出自动重启（60s 窗口 3 次熔断）")]
@@ -1065,7 +1068,7 @@ impl ChromeHostMcp {
     // ── 常驻诊断 ──────────────────────────────────────────────────
 
     #[tool(
-        description = "常驻订阅的 console 环形缓冲（500 条，进程内态重启即清）：console API 输出 + 页面日志（含资源加载失败）。可选 level（error/warning/info/debug/log）、tab（targetId 按标签页过滤，由 tabs 获得）与 limit（缺省 100）"
+        description = "常驻订阅的 console 环形缓冲（500 条，进程内态重启即清）：console API 输出 + 未捕获异常/unhandledrejection（source: \"exception\"，level=error）+ 页面日志（含资源加载失败）。可选 level（error/warning/info/debug/log）、tab（targetId 按标签页过滤，由 tabs 获得）与 limit（缺省 100）；响应 meta.live=false 表示连接未就绪/已断（entries 为断连前旧数据）"
     )]
     async fn get_console(
         &self,
@@ -1113,7 +1116,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "当前页面 png 截图（base64，复用常驻诊断连接的第一个 http(s) 页面 session）。实例未运行/连接未就绪/无 http 页 → 409 DIAGNOSTICS_UNAVAILABLE"
+        description = "当前页面 png 截图（base64，复用常驻诊断连接的第一个 http(s) 页面 session）。实例已停止/错误/连接未就绪/无 http 页/后台页 5s 未渲染超时 → 409 DIAGNOSTICS_UNAVAILABLE（超时可重试）"
     )]
     async fn get_screenshot(
         &self,
@@ -1133,7 +1136,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "读取页面绘制/导航里程碑水位（接替已退役的 page-diagnostics LCP/FCP）：按标签页分组返回 tabs[]，每项 {targetId, targetUrl, metrics}，metrics 为 FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd 的整数 ms（相对导航起点，尚未发生的键不出现）。多页面时全部返回（不臆造当前页），可用 tab 参数（targetId，由 list_tabs 获得）只看指定页；无 page 会话 → tabs:[]；读不到的会话数以 meta.unreadable 标注。实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE"
+        description = "读取页面绘制/导航里程碑水位（接替已退役的 page-diagnostics LCP/FCP）：按标签页分组返回 tabs[]，每项 {targetId, targetUrl, metrics}，metrics 为 FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd 的整数 ms（相对导航起点，尚未发生的键不出现）。多页面时全部返回（不臆造当前页），可用 tab 参数（targetId，由 list_tabs 获得）只看指定页；无 page 会话 → tabs:[]；读不到的会话数以 meta.unreadable 标注。实例已停止/错误 → 409 DIAGNOSTICS_UNAVAILABLE"
     )]
     async fn get_metrics(
         &self,
@@ -1145,7 +1148,7 @@ impl ChromeHostMcp {
     // ── 登录态 ──────────────────────────────────────────────────────────
 
     #[tool(
-        description = "环境登录态管理（查询/捕获/重置）。登录主路径 = 实例里登录后关闭实例自动保存（SessionService）；capture 用于显式固化（可选 fromInstanceId 从已停止实例捕获）"
+        description = "环境登录态管理（查询/捕获/重置）。登录主路径 = 实例里登录后关闭实例自动保存（SessionService）；capture 用于显式固化（可选 fromInstanceId 从已停止实例捕获；无 fromInstanceId = 传统母本自我固化，不推荐，母本为空 → 409 SESSION_CAPTURE_FAILED）"
     )]
     async fn login_profile(
         &self,
@@ -1200,7 +1203,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "注册用户扩展（服务端读 manifest 提取元数据；注册后对新启动实例生效）。安全边界：只接受显式注册，无按任意路径加载"
+        description = "注册用户扩展（服务端读 manifest 提取元数据；注册后对新启动实例生效）。path 须为绝对路径；内置目录 → 400 INVALID_REQUEST；同目录已注册（含已禁用行）→ 409 EXTENSION_ALREADY_EXISTS。安全边界：只接受显式注册，无按任意路径加载"
     )]
     async fn register_extension(
         &self,
@@ -1232,7 +1235,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "读取扩展运行时配置（可选 environmentId，省略 = 全局默认；未配置 → config: null）。仅声明 configFile 的 system 扩展可配置（list_extensions 的 configurable 字段）"
+        description = "读取扩展运行时配置（可选 environmentId，省略 = 全局默认；未配置 → config: null；未知 environmentId → 404）。仅内置 system 扩展且声明 configFile 才可配置——当前内置扩展均未声明，暂无任何扩展可配置；用户注册的扩展为 Direct Mode，configurable 恒为 false（list_extensions 的 configurable 字段）"
     )]
     async fn get_extension_config(
         &self,
@@ -1246,7 +1249,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "写入扩展运行时配置（整体覆盖；可选 environmentId 省略 = 全局默认；对新启动实例生效）。body 即扩展自定义 JSON 对象，语法参考 list_extensions 透出的 configDocsUrl；非法（非对象 / 超 64KB / 扩展不可配置）→ 400 EXTENSION_CONFIG_INVALID"
+        description = "写入扩展运行时配置（整体覆盖；可选 environmentId 省略 = 全局默认；对新启动实例生效）。config 即扩展自定义 JSON 对象，语法参考 list_extensions 透出的 configDocsUrl。仅内置 system 扩展且声明 configFile 才可配置——当前内置扩展均未声明，暂无任何扩展可配置；用户注册的扩展为 Direct Mode。非法（非对象 / 超 64KB / 扩展不可配置）→ 400 EXTENSION_CONFIG_INVALID"
     )]
     async fn set_extension_config(
         &self,
@@ -1265,7 +1268,7 @@ impl ChromeHostMcp {
     // ── 页面控制 ─────────────────────────────────────────────
 
     #[tool(
-        description = "可访问性树快照（上游风格文本树：- role \"name\" @eN，可交互节点带 @e1..@eN 引用）+ refs_count + generation + hoverScan + removedRefs（本次快照消失的旧引用）。引用是 durable 的：SPA 同文档更新后旧 @eN 仍可用（同 backendNodeId 或按 role/name 唯一匹配恢复）；导航/文档替换后旧引用报 409 PAGE_REF_STALE 时重 snap。跨域 iframe 内容内嵌在 Iframe 节点行下（kit 帧递归，@eN 跨帧连续）；CSS 选择器仍只查主 frame。操作循环：snap → 用 @eN 引用 click/fill/press → 页面变化后重 snap（或旧引用报 STALE 时再 snap）"
+        description = "可访问性树快照（上游风格文本树：- role \"name\" @eN，可交互节点带 @e1..@eN 引用）+ refs_count + generation + hoverScan + cursorScan + removedRefs（本次快照消失的旧引用）。引用是 durable 的：SPA 同文档更新后旧 @eN 仍可用（同 backendNodeId 或按 role/name 唯一匹配恢复）；导航/文档替换后旧引用报 409 PAGE_REF_STALE 时重 snap。跨域 iframe 内容内嵌在 Iframe 节点行下（kit 帧递归，@eN 跨帧连续）；CSS 选择器仍只查主 frame。-d/-i/-c/selector 只影响输出，不降低采集成本；任一帧（含跨域 iframe）元素 >20000 时 cursor 扫描自动跳过（cursorScan: skipped，连带不提升隐藏 input 的 label）。操作循环：snap → 用 @eN 引用 click/fill/press → 页面变化后重 snap（或旧引用报 STALE 时再 snap）"
     )]
     async fn page_snap(
         &self,
@@ -1324,7 +1327,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "按键（kit keyDown+keyUp 两段，IME 安全）：key 支持 Enter/Tab/Escape/Backspace/Delete/Home/End/PageUp/PageDown/ArrowUp…/Space/F1-F12、单字符、组合键（Control+A / Meta+V / Shift+ArrowDown）；未知键名 → 400 PAGE_KEY_UNKNOWN。可选 target 先聚焦（@eN 引用或 CSS 选择器，统一 kit 解析链）再按键"
+        description = "按键（kit keyDown+keyUp 两段，可打印键 keyDown 带 text）：key 支持 Enter/Tab/Escape/Backspace/Delete/Home/End/PageUp/PageDown/ArrowUp…/Space/F1-F12、单字符、组合键（Control+A / Meta+V / Shift+ArrowDown）；未知键名 → 400 PAGE_KEY_UNKNOWN。F1-F12 带正确 keyCode/code 供页面 JS 识别，但 Chrome 浏览器级快捷键（F5 刷新 / F12 DevTools）不会被 CDP 合成键触发——刷新用 page_reload。可选 target 先聚焦（@eN 引用或 CSS 选择器，统一 kit 解析链）再按键"
     )]
     async fn page_press(
         &self,
@@ -1342,7 +1345,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "悬停（mouseMoved 到元素中心）：菜单类页面展开 hover 菜单用它，展开后重 page_snap 拿新引用。target 支持 @eN 引用与 CSS 选择器；不可见/被遮挡 → 422 PAGE_ELEMENT_NOT_VISIBLE / 409 PAGE_ELEMENT_BLOCKED"
+        description = "悬停（mouseMoved 到元素中心）：菜单类页面展开 hover 菜单用它，展开后重 page_snap 拿新引用。target 支持 @eN 引用与 CSS 选择器；不可见/disabled → 422 PAGE_ELEMENT_NOT_VISIBLE / PAGE_ELEMENT_DISABLED，被遮挡 → 409 PAGE_ELEMENT_BLOCKED"
     )]
     async fn page_hover(
         &self,
@@ -1412,7 +1415,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "勾选复选框/单选钮：uncheck=true 取消勾选。已处于目标态时 no-op 成功（结果串明示 already）。目标支持 input 本体、关联 label 或内嵌 input 的容器（@eN 引用或 CSS 选择器）"
+        description = "勾选复选框/单选钮：uncheck=true 取消勾选。已处于目标态时 no-op 成功（结果串明示 already）。目标支持 input 本体、关联 label 或内嵌 input 的容器（@eN 引用或 CSS 选择器）。目标不可指针点击（如 display:none 的原生 input）时走 DOM click 回退（结果串明示 via DOM click）；disabled 目标 → 422 PAGE_ELEMENT_DISABLED"
     )]
     async fn page_check(
         &self,
@@ -1430,7 +1433,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "触摸轻点（touchStart/touchEnd）：移动端仿真（page_emulate）页面上某些控件只响应 touch 事件时用它替代 page_click。target 支持 @eN 引用与 CSS 选择器"
+        description = "触摸轻点（touchStart/touchEnd）：移动端仿真（page_emulate）页面上某些控件只响应 touch 事件时用它替代 page_click。target 支持 @eN 引用与 CSS 选择器；不可见/disabled → 422 PAGE_ELEMENT_NOT_VISIBLE / PAGE_ELEMENT_DISABLED，被遮挡 → 409 PAGE_ELEMENT_BLOCKED"
     )]
     async fn page_tap(
         &self,
@@ -1445,7 +1448,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "轮询等待元素状态（250ms 间隔）：state = visible（缺省）/ hidden / attached / detached，timeout 时长字符串（如 \"10s\"、\"250ms\"，裸数字 = 毫秒，缺省 10s）。超时 → 409 PAGE_WAIT_TIMEOUT（附最后观察态与轮询数）"
+        description = "轮询等待元素状态（250ms 间隔）：state = visible（缺省）/ hidden / attached / detached，timeout 时长字符串（如 \"10s\"、\"250ms\"，裸数字 = 毫秒，缺省 10s）。选择器语法非法 → 400 INVALID_REQUEST（首轮即报、不轮询）；超时 → 409 PAGE_WAIT_TIMEOUT（附最后观察态与轮询数）"
     )]
     async fn page_wait(
         &self,
@@ -1479,7 +1482,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "任意 JS 求值（Runtime.evaluate，returnByValue + awaitPromise）：对象/数组 → pretty JSON 字符串，字符串原样，undefined/null → \"undefined\"/\"null\"，数字/布尔 → JS String 形态；页面抛错 → 500 PAGE_EVAL_FAILED。⚠ 高权限：可执行任意 JS——仅在 page 原语（snap/click/fill/press/wait/html）不够用时使用，优先用专用原语"
+        description = "任意 JS 求值（Runtime.evaluate，returnByValue + awaitPromise）：普通对象/数组 → pretty JSON 字符串，字符串原样，undefined/null → \"undefined\"/\"null\"，数字/布尔 → JS String 形态；BigInt/NaN/Infinity/-0 → 原样（\"10n\"/\"NaN\"）；Symbol 等 Chrome 拒绝按值返回的值 → CDP_COMMAND_FAILED（message 为 CDP 原文）；DOM 节点 / Map / Set / Date / RegExp / Promise 等宿主对象 Chrome 以 {} 返回（与空对象不可区分——已知边界，需要时取其可序列化字段）；\"[unserializable type/subtype: description]\" 标记仅当 Chrome 提供 subtype/description 时出现；页面抛错 → 500 PAGE_EVAL_FAILED（message 为异常描述）。⚠ 高权限：可执行任意 JS——仅在 page 原语（snap/click/fill/press/wait/html）不够用时使用，优先用专用原语"
     )]
     async fn page_eval(
         &self,
@@ -1496,7 +1499,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "任意 CDP 命令透传（D5 逃生舱）：method + params 原样发送，返回 CDP 原始 result。browser=true 发 browser 级（Target.getTargets 等），缺省发到 tab 的 page session（Runtime/DOM/Input/Emulation 全域可达）。⚠ 最高权限：仅在 page 原语不够用时使用"
+        description = "任意 CDP 命令透传（D5 逃生舱）：method + params 原样发送，返回 CDP 原始 result。browser=true 发 browser 级（Target.getTargets 等；不依赖 tab——tab 可省或不存在也不报错，响应 targetId 为 null），缺省发到 tab 的 page session（Runtime/DOM/Input/Emulation 全域可达）。CDP 拒绝/透传失败 → 500 PAGE_RAW_FAILED（message 附方法名与 CDP 原文）。⚠ 最高权限：仅在 page 原语不够用时使用"
     )]
     async fn page_raw(
         &self,
@@ -1566,7 +1569,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "向当前焦点元素逐字符输入（可打印字符 insertText、\\n/\\t 走真按键事件，无定位无校验）：跨域 iframe 输入的唯一路径（eval/fill 的 selector 均不可达跨域 frame）——先用 page_clickxy 点入 iframe 获得焦点再 type；空文本 → 400"
+        description = "向当前焦点元素输入文本（整段一次 insertText，不逐字符往返；\\n/\\r/\\t 走真按键事件 Enter/Tab，无定位无校验）：跨域 iframe 输入的唯一路径（eval/fill 的 selector 均不可达跨域 frame）——先用 page_clickxy 点入 iframe 获得焦点再 type；空文本 → 400"
     )]
     async fn page_type(
         &self,
@@ -1581,7 +1584,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "页内导航（同一 tab 的 page session 上 Page.navigate，保留历史——区别于实例级 navigate 的 new+close 组合近似）：等待 load 事件至多 25s，窗口内未见 → loaded:false（导航已开始而非失败，用 page_snap/wait 观察）；同文档导航（#fragment）不触发 load，立即 loaded:true；导航失败（net::ERR_*）→ 500 PAGE_NAV_FAILED；URL 非法 → 400"
+        description = "页内导航（同一 tab 的 page session 上 Page.navigate，保留历史——区别于实例级 navigate 的 new+close 组合近似）：等待 load 事件至多 25s，窗口内未见 → loaded:false（导航已开始而非失败，用 page_snap/wait 观察）；若导航触发的是下载而非页面加载，页面不会 load——loaded:false 且下载在后台进行，改用 page_download_wait；同文档导航（#fragment）不触发 load，立即 loaded:true；导航失败（net::ERR_*）→ 500 PAGE_NAV_FAILED；URL 非法 → 400"
     )]
     async fn page_navigate(
         &self,
@@ -1596,7 +1599,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "png 截图：target 省略 = 当前视口整幅；target 为 @eN 引用或 CSS 选择器时截该元素（不滚动页面，clip 文档坐标 + captureBeyondViewport）；full=true 截发起时刻的整文档（captureBeyondViewport，懒加载/虚拟列表未加载内容不在图中——响应 documentHeight 供判断；单边超限截断标 truncated，上限 = 16384 设备像素 ÷ DPR，Retina = 8192 CSS px）。响应 data 为 base64 png；未命中 → 404 PAGE_ELEMENT_NOT_FOUND，full 与 target 同给 → 400"
+        description = "png 截图：target 省略 = 当前视口整幅；target 为 @eN 引用或 CSS 选择器时截该元素（不滚动页面，clip 文档坐标 + captureBeyondViewport）；full=true 截发起时刻的整文档（captureBeyondViewport，懒加载/虚拟列表未加载内容不在图中——响应 documentHeight 供判断；单边超限截断标 truncated，上限 = 16384 设备像素 ÷ DPR，Retina = 8192 CSS px）。响应 data 为 base64 png；未命中 → 404 PAGE_ELEMENT_NOT_FOUND，full 与 target 同给 → 400；元素区域超光栅面上限（超高长表格）→ 422 PAGE_SCREENSHOT_TOO_LARGE（元素路径不截断、诚实报错；全页路径超限是截断 + truncated，语义不同）"
     )]
     async fn page_screenshot(
         &self,
@@ -1724,7 +1727,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "启动性能采样（Chrome tracing，Tracing.start ReportEvents + 采样）：常驻任务不占实例串行锁，采样期间其他 page 命令可正常执行。categories 缺省 = 全家桶（devtools.timeline/v8/blink 等）。同一实例同时只允许一个：重复 → 409 PAGE_PROFILER_ALREADY_ACTIVE。停止用 page_profiler_stop（无需 tab，按 start 锚点路由）"
+        description = "启动性能采样（Chrome tracing，Tracing.start ReportEvents + 采样）：常驻任务不占实例串行锁，采样期间其他 page 命令可正常执行。categories 缺省 = 全家桶（devtools.timeline/v8/blink 等）。同一实例同时只允许一个：重复 → 409 PAGE_PROFILER_ALREADY_ACTIVE；与录屏互斥（录制进行中 → 409 PAGE_RECORD_ALREADY_ACTIVE）。停止用 page_profiler_stop（无需 tab，按 start 锚点路由）"
     )]
     async fn page_profiler_start(
         &self,
@@ -1741,7 +1744,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "停止采样并落盘：收集 tracing 事件（至多 30s）→ traceEvents JSON 写 out 路径（app 主机；缺省 <实例id>-trace.json）。响应 { result, path, eventCount }。无运行中 profiler → 409 PAGE_PROFILER_NOT_RUNNING；收集超时 → 504 可重试（tracing 仍 active）"
+        description = "停止采样并落盘：收集 tracing 事件（至多 30s）→ traceEvents JSON 写 out 路径（app 主机；缺省 <实例id>-trace.json）。响应 { result, path, eventCount, warning?, lagged? }——warning（事件超 50 万上限丢弃）/ lagged（事件总线溢出跳过条数）任一存在即 trace 残缺。无运行中 profiler → 409 PAGE_PROFILER_NOT_RUNNING；收集超时 → 504 PAGE_TOOL_TIMEOUT 可重试（tracing 仍 active）；事件流溢出吞掉完成信号 → 504 PAGE_PROFILER_INCOMPLETE（本地状态已终结，重新 start 即可）"
     )]
     async fn page_profiler_stop(
         &self,
@@ -1751,7 +1754,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "启动页录屏（screencast 帧流 → ffmpeg 编码）：file 路径扩展名定容器（.webm/.mp4/.mov…，无扩展名 → 400）；fps 1-60 缺省 30；cursor=true 合成光标（页内覆盖层动画 + click/drag/clickxy 输入采样插值）。常驻任务不占实例串行锁，录制期间其他 page 命令正常执行。前置 ffmpeg 探测：不可用 → 422 PAGE_RECORD_NO_FFMPEG（message 带安装提示）；同实例重复 start → 409 PAGE_RECORD_ALREADY_ACTIVE。停止用 page_record_stop"
+        description = "启动页录屏（screencast 帧流 → ffmpeg 编码）：file 路径扩展名定容器（.webm/.mp4/.mov…，无扩展名 → 400）；fps 1-60 缺省 30；cursor=true 合成光标（页内覆盖层动画 + click/drag/clickxy 输入采样插值；大视口/高 DPR 下 CPU 不足会报 encoder lag 失败——降 fps / 缩视口 / 关 cursor）。常驻任务不占实例串行锁，录制期间其他 page 命令正常执行。前置 ffmpeg 探测：不可用 → 422 PAGE_RECORD_NO_FFMPEG（message 带安装提示与已搜索路径）；同实例重复 start → 409 PAGE_RECORD_ALREADY_ACTIVE（启动中调 stop 同码「录制正在启动」）；与 profiler 互斥（采样进行中 → 409 PAGE_PROFILER_ALREADY_ACTIVE）。停止用 page_record_stop"
     )]
     async fn page_record_start(
         &self,
@@ -1828,7 +1831,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "等待下一次下载完成（命令式等待：先调本工具，再另行 click 触发下载）：返回 { filePath, fileName, bytes, mimeType, state, url, tab, startedAt, completedAt, verified }（落盘在实例 profile 的 downloads/ 目录）。失败/取消 → 500 PAGE_DOWNLOAD_FAILED；超时（窗口内无终态）→ 409 PAGE_DOWNLOAD_TIMEOUT；等待期间连接重建 → 409 可重试"
+        description = "等待下一次下载完成（命令式等待：先调本工具，再另行 click 触发下载；只接收归属该 tab 的下载终态——按 frameId 归属，归属未知时不过滤）：返回 { filePath, fileName, bytes, mimeType, state, url, tab, startedAt, completedAt, verified }（落盘在实例 profile 的 downloads/ 目录；filePath 优先取 Chrome 真实落盘路径，重名时含 \" (1)\"）。失败/取消 → 500 PAGE_DOWNLOAD_FAILED；超时（窗口内无终态）→ 409 PAGE_DOWNLOAD_TIMEOUT；等待期间连接重建 → 409 可重试"
     )]
     async fn page_download_wait(
         &self,
@@ -1845,7 +1848,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "查询下载终态记录环（最近 20 条：完成/取消/中断均入环，含已被 download-wait 消费的——matched 字段区分）；并发下载未被等待者拿走的也在此可查"
+        description = "查询下载终态记录环（最近 20 条：完成/取消/中断均入环，含已被 download-wait 消费的——matched 字段区分；按 tab 归属过滤，只列归属该 tab 或归属未知的条目）；并发下载未被等待者拿走的也在此可查"
     )]
     async fn page_downloads(
         &self,

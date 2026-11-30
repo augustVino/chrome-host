@@ -21,8 +21,18 @@ pub(crate) struct DownloadState {
     /// 终态记录环（含被等待者消费的；容量 MAX_DOWNLOAD_HISTORY）
     pub(crate) history: std::collections::VecDeque<Value>,
     /// download-wait 等待者（先注册后触发；超时方 drop rx，残留 sender
-    /// 在下次结算时 send 失败被丢弃——与 load_waiters 同款懒清理）
-    pub(crate) waiters: std::collections::VecDeque<oneshot::Sender<Result<Value, AppError>>>,
+    /// 在下次结算时 send 失败被丢弃——与 load_waiters 同款懒清理）。
+    /// 每个等待者绑定发起命令的 tab（`tid`）：终态按 frameId 归属（记录的
+    /// tab）匹配，不匹配的终态只入环不动等待者（`--tab` 与其它 page 命令
+    /// 的「路由到该 tab」语义一致）。
+    pub(crate) waiters: std::collections::VecDeque<DownloadWaiter>,
+}
+
+/// 一个在册的 download-wait 等待者。
+pub(crate) struct DownloadWaiter {
+    /// 发起命令路由到的 tab（targetId）
+    tid: String,
+    tx: oneshot::Sender<Result<Value, AppError>>,
 }
 
 /// WillBegin 登记信息（downloadProgress 只带 guid，需回查这些字段）。
@@ -46,6 +56,29 @@ impl DownloadState {
         self.history.clear();
         self.waiters.clear();
     }
+
+    /// 登记一个等待者（download_wait 专用）。
+    pub(crate) fn register_waiter(&mut self, tid: &str) -> oneshot::Receiver<Result<Value, AppError>> {
+        let (tx, rx) = oneshot::channel();
+        self.waiters.push_back(DownloadWaiter {
+            tid: tid.to_string(),
+            tx,
+        });
+        rx
+    }
+
+    /// 记录环的 tab 过滤视图（downloads --tab）：保留归属该 tab 或归属未知
+    /// （tab 为 null——frameId 无法归属时的诚实留空，不猜）的条目。
+    pub(crate) fn history_for_tab(&self, tid: &str) -> Vec<Value> {
+        self.history
+            .iter()
+            .filter(|r| match r.get("tab").and_then(Value::as_str) {
+                Some(t) => t == tid,
+                None => true,
+            })
+            .cloned()
+            .collect()
+    }
 }
 /// 下载文件名净化（安全边界）：拒路径分隔符与 ../ 逃逸。
 /// 返回 (展示名, 是否拒绝拼路径)。判定规则：
@@ -62,6 +95,26 @@ fn sanitize_download_filename(raw: &str) -> (String, bool) {
     let degenerate = base.is_empty() || base == "." || base == "..";
     let unsafe_name = has_sep || degenerate || base != trimmed;
     (base.to_string(), unsafe_name)
+}
+
+/// CDP `Browser.downloadProgress.filePath`（completed 时 Chrome 给出真实落盘
+/// 路径，重名时为 "name (1).ext"——与 suggestedFilename 可能不同）的采纳
+/// 判定：路径必须落在下载目录内。比对前两侧 `canonicalize`（目录在 establish
+/// 刚建必存在；文件侧用父目录——文件可能仍在写入）：st.dir 来自 DB 是用户
+/// 视角路径（可含软链），Chrome 给的是物理路径，直接 starts_with 会在软链
+/// 目录下误拒。canonicalize 失败一律拒绝（保守）。
+fn cdp_file_path_in_dir(dir: &std::path::Path, file_path: &str) -> Option<std::path::PathBuf> {
+    if file_path.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(file_path);
+    let (Ok(d), Ok(parent)) = (
+        std::fs::canonicalize(dir),
+        std::fs::canonicalize(p.parent().unwrap_or(p)),
+    ) else {
+        return None;
+    };
+    (parent == d).then(|| p.to_path_buf())
 }
 
 /// WillBegin 的 frameId → 归属 tab（root 或任一已登记子帧；含 OOPIF——
@@ -115,9 +168,13 @@ pub(crate) fn on_download_begin(watched: &Watched, params: &Value) {
 }
 
 /// Browser.downloadProgress 终态结算：completed/canceled/interrupted
-/// → 摘除 in_flight、生成记录入环、结算最早一个等待者（completed 且安全
-/// → Ok(record)；失败/取消/名字不安全 → Err，如实报错）。inProgress 与
-/// 未知状态（前向兼容）忽略。
+/// → 摘除 in_flight、生成记录入环、结算最早一个**tab 匹配**的等待者（completed
+/// 且安全 → Ok(record)；失败/取消/名字不安全 → Err，如实报错；记录归属未知
+/// 时投队首任意等待者）。inProgress 与未知状态（前向兼容）忽略。
+/// 已知边界（P3 诚实化）：本函数在事件流内同步执行，落盘路径决策含
+/// canonicalize×2 + metadata 同步 FS 探针——慢 FS（网络盘/heavy Spotlight 索引）
+/// 会拖住同实例事件消费（对话框黄金窗口/intercept 放行延迟）；量级个位数
+/// 毫秒（本地 SSD），不为它把事件流改造为异步。
 pub(crate) fn on_download_progress(watched: &Watched, params: &Value) {
     let (Some(guid), Some(state)) = (
         params.get("guid").and_then(Value::as_str),
@@ -137,13 +194,25 @@ pub(crate) fn on_download_progress(watched: &Watched, params: &Value) {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let completed_ms = chrono::Utc::now().timestamp_millis();
-    // 落盘核证（仅 completed 且名字安全）：文件在 → bytes 用真实大小；
-    // 不在（Chrome 可能因重名改为 "name (1)"）→ bytes 用事件 receivedBytes
-    // 且 verified=false（诚实披露：路径是预期值，未实测）
+    // 落盘路径决策（仅 completed 且名字安全）：
+    // ① CDP `filePath`（Chrome 真实落盘路径，重名时为 "name (1).ext"）优先——
+    //    须落在下载目录内（canonicalize 比对，见 cdp_file_path_in_dir）；
+    //    bytes 用该路径实测大小，在 → verified=true；
+    // ② 缺失/不在目录内 → 回退 dir/suggestedFilename 猜测（旧逻辑）：文件在
+    //    → bytes 实测 + verified=true；不在（Chrome 可能因重名改名）→ bytes
+    //    用事件 receivedBytes 且 verified=false（诚实披露：路径是预期值，未实测）
+    let cdp_path = if state == "completed" && !info.unsafe_name {
+        params
+            .get("filePath")
+            .and_then(Value::as_str)
+            .and_then(|fp| cdp_file_path_in_dir(&st.dir, fp))
+    } else {
+        None
+    };
     let expected_path = if info.unsafe_name || info.file_name.is_empty() {
         None
     } else {
-        Some(st.dir.join(&info.file_name))
+        Some(cdp_path.unwrap_or_else(|| st.dir.join(&info.file_name)))
     };
     let (bytes, verified) = match (state, &expected_path) {
         ("completed", Some(p)) => match std::fs::metadata(p) {
@@ -168,11 +237,23 @@ pub(crate) fn on_download_progress(watched: &Watched, params: &Value) {
     if info.unsafe_name {
         record["note"] = json!("suggestedFilename 含路径形态，路径拼接已拒绝");
     }
-    // 等待者结算：弹栈直到 send 成功（超时残留的死 sender 在此清理）；
-    // 先到先得 = 多下载并行时等待者拿最早结算的（wait 返回
-    // 最先完成的；其余留在环里供 GET /page/downloads 查询）
+    // 等待者结算：遍历找首个「活着且 tab 匹配」的等待者并 remove(i)——禁止
+    // pop_front（队首可能是另一个 tab 的活等待者，弹出不投递就丢了）；
+    // 匹配 = 等待者 tid == 记录 tab，或记录 tab 未知（归属失败时不过滤，投给
+    // 队首任意等待者——与 downloads_list 的「tab null 不过滤」对称）。send 失败
+    // = 死等待者（超时残留），已 remove，继续找下一个。
     let mut matched = false;
-    while let Some(tx) = st.waiters.pop_front() {
+    let mut i = 0;
+    while i < st.waiters.len() {
+        let fits = info
+            .tab
+            .as_deref()
+            .is_none_or(|t| t == st.waiters[i].tid);
+        if !fits {
+            i += 1;
+            continue;
+        }
+        let w = st.waiters.remove(i).expect("i < len");
         // 发送给等待者的副本自带 matched=true（正在被它消费）；历史环的
         // 记录随后统一打标（未被消费 = false）
         let mut payload = record.clone();
@@ -182,7 +263,7 @@ pub(crate) fn on_download_progress(watched: &Watched, params: &Value) {
             "canceled" | "interrupted" => Err(download_failed(state, &info.file_name)),
             _ => Err(download_failed("rejected", &info.file_name)),
         };
-        if tx.send(outcome).is_ok() {
+        if w.tx.send(outcome).is_ok() {
             matched = true;
             break;
         }

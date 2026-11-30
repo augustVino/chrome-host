@@ -12,7 +12,7 @@
 |---|---|
 | 内核 | 系统 Google Chrome 定位结果（版本/路径/来源）与 `chromePath` 覆盖 |
 | 上游代理 | 带 hosts 的实例不再走系统代理，**未命中 hosts 的流量**与 **hosts 源拉取**的出口：`http://host[:port]` / `socks5://host[:port]`，留空 = 直连。本机靠 Whistle/Clash 等代理工具、或 VPN 分域 DNS 出网时把它指到本机代理（如 `http://127.0.0.1:8899`）；命中 hosts 的流量永远直连映射 IP。保存即生效，运行中实例无需重启 |
-| 默认起始页 | 实例与登录浏览器打开的初始页面；留空 = `about:blank`；须 `http(s)://` |
+| 默认起始页 | 实例打开的初始页面；留空 = `about:blank`；须 `http(s)://` |
 | Developer Mode | 开发者模式开关 |
 | 环境标签 | 环境标识角标的位置（四角）与颜色，叠加显示在实例窗口上；标签页标题同时带 `[环境名 #N]` 前缀（标签栏/窗口菜单/Mission Control 直接看到环境名），多环境并行时一眼区分 |
 | 远程接入 | SSH 目标 + 开关 + 访问令牌（复制/轮换）+ 隧道状态行 + 云桌面 CLI（探测版本 / 一键安装更新 / 令牌同步），详见[远程接入](./remote-access) |
@@ -39,7 +39,7 @@ chrome-host instance network  <insId> --failed-only     # 失败/HTTP≥400 请�
 chrome-host instance network-body <insId> <requestId>   # 需要接口返回内容时：读脱敏响应体
 ```
 
-network-body 的 requestId 从 `instance network --quiet`（每行第三列）或 `--json` 输出取；body 中的 `[redacted]` 是落环前脱敏的安全特性，不是数据损坏。完整排障决策见 [AI Agent Skills](./skills)。
+network-body 的 requestId 从 `instance network --quiet`（每行第三列）或 `--json` 输出取（`--json` 是服务端完整响应对象，条目在 `.entries[]`，如 `jq '.entries[].requestId'`）；body 中的 `[redacted]` 是落环前脱敏的安全特性，不是数据损坏。完整排障决策见 [AI Agent Skills](./skills)。
 
 ## 数据目录与备份
 
@@ -56,15 +56,20 @@ network-body 的 requestId 从 `instance network --quiet`（每行第三列）�
 ```
 manager.db                      # 数据库（环境/实例/扩展/设置/事件）
 environments/<envId>/
-├── login-profile/              # 登录态母本与快照
+├── login-profile/              # 登录态母本（文件层快照：Cookie 库 / Login Data / localStorage / IndexedDB）
+├── session-vault.json          # Cookie 保险库当前代（0600，含 session cookie）
+├── session-vault-history/      # Cookie 保险库历史代（gen-<n>.json，最近 5 代，0600）
 └── instances/<insId>/          # 各实例独立 profile
+    └── chrome-host-cookies.json  # 实例停止时导出的 Cookie（0600，随实例目录生命周期清理）
 ```
+
+> 保险库与导出文件是**明文凭据**（HttpOnly Cookie、localStorage token），已按 0600 落盘；备份 / 迁移时注意不要把它们拷进不受控的位置，分享数据目录前先 `login-profile reset`。
 
 **备份 / 迁移到新机器** = 退出应用后整目录拷贝。旧版本数据迁移见下方 FAQ（`scripts/migrate-legacy.js`）。
 
 ## 已知边界（FAQ）
 
-- **session cookie 登录态重启即失效**：Chrome 标准语义（session cookie 不落盘）。此类系统的免登录路径 = 登录浏览器登录 → 捕获快照 → 新建实例。
+- **实例里登录后没有免登录**：登录态在实例**停止时**保存（first-login 策略仅首次保存）。`env session <envId>` 看 generation 是否 > 0；仍是 0 说明首个实例退出时没有登录数据——在实例里登录后 `login-profile capture <envId> --from <insId> --yes` 显式固化，或 `login-profile reset --yes` 后重来。session cookie 由保险库保存并在每次实例启动时注入，不受「重启即失效」影响；只有注入失败（实例刚启动时 CDP 不可达）才会降级为空登录态。
 - **单 session 互踢**：内部系统若为单 session 策略，多个实例共用同一快照可能互相踢下线。
 - **「正受自动测试软件控制」提示条**：正式版 Chrome 对 `--remote-debugging-port` 可能显示；`--test-type` 可抑制「不受支持的命令行标记」条，前者无法完全隐藏。
 - **CLI 全部命令 exit 8**：桌面应用未运行。先启动应用（含托盘常驻），再 `chrome-host status` 探活。

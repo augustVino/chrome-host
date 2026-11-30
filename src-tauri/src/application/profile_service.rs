@@ -173,10 +173,23 @@ impl ProfileService {
         }
     }
 
+    // ---------- 等待在途固化----------
+
+    /// 等待母本目录上的在途文件层变更（传统 capture 的文件复制不持 SessionService
+    /// 的 vault_lock，只在这里可见）：拿-放 gate。调用方：InstanceService 的
+    /// launch_and_wait / delete / create（带超时降级）——让「复制中」对它们可见，
+    /// 不再与固化的同步复制竞争母本目录。拿-放不与其它锁嵌套，全库锁序仍 vault → gate
+    pub async fn wait_idle(&self) {
+        drop(self.gate.lock().await);
+    }
+
     // ---------- capture----------
 
     /// 停机捕获快照：遗留登录浏览器运行中 → 409；否则终止孤儿 →
     /// 原地固化（母本目录收敛为白名单文件，version+1）→ ready。
+    /// 来源（母本自身）无任何白名单内容 → 409 SESSION_CAPTURE_FAILED，不改任何状态
+    /// （旧版母本 launch 已删，空母本再「捕获」只会得到 ready v1 的空身份，永久阻塞
+    /// first-login 自动捕获）。
     pub async fn capture(&self, env_id: &str) -> Result<LoginProfileView, AppError> {
         let env = self.envs.get(env_id)?;
         let profile = self.get_or_create(&env)?;
@@ -200,6 +213,10 @@ impl ProfileService {
                 ));
             }
         }
+
+        // 来源预检（在 mark_capturing 之前，不改任何状态）：母本为空 / 不存在 → 拒做。
+        // 已 ready 且有内容的母本照旧通过（自我固化 + 版本 +1 的遗留语义，兼容保留）
+        ensure_source_has_content(dir)?;
 
         self.profiles.mark_capturing(&profile.id)?;
         self.emit(env_id);
@@ -241,6 +258,11 @@ impl ProfileService {
             ));
         }
 
+        // 来源预检（在 mark_capturing 之前，不改任何状态）：实例 profile 无白名单内容 → 拒做，
+        // 不把空身份固化成 ready v+1（与 capture 同语义；已停止实例即使从未登录也有
+        // Local State / Preferences / Cookies，plan 恒非空，不会误拒合法场景）
+        ensure_source_has_content(source_dir)?;
+
         self.profiles.mark_capturing(&profile.id)?;
         self.emit(env_id);
         match self.consolidate_from(source_dir, &profile) {
@@ -260,7 +282,16 @@ impl ProfileService {
     /// 原地固化：母本目录 = 快照本体（简化决策）。
     /// 白名单文件从来源目录拷入同级临时目录 → 原子换名替换母本 → 删除旧目录。
     /// 效果：缓存等可再生内容出清（体积可控），失败可回滚不丢母本。
+    /// 固化过程的 IO 失败统一映射 500 PROFILE_SNAPSHOT_FAILED（同一「固化失败」不出现
+    /// INTERNAL_ERROR / PROFILE_SNAPSHOT_FAILED 两种码、两种退出码）。
     fn consolidate_from(&self, source: &Path, profile: &LoginProfile) -> Result<(), AppError> {
+        let snapshot_failed = |step: &str, e: &dyn std::fmt::Display| {
+            AppError::business(
+                500,
+                "PROFILE_SNAPSHOT_FAILED",
+                format!("快照固化失败（{step}）: {e}"),
+            )
+        };
         let dir = Path::new(&profile.profile_dir);
         if !source.exists() {
             // 来源不存在（从未打开过浏览器）：固化即建空母本目录
@@ -278,9 +309,10 @@ impl ProfileService {
         if copier::resolve_stale_swap(dir)? {
             tracing::warn!("[profile] 发现上次固化中断残留，母本目录已恢复: {}", dir.display());
         }
-        std::fs::create_dir_all(&tmp)?;
+        std::fs::create_dir_all(&tmp).map_err(|e| snapshot_failed("创建临时目录", &e))?;
 
-        let bytes = copier::execute(&plan, source, &tmp)?;
+        let bytes = copier::execute(&plan, source, &tmp)
+            .map_err(|e| snapshot_failed("复制文件", &e))?;
 
         // 目标（母本）不存在（新环境首次从实例捕获）：无旧目录可归档，直接换名落位
         let archived = dir.exists();
@@ -341,11 +373,19 @@ impl ProfileService {
     /// 遗留登录浏览器在写时不克隆——Chrome 正在写 Cookies 等 SQLite，
     /// 并发复制可能产出撕裂的登录库（比空登录态更糟，且用户无法排查）。
     pub fn clone_for_instance(&self, env_id: &str, ins_id: &str) -> Result<Option<String>, AppError> {
-        // 有变更操作在跑（capture/reset）→ 母本目录不稳定，降级
-        if self.gate.try_lock().is_err() {
-            tracing::info!("[clone] profile 操作进行中，实例 {ins_id} 以空登录态创建");
-            return Ok(None);
-        }
+        // 有变更操作在跑（capture/reset）→ 母本目录不稳定，降级。
+        // guard 必须持有到函数末尾（P2 竞态修复）：此前 `try_lock().is_err()` 的
+        // 临时 guard 在语句结束即释放，后续长时间复制母本期间 gate 无保护——并发
+        // promote 的 consolidate 会原子换名母本（dir→.old + tmp→dir），plan 中的
+        // src 路径失效 → copy NotFound → create 500（「实例永远能创建」被破），
+        // 或不失败但产出新旧混合的撕裂快照。clone 全同步不跨 await，guard 同步持有安全
+        let _gate = match self.gate.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                tracing::info!("[clone] profile 操作进行中，实例 {ins_id} 以空登录态创建");
+                return Ok(None);
+            }
+        };
         let Some(profile) = self.profiles.find_by_env(env_id)? else {
             return Ok(None); // 实例创建不触发惰性建行（仅 login-profile API/UI 触发）
         };
@@ -361,7 +401,17 @@ impl ProfileService {
         let dest = self.paths.instance_profile(env_id, ins_id);
         std::fs::create_dir_all(&dest)?;
         let plan = copier::build(src);
-        let bytes = copier::execute(&plan, src, &dest)?;
+        // 复制中途失败（磁盘满/权限/母本被并发换名）必须自清 dest：残留的半份
+        // Cookies/Local State 是含登录态的孤儿目录（create 的回滚只挂端口预检失败
+        // 与 insert 失败两分支，clone 的 Err 经 ? 直接上抛，覆盖不到这里）。
+        // dest 是新 UUID 目录无并发共享，删除安全
+        let bytes = match copier::execute(&plan, src, &dest) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dest);
+                return Err(e);
+            }
+        };
         tracing::info!(
             "[clone] 快照 v{} 已克隆至实例 {ins_id}: {} 个文件 {} 字节",
             profile.snapshot_version,
@@ -422,5 +472,59 @@ impl ProfileService {
         {
             tracing::error!("发送事件 login-profile-changed 失败: {e}");
         }
+    }
+}
+
+/// 固化来源预检（纯函数，不改任何状态）：来源目录不存在或白名单清单为空 → 409
+/// SESSION_CAPTURE_FAILED。入口：传统 capture（母本自身）与 capture_files_from（实例目录）
+/// 均在 mark_capturing 之前调用。
+///
+/// 为什么必须拒空：0.3.0 删母本 launch 后，对空母本 capture 只是「空 → 空」自我复制 +
+/// mark_ready(v+1)，得到 ready v1 的**空身份**；`has_effective_snapshot` 随即为真，first-login
+/// 的判空直接 return，自动捕获从此永不触发（只能 reset）。
+/// 已停止实例即使从未登录也有 Local State / Preferences / Network/Cookies，plan 恒非空，不会误拒。
+fn ensure_source_has_content(source: &Path) -> Result<(), AppError> {
+    if source.exists() && !copier::build(source).is_empty() {
+        return Ok(());
+    }
+    Err(AppError::conflict(
+        "SESSION_CAPTURE_FAILED",
+        "来源无登录数据：母本为空，请在实例里登录后停止实例自动保存，或 capture --from <ins>",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 来源预检：不存在 / 空目录 → 409 SESSION_CAPTURE_FAILED；只有非白名单文件也算空；
+    /// 有白名单内容才通过（已停止实例的最低形态：Local State + Network/Cookies）
+    #[test]
+    fn ensure_source_has_content_rejects_empty_and_accepts_real_profile() {
+        let root = std::env::temp_dir().join(format!("cem-profile-src-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 不存在
+        let missing = root.join("missing");
+        let err = ensure_source_has_content(&missing).unwrap_err();
+        assert_eq!(err.status(), 409);
+        assert_eq!(err.code(), "SESSION_CAPTURE_FAILED");
+
+        // 空目录 / 只有非白名单文件
+        let empty = root.join("empty");
+        std::fs::create_dir_all(empty.join("Default/Cache")).unwrap();
+        std::fs::write(empty.join("Default/Cache/data_1"), b"x").unwrap();
+        std::fs::write(empty.join("Default/History"), b"x").unwrap();
+        let err = ensure_source_has_content(&empty).unwrap_err();
+        assert_eq!(err.code(), "SESSION_CAPTURE_FAILED", "只有黑名单/非白名单文件 = 无登录数据");
+
+        // 已停止实例的最低形态（从未登录 Chrome 也会写）
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("Default/Network")).unwrap();
+        std::fs::write(real.join("Local State"), b"{}").unwrap();
+        std::fs::write(real.join("Default/Network/Cookies"), b"sqlite").unwrap();
+        ensure_source_has_content(&real).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

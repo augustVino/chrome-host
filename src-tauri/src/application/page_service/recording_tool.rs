@@ -70,11 +70,11 @@ impl PageService {
     }
 }
 
-/// start 工具：互斥检查（锁内同步，无 await）→ kit 校验链（本地新 state）
-/// → ffmpeg 预检（422）→ 写回 active 壳（此后 attach 豁免的 kit 判定层
-/// 生效）→ attach capture session → 豁免表登记 → 初始帧 → spawn 常驻
-/// 任务 → 句柄写回。任一步失败 = 干净失败（槽/豁免表/best-effort detach
-/// 全部撤净，状态区不残留）。
+/// start 工具：kit 校验链（本地 fresh state，纯函数）→ 互斥检查 + 占槽
+///（同一锁窗口，F-G-08：检查与写入之间无 await，并发双 start 只有一个
+/// 能占槽）→ ffmpeg 预检（422）→ attach capture session → 豁免表登记 →
+/// 初始帧 → spawn 常驻任务 → 句柄写回 + 清占位标志。任一步失败 = 干净
+/// 失败（槽/豁免表/best-effort detach 全部撤净，状态区不残留）。
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn record_start_tool(
     watched: &Watched,
@@ -84,15 +84,9 @@ pub(crate) async fn record_start_tool(
     fps: Option<u32>,
     cursor: bool,
 ) -> Result<Value, AppError> {
-    // 互斥（Chrome 每实例一路 screencast capture + 一个编码器）：Some 即占用
-    if watched.recording.lock().unwrap().is_some() {
-        return Err(PageControlError::record_already_active(
-            "该实例已有运行中的录制（先 record stop 落盘再重新 start）",
-        )
-        .into());
-    }
     // kit 校验链（本地 fresh state：无扩展名/fps 越界 → 400，原文透传；
-    // contact sheet 族固定关闭——命令面未暴露，kit 阈值取缺省）
+    // contact sheet 族固定关闭——命令面未暴露，kit 阈值取缺省）。
+    // 先于占槽：纯函数不依赖锁，校验失败不留回滚点
     let mut state = RecordingState::new();
     let started = recording_start(
         &mut state,
@@ -110,16 +104,52 @@ pub(crate) async fn record_start_tool(
     let shared_cursor = state.shared_cursor.clone();
     let cursor_overlays = state.cursor_overlays.clone();
     let effective_fps = state.fps;
-    // 写回 active 壳：此后事件流的 kit owns_attachment 豁免层生效——
-    // attach_capture_session 会先把 (target_id, None) 写入 shared slot，
-    // Chrome 在 attach 响应**之前**发出 attachedToTarget，该窗口按
-    // target_id 匹配豁免（见 kit CaptureSession::owns_attachment 注释）
-    *watched.recording.lock().unwrap() = Some(RecordingSlot {
-        state,
-        tid: tid.to_string(),
-    });
+    // 互斥（Chrome 每实例一路 screencast capture + 一个编码器）+ 与 profiler
+    // 互斥（F-G-03：screencast 帧流会让 trace 收集溢出）+ 占槽：同一锁窗口
+    // 内完成检查与写入，无 await 间隙
+    {
+        let mut guard = watched.recording.lock().unwrap();
+        if guard.is_some() {
+            return Err(PageControlError::record_already_active(
+                "该实例已有运行中的录制（先 record stop 落盘再重新 start）",
+            )
+            .into());
+        }
+        if watched.profiler.lock().unwrap().is_some() {
+            return Err(AppError::conflict(
+                "PAGE_PROFILER_ALREADY_ACTIVE",
+                "profiler 采样进行中：screencast 帧流会让 trace 收集溢出，先 profiler stop 再 record start",
+            ));
+        }
+        // 写回占位 active 壳：此后事件流的 kit owns_attachment 豁免层生效——
+        // attach_capture_session 会先把 (target_id, None) 写入 shared slot，
+        // Chrome 在 attach 响应**之前**发出 attachedToTarget，该窗口按
+        // target_id 匹配豁免（见 kit CaptureSession::owns_attachment 注释）
+        *guard = Some(RecordingSlot {
+            state,
+            tid: tid.to_string(),
+            starting: true,
+        });
+        // 写入后复核对方槽（R3 竞态收口，与 profiler 侧对称）：锁窗口结束后
+        // profiler-start 可能已写入占位（双方检查均已通过的指令级交错），复核
+        // 让后写方让位，任何交错下恰好一方进入 CDP 流程
+        if watched.profiler.lock().unwrap().is_some() {
+            *guard = None;
+            return Err(AppError::conflict(
+                "PAGE_PROFILER_ALREADY_ACTIVE",
+                "profiler 启动流程进行中：screencast 帧流会让 trace 收集溢出，先 profiler stop 再 record start",
+            ));
+        }
+    }
+    // 失败路径撤槽按**身份**清（review F-G-08 二轮）：占位期间若发生连接重建，
+    // establish 已整清本槽，用户可重新 record-start 写入新槽——无条件 take()
+    // 会把新槽一并清掉（新录制成为孤儿：task 继续跑、ffmpeg 持续写文件、stop
+    // 报 NOT_RUNNING）。shared_cursor 是每次 start 新建的 Arc，按 ptr_eq 认领
     let discard = |w: &Watched| {
-        w.recording.lock().unwrap().take();
+        w.recording
+            .lock()
+            .unwrap()
+            .take_if(|s| Arc::ptr_eq(&s.state.shared_cursor, &shared_cursor));
     };
     // ffmpeg 预检（422，先于浏览器 attach——缺二进制不动浏览器侧状态）
     if let Err(e) = check_ffmpeg_available().await {
@@ -148,6 +178,8 @@ pub(crate) async fn record_start_tool(
         .lock()
         .unwrap()
         .insert(capture_sid.clone(), tid.to_string());
+    // else 分支（槽位被整清时清豁免表）用：capture_sid 本体即将 move 进采集任务
+    let capture_sid_for_cleanup = capture_sid.clone();
     // 初始帧（Chrome 不保证为静态页发首帧，kit 以显式截图播种）+ spawn
     match capture_initial_image(&client, sid).await {
         Ok(initial) => {
@@ -195,6 +227,26 @@ pub(crate) async fn record_start_tool(
                 slot.state.shared_captured_count = Some(shared_captured);
                 slot.state.shared_contact_sheet_count = Some(shared_contact);
                 slot.state.shared_screenshot_capture = Some(shared_screenshot);
+                slot.starting = false;
+            } else {
+                // 槽位已被连接重建整清（P3 残留修复）：cancel_tx 随 drop 关闭，采集任务
+                // select 对 rx 关闭即自撤——但响应不能谎报成功（此前返回 "recording
+                // started"，随后 stop 报 NOT_RUNNING）。诚实 409 + 清理豁免表条目。
+                // capture session 随旧连接死亡无需 detach（槽位整清只发生在 establish
+                // 连接重建路径，旧连接已不存在）
+                watched
+                    .capture_sessions
+                    .lock()
+                    .unwrap()
+                    .remove(&capture_sid_for_cleanup);
+                // 残留清理（R3 诚实性）：task 已 spawn、ffmpeg 已写容器头/首帧——
+                // kit 校验链确保该 path 专用于本次录制，best-effort 删除近空文件，
+                // 避免「响应称未启动但磁盘多出文件」的矛盾
+                let _ = std::fs::remove_file(path);
+                return Err(PageControlError::record_not_running(
+                    "连接已重建，录制未启动（capture 槽位已废弃），请重试 record start",
+                )
+                .into());
             }
             let mut resp = started;
             resp["result"] = json!("recording started");
@@ -220,6 +272,18 @@ pub(crate) async fn record_start_tool(
 /// 产物。失败不回填：capture 任务已终结（cancel 已发），回填只会让重试
 /// stop 走空 join 后再撞 "No frames captured"，诚实报错即终态。
 pub(crate) async fn record_stop_tool(watched: &Watched, status: bool) -> Result<Value, AppError> {
+    // 占位期间（start 的异步步骤尚未完成）不得取走空壳 slot——否则
+    // stop_recording_task 对 None 句柄返回 Ok 后 recording_stop 报
+    // "No frames captured" → 500；诚实报「正在启动」
+    if watched
+        .recording
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|s| s.starting)
+    {
+        return Err(PageControlError::record_already_active("录制正在启动（稍后重试 stop）").into());
+    }
     let taken = watched.recording.lock().unwrap().take();
     let Some(slot) = taken else {
         return Err(PageControlError::record_not_running(

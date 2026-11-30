@@ -11,14 +11,15 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::domain::extension::ExtensionStatus;
+use crate::domain::extension::{Extension, ExtensionStatus};
+use crate::error::AppError;
 use crate::infrastructure::db::client::DbPool;
 use crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository;
-use crate::infrastructure::db::repositories::extension_repository::ExtensionRepository;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
 use crate::infrastructure::kernel::ChromeLocator;
 use crate::infrastructure::paths::AppPaths;
 
+use super::extension_service::ExtensionService;
 use super::tunnel::{TunnelService, LOCAL_LANDING_PORT, REMOTE_PORT};
 
 /// 单项检查结果
@@ -64,7 +65,8 @@ pub struct HealthService {
     paths: AppPaths,
     env_repo: Arc<EnvironmentRepository>,
     ins_repo: Arc<InstanceRepository>,
-    extensions: Arc<ExtensionRepository>,
+    /// 经 ExtensionService 而非仓储：status 按目录现状惰性刷新（与 `extension list` / doctor 同口径）
+    extensions: Arc<ExtensionService>,
     app_version: String,
     tunnel: Arc<TunnelService>,
 }
@@ -77,7 +79,7 @@ impl HealthService {
         paths: AppPaths,
         env_repo: Arc<EnvironmentRepository>,
         ins_repo: Arc<InstanceRepository>,
-        extensions: Arc<ExtensionRepository>,
+        extensions: Arc<ExtensionService>,
         app_version: String,
         tunnel: Arc<TunnelService>,
     ) -> Self {
@@ -86,11 +88,16 @@ impl HealthService {
 
     /// 产出健康快照。各项检查独立执行、不短路（doctor 要一次给出全部问题）
     pub fn snapshot(&self) -> HealthReport {
+        // 扩展扫描单次共享（P3 一致性修复）：check 与 counts 各自全量扫描是双倍 fs
+        // 成本，且两次调用间目录可被并发改动 → 「共 N 个、0 个非 ready」与
+        // counts.extensions 互相矛盾。单次取行两处共用；失败降级语义不变
+        //（Err → check ok=false / counts 0）
+        let extensions = self.extensions.list();
         let checks = vec![
             self.check_database(),
             self.check_kernel(),
             self.check_directories(),
-            self.check_extensions(),
+            self.check_extensions(extensions.as_deref()),
             self.check_remote_access(),
         ];
         let ok = checks.iter().all(|c| c.ok);
@@ -98,7 +105,7 @@ impl HealthService {
             version: self.app_version.clone(),
             ok,
             checks,
-            counts: self.counts(),
+            counts: self.counts(extensions.as_ref().ok().map(|v| v.len() as u64)),
             host_id: self.paths.read_host_id(),
             data_dir: self.paths.root.to_string_lossy().into_owned(),
         }
@@ -201,9 +208,10 @@ impl HealthService {
     }
 
     /// 扩展：注册行计数 + 非 ready 状态行计数。
-    /// status 为注册表存储值（惰性刷新属 ExtensionService 职责），此处只读注册表
-    fn check_extensions(&self) -> HealthCheck {
-        match self.extensions.list() {
+    /// status 经 ExtensionService 按目录现状惰性刷新（源目录丢失 → missing、manifest 损坏
+    /// → invalid），与 `extension list` / `doctor` 同口径——直接读注册表会恒为 ready 而漏报
+    fn check_extensions(&self, rows: Result<&[Extension], &AppError>) -> HealthCheck {
+        match rows {
             Ok(rows) => {
                 let not_ready =
                     rows.iter().filter(|e| e.status != ExtensionStatus::Ready).count();
@@ -224,9 +232,9 @@ impl HealthService {
         }
     }
 
-    /// 远程接入：disabled → ok（未启用）；connected → ok（含目标）；
-    /// 其余（connecting / reconnecting）→ 不 ok 并给出排查建议，
-    /// 使 `chrome-host doctor` 能报出隧道故障
+    /// 远程接入：disabled → ok（未启用）；connected 且落地监听器就绪 → ok（含目标）；
+    /// 其余（connecting / reconnecting / unsupported / connected 但落地监听器未就绪）
+    /// → 不 ok 并给出排查建议，使 `chrome-host doctor` 能报出隧道故障
     fn check_remote_access(&self) -> HealthCheck {
         let st = self.tunnel.status();
         if !st.enabled {
@@ -238,6 +246,16 @@ impl HealthService {
             };
         }
         match st.state.as_str() {
+            "connected" if !st.landing_ready => HealthCheck {
+                name: "remote_access".into(),
+                ok: false,
+                detail: format!(
+                    "隧道已连接，但本机落地监听器 {LOCAL_LANDING_PORT} 未就绪（被占用或尚未启动）",
+                ),
+                suggestion: Some(format!(
+                    "检查本机端口 {LOCAL_LANDING_PORT} 是否被其它进程占用，释放后重启应用"
+                )),
+            },
             "connected" => HealthCheck {
                 name: "remote_access".into(),
                 ok: true,
@@ -246,6 +264,12 @@ impl HealthService {
                     st.target
                 ),
                 suggestion: None,
+            },
+            "unsupported" => HealthCheck {
+                name: "remote_access".into(),
+                ok: false,
+                detail: st.last_error.unwrap_or_else(|| "当前平台不支持远程接入隧道".into()),
+                suggestion: Some("远程接入隧道当前仅支持 macOS/Linux 主机".into()),
             },
             state => HealthCheck {
                 name: "remote_access".into(),
@@ -262,18 +286,18 @@ impl HealthService {
         }
     }
 
-    /// 资源计数：仓储读取失败按 0 处理（计数是附加信息，不应让整份报告失败）
-    fn counts(&self) -> Counts {
+    /// 资源计数：仓储读取失败按 0 处理（计数是附加信息，不应让整份报告失败）。
+    /// extensions 由 snapshot 的单次扫描传入（Option = 扫描失败 → 0，与原降级一致）
+    fn counts(&self, extensions: Option<u64>) -> Counts {
         let environments = self.env_repo.list().map(|v| v.len()).unwrap_or(0) as u64;
         let instances = self.ins_repo.list_all().unwrap_or_default();
         // running 口径与全应用一致：is_alive_status（running/starting 均算存活）
         let running = instances.iter().filter(|i| i.status.is_alive_status()).count() as u64;
-        let extensions = self.extensions.list().map(|v| v.len()).unwrap_or(0) as u64;
         Counts {
             environments,
             instances: instances.len() as u64,
             running,
-            extensions,
+            extensions: extensions.unwrap_or(0),
         }
     }
 }
@@ -281,10 +305,14 @@ impl HealthService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::settings_service::SettingsService;
     use crate::domain::environment::Environment;
     use crate::domain::extension::{Extension, ExtensionType};
     use crate::domain::instance::{Instance, InstanceStatus};
     use crate::infrastructure::db::client::init_pool;
+    use crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository;
+    use crate::infrastructure::db::repositories::extension_config_repository::ExtensionConfigRepository;
+    use crate::infrastructure::db::repositories::extension_repository::ExtensionRepository;
     use crate::infrastructure::db::schema::init_schema;
 
     fn sample_env(id: &str) -> Environment {
@@ -342,7 +370,9 @@ mod tests {
     }
 
     /// 公共装配：临时 DB + 临时目录（AppPaths 两目录就绪）+ 指定 ChromeLocator。
-    /// 返回 pool 供测试用例插入数据（DbPool 是 Arc 包装，clone 廉价）
+    /// 返回 pool 供测试用例插入数据（DbPool 是 Arc 包装，clone 廉价）。
+    /// 扩展面经完整 ExtensionService（status 惰性刷新）；resource_root 指向不存在的目录即可
+    /// ——HealthService 不调 sync_system_extensions，不会读它
     fn setup(chrome: Arc<ChromeLocator>) -> (HealthService, DbPool) {
         let dir = std::env::temp_dir().join(format!("cem-health-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -352,13 +382,21 @@ mod tests {
 
         let pool = init_pool(&paths.db_file()).unwrap();
         init_schema(&pool).unwrap();
+        let extension_service = Arc::new(ExtensionService::new(
+            Arc::new(ExtensionRepository::new(pool.clone())),
+            Arc::new(EnvironmentRepository::new(pool.clone())),
+            Arc::new(ExtensionConfigRepository::new(pool.clone())),
+            Arc::new(SettingsService::new(pool.clone())),
+            dir.clone(),
+            dir.join("resources"),
+        ));
         let svc = HealthService::new(
             pool.clone(),
             chrome,
             paths,
             Arc::new(EnvironmentRepository::new(pool.clone())),
             Arc::new(InstanceRepository::new(pool.clone())),
-            Arc::new(ExtensionRepository::new(pool.clone())),
+            extension_service,
             "0.0.0-test".into(),
             Arc::new(TunnelService::with_sink(Arc::new(|_: &str| {}))),
         );
@@ -381,7 +419,8 @@ mod tests {
         }
         let (svc, pool) = setup(Arc::new(ChromeLocator::with_candidates_for_test(&[bin.clone()])));
 
-        // 1 环境 + 2 实例（1 running / 1 stopped）+ 1 扩展
+        // 1 环境 + 2 实例（1 running / 1 stopped）+ 1 扩展（真实目录 + 合法 manifest：
+        // status 经目录现状惰性刷新，指向不存在的路径会被正确报为 missing）
         let envs = EnvironmentRepository::new(pool.clone());
         let instances = InstanceRepository::new(pool.clone());
         let extensions = ExtensionRepository::new(pool.clone());
@@ -392,7 +431,10 @@ mod tests {
         instances
             .insert(&sample_instance("env_1", "ins_stopped", 9334, InstanceStatus::Stopped))
             .unwrap();
-        extensions.insert(&sample_extension("/tmp/ext-a")).unwrap();
+        let ext_dir = svc.paths.root.join("ext-a");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("manifest.json"), r#"{"name":"A"}"#).unwrap();
+        extensions.insert(&sample_extension(ext_dir.to_str().unwrap())).unwrap();
 
         let report = svc.snapshot();
         assert!(report.ok, "全健康场景 report.ok 应为 true: {:?}", report.checks);
@@ -455,5 +497,88 @@ mod tests {
 
         std::fs::write(svc.paths.host_id_file(), "").unwrap();
         assert_eq!(svc.snapshot().host_id, None, "文件被清空 → None，不缓存旧值");
+    }
+
+    /// 注册行 status 经目录现状惰性刷新（F-I-02）：注册后源目录被删 → extensions 项
+    /// ok=false 且 detail 点名「1 个状态非 ready」（直接读注册表会恒为 ready 漏报）；
+    /// manifest 损坏同样被报出；目录恢复后 ok。其余检查不受影响（不短路）
+    #[test]
+    fn extensions_check_refreshes_status_from_filesystem() {
+        let ghost = std::env::temp_dir()
+            .join(format!("cem-health-ext-{}", uuid::Uuid::new_v4()))
+            .join("chrome");
+        let (svc, pool) = setup(Arc::new(ChromeLocator::with_candidates_for_test(&[ghost])));
+
+        // 注册一个临时目录（经仓储插入，与 register 落库形态一致），然后删掉目录
+        let ext_dir = svc.paths.root.join("ext-a");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("manifest.json"), r#"{"name":"A"}"#).unwrap();
+        ExtensionRepository::new(pool.clone()).insert(&sample_extension(ext_dir.to_str().unwrap())).unwrap();
+        let ext_check = |svc: &HealthService| {
+            svc.snapshot().checks.into_iter().find(|c| c.name == "extensions").unwrap()
+        };
+        assert!(ext_check(&svc).ok, "目录在 → ok");
+
+        std::fs::remove_dir_all(&ext_dir).unwrap();
+        let c = ext_check(&svc);
+        assert!(!c.ok, "源目录丢失 → 不 ok（与 extension list 同口径）: {c:?}");
+        assert!(c.detail.contains("1 个状态非 ready"), "{}", c.detail);
+        assert!(!svc.snapshot().ok, "doctor 整体应为不健康");
+
+        // 目录回来但 manifest 坏 → invalid，同样被报出
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("manifest.json"), "{").unwrap();
+        assert!(!ext_check(&svc).ok, "manifest 损坏 → 不 ok");
+
+        // 修复 → ok
+        std::fs::write(ext_dir.join("manifest.json"), r#"{"name":"A"}"#).unwrap();
+        assert!(ext_check(&svc).ok, "修复后 ok");
+    }
+
+    /// 远程接入 health 判定：enabled=false 恒 ok；connected 但落地监听器未就绪 → 不 ok
+    /// （detail 点名 17891）；unsupported → 不 ok 且 suggestion 点明平台限制。
+    /// 状态由 force_state_for_test 直接写入（supervise 需 tauri runtime，此处只测判定分支）
+    #[test]
+    fn remote_access_check_covers_landing_and_unsupported() {
+        let ghost = std::env::temp_dir()
+            .join(format!("cem-health-ra-{}", uuid::Uuid::new_v4()))
+            .join("chrome");
+        let (svc, _pool) = setup(Arc::new(ChromeLocator::with_candidates_for_test(&[ghost])));
+        let tunnel = &svc.tunnel;
+        let remote = |svc: &HealthService| {
+            svc.snapshot().checks.into_iter().find(|c| c.name == "remote_access").unwrap()
+        };
+
+        // 未启用：恒 ok（先判 enabled，再判 state——disabled 态的 connected 残留不影响）
+        tunnel.force_state_for_test("connected", None);
+        assert!(remote(&svc).ok, "未启用 → ok");
+
+        // enabled + connected + 落地就绪 → ok
+        tunnel.force_enabled_for_test("user@example.com");
+        tunnel.set_landing_ready(true);
+        let c = remote(&svc);
+        assert!(c.ok, "connected + landing_ready → ok: {c:?}");
+        assert!(c.detail.contains("user@example.com"));
+
+        // enabled + connected + 落地未就绪 → 不 ok，detail 点名端口
+        tunnel.set_landing_ready(false);
+        let c = remote(&svc);
+        assert!(!c.ok, "connected 但落地未就绪 → 不 ok: {c:?}");
+        assert!(c.detail.contains("17891"), "{c:?}");
+        assert!(c.suggestion.is_some());
+
+        // unsupported → 不 ok，suggestion 点明平台限制
+        tunnel.force_state_for_test(
+            "unsupported",
+            Some("当前平台不支持远程接入隧道（仅 macOS/Linux 主机）".into()),
+        );
+        let c = remote(&svc);
+        assert!(!c.ok && c.detail.contains("不支持"), "{c:?}");
+        assert!(c.suggestion.as_deref().unwrap().contains("macOS/Linux"), "{c:?}");
+
+        // 其余状态仍走原分支
+        tunnel.force_state_for_test("reconnecting", Some("ssh 启动失败".into()));
+        let c = remote(&svc);
+        assert!(!c.ok && c.detail.contains("ssh 启动失败"), "{c:?}");
     }
 }
