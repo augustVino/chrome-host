@@ -144,15 +144,22 @@ check "$KA" "1" "PATCH keepAlive 生效"
 ACT=$(curl -s "$BASE/environments/$ENV_ID/activity?limit=10" | jqpy "len(d)")
 [ "$ACT" -ge 1 ] && ok "Activity 流有事件（$ACT 条）" || bad "Activity 流为空"
 
-echo "[9/10] Login Profile：惰性建行 → capture → reset → launch → 409"
+echo "[9/10] Login Profile：惰性建行 → 空母本 capture → 409 → capture --from 空实例 → 409 → reset"
 LP=$(curl -s "$BASE/environments/$ENV_ID/login-profile")
 ST=$(echo "$LP" | jqpy "d['status']")
 check "$ST" "not_configured" "login-profile 惰性建行"
+# 空母本不再被标成 ready v1（此前会永久阻塞 first-login）：传统 capture → 409 SESSION_CAPTURE_FAILED
 LP=$(curl -s --max-time 30 -X POST "$BASE/environments/$ENV_ID/login-profile/capture")
+CODE=$(echo "$LP" | jqpy "d.get('error',{}).get('code')")
+check "$CODE" "SESSION_CAPTURE_FAILED" "capture 空母本 → 409 SESSION_CAPTURE_FAILED（不再假 ready）"
+LP=$(curl -s "$BASE/environments/$ENV_ID/login-profile")
 ST=$(echo "$LP" | jqpy "d['status']")
-V=$(echo "$LP" | jqpy "d['snapshotVersion']")
-check "$ST" "ready" "capture 空母本 → ready"
-check "$V" "1" "snapshotVersion 前进到 1"
+check "$ST" "not_configured" "被拒后状态不变（仍 not_configured）"
+# 从已停止但未登录的实例捕获：导出 Cookie 为空 → 同码拒绝
+LP=$(curl -s --max-time 30 -X POST "$BASE/environments/$ENV_ID/login-profile/capture" -H 'content-type: application/json' \
+  -d "{\"fromInstanceId\":\"$INS_ID\"}")
+CODE=$(echo "$LP" | jqpy "d.get('error',{}).get('code')")
+check "$CODE" "SESSION_CAPTURE_FAILED" "capture --from 空实例（无 Cookie）→ 409"
 LP=$(curl -s -X POST "$BASE/environments/$ENV_ID/login-profile/reset")
 ST=$(echo "$LP" | jqpy "d['status']")
 V=$(echo "$LP" | jqpy "d['snapshotVersion']")
