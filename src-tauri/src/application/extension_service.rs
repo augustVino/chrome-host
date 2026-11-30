@@ -195,7 +195,24 @@ impl ExtensionService {
             created_at: now,
             updated_at: now,
         };
-        self.repo.insert(&ext)?;
+        // 并发同路径 register 的竞态窗口（P3 契约修复）：查-插非原子，唯一索引兜底——
+        // 冲突时改抛 409 EXTENSION_ALREADY_EXISTS（重新查行填充文案，与上方预检同形），
+        // 不让唯一索引错误走 AppError::Db → 500
+        if let Err(e) = self.repo.insert(&ext) {
+            if is_source_path_unique_violation(&e) {
+                let existing = self
+                    .find_registered_by_path(&canonical)?
+                    .ok_or_else(|| AppError::internal("唯一索引冲突但查不到已注册行（异常状态）"))?;
+                return Err(AppError::conflict(
+                    "EXTENSION_ALREADY_EXISTS",
+                    format!(
+                        "扩展目录已注册: {}（{}）",
+                        existing.id, existing.source_path
+                    ),
+                ));
+            }
+            return Err(e);
+        }
         tracing::info!("扩展已注册: {} → {}", ext.name, ext.source_path);
         Ok(self.with_fresh_status(ext))
     }
@@ -480,6 +497,18 @@ impl ExtensionService {
         };
         ext
     }
+}
+
+/// UNIQUE 约束冲突判定（P3 并发 register 修复）：查-插非原子，双请求同目录并发时
+/// 双双查空、第二个撞 idx_extensions_source_path 唯一索引（此前 AppError::Db →
+/// 500 INTERNAL_ERROR 破坏错误码契约，CLI 按 code 映射 exit 4 失效）。extensions
+/// 表的唯一索引只有 source_path（id 为新 uuid 不会撞），ConstraintViolation 即它
+fn is_source_path_unique_violation(e: &AppError) -> bool {
+    matches!(
+        e,
+        AppError::Db(rusqlite::Error::SqliteFailure(err, _))
+            if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+    )
 }
 
 #[cfg(test)]

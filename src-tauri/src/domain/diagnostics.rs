@@ -616,12 +616,16 @@ impl DiagBuffer {
                 let Some(request) = params.get("request") else {
                     return ApplyOutcome::None;
                 };
-                // 未知 session（尚未 attach 或已 detach 的迟到帧）不归档，防悬挂
-                if request_id.is_empty()
-                    || !self.sessions.contains_key(&session_id)
-                    || self.pending.len() >= PENDING_CAP
-                {
+                // 未知 session（尚未 attach 或已 detach 的迟到帧）不归档，防悬挂。
+                // pending 超限：整体清空（注释即行为——泄漏防护优先于完整性；
+                // 被清掉的请求完成事件将无处归档，take_pending 拿不到自然丢弃）。
+                // 此前行为是丢弃新请求：断线泄漏累积到 500 后守卫恒真，network 环
+                // 对新请求永久停摆（console 不受影响，极具迷惑性）
+                if request_id.is_empty() || !self.sessions.contains_key(&session_id) {
                     return ApplyOutcome::None;
+                }
+                if self.pending.len() >= PENDING_CAP {
+                    self.pending.clear();
                 }
                 let ts = (params
                     .get("wallTime")
@@ -914,6 +918,17 @@ impl DiagBuffer {
             capacity: NETWORK_RING,
             dropped: self.network_dropped,
         }
+    }
+
+    /// 断线重连后的会话清账（P2 重连残留修复）：sessions/pending 按**连接私有**的
+    /// sessionId 记账，连接死亡时收不到 Target.detachedFromTarget，旧 sessionId
+    /// 永不清；重连后 Chrome 对存活页面以新 sessionId 再 attach，pick_page_session
+    /// 按 attach 序恒选旧代死 session（截图/查看 500 直到重启）。在重连成功时调用：
+    /// console/network 环保留（历史证据不丢），新连接的 setAutoAttach 会重新登记
+    /// + enable，不丢数据；泄漏的 pending 同步清（在飞请求 settle 时拿不到自然丢弃）
+    pub fn reset_sessions(&mut self) {
+        self.sessions.clear();
+        self.pending.clear();
     }
 
     /// 截图目标选择：第一个 http(s) 页面 session（与查询端点同语义）。复用
@@ -2497,5 +2512,75 @@ mod tests {
             0,
         );
         assert_eq!(buf.pick_page_session().as_deref(), Some("s_early"));
+    }
+
+    /// 指定 session 的请求/结算事件（重连与 pending 容量测试用）
+    fn req_on(sess: &str, request_id: &str, url: &str) -> Value {
+        json!({
+            "method": "Network.requestWillBeSent",
+            "sessionId": sess,
+            "params": {
+                "requestId": request_id,
+                "wallTime": 1710000000.5,
+                "timestamp": 100.0,
+                "request": { "method": "GET", "url": url }
+            }
+        })
+    }
+
+    fn finished_on(sess: &str, request_id: &str) -> Value {
+        json!({
+            "method": "Network.loadingFinished",
+            "sessionId": sess,
+            "params": { "requestId": request_id, "timestamp": 100.5 }
+        })
+    }
+
+    /// P2 重连残留修复：reset_sessions 清死代 session/pending——断线重连后
+    /// pick_page_session 不再恒选旧代死 session（截图 500 直到重启），泄漏
+    /// pending 同步清（settle 拿不到自然丢弃，新请求恢复正常入环）
+    #[test]
+    fn reset_sessions_clears_dead_generation_for_reconnect() {
+        let mut buf = DiagBuffer::default();
+        buf.apply(&attached_as("old_s", "tab-1", "https://app.example.com/"), 0);
+        assert!(buf.pick_page_session().is_some());
+        // 旧代在飞请求（断线时收不到终态事件 → pending 泄漏）
+        buf.apply(&req_on("old_s", "r1", "https://app.example.com/api"), 0);
+
+        // 重连清账：sessions/pending 全清
+        buf.reset_sessions();
+        assert_eq!(buf.pick_page_session(), None, "死代 session 已清，不再被选中");
+
+        // 新连接重新 attach（setAutoAttach 对存活页面重新发 attach 事件）
+        buf.apply(&attached_as("new_s", "tab-1", "https://app.example.com/"), 0);
+        assert_eq!(buf.pick_page_session().as_deref(), Some("new_s"));
+
+        // 泄漏 pending 的迟到 settle 无害；新代请求正常登记-结算入环
+        buf.apply(&finished_on("old_s", "r1"), 0);
+        buf.apply(&req_on("new_s", "r2", "https://app.example.com/api2"), 0);
+        buf.apply(&finished_on("new_s", "r2"), 0);
+        let har = buf.har_snapshot();
+        assert_eq!(har.len(), 1, "仅新代请求入环");
+        assert_eq!(har[0].url, "https://app.example.com/api2");
+    }
+
+    /// P2：pending 超限整体清空（注释即行为）而非丢弃新请求——丢弃行为下泄漏
+    /// 累积到 500 后守卫恒真，network 环对新请求永久停摆（console 不受影响，
+    /// 极具迷惑性）
+    #[test]
+    fn pending_cap_clears_all_instead_of_dropping_new_requests() {
+        let mut buf = DiagBuffer::default();
+        buf.apply(&attached_as("s", "tab-1", "https://app.example.com/"), 0);
+        for i in 0..PENDING_CAP {
+            buf.apply(&req_on("s", &format!("r{i}"), "https://app.example.com/x"), 0);
+        }
+        // 第 501 个：守卫触发整体清空后正常登记
+        buf.apply(&req_on("s", "r_cap", "https://cap.example.com/"), 0);
+        // 被清掉的请求迟到结算：无害不入环
+        buf.apply(&finished_on("s", "r0"), 0);
+        buf.apply(&finished_on("s", "r_cap"), 0);
+        let har = buf.har_snapshot();
+        assert_eq!(har.len(), 1, "仅清空后登记的请求入环");
+        assert_eq!(har[0].url, "https://cap.example.com/");
     }
 }

@@ -433,10 +433,11 @@ impl PageService {
     ///
     /// 连接停滞自愈（F-E-10）：WS「停滞但不死」时 watch_loop 收不到关闭信号、
     /// `conn` 永不置 None，同实例全部 page 命令逐条 15s 超时且无自愈。这里
-    /// 在 `run` **之前**记下本次使用的连接 `before`；`run` 失败且 message 含
-    /// ws.rs 内建超时的固定形态「超时（N ms）」（覆盖 kit 路径——kit 把 AppError
-    /// 抽成 String 再经 map_kit_error，错误码不是 CDP_COMMAND_FAILED，只剩文案
-    /// 可辨——与 cdp_send 直发路径），且错误码不是 `PAGE_EVAL_FAILED`（eval 的
+    /// 在 `run` **之前**记下本次使用的连接 `before`；`run` 失败且 message 为
+    /// ws.rs 内建超时的固定形态「CDP 命令 …超时（N ms）」（前缀 + 形态双条件，
+    /// 覆盖 kit 路径——kit 把 AppError 抽成 String 再经 map_kit_error，错误码不是
+    /// CDP_COMMAND_FAILED，只剩文案可辨——与 cdp_send 直发路径；前缀条件为
+    /// P2 误判修复，见下方停滞计数注释），且错误码不是 `PAGE_EVAL_FAILED`（eval 的
     /// message 是页面抛出的任意文案，页面异常不是连接停滞）则连续计数 +1，成功
     /// 归零；连续达 [`TIMEOUT_STREAK_INVALIDATE`] 时，
     /// **仅当槽位仍是 `before`**（一条慢命令期间若已被他处重建，不得误清新
@@ -493,14 +494,20 @@ impl PageService {
                 .unwrap_or(0);
             let run_result = run(Arc::clone(&watched), tid.clone(), sid).await;
             // 停滞计数：成功归零；失败且为 CDP 超时文案 +1 → 连续达阈值则失效
-            // 本连接（仅在槽位仍是本次用的那条时）。只认 ws.rs 内建超时的固定
-            // 形态「超时（N ms）」且排除 PAGE_EVAL_FAILED：eval 的 message 是页面
-            // 抛出的任意文案（如「请求超时」），页面异常不是连接停滞——计入会让
-            // 连续 3 次此类 eval 误判停滞、无谓重建连接并清空会话级状态。
+            // 本连接（仅在槽位仍是本次用的那条时）。只认 ws.rs 内建超时的固定形态
+            // 「CDP 命令 …超时（N ms）」（前缀双条件，P2 误判修复）：单靠「超时（…ms）」
+            // 可被页面可控文本误触发——PAGE_FILL_VALUE_MISMATCH 的回读值
+            // 「got "…"」、PAGE_SELECT_NO_OPTION 透传的页面选项列表，都可能在
+            // 页面恰含「连接超时（5000ms）」类文案时命中，连续 3 次会静默整清连接
+            // （intercept 规则/下载等待者/录制运行态全丢）。ws.rs 生成的文案恒带
+            // 「CDP 命令」前缀且跨 kit 透传保留；另排除 PAGE_EVAL_FAILED：eval 的
+            // message 是页面抛出的任意文案（如「请求超时」），页面异常不是连接
+            // 停滞——计入会让连续 3 次此类 eval 误判停滞、无谓重建连接并清空会话级状态。
             match &run_result {
                 Ok(_) => watched.timeout_streak.store(0, Ordering::Relaxed),
                 Err(e)
                     if e.code() != "PAGE_EVAL_FAILED"
+                        && e.to_string().contains("CDP 命令 ")
                         && e.to_string().contains("超时（")
                         && e.to_string().contains("ms）") =>
                 {
@@ -909,7 +916,7 @@ impl PageService {
 
     /// loadall <tab> <sel> [--interval] [--max-clicks]：循环点击直到选择器
     /// 消失或达上限（点击层走 kit click 的 selector 路径）。预算 =
-    /// interval × max-clicks + 工具兑底
+    /// interval × max-clicks + 工具兜底
     /// （默认 200 × 1500ms = 5min + 30s）。
     pub async fn loadall(
         &self,
@@ -1252,7 +1259,7 @@ async fn within_budget<T, F: Future<Output = Result<T, AppError>>>(
 
 /// attach 握手窗口：短轮询 tabs 表至首个 page target 入表，或窗口
 ///（300ms）耗尽——先到者为准。超时不报错：保留现有 PAGE_TAB_NOT_FOUND 的
-/// retry shortly 语义兑底（无 tab 开着 / attach 事件丢失都落到这里）。
+/// retry shortly 语义兜底（无 tab 开着 / attach 事件丢失都落到这里）。
 /// 只在 ensure 的建连分支调用（连接已在位 = 已有命令在跑，不经过这里）。
 async fn wait_first_attach(watched: &Watched) {
     let deadline = Instant::now() + ATTACH_HANDSHAKE_WINDOW;

@@ -49,7 +49,7 @@ impl AppPaths {
         }
     }
 
-    /// 孤儿对账兑底（启动编排调用）：删 generated-extensions/ 下不在存活实例集
+    /// 孤儿对账兜底（启动编排调用）：删 generated-extensions/ 下不在存活实例集
     /// 的顶层目录，返回删除数。历史残留（删除编排缺满前遗留）一次清
     pub fn prune_orphan_generated_extensions(&self, live_ins_ids: &[String]) -> usize {
         let root = self.root.join("generated-extensions");

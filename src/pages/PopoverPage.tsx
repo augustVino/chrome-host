@@ -150,7 +150,7 @@ export default function PopoverPage() {
           return next;
         });
       }
-      // 失败路径不发事件（成功由 environment-deleted 驱动重拉），这里兑底回正
+      // 失败路径不发事件（成功由 environment-deleted 驱动重拉），这里兜底回正
       void refresh();
     },
     [showToast, refresh],
@@ -379,7 +379,7 @@ function PopEnv({ g, instances, loaded, busy, onRelease, onNew, onDelete, act }:
   };
   useEffect(() => {
     // popover 隐藏/切窗会触发 blur，重新唤起会触发 focus：两时机都复位，
-    // 防止确认态残留到下次弹出（叠加 3s 超时兑底）
+    // 防止确认态残留到下次弹出（叠加 3s 超时兜底）
     window.addEventListener('blur', disarm);
     window.addEventListener('focus', disarm);
     return () => {

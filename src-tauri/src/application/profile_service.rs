@@ -373,11 +373,19 @@ impl ProfileService {
     /// 遗留登录浏览器在写时不克隆——Chrome 正在写 Cookies 等 SQLite，
     /// 并发复制可能产出撕裂的登录库（比空登录态更糟，且用户无法排查）。
     pub fn clone_for_instance(&self, env_id: &str, ins_id: &str) -> Result<Option<String>, AppError> {
-        // 有变更操作在跑（capture/reset）→ 母本目录不稳定，降级
-        if self.gate.try_lock().is_err() {
-            tracing::info!("[clone] profile 操作进行中，实例 {ins_id} 以空登录态创建");
-            return Ok(None);
-        }
+        // 有变更操作在跑（capture/reset）→ 母本目录不稳定，降级。
+        // guard 必须持有到函数末尾（P2 竞态修复）：此前 `try_lock().is_err()` 的
+        // 临时 guard 在语句结束即释放，后续长时间复制母本期间 gate 无保护——并发
+        // promote 的 consolidate 会原子换名母本（dir→.old + tmp→dir），plan 中的
+        // src 路径失效 → copy NotFound → create 500（「实例永远能创建」被破），
+        // 或不失败但产出新旧混合的撕裂快照。clone 全同步不跨 await，guard 同步持有安全
+        let _gate = match self.gate.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                tracing::info!("[clone] profile 操作进行中，实例 {ins_id} 以空登录态创建");
+                return Ok(None);
+            }
+        };
         let Some(profile) = self.profiles.find_by_env(env_id)? else {
             return Ok(None); // 实例创建不触发惰性建行（仅 login-profile API/UI 触发）
         };
@@ -393,7 +401,17 @@ impl ProfileService {
         let dest = self.paths.instance_profile(env_id, ins_id);
         std::fs::create_dir_all(&dest)?;
         let plan = copier::build(src);
-        let bytes = copier::execute(&plan, src, &dest)?;
+        // 复制中途失败（磁盘满/权限/母本被并发换名）必须自清 dest：残留的半份
+        // Cookies/Local State 是含登录态的孤儿目录（create 的回滚只挂端口预检失败
+        // 与 insert 失败两分支，clone 的 Err 经 ? 直接上抛，覆盖不到这里）。
+        // dest 是新 UUID 目录无并发共享，删除安全
+        let bytes = match copier::execute(&plan, src, &dest) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dest);
+                return Err(e);
+            }
+        };
         tracing::info!(
             "[clone] 快照 v{} 已克隆至实例 {ins_id}: {} 个文件 {} 字节",
             profile.snapshot_version,

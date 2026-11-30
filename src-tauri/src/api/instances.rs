@@ -1,8 +1,9 @@
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
+use super::query::AppQuery;
 use serde_json::json;
 
 use crate::error::AppError;
@@ -171,7 +172,7 @@ pub struct ConsoleQuery {
 pub async fn console(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<ConsoleQuery>,
+    AppQuery(q): AppQuery<ConsoleQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let view = state
         .diagnostics
@@ -195,7 +196,7 @@ pub struct NetworkQuery {
 pub async fn network(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<NetworkQuery>,
+    AppQuery(q): AppQuery<NetworkQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let view = state
         .diagnostics
@@ -217,7 +218,7 @@ pub struct NetworkBodyQuery {
 pub async fn network_body(
     State(state): State<ApiState>,
     Path((id, request_id)): Path<(String, String)>,
-    Query(q): Query<NetworkBodyQuery>,
+    AppQuery(q): AppQuery<NetworkBodyQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let view = state
         .diagnostics
@@ -237,7 +238,7 @@ pub struct MetricsQuery {
 pub async fn metrics(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<MetricsQuery>,
+    AppQuery(q): AppQuery<MetricsQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let view = state.diagnostics.metrics(&id, q.tab.as_deref()).await?;
     Ok(Json(view))

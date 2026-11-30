@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::domain::extension::ExtensionStatus;
+use crate::domain::extension::{Extension, ExtensionStatus};
+use crate::error::AppError;
 use crate::infrastructure::db::client::DbPool;
 use crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
@@ -87,11 +88,16 @@ impl HealthService {
 
     /// 产出健康快照。各项检查独立执行、不短路（doctor 要一次给出全部问题）
     pub fn snapshot(&self) -> HealthReport {
+        // 扩展扫描单次共享（P3 一致性修复）：check 与 counts 各自全量扫描是双倍 fs
+        // 成本，且两次调用间目录可被并发改动 → 「共 N 个、0 个非 ready」与
+        // counts.extensions 互相矛盾。单次取行两处共用；失败降级语义不变
+        //（Err → check ok=false / counts 0）
+        let extensions = self.extensions.list();
         let checks = vec![
             self.check_database(),
             self.check_kernel(),
             self.check_directories(),
-            self.check_extensions(),
+            self.check_extensions(extensions.as_deref()),
             self.check_remote_access(),
         ];
         let ok = checks.iter().all(|c| c.ok);
@@ -99,7 +105,7 @@ impl HealthService {
             version: self.app_version.clone(),
             ok,
             checks,
-            counts: self.counts(),
+            counts: self.counts(extensions.as_ref().ok().map(|v| v.len() as u64)),
             host_id: self.paths.read_host_id(),
             data_dir: self.paths.root.to_string_lossy().into_owned(),
         }
@@ -204,8 +210,8 @@ impl HealthService {
     /// 扩展：注册行计数 + 非 ready 状态行计数。
     /// status 经 ExtensionService 按目录现状惰性刷新（源目录丢失 → missing、manifest 损坏
     /// → invalid），与 `extension list` / `doctor` 同口径——直接读注册表会恒为 ready 而漏报
-    fn check_extensions(&self) -> HealthCheck {
-        match self.extensions.list() {
+    fn check_extensions(&self, rows: Result<&[Extension], &AppError>) -> HealthCheck {
+        match rows {
             Ok(rows) => {
                 let not_ready =
                     rows.iter().filter(|e| e.status != ExtensionStatus::Ready).count();
@@ -280,18 +286,18 @@ impl HealthService {
         }
     }
 
-    /// 资源计数：仓储读取失败按 0 处理（计数是附加信息，不应让整份报告失败）
-    fn counts(&self) -> Counts {
+    /// 资源计数：仓储读取失败按 0 处理（计数是附加信息，不应让整份报告失败）。
+    /// extensions 由 snapshot 的单次扫描传入（Option = 扫描失败 → 0，与原降级一致）
+    fn counts(&self, extensions: Option<u64>) -> Counts {
         let environments = self.env_repo.list().map(|v| v.len()).unwrap_or(0) as u64;
         let instances = self.ins_repo.list_all().unwrap_or_default();
         // running 口径与全应用一致：is_alive_status（running/starting 均算存活）
         let running = instances.iter().filter(|i| i.status.is_alive_status()).count() as u64;
-        let extensions = self.extensions.list().map(|v| v.len()).unwrap_or(0) as u64;
         Counts {
             environments,
             instances: instances.len() as u64,
             running,
-            extensions,
+            extensions: extensions.unwrap_or(0),
         }
     }
 }

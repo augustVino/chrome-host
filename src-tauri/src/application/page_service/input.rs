@@ -985,12 +985,14 @@ pub(crate) async fn check_tool(
     }
     .map_err(|e| map_kit_error(&e, "check"))?;
     let verb = if uncheck { "Unchecked" } else { "Checked" };
-    // 三态文案：真实坐标点击 / 已处于目标态（no-op）/ DOM click 回退
-    // （目标不可指针点击——如 display:none 的原生 input；此前会点在 (0,0)）
-    let note = if position.is_some() {
-        String::new()
-    } else if js_fallback {
+    // 三态文案：真实坐标点击生效 / 已处于目标态（no-op）/ DOM click 兜底。
+    // js_fallback 优先判定（P3 披露修复）：坐标点击“成功”但 verify 未变、实际靠
+    // 后续 js_click_checkbox 生效的路径，position 仍是 Some（kit 返回坐标）——
+    // 先判 position 会丢「via DOM click」披露，agent 误以为状态变更来自坐标点击
+    let note = if js_fallback {
         " (via DOM click — element not pointer-visible)".to_string()
+    } else if position.is_some() {
+        String::new()
     } else {
         format!(
             " (already {})",

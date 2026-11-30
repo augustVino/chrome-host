@@ -171,6 +171,10 @@ pub(crate) fn on_download_begin(watched: &Watched, params: &Value) {
 /// → 摘除 in_flight、生成记录入环、结算最早一个**tab 匹配**的等待者（completed
 /// 且安全 → Ok(record)；失败/取消/名字不安全 → Err，如实报错；记录归属未知
 /// 时投队首任意等待者）。inProgress 与未知状态（前向兼容）忽略。
+/// 已知边界（P3 诚实化）：本函数在事件流内同步执行，落盘路径决策含
+/// canonicalize×2 + metadata 同步 FS 探针——慢 FS（网络盘/heavy Spotlight 索引）
+/// 会拖住同实例事件消费（对话框黄金窗口/intercept 放行延迟）；量级个位数
+/// 毫秒（本地 SSD），不为它把事件流改造为异步。
 pub(crate) fn on_download_progress(watched: &Watched, params: &Value) {
     let (Some(guid), Some(state)) = (
         params.get("guid").and_then(Value::as_str),

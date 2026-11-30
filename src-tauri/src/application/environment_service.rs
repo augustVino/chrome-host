@@ -218,6 +218,19 @@ impl EnvironmentService {
                 ));
             }
         }
+        // 条件删行 + 行数比对（P1-1 竞态修复）**先于文件删除**（R3 二次修复，与
+        // instance delete 同因）：CAS 先落定输赢，输 = 409 且文件未动；赢 = 行已删、
+        // keepAlive monitor 后续 mark_starting 匹配 0 行不 spawn。keepAlive 环境
+        // 的 stopped 实例在删文件窗口内可被 monitor 抢先拉起——本服务不在此处
+        // cancel 是权衡而非能力缺失（入口存在：keep_alive.cancel_all）：mismatch
+        // 409 后若 cancel，未删实例将失去监控且无再注册来源，代价大于保留监控
+        let deleted = self.instances.delete_by_env_if_not_alive(id)?;
+        if deleted != list.len() {
+            return Err(AppError::conflict(
+                "ENVIRONMENT_HAS_RUNNING_INSTANCES",
+                "环境存在刚被拉起或新增的实例（并发竞争），请重试删除",
+            ));
+        }
         // 删文件（best effort）：profile 目录 + 物化扩展目录
         for ins in &list {
             let dir = std::path::Path::new(&ins.profile_dir);
@@ -228,14 +241,27 @@ impl EnvironmentService {
             }
             self.paths.remove_instance_generated_extensions(&ins.id);
         }
-        // 删行（文件已清，行删除失败只是残留空记录，重试删除即收敛）
-        self.instances.delete_by_env(id)?;
         // 级联清理登录 profile（清目录 + 删行；409 条件已在预检 1 排除，仅剩 gate 瞬时占用）
         self.profiles.delete_for_env(id)?;
         // 级联清理扩展 per-env 配置行（全局默认行不受影响）
         self.extension_configs.delete_for_env(id)?;
 
-        self.envs.delete(id)?;
+        // 并发 create 的新行落在条件删行之后（create 含秒级端口探测，落点随机）：
+        // 新 starting 行不被命中 → envs.delete 撞 FK——裸 Db 500 改为语义 409
+        //（与 P3-17 的 UNIQUE 映射同手法），用户重试得正确预检结果
+        if let Err(e) = self.envs.delete(id) {
+            if matches!(
+                &e,
+                AppError::Db(rusqlite::Error::SqliteFailure(err, _))
+                    if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+            ) {
+                return Err(AppError::conflict(
+                    "ENVIRONMENT_HAS_RUNNING_INSTANCES",
+                    "环境存在刚被创建的实例（并发竞争），请重试删除",
+                ));
+            }
+            return Err(e);
+        }
         // 环境根目录收尾清理（best-effort）：实例/母本子目录已清，残留的只有
         // 空目录骨架与会话保险库文件，不制留下孤儿目录
         let _ = std::fs::remove_dir_all(self.paths.environment_dir(id));

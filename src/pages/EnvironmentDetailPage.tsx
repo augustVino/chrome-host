@@ -287,7 +287,7 @@ export default function EnvironmentDetailPage() {
     fetchSettings();
   }, [id, fetchEnvs, fetchInstances, fetchProfile, fetchActivity, fetchSettings]);
 
-  // 快照状态变更事件（浏览器退出/捕获完成）→ 即时刷新；轮询兑底
+  // 快照状态变更事件（浏览器退出/捕获完成）→ 即时刷新；轮询兜底
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     listen('login-profile-changed', () => fetchProfile()).then((fn) => (unlisten = fn));

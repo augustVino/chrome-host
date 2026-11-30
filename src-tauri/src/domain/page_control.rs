@@ -196,16 +196,18 @@ impl PageControlError {
         )
     }
 
-    /// 422：元素截图的 clip 超过 Chrome 光栅面上限（review F-G-14）。全页截图
-    /// 超限走截断 + truncated 披露（见 capture.rs 保留层），元素截图 kit 无
-    /// 截断入口——诚实报 422 而非 500 裸错误，调用方可区分「元素太高」与
-    /// 「真故障」。detail = CDP 原文。
+    /// 422：元素截图被 CDP 拒绝（review F-G-14）。全页截图超限走截断 + truncated
+    /// 披露（见 capture.rs 保留层），元素截图 kit 无截断入口——诚实报 422 而非 500
+    /// 裸错误。注意归因（P3 措辞修复）：CDP 对零面积 clip（隐藏/零尺寸元素）返回
+    /// 同一文案，并非只有「超限」一种原因，message 必须中性列出两种可能，避免
+    /// agent 把「选到隐藏元素」误归因为「元素太高」而错过正确处置（换 target）。
+    /// detail = CDP 原文。
     pub fn screenshot_too_large(detail: &str) -> Self {
         Self::business(
             422,
             "PAGE_SCREENSHOT_TOO_LARGE",
             format!(
-                "元素截图区域超过 Chrome 光栅面上限（16384 设备像素 ÷ DPR；超高长表格/列表请缩小选择器范围或改用 --full 全页截断）：{detail}"
+                "CDP 拒绝元素截图（区域为零面积或超过 Chrome 光栅面上限 16384 设备像素 ÷ DPR；先确认选择器未选到隐藏/零尺寸元素，超高长表格/列表请缩小选择器范围或改用 --full 全页截断）：{detail}"
             ),
         )
     }
@@ -867,7 +869,7 @@ fn split_top_level(s: &str, seps: &[char]) -> Vec<(char, String)> {
 /// 组块整体跳过；@import/@charset 等顶层语句按 ';' 忽略）。不追求完美
 /// CSS 解析（CSS 嵌套的内层规则以「最近 ';' 后的段」近似提取，丢失外层
 /// & 上下文——扫描是启发式增强，不是规则引擎；误报由 querySelectorAll
-/// 求值兑底：查不到元素的选择器自然无命中）。
+/// 求值兜底：查不到元素的选择器自然无命中）。
 fn style_rule_selectors(css: &str) -> Vec<String> {
     #[derive(PartialEq)]
     enum Block {

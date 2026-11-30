@@ -193,8 +193,10 @@ pub(crate) struct Watched {
     /// 接管时不动登记表/连接槽（防僵尸 loop 误删新代状态）。
     pub(crate) generation: AtomicU64,
     /// 连续超时计数（F-E-10 连接停滞自愈）：command() 骨架里每次工具失败
-    /// 且 message 含 ws.rs 内建超时固定形态「超时（N ms）」（且不是
-    /// PAGE_EVAL_FAILED——页面异常文案不是连接停滞）+1，成功归零；连续达
+    /// 且 message 带 ws.rs 内建超时固定形态「CDP 命令 …超时（N ms）」——
+    /// 前缀 + 形态双条件（P2 误判修复：单看「超时（…ms）」可被页面可控
+    /// 文本误触发），且不是 PAGE_EVAL_FAILED（页面异常文案不是连接停滞）
+    /// +1，成功归零；连续达
     /// TIMEOUT_STREAK_INVALIDATE 时把连接槽置 None + 代际 +1，下一条命令走
     /// establish 重建。WS「停滞但不死」（renderer 挂死 / TCP 半开）时 watch_loop
     /// 收不到关闭信号，这是唯一的自愈路径。
@@ -206,13 +208,13 @@ pub(crate) struct Watched {
     pub(crate) event_bus: tokio::sync::broadcast::Sender<crate::application::browser_kit::CdpEvent>,
 }
 
-/// 事件总线容量：鎴屏帧流（~30fps）+常规事件并发的安全余量。
+/// 事件总线容量：录屏帧流（~30fps）+常规事件并发的安全余量。
 /// broadcast 慢订阅者收 Lagged 丢旧帧（能力层语义容忍，如 screencast）。
 pub(crate) const EVENT_BUS_CAPACITY: usize = 4096;
 
 /// 连续超时多少次判定连接停滞（F-E-10）：单命令内建 15s 超时，连续 3 次
 /// = 45s 内同一连接零响应——个别慢命令（页面忙、alert 阻塞）不会连中三次，
-/// 阈值取 3 兑顾「不误杀慢连接」与「停滞连接 45s 内自愈」。
+/// 阈值取 3 兼顾「不误杀慢连接」与「停滞连接 45s 内自愈」。
 pub(crate) const TIMEOUT_STREAK_INVALIDATE: u32 = 3;
 
 impl Watched {

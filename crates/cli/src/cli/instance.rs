@@ -481,7 +481,9 @@ fn console_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
                     format!(
                         "{}\t{}",
                         e.get("level").and_then(|v| v.as_str()).unwrap_or("?"),
-                        e.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                        // 页面可控字段逐字段清洗（\t→空格、\n 转义、剥 ESC）：保住
+                        // `level\ttext` 分列契约；整行出口清洗会把分隔符当内容（P1 回归）
+                        crate::cli::output::sanitize_line(e.get("text").and_then(|v| v.as_str()).unwrap_or(""))
                     )
                 })
                 .collect::<Vec<_>>()
@@ -565,7 +567,8 @@ fn network_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
                             .and_then(|v| v.as_i64())
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| "FAIL".into()),
-                        e.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                        // url 防御性清洗（合法 URL 字符不动，仅中和控制符）
+                        crate::cli::output::sanitize_line(e.get("url").and_then(|v| v.as_str()).unwrap_or("")),
                         e.get("requestId").and_then(|v| v.as_str()).unwrap_or(""),
                     )
                 })
@@ -987,6 +990,44 @@ mod tests {
         }
         match console_out(&console_resp, &quiet_mode) {
             PageOut::Quiet(lines) => assert_eq!(lines, "error\tboom\nwarning\tw"),
+            other => panic!("{other:?}"),
+        }
+
+        // P2 字段级清洗：页面可控字段（console text / network url）内的 \t/\n/ESC
+        // 被中和，但 quiet 的分列（\t）与逐行（\n）分隔符原样保留——整行出口清洗
+        // 会把分隔符当内容（P1 回归：`level\ttext` 分列被破坏、pretty JSON 被单行化）
+        let hostile = json!({
+            "instanceId": "ins_x",
+            "entries": [
+                { "ts": 1, "level": "error", "text": "a\tb\tc\u{1b}]0;pwned\u{07}\nx", "source": "console" }
+            ],
+            "meta": { "dropped": 0, "capacity": 500, "since": 10, "live": true }
+        });
+        match console_out(&hostile, &quiet_mode) {
+            PageOut::Quiet(lines) => {
+                let row = lines.lines().next().expect("单行");
+                let cols: Vec<&str> = row.split('\t').collect();
+                assert_eq!(cols.len(), 2, "分列契约保持：{row:?}");
+                assert_eq!(cols[0], "error");
+                assert_eq!(cols[1], "a b c]0;pwned\\nx", "字段内 \t→空格、ESC/C0 剥除、\\n→字面两字符");
+            }
+            other => panic!("{other:?}"),
+        }
+        let hostile_net = json!({
+            "instanceId": "ins_x",
+            "entries": [
+                { "status": 200, "url": "https://x.test/a\tb?c=\u{1b}[31m1", "requestId": "r1" }
+            ],
+            "meta": { "dropped": 0, "capacity": 1000, "since": 10, "live": true }
+        });
+        match network_out(&hostile_net, &quiet_mode) {
+            PageOut::Quiet(lines) => {
+                let cols: Vec<&str> = lines.split('\t').collect();
+                assert_eq!(cols.len(), 3, "三列契约保持：{lines:?}");
+                assert_eq!(cols[0], "200");
+                assert_eq!(cols[1], "https://x.test/a b?c=[31m1", "url 控制符被中和、合法字符不动");
+                assert_eq!(cols[2], "r1");
+            }
             other => panic!("{other:?}"),
         }
         match console_out(&console_resp, &table_mode) {

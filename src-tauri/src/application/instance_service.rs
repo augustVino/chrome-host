@@ -137,7 +137,7 @@ impl InstanceService {
 
     /// 创建并启动 Instance。创建非幂等：每调用一次新增一个 Instance。
     /// name 可选（校验见 domain::normalize_name）；同环境内唯一，
-    /// 先查后插预检 + DB 唯一索引兑底双路径。
+    /// 先查后插预检 + DB 唯一索引兜底双路径。
     pub async fn create(&self, env_id: &str, name: Option<&str>) -> Result<Instance, AppError> {
         let env = self.envs.get(env_id)?;
         let name = instance_domain::normalize_name(name)?;
@@ -209,7 +209,7 @@ impl InstanceService {
             return Err(e);
         }
         if let Err(e) = self.instances.insert(&draft) {
-            // 兑底：并发创建同名实例漏过预检窗口时由 DB 唯一索引拦下，
+            // 兜底：并发创建同名实例漏过预检窗口时由 DB 唯一索引拦下，
             // 统一映射 409（实例表仅 PK 与 env+name 两个唯一约束，PK 为 uuid
             // 生成不可能碰撞，可安全归类）
             // 行未插入：与上方 ensure_port_ready 失败分支对齐回滚步骤 2 已落盘的 profile 克隆，
@@ -997,6 +997,24 @@ impl InstanceService {
             ));
         }
 
+        // 条件删行（P1-1 竞态修复）**先于文件删除**（R3 二次修复）：CAS 在删目录之前
+        // 落定输赢——赢 = 行已删，keepAlive monitor / 并发 start 的 mark_starting 必
+        // 匹配 0 行（行都不在了），不会 spawn Chrome 到即将被清空的目录；输 = 409
+        // 且文件未动。先删后 CAS 的旧顺序里，输家拿到 409 时 profile 已被清空、
+        // monitor 赢家随后 spawn 出登录态为空的实例——「响亮失败」却已静默丢登录态。
+        // SQLite 写串行下不存在双双通过
+        if !self.instances.delete_if_not_alive(id)? {
+            let fresh = self.instances.get(id)?; // 行已被并发路径删除 → INSTANCE_NOT_FOUND 原样上抛
+            return Err(AppError::conflict(
+                "INSTANCE_ALREADY_RUNNING",
+                if fresh.status == InstanceStatus::Starting {
+                    format!("实例 {id} 启动流程进行中，稍后重试")
+                } else {
+                    format!("实例 {id} 已在运行")
+                },
+            ));
+        }
+
         let dir = std::path::Path::new(&ins.profile_dir);
         if let Err(e) = std::fs::remove_dir_all(dir) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -1008,10 +1026,17 @@ impl InstanceService {
         }
         // 物化扩展目录同步清理（与 profile 同生命周期；路径拼接与写入点同源）
         self.paths.remove_instance_generated_extensions(id);
-        // 事件先于行删除：Activity 按 target_id 回填 environment_id，
-        // 行已删则查不到（instance-deleted 的 environmentId 恒 null 的旧 bug）
-        self.emit("instance-deleted", id);
-        self.instances.delete(id)?;
+        // 行已删，显式携带 environment_id：原顺序是「事件先于行删除」靠 Activity 按
+        // target_id 查行回填（environmentId 恒 null 的旧 bug）；条件删行后行已不在，
+        // 改为显式传值，回填语义不回归。emit 与 activity.record 同点（emit 只是薄壳），
+        // 落库 + app.emit + SSE broadcast 均由 record 内部完成
+        self.activity.record(
+            "info",
+            "instance-deleted",
+            Some(&ins.environment_id),
+            Some(id),
+            "",
+        );
         // page 控制运行态随实例丢弃（F-E-16c）：此前 establish 失败/实例删除后
         // Watched 永久残留在 PageService 登记表直到进程退出
         self.page.forget(id);
@@ -1019,9 +1044,9 @@ impl InstanceService {
         Ok(())
     }
 
-    /// 启动对账兑底：清 generated-extensions 下不在 instances 表的孤儿目录
+    /// 启动对账兜底：清 generated-extensions 下不在 instances 表的孤儿目录
     /// （删除编排补齐前的历史残留）。main 启动编排（reconcile_all 后）调用；
-    /// 表读失败仅告警（对账兑底不应阻断启动）
+    /// 表读失败仅告警（对账兜底不应阻断启动）
     pub fn prune_orphan_generated_extensions(&self) {
         let live: Vec<String> = match self.instances.list_all() {
             Ok(rows) => rows.into_iter().map(|i| i.id).collect(),
@@ -1357,7 +1382,7 @@ impl InstanceService {
 }
 
 /// insert 唯一约束错误 → 409 INSTANCE_NAME_CONFLICT（冻结契约码）。
-/// 独立成色函数供单测：并发竞态兑底语义不依赖完整服务装配即可验证。
+/// 独立成色函数供单测：并发竞态兜底语义不依赖完整服务装配即可验证。
 fn map_insert_unique_violation(e: AppError, name: &Option<String>) -> AppError {
     match &e {
         AppError::Db(rusqlite::Error::SqliteFailure(err, _))
@@ -1624,7 +1649,7 @@ mod tests {
         assert_eq!(json["name"], serde_json::Value::Null, "未命名实例 name 序列化为 null");
     }
 
-    /// 兑底映射：唯一约束错误 → 409 INSTANCE_NAME_CONFLICT；
+    /// 兜底映射：唯一约束错误 → 409 INSTANCE_NAME_CONFLICT；
     /// 非约束的 DB 错误原样透传（不吞错、不误归类）。
     #[test]
     fn insert_unique_violation_maps_to_409_conflict() {

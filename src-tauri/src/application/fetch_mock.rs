@@ -39,8 +39,9 @@ pub struct MockSpec {
 
 pub struct MockUpstream {
     port: u16,
-    /// token → spec（一次性：listener 消费即移除；无人消费的 token 随连接
-    /// 重建/规则替换过期——常驻个位数条目，无需 GC）
+    /// token → spec（一次性：listener 消费即移除；无人消费的 token 会留存至进程
+    /// 退出——无过期/GC 机制，已知边界：loopback 进程级单例，页面在 continueRequest
+    /// 改写后、命中 mock 前中止请求才泄漏一条，量级个位数，不为此引入过期机制）
     specs: Mutex<HashMap<String, MockSpec>>,
 }
 

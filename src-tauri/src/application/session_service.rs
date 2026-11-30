@@ -221,7 +221,12 @@ impl SessionService {
                     ins.id
                 );
                 // 旧导出文件（上一轮停止遗留）必须删除：promote/显式捕获按文件
-                // 存在性判定，残留会让过期 Cookie 被当成本轮新代提升
+                // 存在性判定，残留会让过期 Cookie 被当成本轮新代提升。
+                // 已知边界（P3-20 残余窗口）：并发双导出时若本侧因**真实 IO 错误**
+                // 失败而并发侧已 rename 成功，此处删的 final 路径是对方刚落好的
+                // 导出 → 本轮 promote 无导出跳过（session cookie 不入保险库，
+                // 文件快照仍在）。彻底封死需把 tmp 路径从 vault 层穿透回错误方，
+                // API 复杂度不值窗口概率（同实例双路径并发 + 真实 IO 错误叠加）
                 let stale = self.paths.instance_cookies(&ins.environment_id, &ins.id);
                 match std::fs::remove_file(&stale) {
                     Ok(()) => tracing::info!("[session] 已删除过期导出: {}", stale.display()),
@@ -496,7 +501,6 @@ mod tests {
 
         // watcher 侧：登记 + 模拟异步 promote（持锁一段时间后结束）
         let watcher_guard = tracker.begin("ins_a");
-        let tracker2 = tracker.clone();
         let vault2 = vault.clone();
         let promote = tokio::spawn(async move {
             let _g = watcher_guard;

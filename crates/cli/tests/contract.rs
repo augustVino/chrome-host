@@ -1713,7 +1713,7 @@ fn settings_get_and_update_contract() {
     assert_eq!(view.env_label_position, "top-left");
     assert_eq!(view.env_label_color, "red");
     assert_eq!(view.default_start_url, "https://example.com/");
-    // 0.8.0 新增字段：服务端未返回时 serde default 兑底为空（不破 decode）
+    // 0.8.0 新增字段：服务端未返回时 serde default 兜底为空（不破 decode）
     assert_eq!(view.chrome_path, "");
     assert_eq!(view.upstream_proxy, "");
 
@@ -1804,7 +1804,7 @@ fn login_profile_endpoints_contract() {
     );
 }
 
-/// LoginProfileStatus 的 snake_case 四值 + 未知值 #[serde(other)] 兑底回归
+/// LoginProfileStatus 的 snake_case 四值 + 未知值 #[serde(other)] 兜底回归
 #[test]
 fn login_profile_status_snake_case_and_unknown_fallback() {
     for (raw, expected) in [
@@ -1817,9 +1817,9 @@ fn login_profile_status_snake_case_and_unknown_fallback() {
             serde_json::from_value(json!(raw)).expect("snake_case 值应可解码");
         assert_eq!(decoded, expected, "值 {raw} 应解码为 {expected:?}");
     }
-    // 未知值兑底：服务端新增状态时旧 CLI 反序列化为 Unknown 而不是报错
+    // 未知值兜底：服务端新增状态时旧 CLI 反序列化为 Unknown 而不是报错
     let unknown: LoginProfileStatus =
-        serde_json::from_value(json!("migrating")).expect("未知值应落入兑底变体");
+        serde_json::from_value(json!("migrating")).expect("未知值应落入兜底变体");
     assert_eq!(unknown, LoginProfileStatus::Unknown);
 }
 
@@ -2086,13 +2086,13 @@ fn page_endpoints_contract() {
         .unwrap_err();
     assert_eq!(exit::from_cli_error(&err).as_u8(), 5);
 
-    // 422 元素不可见 → exit 7（未知 4xx → VALIDATION 兑底）
+    // 422 元素不可见 → exit 7（未知 4xx → VALIDATION 兜底）
     let err = client
         .page_click("err_vis", ".x", false, false, None)
         .unwrap_err();
     assert_eq!(exit::from_cli_error(&err).as_u8(), 7);
 
-    // 504 工具预算超时 → exit 5（RUNTIME_ERROR_CODES 显式条目，非 GENERAL 兑底）
+    // 504 工具预算超时 → exit 5（RUNTIME_ERROR_CODES 显式条目，非 GENERAL 兜底）
     let err = client
         .page_click("err_busy", ".x", false, false, None)
         .unwrap_err();

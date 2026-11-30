@@ -310,7 +310,7 @@ pub async fn profiler_stop(
                 }
             }
             // 慢订阅者丢旧帧（如录屏帧洪峰）：不等于收集完成——tracingComplete
-            // 可能仍在途，记 lagged 后继续等；交给无进展超时兑底
+            // 可能仍在途，记 lagged 后继续等；交给无进展超时兜底
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
                 lagged = lagged.saturating_add(n as u64);
             }

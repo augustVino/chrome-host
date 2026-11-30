@@ -590,8 +590,8 @@ fn spawn_wrapped(
 
     // stderr 排水线程：环形缓冲保留最近诊断信息（bind 失败/auth 失败都在 stderr）
     if let Some(stderr) = child.stderr.take() {
-        let shared = Arc::clone(shared);
-        std::thread::Builder::new()
+        let shared_for_ring = Arc::clone(shared);
+        if let Err(e) = std::thread::Builder::new()
             .name("tunnel-stderr".into())
             .spawn(move || {
                 use std::io::Read;
@@ -601,7 +601,7 @@ fn spawn_wrapped(
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let mut ring = shared.stderr_ring.lock().unwrap();
+                            let mut ring = shared_for_ring.stderr_ring.lock().unwrap();
                             if ring.len() + n > STDERR_RING_CAP {
                                 let overflow = ring.len() + n - STDERR_RING_CAP;
                                 ring.drain(..overflow);
@@ -611,7 +611,22 @@ fn spawn_wrapped(
                     }
                 }
             })
-            .map_err(|e| format!("stderr 排水线程启动失败: {e}"))?;
+        {
+            // 线程创建失败时 child 已 spawn、pgid/pipe 已登记——调用方按 spawn 失败
+            // 处理不会 terminate 它。child.kill() 只杀守尸 sh（WRAPPER_SCRIPT fork
+            // ssh 后 wait），组内 ssh 与子 shell 仍存活——补整组 SIGKILL；残余由
+            // 下一轮 kill_tracked（drop app_end → EOF → 子 shell 杀 ssh）+
+            // reconcile_orphans 特征串兜底收敛
+            let pgid = *shared.pgid.lock().unwrap();
+            if let Some(p) = pgid {
+                signal_group(p as i32, SIG_KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "stderr 排水线程启动失败（已杀守尸 sh 并整组 SIGKILL，残余 ssh 由对账回收）: {e}"
+            ));
+        }
     }
     tracing::info!("[tunnel] ssh 已启动: pid={pid} target 见状态");
     Ok(child)

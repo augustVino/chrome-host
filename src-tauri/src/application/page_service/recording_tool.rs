@@ -130,6 +130,16 @@ pub(crate) async fn record_start_tool(
             tid: tid.to_string(),
             starting: true,
         });
+        // 写入后复核对方槽（R3 竞态收口，与 profiler 侧对称）：锁窗口结束后
+        // profiler-start 可能已写入占位（双方检查均已通过的指令级交错），复核
+        // 让后写方让位，任何交错下恰好一方进入 CDP 流程
+        if watched.profiler.lock().unwrap().is_some() {
+            *guard = None;
+            return Err(AppError::conflict(
+                "PAGE_PROFILER_ALREADY_ACTIVE",
+                "profiler 启动流程进行中：screencast 帧流会让 trace 收集溢出，先 profiler stop 再 record start",
+            ));
+        }
     }
     // 失败路径撤槽按**身份**清（review F-G-08 二轮）：占位期间若发生连接重建，
     // establish 已整清本槽，用户可重新 record-start 写入新槽——无条件 take()
@@ -168,6 +178,8 @@ pub(crate) async fn record_start_tool(
         .lock()
         .unwrap()
         .insert(capture_sid.clone(), tid.to_string());
+    // else 分支（槽位被整清时清豁免表）用：capture_sid 本体即将 move 进采集任务
+    let capture_sid_for_cleanup = capture_sid.clone();
     // 初始帧（Chrome 不保证为静态页发首帧，kit 以显式截图播种）+ spawn
     match capture_initial_image(&client, sid).await {
         Ok(initial) => {
@@ -216,6 +228,25 @@ pub(crate) async fn record_start_tool(
                 slot.state.shared_contact_sheet_count = Some(shared_contact);
                 slot.state.shared_screenshot_capture = Some(shared_screenshot);
                 slot.starting = false;
+            } else {
+                // 槽位已被连接重建整清（P3 残留修复）：cancel_tx 随 drop 关闭，采集任务
+                // select 对 rx 关闭即自撤——但响应不能谎报成功（此前返回 "recording
+                // started"，随后 stop 报 NOT_RUNNING）。诚实 409 + 清理豁免表条目。
+                // capture session 随旧连接死亡无需 detach（槽位整清只发生在 establish
+                // 连接重建路径，旧连接已不存在）
+                watched
+                    .capture_sessions
+                    .lock()
+                    .unwrap()
+                    .remove(&capture_sid_for_cleanup);
+                // 残留清理（R3 诚实性）：task 已 spawn、ffmpeg 已写容器头/首帧——
+                // kit 校验链确保该 path 专用于本次录制，best-effort 删除近空文件，
+                // 避免「响应称未启动但磁盘多出文件」的矛盾
+                let _ = std::fs::remove_file(path);
+                return Err(PageControlError::record_not_running(
+                    "连接已重建，录制未启动（capture 槽位已废弃），请重试 record start",
+                )
+                .into());
             }
             let mut resp = started;
             resp["result"] = json!("recording started");

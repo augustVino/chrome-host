@@ -205,7 +205,7 @@ pub struct SnapshotOptions {
 
 /// chrome-host 适配（review E, F-E-11）：cursor-interactive 扫描的元素数上限。
 /// 超过即整段跳过（响应 meta `cursorScan: skipped` 披露）；-d/-i/-c 只影响
-/// 输出、不降低采集成本，超大页面的成本上界只能靠这个上限兑底。
+/// 输出、不降低采集成本，超大页面的成本上界只能靠这个上限兜底。
 pub const CURSOR_SCAN_MAX_ELEMENTS: usize = 20000;
 /// chrome-host 适配（review E, F-E-11）：hint 求值节点上限（每节点一次
 /// `innerText` 强制布局），超出截断并在 meta `hintsTruncated` 披露。

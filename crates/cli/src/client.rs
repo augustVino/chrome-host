@@ -192,9 +192,11 @@ impl AgentClient {
         let response = response.map_err(|e| CliError::Unreachable(transport_error_message(e)))?;
         let status = response.status().as_u16();
 
-        let text = response
-            .text()
-            .map_err(|e| CliError::Protocol(format!("读取响应体失败: {e}")))?;
+        let text = response.text().map_err(|e| {
+            // 与 send 失败路径同纪律：reqwest Display 含 " for url (...)"，--api-url 带
+            // userinfo 时会把凭证打进输出（F-J-10 只堵了 send 一条路，这里是残留路径）
+            CliError::Protocol(format!("读取响应体失败: {}", transport_error_message(e)))
+        })?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| CliError::Protocol(format!("响应不是合法 JSON: {e}")))?;
 
@@ -424,12 +426,15 @@ impl AgentClient {
     }
 
     /// DELETE /api/v1/environments/{id} —— 响应 `{"ok": true}`，CLI 契约只关心成败，body 丢弃。
+    /// **long = true**：服务端 delete 先等在途 promote（wait_idle，秒级到十秒级）再删整个
+    /// profile 目录，30s 总超时会把它误判为传输层超时（exit 8「应用未运行」）——与 stop
+    /// / stop-all 的修复同因
     pub fn env_delete(&self, id: &str) -> Result<(), CliError> {
         self.send(
             Method::DELETE,
             &format!("/api/v1/environments/{id}"),
             None,
-            false,
+            true,
         )?;
         Ok(())
     }
@@ -523,12 +528,14 @@ impl AgentClient {
     }
 
     /// DELETE /api/v1/instances/{id} —— 运行中实例服务端返回 409（env delete 编排流据此先 stop 再 delete）。
+    /// **long = true**：服务端 delete 先等在途 promote（wait_idle）再删 profile 目录，
+    /// 30s 总超时会误判为 exit 8「应用未运行」（与 env_delete 同因）
     pub fn instance_delete(&self, id: &str) -> Result<(), CliError> {
         self.send(
             Method::DELETE,
             &format!("/api/v1/instances/{id}"),
             None,
-            false,
+            true,
         )?;
         Ok(())
     }
@@ -1122,7 +1129,7 @@ impl AgentClient {
         since: Option<u64>,
     ) -> Result<serde_json::Value, CliError> {
         let query = join_query([
-            tab.map(|t| format!("tab={t}")),
+            tab.map(|t| format!("tab={}", q(t))),
             since.map(|n| format!("since={n}")),
             None,
         ]);
@@ -1370,7 +1377,7 @@ impl AgentClient {
         id: &str,
         tab: Option<&str>,
     ) -> Result<serde_json::Value, CliError> {
-        let query = join_query([tab.map(|t| format!("tab={t}")), None, None]);
+        let query = join_query([tab.map(|t| format!("tab={}", q(t))), None, None]);
         Self::decode(self.send(
             Method::GET,
             &format!("{}{query}", Self::page_path(id, "downloads")),
@@ -1525,7 +1532,10 @@ impl AgentClient {
             Method::POST,
             &Self::page_path(id, "intercept"),
             Some(body),
-            false,
+            // long = true（P3 契约修复）：服务端工具预算 30s，客户端时钟先启动（含连接
+            // 建立）——30s 总超时会先到，把服务端 504 PAGE_TOOL_TIMEOUT（exit 5，正确
+            // 语义）吞成 exit 8「应用未运行」（与 page 族其余命令的 long=true 同因）
+            true,
         ))
     }
 
@@ -1536,7 +1546,7 @@ impl AgentClient {
         id: &str,
         tab: Option<&str>,
     ) -> Result<serde_json::Value, CliError> {
-        let query = join_query([tab.map(|t| format!("tab={t}")), None, None]);
+        let query = join_query([tab.map(|t| format!("tab={}", q(t))), None, None]);
         let path = format!("{}{query}", Self::page_path(id, "intercept"));
         Self::decode(self.send(Method::GET, &path, None, false))
     }

@@ -146,7 +146,7 @@ iframe 内可交互元素（@eN 跨 frame 连续编号），click 走坐标投�
 不受影响）；CSS 选择器仍只查主 frame；帧内 hover 标记不适用（迭代边界）。
 对话框（alert/confirm/prompt/beforeunload）自动
 accept，命令期间新弹的附在成功响应 `dialogs_seen`，历史查 `page_dialogs`。
-`page_eval`/`page_html`/`page_clickxy`/`page_loadall`/`page_type` 为兑底
+`page_eval`/`page_html`/`page_clickxy`/`page_loadall`/`page_type` 为兜底
 五件：eval 是高权限原语（可执行任意 JS——仅在 page 原语不够用时使用）；跨域 iframe（OOPIF）内元素已支持：snap 在 Iframe 节点行下内嵌帧内容、@eN 跨 frame 连续编号，click/fill/press 对帧内 @eN 直接可用（kit 解析链帧会话路由）；CSS 选择器仍只查主 frame，帧内坐标级兜底仍可用（`page_clickxy` 点入获得焦点 → `page_type` 输入）。
 `page_navigate`/`page_back`/`page_forward`/`page_reload` 为导航四件套：同一
 标签的 page session 内导航/历史回退/重载，**保留历史**（实例级 `navigate` 的

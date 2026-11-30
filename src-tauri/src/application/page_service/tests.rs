@@ -616,7 +616,7 @@ async fn ensure_handshake_window_absorbs_late_first_attach() {
     );
 }
 
-/// attach 握手窗口兑底：窗口内无任何 attach 到达 → 300ms 到点放行（不报错不悬挂），
+/// attach 握手窗口兜底：窗口内无任何 attach 到达 → 300ms 到点放行（不报错不悬挂），
 /// snap 报 PAGE_TAB_NOT_FOUND，保留 retry shortly 语义。
 #[tokio::test]
 async fn ensure_handshake_window_times_out_into_retry_semantics() {
@@ -626,7 +626,7 @@ async fn ensure_handshake_window_times_out_into_retry_semantics() {
     assert_eq!((err.code(), err.status()), ("PAGE_TAB_NOT_FOUND", 404));
     assert!(
         err.to_string().contains("retry shortly"),
-        "保留既有兑底文案: {err}"
+        "保留既有兜底文案: {err}"
     );
     let elapsed = t0.elapsed();
     assert!(
@@ -3916,6 +3916,38 @@ async fn page_eval_failed_with_timeout_wording_is_not_a_stall() {
     );
 }
 
+/// P2 误判修复负面用例：页面可控文本（fill 回读值「got …」/ select 选项列表经
+/// message 透传）恰含「超时（…ms）」形态时，不带「CDP 命令」前缀不得计入停滞——
+/// 此前单靠「超时（…ms）」判据，连续 3 次会静默整清连接（intercept 规则/下载
+/// 等待者/录制运行态全丢）
+#[tokio::test]
+async fn page_embedded_timeout_wording_does_not_count_as_stall() {
+    let (svc, watched, _calls, script) = armed();
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![
+            Err("fill could not verify the expected value (the write may have partially applied): expected \"a\", got \"连接超时（5000ms）\"".into()),
+            Err("fill could not verify the expected value (the write may have partially applied): expected \"a\", got \"连接超时（5000ms）\"".into()),
+            Err("fill could not verify the expected value (the write may have partially applied): expected \"a\", got \"连接超时（5000ms）\"".into()),
+        ],
+    );
+    for i in 1..=3 {
+        let e = svc.hover(INS, "T1", "#x").await.unwrap_err();
+        assert_ne!(e.code(), "PAGE_EVAL_FAILED", "第 {i} 次");
+    }
+    assert_eq!(
+        watched.timeout_streak.load(Ordering::Relaxed),
+        0,
+        "页面内嵌超时文案不计入停滞计数"
+    );
+    assert!(
+        watched.conn.lock().unwrap().is_some(),
+        "连接槽不得失效（会话级状态不丢）"
+    );
+    assert_eq!(watched.generation.load(Ordering::Relaxed), 0, "代际不动");
+}
+
 /// F-E-10 守卫：命令执行期间（被闸门挂住）他处已换上新连接时，停滞失效
 /// 不得误清新连接——失效前核对「槽位仍是本次用的那条」
 #[tokio::test]
@@ -3954,7 +3986,7 @@ async fn stall_invalidation_does_not_drop_a_replaced_connection() {
             let _ = tx.send(());
         }
     };
-    let (hover, ()) = tokio::join!(svc.hover(INS, "T1", "#x"), swap);
+    let (_, ()) = tokio::join!(svc.hover(INS, "T1", "#x"), swap);
     assert!(
         watched
             .conn

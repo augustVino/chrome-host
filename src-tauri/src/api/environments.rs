@@ -3,6 +3,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde_json::json;
 
+use super::query::AppQuery;
 use crate::application::instance_service::HostsRuntimeUpdate;
 use crate::domain::environment::{CreateEnvironmentInput, Environment, UpdateEnvironmentInput};
 use crate::domain::hosts::HostRules;
@@ -119,7 +120,7 @@ pub async fn delete(
 pub async fn activity(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, i64>>,
+    AppQuery(params): AppQuery<std::collections::HashMap<String, i64>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let limit = params.get("limit").copied().unwrap_or(50);
     let events = state.activity.list_by_env(&id, limit)?;

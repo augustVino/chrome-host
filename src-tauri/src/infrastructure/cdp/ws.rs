@@ -344,7 +344,7 @@ async fn reader_loop(
                     }
                     continue;
                 };
-                // raw 兑底：fast_id_probe 未命中（id 不在前缀的帧序）但确实在等
+                // raw 兜底：fast_id_probe 未命中（id 不在前缀的帧序）但确实在等
                 // raw 响应——原文本回送后继续（不进入 pending 路径）
                 if let Some(tx) = raw_pending.lock().unwrap().remove(&id) {
                     let _ = tx.send(text.to_string());

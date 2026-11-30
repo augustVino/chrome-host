@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::domain::instance::{InstanceStatus, RuntimeUpdate};
+use crate::domain::instance::InstanceStatus;
 use crate::infrastructure::cdp;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
 use crate::infrastructure::process::ProcessManager;
@@ -167,21 +167,22 @@ impl KeepAliveWatcher {
                 // 确认崩溃：标记 stopped（start 流程要求非 running）。正常情况 watcher 已抢先
                 // 完成收尾（事件 / promote / 停代理）；能走到这里说明 watcher 未挂上（退化为轮询），
                 // 补一条 stopped 事件留痕
-                let _ = self.instances.update_runtime(
-                    &ins_id,
-                    RuntimeUpdate {
-                        status: Some(InstanceStatus::Stopped),
-                        stopped_at: Some(chrono::Utc::now().timestamp_millis()),
-                        ..Default::default()
-                    },
-                );
-                self.activity.record(
-                    "info",
-                    "instance-stopped",
-                    Some(&ins.environment_id),
-                    Some(&ins_id),
-                    "进程退出（keepAlive 轮询检测）",
-                );
+                // CAS 置位（P2-9 同源纪律）：退出 watcher / stop 主路径可能已抢先置
+                // stopped——false = 事件由抢先方发出，本轮不重复 instance-stopped，
+                // 继续走拉起判断（stopped 即需拉起，不因置位输家跳过）
+                let marked = self
+                    .instances
+                    .mark_stopped_if_alive(&ins_id, chrono::Utc::now().timestamp_millis())
+                    .unwrap_or(false);
+                if marked {
+                    self.activity.record(
+                        "info",
+                        "instance-stopped",
+                        Some(&ins.environment_id),
+                        Some(&ins_id),
+                        "进程退出（keepAlive 轮询检测）",
+                    );
+                }
             }
             if cancelled() {
                 return;
@@ -199,6 +200,16 @@ impl KeepAliveWatcher {
                 );
             }
 
+            // 恢复前复查（P2-9：先于熔断计数）：用户 / 其它路径可能已 start
+            // （starting/running）→ 不重复拉起，也不给已被拉起的实例计入重启窗口
+            // （此前计数在前：抢占窗口内熔断会命中并把 starting 硬覆盖成 error）
+            match self.instances.get(&ins_id) {
+                Ok(fresh) if matches!(fresh.status, InstanceStatus::Stopped | InstanceStatus::Error) => {}
+                Ok(_) => continue,
+                Err(e) if e.code() == "INSTANCE_NOT_FOUND" => break,
+                Err(_) => continue,
+            }
+
             // 60s 滑动窗口重启计数（成功与失败都计入）：≥3 次 → 停止监控 + 置 error
             let now_ms = chrono::Utc::now().timestamp_millis();
             let over_limit = {
@@ -209,26 +220,19 @@ impl KeepAliveWatcher {
                 over_limit
             };
             if over_limit {
-                let _ = self.instances.update_runtime(
-                    &ins_id,
-                    RuntimeUpdate { status: Some(InstanceStatus::Error), ..Default::default() },
-                );
-                self.activity.record(
-                    "error",
-                    "instance-error",
-                    Some(&ins.environment_id),
-                    Some(&ins_id),
-                    "keepAlive：60s 内连续重启 3 次，停止自动重启",
-                );
+                // CAS 置位（P2-9）：复查之后仍可能被并发 start 抢先——starting/running
+                // 不被硬覆盖成 error（UI 闪异常、误导删除预检）。false = 已被拉起，
+                // 监控对象已存活，break 退出由 start 侧重新 register
+                if self.instances.mark_error_if_not_alive(&ins_id).unwrap_or(false) {
+                    self.activity.record(
+                        "error",
+                        "instance-error",
+                        Some(&ins.environment_id),
+                        Some(&ins_id),
+                        "keepAlive：60s 内连续重启 3 次，停止自动重启",
+                    );
+                }
                 break;
-            }
-
-            // 恢复前复查：用户 / 其它路径可能已 start（starting/running）→ 不重复拉起
-            match self.instances.get(&ins_id) {
-                Ok(fresh) if matches!(fresh.status, InstanceStatus::Stopped | InstanceStatus::Error) => {}
-                Ok(_) => continue,
-                Err(e) if e.code() == "INSTANCE_NOT_FOUND" => break,
-                Err(_) => continue,
             }
 
             // 重启（start 流程：reconcile 回正状态 → hosts 现拉 → spawn → CDP）
@@ -245,14 +249,23 @@ impl KeepAliveWatcher {
                     tracing::info!("[keepAlive] 实例 {ins_id} 已自动重启");
                 }
                 Err(e) => {
-                    tracing::warn!("[keepAlive] 实例 {ins_id} 自动重启失败: {e}");
-                    self.activity.record(
-                        "error",
-                        "instance-error",
-                        Some(&ins.environment_id),
-                        Some(&ins_id),
-                        &format!("keepAlive 自动重启失败: {e}"),
-                    );
+                    // 409 INSTANCE_ALREADY_RUNNING：用户/删除路径在恢复前复查之后抢先
+                    // start（CAS 输家），属正常竞争非故障——不记 instance-error（误导
+                    // UI 且会误导删除预检），debug 留痕；继续监控与退避重试
+                    if e.code() == "INSTANCE_ALREADY_RUNNING" {
+                        tracing::debug!(
+                            "[keepAlive] 实例 {ins_id} 重启被并发 start 抢先（CAS 输家），跳过本次"
+                        );
+                    } else {
+                        tracing::warn!("[keepAlive] 实例 {ins_id} 自动重启失败: {e}");
+                        self.activity.record(
+                            "error",
+                            "instance-error",
+                            Some(&ins.environment_id),
+                            Some(&ins_id),
+                            &format!("keepAlive 自动重启失败: {e}"),
+                        );
+                    }
                     // 不放弃监控：退避后重试（本次尝试已计入熔断窗口），持续失败由熔断兜底
                     if backoff_sleep(&entry, RESTART_BACKOFF).await {
                         return;

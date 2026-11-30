@@ -656,6 +656,10 @@ async fn watch_loop(
         match start_session(port, &watched).await {
             Ok(mut rx) => {
                 backoff = BACKOFF_START;
+                // 重连成功即清账（P2 重连残留修复）：旧连接的 session/pending 全部
+                // 作废（连接私有 sessionId，旧代条目永不随 detach 事件清理），新连接
+                // 的 setAutoAttach 会重新 attach + enable 存活页面，不丢数据
+                watched.buffer.lock().unwrap().reset_sessions();
                 while let Some(event) = rx.recv().await {
                     if !watched.current.load(Ordering::Relaxed) {
                         break;
@@ -672,6 +676,9 @@ async fn watch_loop(
                 }
                 // 通道关闭 = reader 结束 = 连接已死；清空连接引用后进入退避重连
                 *watched.conn.lock().unwrap() = None;
+                // 退避窗口内 sessions 全是死代：同步清，避免查询端点在此窗口选中
+                // 死 session（与重连成功后的清账双保险，也覆盖实例存活但长退避的场景）
+                watched.buffer.lock().unwrap().reset_sessions();
             }
             Err(e) => {
                 tracing::warn!("[diagnostics] 实例 {ins_id} 常驻连接建立失败（退避重试）: {e}");
@@ -734,10 +741,20 @@ async fn enable_session(watched: &Watched, session_id: &str) {
     };
     for method in ["Runtime.enable", "Network.enable", "Log.enable"] {
         if let Err(e) = shared.send::<Value>(method, (), Some(session_id)).await {
-            // 实例停止/重启中 attachedToTarget 刚到就 enable：target 已销毁或连接已关闭——
-            // 这是 teardown 竞态而非「数据缺口」，后续两个域同样发不出，直接退出且不刷
-            // WARN（smoke 每停一个实例刷 3 行，连接活着却 enable 失败才值得 WARN）
-            if is_teardown_error(&e.to_string()) {
+            let msg = e.to_string();
+            // teardown 判定（a13cfd6 + P3 超时补充）：①文案命中连接/会话消亡；②连接
+            // 半开（写成功但不回包）时的超时形态「CDP 命令 X 超时」且连接已被重连/清空
+            // （Arc 指针不同 = 本次 enable 所持连接已死，剩余域必然同样失败，逐域
+            // 串行 15s 只会占住事件泵刷 WARN）——连接仍活着时的超时保持 WARN（真数据缺口）
+            let teardown = is_teardown_error(&msg)
+                || (msg.contains("超时（")
+                    && watched
+                        .conn
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_none_or(|cur| !Arc::ptr_eq(cur, &shared)));
+            if teardown {
                 tracing::debug!("[diagnostics] session {session_id} 已随实例停止/连接关闭销毁，跳过 {method}");
                 break;
             }

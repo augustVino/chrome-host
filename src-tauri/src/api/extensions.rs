@@ -1,7 +1,8 @@
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::Json;
 use serde::Deserialize;
+use super::query::AppQuery;
 use serde_json::json;
 
 use crate::error::AppError;
@@ -77,7 +78,7 @@ pub struct ConfigQuery {
 pub async fn get_config(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<ConfigQuery>,
+    AppQuery(q): AppQuery<ConfigQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let view = state.extension_service.get_config(&id, q.environment_id.as_deref())?;
     Ok(Json(view))
@@ -93,7 +94,7 @@ pub async fn get_config(
 pub async fn put_config(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<ConfigQuery>,
+    AppQuery(q): AppQuery<ConfigQuery>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
     // 与 service 层 CONFIG_MAX_BYTES 同码同文案（handler 先拦，service 层校验仍保留作兜底）

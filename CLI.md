@@ -189,7 +189,7 @@ chrome-host env delete <id> --yes
 
 | 命令 | 说明 |
 |---|---|
-| `instance list [--env <ENV_ID>]` | 实例列表。缺省全量（含 `environmentName` 列，需 v0.1.5+ 应用）；`--env` 只看指定环境。列：ID NAME ENVIRONMENT STATUS PID CDP（NAME 列需 v0.6+ 应用，未命名显示 `-`） |
+| `instance list [--env <ENV_ID>]` | 实例列表。缺省全量（含 `environmentName` 列，需 v0.1.5+ 应用）；`--env` 只看指定环境。列：ID NAME ENVIRONMENT STATUS PID CDP（NAME 列需 v0.6+ 应用，未命名显示 `-`）。`--json` 注意：缺省与 `--env` 走不同端点，行 JSON 分别为 `InstanceView`（含 `environmentName`）与 `Instance`（无该字段），jq 按 `.[].environmentName` 解析时对 `--env` 输出会得 null |
 | `instance get <ID\|NAME>` | 实例详情（name/status/pid/cdpPort/proxyPort/browserVersion/profileDir；`proxyPort` 无代理时为 `-`/null） |
 | `instance status <ID\|NAME>` | 轻量轮询视图（id/status/pid/cdpPort/browserVersion）；全量详情（含 proxyPort/profileDir）用 `get` |
 | `instance metrics <ID\|NAME> [--tab <TAB_ID>]` | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，未发生的键不出现），按标签页分组（多页面每行 `[tabId]` 前缀）；`--json` 含 `tabs[]` 与 meta.since/live/unreadable。`tabs: []` 按 live 区分「尚无 page 会话」与「诊断未就绪」；已停止/错误 → 409 exit 5 |
@@ -244,7 +244,7 @@ accept，命令期间新弹的对话框在结果行后附 `dialogs_seen` 提示�
 | `page html <ID> [selector] [--tab T]` | 读 outerHTML（缺省 = 整文档；未命中 → 404 exit 3）；html 原样到 stdout，`--json` 包 `html` 字段 |
 | `page clickxy <ID> <x> <y> [--tab T]` | 视口坐标点击（CSS 像素；无定位/遮挡校验，坐标即意图） |
 | `page loadall <ID> <selector> [--interval 1500ms] [--max-clicks 200] [--tab T]` | 循环点击「加载更多」直到消失；达上限仍未消失时结果明示 still present |
-| `page type <ID> <text> [--tab T]` | 向当前焦点元素输入文本（整段一次 insertText，换行/制表符走真按键事件 Enter/Tab；跨域 iframe 内坐标级兑底：@eN 已支持帧直达，selector 不可达帧内时先 clickxy 点入）；空文本 → 400 exit 7 |
+| `page type <ID> <text> [--tab T]` | 向当前焦点元素输入文本（整段一次 insertText，换行/制表符走真按键事件 Enter/Tab；跨域 iframe 内坐标级兜底：@eN 已支持帧直达，selector 不可达帧内时先 clickxy 点入）；空文本 → 400 exit 7 |
 | `page screenshot <ID> [sel\|@eN] [--full] [--tab T] [--out F]` | png 截图三形态：目标缺省 = 视口；@eN/选择器 = 元素；--full = 全页（截发起时刻整文档，懒加载未加载内容不在图；上限 16384 设备像素 ÷ DPR，超限**截断**并标 `truncated`）；--full 缺省 `<id>-full.png`；与 target 互斥 exit 2；元素超光栅面上限（超高长表格）→ 422 `PAGE_SCREENSHOT_TOO_LARGE` exit 7（元素路径不截断，诚实报错） |
 | `page pdf <ID> [--landscape] [--no-print-background] [--paper-width 8.5] [--paper-height 11] [--tab T] [--out F]` | 整页 PDF（缺省 Letter 纵向带背景；缺省 `<id>.pdf`） |
 | `page diff <ID> [TAB] [-s SEL] [-c] [-d N] [--baseline-file F]` | 快照文本 diff：当前 snap ↔ 上次基线（滚动更新，@eN 记号不剥——记号漂移即真实变化）；--baseline-file 显式基线只比较不更新；响应 `{changed, added, removed, counts, diff}`；快照超 2MiB 不入基线标 baselineCleared；首次无基线 = 全部 added；quiet = changed |
@@ -291,7 +291,7 @@ chrome-host page press ins_xxx Enter --target @e2
 chrome-host page wait ins_xxx '.result-item' --state visible --timeout 15s
 chrome-host page dialogs ins_xxx --since 3
 
-# 兑底五件（html/loadall/clickxy/type/eval）
+# 兜底五件（html/loadall/clickxy/type/eval）
 chrome-host page html ins_xxx '#main'          # 读命中元素 outerHTML
 chrome-host page loadall ins_xxx '.load-more' --interval 2s --max-clicks 50
 # 跨域 iframe：坐标点入获得焦点 → 直接输入（selector 不可达 frame）

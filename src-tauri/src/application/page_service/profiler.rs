@@ -71,17 +71,20 @@ pub(crate) async fn profiler_start_tool(
     sid: &str,
     categories: Option<Vec<String>>,
 ) -> Result<Value, AppError> {
-    if watched
-        .profiler
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|p| p.tracing.active)
-    {
-        return Err(AppError::conflict(
-            "PAGE_PROFILER_ALREADY_ACTIVE",
-            "profiler 已在运行（先 profiler stop 落盘再重新 start）",
-        ));
+    // 互斥检查（锁内同步，无 await）：槽位存在即互斥——含占位条目（P2 竞态修复：
+    // 此前只判 tracing.active，profiler-start 自身的 CDP 往返窗口内槽仍为 None，
+    // record-start 与并发 profiler-start 的槽检查可穿透，两者同时常驻，正是互斥
+    // 要消灭的场景；Chrome 兜底只覆盖 profiler-vs-profiler，Tracing×Screencast 无兜底）
+    let slot_msg = {
+        let slot = watched.profiler.lock().unwrap();
+        match slot.as_ref() {
+            Some(p) if p.tracing.active => Some("profiler 已在运行（先 profiler stop 落盘再重新 start）".to_string()),
+            Some(_) => Some("另一 profiler 启动流程进行中，稍后重试".to_string()),
+            None => None,
+        }
+    };
+    if let Some(msg) = slot_msg {
+        return Err(AppError::conflict("PAGE_PROFILER_ALREADY_ACTIVE", msg));
     }
     // 与录屏互斥（screencast 帧流会让 stop 收集期 Lagged，见模块注释）
     if watched.recording.lock().unwrap().is_some() {
@@ -91,14 +94,42 @@ pub(crate) async fn profiler_start_tool(
         .into());
     }
     let client = kit_client(watched)?;
+    // 占位槽（P2 竞态修复）：检查通过即在锁内写入（active=false = starting），封住
+    // CDP 往返窗口——期间 record-start 与并发 profiler-start 的槽检查都会看到占位。
+    // 失败按身份撤槽（take_if），防连接重建整清槽后新 start 写入的新槽被误删
+    // （与 recording_tool 的 discard 同纪律）
+    *watched.profiler.lock().unwrap() = Some(ProfilerState {
+        tracing: TracingState::new(),
+        tid: tid.to_string(),
+        sid: sid.to_string(),
+    });
+    // 写入后复核对方槽（R3 竞态收口）：check-check-write-write 的指令级交错窗口
+    // 由「写后复核」归零——双方各自的 verify 在自己 write 之后，后写方的占位必被
+    // 先写方的复核看到，任何交错下恰好一方让位
+    if watched.recording.lock().unwrap().is_some() {
+        watched
+            .profiler
+            .lock()
+            .unwrap()
+            .take_if(|p| !p.tracing.active && p.tid == tid && p.sid == sid);
+        return Err(PageControlError::record_already_active(
+            "录制进行中：screencast 帧流会让 trace 收集溢出，先 record stop 再 profiler start",
+        )
+        .into());
+    }
     let mut tracing_state = TracingState::new();
     let cats_desc = categories
         .as_ref()
         .map(|c| c.join(","))
         .unwrap_or_else(|| "kit defaults".to_string());
-    profiler_start(&client, sid, &mut tracing_state, categories)
-        .await
-        .map_err(|e| map_profiler_error(&e, "start"))?;
+    if let Err(e) = profiler_start(&client, sid, &mut tracing_state, categories).await {
+        watched
+            .profiler
+            .lock()
+            .unwrap()
+            .take_if(|p| !p.tracing.active && p.tid == tid && p.sid == sid);
+        return Err(map_profiler_error(&e, "start"));
+    }
     *watched.profiler.lock().unwrap() = Some(ProfilerState {
         tracing: tracing_state,
         tid: tid.to_string(),
@@ -113,6 +144,20 @@ pub(crate) async fn profiler_start_tool(
 ///（PAGE_PROFILER_INCOMPLETE）**不回填**：本地状态与 Chrome 侧大概率已
 /// complete 的事实对齐，避免「超时→回填→重试→再超时」死循环。
 pub(crate) async fn profiler_stop_tool(watched: &Watched, out: &str) -> Result<Value, AppError> {
+    // 占位守卫（R3 对齐 record 的 starting 纪律）：占位期 take→kit Err→回填虽然
+    // 当前恰巧安全（依赖 kit 检查早于一切 await 的实现细节），显式拒绝消除该依赖
+    if watched
+        .profiler
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|p| !p.tracing.active)
+    {
+        return Err(AppError::conflict(
+            "PAGE_PROFILER_ALREADY_ACTIVE",
+            "profiler 启动流程进行中，稍后重试 stop",
+        ));
+    }
     let taken = watched.profiler.lock().unwrap().take();
     let Some(mut state) = taken else {
         return Err(AppError::conflict(

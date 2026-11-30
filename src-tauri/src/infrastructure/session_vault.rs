@@ -10,10 +10,16 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+
+/// tmp 文件名序号（P3 并发双写修复）：stop 主路径与 reconciler 关窗/stop-all
+/// 可对同一实例并发导出，固定 tmp 名会让败者的清理删掉胜者刚 rename 好的导出
+/// （详见 write_instance_export）
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 保险库历史保留代数
 pub const MAX_GENERATIONS: usize = 5;
@@ -236,9 +242,25 @@ pub fn write_instance_export(path: &Path, instance_id: &str, cookies: &[CookieRe
     };
     let bytes = serde_json::to_vec(&export)?;
     let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-    let tmp = path.with_file_name(format!(".{file_name}.tmp"));
-    write_0600(&tmp, &bytes)?;
-    std::fs::rename(&tmp, path)?;
+    // tmp 名带进程内唯一序号（P3 并发双写修复）：固定名下 A 写 tmp → B 截断重写
+    // 同一 tmp → A rename 成功 → B rename ENOENT → B 的失败收尾按路径删
+    // "残留"——删掉的是 A 刚落好的本轮导出，promote 无导出跳过（session cookie
+    // 丢失）。唯一名保证败者只清自己的 tmp
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.tmp",
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    // 唯一 tmp 名失去旧固定名的「下写者截断重写」自愈性——写失败也必须清自己的
+    // 残留（0600 含 Cookie 文件），否则随失败次数永久累积
+    if let Err(e) = write_0600(&tmp, &bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        // 清理自己的 tmp（路径唯一，不会误删并发写者的文件）；错误细节经 #[from] 保留
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 

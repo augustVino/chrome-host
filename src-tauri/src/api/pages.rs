@@ -9,9 +9,10 @@
 //! target 时自动选中；多 target → 409 `PAGE_TAB_AMBIGUOUS`，message 列出全部
 //! targetId 供显式指定（不猜活跃 tab，避免取错页面）。
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::Json;
 use serde::Deserialize;
+use super::query::AppQuery;
 use serde_json::Value;
 
 use crate::error::AppError;
@@ -574,7 +575,7 @@ pub async fn wait(
 pub async fn dialogs(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<DialogsQuery>,
+    AppQuery(q): AppQuery<DialogsQuery>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -697,7 +698,7 @@ pub struct InterceptQuery {
 pub async fn intercept_get(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<InterceptQuery>,
+    AppQuery(q): AppQuery<InterceptQuery>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -979,7 +980,7 @@ pub async fn download_wait(
 pub async fn downloads(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<DownloadsQuery>,
+    AppQuery(q): AppQuery<DownloadsQuery>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page

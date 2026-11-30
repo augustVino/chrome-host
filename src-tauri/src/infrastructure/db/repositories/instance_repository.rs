@@ -171,6 +171,19 @@ impl InstanceRepository {
         Ok(n > 0)
     }
 
+    /// 熔断置 error 的 CAS（P2-9）：仅当行仍处非存活态时置 error。keepAlive 熔断与
+    /// 用户/其它路径 start 并发时，starting/running 不被硬覆盖成 error（UI 闪异常、
+    /// 误导删除预检）；false = 已被抢先拉起，monitor 本轮放弃熔断置位
+    pub fn mark_error_if_not_alive(&self, id: &str) -> Result<bool, AppError> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE instances SET status = 'error', updated_at = ?1 \
+             WHERE id = ?2 AND status NOT IN ('starting', 'running')",
+            params![chrono::Utc::now().timestamp_millis(), id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn delete(&self, id: &str) -> Result<(), AppError> {
         let conn = self.pool.get()?;
         conn.execute("DELETE FROM instances WHERE id = ?1", params![id])?;
@@ -181,6 +194,35 @@ impl InstanceRepository {
         let conn = self.pool.get()?;
         conn.execute("DELETE FROM instances WHERE environment_id = ?1", params![env_id])?;
         Ok(())
+    }
+
+    /// 条件删行（P1-1 竞态修复）：与 keepAlive 自动重启的 `mark_starting` CAS 互斥。
+    /// delete 复查存活后、删行前的窗口内 monitor 可把 stopped 抢成 starting 并 spawn
+    /// Chrome——无条件 DELETE 会把 starting 行删掉，进程 spawn 后 update_runtime 匹配
+    /// 0 行、watcher get 失败 return，产生无主 Chrome（占 CDP/代理端口与 profile）。
+    /// 仅当行仍处非存活态时删除；false = 已被并发 start 抢占，调用方必须响亮 409
+    /// （两侧 CAS 在 SQLite 串行写下必有一方 0 行，不存在双双通过）
+    pub fn delete_if_not_alive(&self, id: &str) -> Result<bool, AppError> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "DELETE FROM instances WHERE id = ?1 AND status NOT IN ('starting', 'running')",
+            params![id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 按 env 条件删行（P1-1 竞态修复）：返回实际删除行数，供 environment_service::delete
+    /// 与预检列表长度比对。无条件按 env 删会把窗口内被 keepAlive 拉起（starting）或并发
+    /// create 的新行一并删掉——注释声称的 FK 防线（envs.delete 被instances 行挡住）会被
+    /// 本删除自身绕过，只能靠行数比对响亮失败
+    pub fn delete_by_env_if_not_alive(&self, env_id: &str) -> Result<usize, AppError> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "DELETE FROM instances WHERE environment_id = ?1 \
+             AND status NOT IN ('starting', 'running')",
+            params![env_id],
+        )?;
+        Ok(n)
     }
 
     /// 所有已登记实例占用的 CDP 端口（含已停止实例——端口保留）
@@ -298,6 +340,73 @@ mod tests {
         }
     }
 
+    /// delete_if_not_alive：非存活态可删；starting/running 被 CAS 拒绝且行保留
+    /// （P1-1：与 keepAlive mark_starting 互斥，删不掉必须让调用方响亮 409）
+    #[test]
+    fn delete_if_not_alive_rejects_alive_rows() {
+        let (_pool, envs, instances) = setup();
+        envs.insert(&Environment {
+            id: "env_a".into(),
+            name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
+            hosts_source_url: None,
+            icon: None,
+            startup_args: None,
+            keep_alive: false,
+            session_capture: Default::default(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        let mut a = sample_instance("env_a", "ins_1", 9222);
+        a.status = InstanceStatus::Stopped;
+        instances.insert(&a).unwrap();
+        assert!(instances.delete_if_not_alive("ins_1").unwrap());
+        assert!(instances.get("ins_1").is_err(), "stopped 行应被删除");
+
+        // starting 行（monitor 抢先 mark_starting 成功的形态）：条件删行必须拒绝
+        let mut b = sample_instance("env_a", "ins_2", 9223);
+        b.status = InstanceStatus::Starting;
+        instances.insert(&b).unwrap();
+        assert!(!instances.delete_if_not_alive("ins_2").unwrap());
+        assert!(instances.get("ins_2").is_ok(), "starting 行必须保留（无主进程防线）");
+
+        let mut c = sample_instance("env_a", "ins_3", 9224);
+        c.status = InstanceStatus::Running;
+        instances.insert(&c).unwrap();
+        assert!(!instances.delete_if_not_alive("ins_3").unwrap());
+    }
+
+    /// delete_by_env_if_not_alive：只删非存活行并返回实际删除数，供与预检列表长度比对
+    #[test]
+    fn delete_by_env_if_not_alive_skips_alive_rows() {
+        let (_pool, envs, instances) = setup();
+        envs.insert(&Environment {
+            id: "env_a".into(),
+            name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
+            hosts_source_url: None,
+            icon: None,
+            startup_args: None,
+            keep_alive: false,
+            session_capture: Default::default(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        let mut stopped = sample_instance("env_a", "ins_1", 9222);
+        stopped.status = InstanceStatus::Stopped;
+        instances.insert(&stopped).unwrap();
+        let mut starting = sample_instance("env_a", "ins_2", 9223);
+        starting.status = InstanceStatus::Starting;
+        instances.insert(&starting).unwrap();
+        assert_eq!(instances.delete_by_env_if_not_alive("env_a").unwrap(), 1);
+        assert!(instances.get("ins_1").is_err(), "stopped 行已删");
+        assert!(instances.get("ins_2").is_ok(), "starting 行不被静默删（409 响亮失败的前提）");
+    }
+
     /// proxy_port 与 cdp_port 同构：insert 往返、update_runtime 可改、used_proxy_ports
     /// 含已停止实例（重启复用端口的前提）
     #[test]
@@ -408,7 +517,7 @@ mod tests {
     }
 
     /// name 唯一约束的仓储层验证：先查后插的预检（name_exists）与
-    /// DB 唯一索引兑底（同环境同名 insert 报错）双路径部到位。
+    /// DB 唯一索引兜底（同环境同名 insert 报错）双路径部到位。
     #[test]
     fn name_roundtrip_uniqueness_and_precheck() {
         let (_pool, envs, instances) = setup();
@@ -454,7 +563,7 @@ mod tests {
         assert!(!instances.name_exists("env_a", "task-2").unwrap());
         assert!(!instances.name_exists("env_b", "task-1").unwrap());
 
-        // 兑底：同环境同名 insert 被唯一索引拒绝（以 Sqlite 唯一约束错误形态上抛，
+        // 兜底：同环境同名 insert 被唯一索引拒绝（以 Sqlite 唯一约束错误形态上抛，
         // 409 语义映射在 service 层）；两个 NULL name 共存合法已由 ins_2 覆盖
         let mut dup = sample_instance("env_a", "ins_3", 9224);
         dup.name = Some("task-1".into());

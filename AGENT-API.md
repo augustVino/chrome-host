@@ -201,7 +201,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 
 `name`（可选实例名）：trim 后 1-64 字符（按字符计）、不允许纯空白与控制字符，
 否则 `400 INVALID_REQUEST`；**同环境内唯一**（可空的 NULL 不参与唯一约束），
-重名 → `409 INSTANCE_NAME_CONFLICT`（先查后插 + DB 唯一索引兑底，并发安全）。
+重名 → `409 INSTANCE_NAME_CONFLICT`（先查后插 + DB 唯一索引兜底，并发安全）。
 多任务并行时建议命名，便于按任务锚定实例（CLI 支持按 name 引用）。
 
 实例对象：
@@ -314,7 +314,7 @@ base64 + `encoding: "base64"`，HAR 惯例）；`_meta.uncollected` 逐行声明
 `press`/`hover`/`scroll`/`drag`/`select`/`check`/`tap` 消费引用或 CSS 选择器
 （v0.7+：input 族内核 = browser_kit interaction——settle + actionability
 全开 + 对话框竞速），`wait` 轮询等待（我方自有实现），`dialogs` 读自动应答的
-对话框日志；`eval`/`html`/`clickxy`/`loadall`/`type` 为兑底五件；`navigate`/`back`/`forward`/`reload` 为导航
+对话框日志；`eval`/`html`/`clickxy`/`loadall`/`type` 为兜底五件；`navigate`/`back`/`forward`/`reload` 为导航
 四件套（page session 内导航/历史回退/重载，保留历史——实例级 `navigate`
 的 new+close 组合近似会丢历史，保留给 GUI）。连接惰性建立（实例首次 page
 命令时），与常驻诊断连接互不干扰；仅对运行中实例可用（否则 `409

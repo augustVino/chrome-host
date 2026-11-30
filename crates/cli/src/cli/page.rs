@@ -2099,7 +2099,9 @@ fn diff_shot_out(resp: &serde_json::Value, out: &OutputCtx, out_path: Option<&st
 /// → pretty JSON 多行串；其余命令 result 恒为字符串。
 fn result_line(resp: &serde_json::Value) -> String {
     match resp.get("result") {
-        Some(serde_json::Value::String(s)) => s.clone(),
+        // 字符串结果内嵌页面元素名（click/fill 的 subject）——字段级清洗；
+        // 对象/数组分支是 pretty JSON（主产物），清洗会把它变非法 JSON
+        Some(serde_json::Value::String(s)) => crate::cli::output::sanitize_line(s),
         Some(v @ serde_json::Value::Object(_) | v @ serde_json::Value::Array(_)) => {
             serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
         }
@@ -2122,7 +2124,11 @@ fn dialogs_seen_note(resp: &serde_json::Value) -> Option<String> {
             format!(
                 "{}: {}",
                 e.get("type").and_then(|v| v.as_str()).unwrap_or("?"),
-                truncate(e.get("message").and_then(|v| v.as_str()).unwrap_or(""), 60)
+                // message 是页面对话框文本（页面可控），字段级清洗
+                crate::cli::output::sanitize_line(&truncate(
+                    e.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+                    60,
+                ))
             )
         })
         .collect();
@@ -2364,7 +2370,13 @@ fn download_wait_text(resp: &serde_json::Value) -> String {
     let name = resp.get("fileName").and_then(|v| v.as_str()).unwrap_or("?");
     let bytes = resp.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
     let path = resp.get("filePath").and_then(|v| v.as_str()).unwrap_or("");
-    let mut line = format!("Downloaded \"{name}\" ({bytes} bytes) → {path}");
+    // 文件名/路径页面可控（suggestedFilename），字段级清洗
+    let mut line = format!(
+        "Downloaded \"{}\" ({} bytes) → {}",
+        crate::cli::output::sanitize_line(name),
+        bytes,
+        crate::cli::output::sanitize_line(path)
+    );
     if !resp
         .get("verified")
         .and_then(|v| v.as_bool())
@@ -2384,7 +2396,15 @@ fn dialogs_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
     if out.quiet {
         return PageOut::Quiet(
             rows.iter()
-                .map(|r| r.cells.join("\t"))
+                .map(|r| {
+                    // 逐列清洗（message 列页面可控）：分隔符 \t/\n 由 join 控制，
+                    // 字段内控制符被中和——整行清洗会把分隔符当内容（P1 回归）
+                    r.cells
+                        .iter()
+                        .map(|c| crate::cli::output::sanitize_line(c))
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
@@ -2406,7 +2426,14 @@ fn downloads_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
     if out.quiet {
         return PageOut::Quiet(
             rows.iter()
-                .map(|r| r.cells.join("\t"))
+                .map(|r| {
+                    // 逐列清洗（FILE 列来自页面 suggestedFilename）
+                    r.cells
+                        .iter()
+                        .map(|c| crate::cli::output::sanitize_line(c))
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
                 .collect::<Vec<_>>()
                 .join("\n"),
         );

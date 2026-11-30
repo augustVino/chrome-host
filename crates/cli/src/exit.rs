@@ -72,10 +72,10 @@ const RUNTIME_ERROR_CODES: &[&str] = &[
     "PAGE_RAW_FAILED",
     "CDP_COMMAND_FAILED",
     // page profiler stop 事件流溢出（504）：trace 不完整的运行时故障，本地状态
-    // 已终结不回填——与 PAGE_TOOL_TIMEOUT 同族，不落 GENERAL 兑底
+    // 已终结不回填——与 PAGE_TOOL_TIMEOUT 同族，不落 GENERAL 兜底
     "PAGE_PROFILER_INCOMPLETE",
     // 登录态文件层固化失败（母本自我固化 / 从实例固化时换名回滚、复制 IO 失败）：
-    // 运行时故障而非内部错误，与 INSTANCE_START_FAILED 同族，不落 GENERAL 兑底
+    // 运行时故障而非内部错误，与 INSTANCE_START_FAILED 同族，不落 GENERAL 兜底
     "PROFILE_SNAPSHOT_FAILED",
 ];
 
@@ -383,7 +383,7 @@ mod tests {
                 api(409, "PAGE_DOWNLOAD_TIMEOUT"),
                 ExitCode::RUNTIME,
             ),
-            // —— page 控制族：5xx 运行时码表（非 GENERAL 兑底）——
+            // —— page 控制族：5xx 运行时码表（非 GENERAL 兜底）——
             (
                 "500 PAGE_DISPATCH_FAILED（Input 派发失败，附 effect_state）",
                 api(500, "PAGE_DISPATCH_FAILED"),
@@ -399,7 +399,7 @@ mod tests {
                 api(500, "PAGE_DOWNLOAD_FAILED"),
                 ExitCode::RUNTIME,
             ),
-            // —— 登录态：固化失败按运行时码表归类（非 GENERAL 兑底）；409 族按 status ——
+            // —— 登录态：固化失败按运行时码表归类（非 GENERAL 兜底）；409 族按 status ——
             (
                 "500 PROFILE_SNAPSHOT_FAILED（登录态文件层固化失败）",
                 api(500, "PROFILE_SNAPSHOT_FAILED"),
