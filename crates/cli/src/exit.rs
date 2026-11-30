@@ -68,6 +68,9 @@ const RUNTIME_ERROR_CODES: &[&str] = &[
     // 终态严格区分；后者 409 走 status 分支 → 5，无需入表）
     "PAGE_DOWNLOAD_FAILED",
     "CDP_COMMAND_FAILED",
+    // 登录态文件层固化失败（母本自我固化 / 从实例固化时换名回滚、复制 IO 失败）：
+    // 运行时故障而非内部错误，与 INSTANCE_START_FAILED 同族，不落 GENERAL 兑底
+    "PROFILE_SNAPSHOT_FAILED",
 ];
 
 /// 预留的「资源已存在」错误码后缀：命中即 → 4，优先级高于 status 分支
@@ -388,6 +391,17 @@ mod tests {
             (
                 "500 PAGE_DOWNLOAD_FAILED（下载终态失败/取消/被拒）",
                 api(500, "PAGE_DOWNLOAD_FAILED"),
+                ExitCode::RUNTIME,
+            ),
+            // —— 登录态：固化失败按运行时码表归类（非 GENERAL 兑底）；409 族按 status ——
+            (
+                "500 PROFILE_SNAPSHOT_FAILED（登录态文件层固化失败）",
+                api(500, "PROFILE_SNAPSHOT_FAILED"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "409 SESSION_CAPTURE_FAILED（来源无登录数据 / 实例无导出）",
+                api(409, "SESSION_CAPTURE_FAILED"),
                 ExitCode::RUNTIME,
             ),
             (

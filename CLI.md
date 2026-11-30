@@ -126,7 +126,7 @@ env_d4285b49-...
 | 2 | 参数错误 | clap 解析失败、`--json --quiet` 互斥、非 TTY 危险操作缺 `--yes`、本地校验失败（如 `instance open` 的 URL 缺协议） |
 | 3 | 资源不存在 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` 等 404 族（含 page 族 `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND`） |
 | 4 | 资源已存在 | 预留（服务端当前无此码，映射规则先行） |
-| 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_NAV_FAILED`；`PROXY_PORT_UNAVAILABLE` 的两种形态——500 bind 失败 / 409 与上游代理端口冲突——**均 exit 5**） |
+| 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`SESSION_CAPTURE_FAILED`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PROFILE_SNAPSHOT_FAILED`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_NAV_FAILED`；`PROXY_PORT_UNAVAILABLE` 的两种形态——500 bind 失败 / 409 与上游代理端口冲突——**均 exit 5**） |
 | 6 | 权限拒绝 | `EXTENSION_SYSTEM_LOCKED`（内置扩展锁定） |
 | 7 | 请求校验失败 | 400 族（`INVALID_REQUEST`、`HOSTS_SOURCE_INVALID`、`CHROME_PATH_INVALID`、`UPSTREAM_PROXY_INVALID` 等）与 422 族（page 族 `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_TARGET_NOT_FILLABLE`） |
 | 8 | 服务不可达 | Agent API 连接拒绝 / 连接超时（桌面应用未运行） |
@@ -165,11 +165,11 @@ Error: [EXTENSION_SYSTEM_LOCKED] 系统扩展不可禁用（HTTP 403）
 | `env get <ID>` | 环境详情 |
 | `env create <NAME> [--hosts-source-type <local\|remote>] [--hosts-url <URL>] [--hosts-text <TEXT>\|--hosts-file <PATH>] [--icon <PATH>] [--session-capture <off\|first-login\|always>]` | 创建环境（**创建即校验** hosts 源：remote 拉一次、local 解析一次，不合法拒绝）。`--hosts-url`（0.8.0 改名，原 `--hosts-source-url`）；local 源二选一 `--hosts-text`/`--hosts-file`；session-capture 身份层回写策略（默认 first-login：首个实例退出时保存登录态） |
 | `env update <ID> [--name] [--hosts-source-type] [--hosts-url] [--hosts-text\|--hosts-file] [--icon] [--startup-args] [--keep-alive <true\|false>] [--session-capture <off\|first-login\|always>]` | 部分更新：只更新传入的 flag；可空字段的**空串 = 显式置空**（如 `--hosts-url ""`） |
-| `env delete <ID> [--yes]` | 删除环境。有运行中实例时自动 stop-all 后删除（`--yes` 直接执行；交互模式会二次确认） |
+| `env delete <ID> [--yes]` | 删除环境。有运行中实例时自动 stop-all 后删除（`--yes` 直接执行；交互模式会二次确认）。stop-all 串行停止每个实例且含登录态保存，多实例 + 大 profile 时可能耗时数十秒到分钟 |
 | `env activity <ID> [--limit <N>]` | 环境活动事件流（TIME/LEVEL/EVENT/TARGET/MESSAGE；`--limit` 1–200，越界由服务端 clamp） |
 | `env status <ID>` | 环境实例状态计数（total/running/starting/stopped/error） |
 | `env session <ID>` | 会话身份层状态：策略/当前代/来源实例/Cookie 数/历史代（回滚现测面） |
-| `env session-restore <ID> <GEN>` | 回滚 Cookie 保险库到指定历史代（代号用 `env session` 查；仅回滚 Cookie 层，文件快照保留当前） |
+| `env session-restore <ID> <GEN>` | 回滚 Cookie 保险库到指定历史代（代号用 `env session` 查；仅回滚 Cookie 层，文件快照保留当前）。可能与在途的登录态保存串行，耗时数十秒属正常 |
 | `env hosts refresh <ENV_ID>` | 重拉 remote 源 hosts 并热更新带代理的运行中实例（返回 rules 数、updatedInstances、skippedInstances——后者是启动时无 hosts、需 `instance restart` 的实例）；local 源 → 400 exit 7 |
 
 ```bash
@@ -199,7 +199,7 @@ chrome-host env delete <id> --yes
 | `instance screenshot <ID\|NAME> [--out <path>]` | 当前页面 png（base64 解码 + PNG 魔数校验后写文件，缺省 `<id>.png`；`--json` 输出响应原样） |
 | `instance har <ID\|NAME> [--out <path>]` | 请求环生成 HAR 1.2（缺省写 `<id>.har`；`--json` 输出文档原样） |
 | `instance create <ENV_ID> [--name <NAME>]` | 创建并启动；`--name` 可选（1-64 字符，同环境唯一，重名 → 409 exit 5）。读操作族用 30s 超时，本命令**无总超时**（容忍首次拉起 Chrome） |
-| `instance start <ID\|NAME>` / `instance stop <ID\|NAME>` | 启动已停止实例 / 优雅停止。`start`/`restart` 同样无总超时 |
+| `instance start <ID\|NAME>` / `instance stop <ID\|NAME>` | 启动已停止实例 / 优雅停止。`stop` **返回即代表登录态已按策略处理完毕**（服务端等实例 Cookie 导出 + profile 文件固化完成，大 IndexedDB 可达数十秒；随后的 start / delete 会等待进行中的保存），与 `start` / `restart` 同为无 30s 限制的长请求 |
 | `instance restart <ID\|NAME>` | 停止再启动（hosts 重新拉取最新） |
 | `instance open <ID\|NAME> <URL>` | 新开标签页导航到 URL。**仅 http/https**，缺协议在本地即拒绝（exit 2，不发请求） |
 | `instance tabs <ID\|NAME>` | 当前标签页列表（每项 id/type/title/url，tabId 供 navigate 使用） |
@@ -336,13 +336,13 @@ chrome-host extension disable <ext_id>     # 只影响之后启动的实例
 
 ### login-profile — 登录态生命周期
 
-环境级登录态快照。**主路径 = 实例即登录源**：实例里人工登录 → 关闭实例 → 自动保存 → 该环境 `instance create` 自动克隆。`capture` 用于显式固化（`--from` 从指定已停止实例；0.3.0 起母本 `launch` 登录浏览器子系统已移除，breaking）。`capture` 仅在**覆盖已有快照**（snapshotVersion > 0）时要求确认，`reset` 总是确认（非 TTY 缺 `--yes` → exit 2）；快照操作进行中或遗留登录浏览器运行中返回 409 `PROFILE_IN_USE`（exit 5）。
+环境级登录态快照。**主路径 = 实例即登录源**：实例里人工登录 → 关闭实例 → 自动保存 → 该环境 `instance create` 自动克隆。`capture` 用于显式固化（`--from` 从指定已停止实例；0.3.0 起母本 `launch` 登录浏览器子系统已移除，breaking）。**无 `--from` 的传统 `capture` 是母本自我固化（不产生新登录态，兼容保留，不推荐）**：母本为空 / 从未保存过时返回 409 `SESSION_CAPTURE_FAILED`，不改任何状态——不会把空母本标成 ready。`capture` 仅在**覆盖已有快照**（snapshotVersion > 0）时要求确认，`reset` 总是确认（非 TTY 缺 `--yes` → exit 2）；快照操作进行中或遗留登录浏览器运行中返回 409 `PROFILE_IN_USE`（exit 5）。`capture --from` / `reset` 含 profile 文件复制与母本固化，可能耗时数十秒。
 
 | 命令 | 说明 |
 |---|---|
 | `login-profile list` | 全部环境登录态（environmentName / status / snapshotVersion / instancesUsing） |
-| `login-profile get <ENV_ID>` | 单环境登录态视图（登录浏览器运行中时附 cdpPort，即自动化登录入口） |
-| `login-profile capture <ENV_ID> [--from <INS_ID>] [--yes]` | 捕获登录态快照（覆盖已有快照时确认）。`--from` 从指定**已停止实例**捕获（实例即登录源，推荐路径） |
+| `login-profile get <ENV_ID>` | 单环境登录态视图（status / snapshotVersion / instancesUsing / lastCapturedAt） |
+| `login-profile capture <ENV_ID> [--from <INS_ID>] [--yes]` | 捕获登录态快照。`--from` 从指定**已停止实例**捕获（实例即登录源，推荐路径；复制实例 profile，大 IndexedDB 可达数十秒）。无 `--from` 为传统母本捕获：**母本自我固化，不产生新登录态**（兼容保留；母本为空 → 409 `SESSION_CAPTURE_FAILED`，exit 5），仅 snapshotVersion > 0 时确认 |
 | `login-profile reset <ENV_ID> [--yes]` | 清空登录态快照（总是确认） |
 
 ### settings — 全局设置
@@ -397,10 +397,10 @@ ENV_ID=$(chrome-host env list --json | jq -r '.[] | select(.name=="staging") | .
 INS_ID=$(chrome-host instance create "$ENV_ID" --quiet)
 WS=$(chrome-host instance cdp "$INS_ID" --json | jq -r .webSocketUrl)
 
-# 2.5（可选）需要登录态的环境：实例里人工登录后关闭实例即自动保存，
-#        之后该环境 create 的实例自动克隆登录态（first-login 默认策略）
+# 2.5（可选）需要登录态的环境：实例里人工登录后关闭实例即自动保存（first-login 默认策略），
+#        之后该环境 create 的实例自动克隆登录态；无需任何 capture 命令
 # chrome-host env session "$ENV_ID"   # 查看当前代/Cookie 数
-# chrome-host login-profile capture "$ENV_ID" --yes
+# 快照过期需固化基准时：chrome-host login-profile capture "$ENV_ID" --from "$INS_ID" --yes   # 实例须已停止
 
 # 3. 交给自动化（Playwright 连接 CDP）
 playwright --browser "cdp://$WS" ...

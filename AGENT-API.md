@@ -148,6 +148,8 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 
 ### `POST /api/v1/environments/{id}/stop-all` — 停止全部运行中实例
 
+串行停止该环境全部运行中实例（单实例 stop 语义：每个实例返回前完成登录态保存；多实例 + 大 profile 时可能耗时数分钟）。
+
 ```json
 { "environmentId": "env_...", "stopped": ["ins_a", "ins_b"] }
 ```
@@ -160,8 +162,8 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 |---|---|
 | `GET /api/v1/login-profiles` | 全部快照列表（含环境名，供列表页） |
 | `GET /api/v1/environments/{id}/login-profile` | 单环境视图（惰性建行，从未配置过也返回） |
-| `POST /api/v1/environments/{id}/login-profile/capture` | 捕获快照。**登录浏览器必须已关闭**，运行中 → `409 PROFILE_IN_USE`；可选 body `{ "fromInstanceId": "ins_..." }` 从指定**已停止实例**捕获（实例即登录源，推荐路径） |
-| `POST /api/v1/environments/{id}/login-profile/reset` | 清空身份层两层（Cookie 保险库含历史 + 文件快照，回到 not_configured）。遗留登录浏览器运行中 → `409 PROFILE_IN_USE`（校验先于任何清空动作） |
+| `POST /api/v1/environments/{id}/login-profile/capture` | 捕获快照。**登录浏览器必须已关闭**，运行中 → `409 PROFILE_IN_USE`；可选 body `{ "fromInstanceId": "ins_..." }` 从指定**已停止实例**捕获（实例即登录源，推荐路径）。无 body 的传统捕获 = 母本自我固化（不产生新登录态，兼容保留）：来源无登录数据（母本为空 / 不存在）→ `409 SESSION_CAPTURE_FAILED`，不改任何状态。含 profile 文件复制，可能耗时数十秒 |
+| `POST /api/v1/environments/{id}/login-profile/reset` | 清空身份层两层（Cookie 保险库含历史 + 文件快照，回到 not_configured）。遗留登录浏览器运行中 → `409 PROFILE_IN_USE`（校验先于任何清空动作）。先清文件层再清保险库：中途失败时报错且保险库不会被半清 |
 | `GET /api/v1/environments/{id}/session` | 会话身份层状态：策略（off/first-login/always）/当前代/来源实例/Cookie 数/历史代列表 |
 | `POST /api/v1/environments/{id}/session/restore` | 回滚 Cookie 保险库到历史代：body `{ "generation": <n> }`。不存在 → `404 SESSION_GENERATION_NOT_FOUND`；仅回滚 Cookie 层，文件快照保留当前 |
 
@@ -185,7 +187,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 | `GET /api/v1/instances` | **全量实例列表**（v0.1.5+）：`Instance` 平铺 + `environmentName` |
 | `GET /api/v1/instances/{id}` | 详情 |
 | `POST /api/v1/instances/{id}/start` | 启动已停止实例（重复 start → `409 INSTANCE_ALREADY_RUNNING`；hosts 重新拉取） |
-| `POST /api/v1/instances/{id}/stop` | 优雅停止（SIGTERM→等待→兜底） |
+| `POST /api/v1/instances/{id}/stop` | 优雅停止（SIGTERM→等待→兜底）。**返回即代表登录态已按策略处理完毕**（terminate 前导出实例 Cookie，terminate 后按 `sessionCapture` 策略固化文件层 + 写保险库，含 profile 文件复制，大 IndexedDB 可达数十秒）；随后的 start / restart / delete 会等待进行中的保存，不会与它竞争。崩溃 / 导出失败路径按策略判定后跳过，不算错误 |
 | `POST /api/v1/instances/{id}/restart` | stop + start |
 | `POST /api/v1/instances/{id}/focus` | 唤出窗口（CDP 激活优先，回退平台 API；未运行 → 409） |
 | `DELETE /api/v1/instances/{id}` | 删除（运行中 → `409 INSTANCE_ALREADY_RUNNING`，须先 stop；清理 profile 目录） |
@@ -730,7 +732,8 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 404 | `NETWORK_BODY_NOT_FOUND` | body 分页读：requestId 不在诊断环内（可能被环容量挤出，或实例/应用重启；环为进程内态） |
 | 409 | `NETWORK_BODY_UNAVAILABLE` | body 分页读：条目在环内但 bodyState 不可读（mime/timeout/no-data/not-text/not-finished/redact-failed/evicted） |
 | 409 | `PROFILE_IN_USE` | 快照操作进行中，或遗留登录浏览器（旧版本 launch 遗留）运行中 |
-| 409 | `SESSION_CAPTURE_FAILED` | 从实例捕获登录态失败（实例目录无导出文件，或导出 Cookie 为空） |
+| 409 | `SESSION_CAPTURE_FAILED` | 从实例捕获登录态失败（实例目录无导出文件，或导出 Cookie 为空）；或来源无登录数据（传统 capture 的母本为空 / 不存在，实例 profile 无白名单文件） |
+| 500 | `PROFILE_SNAPSHOT_FAILED` | 登录态文件层固化失败：复制 / 临时目录 IO 失败（已回滚，母本维持固化前状态），或遗留登录浏览器未能退出 |
 | 404 | `SESSION_GENERATION_NOT_FOUND` | session/restore 目标历史代不存在 |
 | 400 | `PAGE_KEY_UNKNOWN` | page press 键名不认识（支持命名键/单字符/组合键） |
 | 404 | `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND` | page 族：tab 路由未命中 / @eN 引用不在上次 snap 表 / 选择器未命中 |

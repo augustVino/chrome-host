@@ -22,7 +22,7 @@ features:
     details: 环境 = 一份配置（hosts 源 / keepAlive / 启动参数）；实例 = 独立 user-data-dir + CDP 端口的一次隔离运行，互不串扰。
   - icon: 🔑
     title: 登录态快照
-    details: 母本浏览器登录一次、捕获快照，之后创建的每个实例自动克隆登录态；快照可刷新、可重置。
+    details: 实例即登录源：在实例里登录一次、关闭实例自动保存（含 session cookie），之后创建的每个实例启动时自动克隆登录态；可回滚 Cookie 层历史代、可重置。
   - icon: 🌐
     title: hosts 注入
     details: 实例启动时从 hosts 配置源现拉最新配置，由实例本地正向代理（--proxy-server）查表映射，支持热更新，不改系统 hosts。
