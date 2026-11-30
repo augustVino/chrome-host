@@ -19,7 +19,7 @@ curl -s --max-time 3 "$BASE/environments" >/dev/null || { echo "Agent API 未就
 
 echo "[0/10] 内核状态 + MCP"
 KS=$(curl -s "$BASE/kernel/status" | jqpy "d['version'] if d.get('found') else ''")
-[ -n "$KS" ] && ok "kernel/status: 系统 Chrome $KS（$(curl -s "$BASE/kernel/status" | jqpy "d['source']")）" || bad "kernel/status 未找到 Chrome"
+[ -n "$KS" ] && ok "kernel/status: 系统 Chrome ${KS}（$(curl -s "$BASE/kernel/status" | jqpy "d['source']")）" || bad "kernel/status 未找到 Chrome"
 # MCP over Streamable HTTP：initialize 握手（响应为 SSE 帧，提取 data 行）
 MCP_NAME=$(curl -s -X POST http://127.0.0.1:17890/mcp -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' | python3 -c "
