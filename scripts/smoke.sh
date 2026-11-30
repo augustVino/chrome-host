@@ -72,6 +72,13 @@ check "$NSYS" "1" "内置 system 扩展种子（environment-label；net-rules/pa
 # 按任意路径注册非法目录应 400（服务端校验 manifest）
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/extensions" -H 'content-type: application/json' -d '{"path":"/nonexistent/ext-dir"}')
 check "$CODE" "400" "非法路径注册 → 400"
+# 同目录重复注册 → 409 EXTENSION_ALREADY_EXISTS（I 域契约，exit 4 的服务端来源）
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/extensions" -H 'content-type: application/json' -d "{\"path\":\"${EXT_DIR}\"}")
+check "$CODE" "409" "同目录重复注册 → 409"
+# 清理注册项（不清理会在列表里累积为 invalid：临时目录随运行结束被删）
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/extensions/$EXT_ID")
+check "$CODE" "200" "移除冒烟扩展注册（不残留）"
+rm -rf "${EXT_DIR}"
 
 echo "[3/10] 创建 Instance（hosts 现拉注入）"
 INS=$(curl -s --max-time 900 -X POST "$BASE/environments/$ENV_ID/instances")
