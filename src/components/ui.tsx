@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { gsap, useGSAP } from '../motion/gsap';
-import { qMode } from '../motion/quality';
+import { qMode, AMB } from '../motion/quality';
 import { Icon } from './icons';
 
 export { StatusDot } from './StatusDot';
@@ -118,7 +118,7 @@ export function Field({ label, children, hint }: { label: string; children: Reac
 
 export const inputCls = 'input';
 
-/** 空态：描边环 + 轨道光点循环（SVG 内联，无外部资源） */
+/** 空态：描边环 + 轨道光点循环（SVG 内联，无外部资源；光点公转挂 AMB，失焦 / 隐藏时暂停） */
 export function EmptyState({ title, desc, action }: { title: string; desc: string; action?: ReactNode }) {
   const ref = useRef<SVGSVGElement>(null);
   useGSAP(
@@ -128,12 +128,12 @@ export function EmptyState({ title, desc, action }: { title: string; desc: strin
       const ring = svg.querySelector('.e-ring');
       const orb = svg.querySelector('.e-orb');
       gsap.fromTo(ring, { drawSVG: '0%' }, { drawSVG: '100%', duration: 1.2, ease: 'power2.inOut' });
-      gsap.to(orb, {
+      AMB.to(orb, {
         motionPath: { path: ring as SVGPathElement, align: ring as SVGPathElement, alignOrigin: [0.5, 0.5] },
         duration: 6,
         repeat: -1,
         ease: 'none',
-      });
+      }, 0);
     },
     { scope: ref },
   );

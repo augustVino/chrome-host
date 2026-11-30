@@ -136,9 +136,17 @@ function Shell() {
   const [shown, setShown] = useState(location);
 
   useEffect(() => {
+    let alive = true;
     let unlisten: (() => void) | undefined;
-    initEvents().then((fn) => (unlisten = fn));
-    return () => unlisten?.();
+    // initEvents 是 async：resolve 时组件可能已卸载（StrictMode 双挂载），已卸载则立即解绑，否则监听泄漏
+    initEvents().then((fn) => {
+      if (alive) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
   }, [initEvents]);
 
   // 启动静默检查更新：6h 间隔；发现新版 Toast 提示去 Settings 安装；失败静默
@@ -155,7 +163,8 @@ function Shell() {
     const t = setInterval(() => {
       const s = useStore.getState();
       s.fetchEnvs();
-      Object.keys(s.instancesByEnv).forEach((id) => s.fetchInstances(id));
+      // 遍历全部环境（与 Popover / refreshAll 同构）：首拉失败的环境在 instancesByEnv 没有 key，只遍历已有 key 会导致它永远不被重试
+      s.envs.forEach((e) => s.fetchInstances(e.id));
     }, 3000);
     return () => clearInterval(t);
   }, []);
