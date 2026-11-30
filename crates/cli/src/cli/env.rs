@@ -367,14 +367,11 @@ fn hosts_source_type_label(env: &Environment) -> &'static str {
     hosts_source_type_label_inner(hosts_source_type(env))
 }
 
-/// 服务端类型缺省（旧服务端无 hostsSourceType 字段）时按 url 有无推导，
-/// 与 Create 的兼容推导（传了 url → remote，否则 local）同一规则，两处不漂移。
+/// 服务端类型缺省（旧服务端无 hostsSourceType 字段）时恒按 remote 显示：服务端 `HostsSourceType::default()`
+/// 与 DB 列默认都是 remote，且该列与 `HostsSourceType::Local` 同一提交引入——旧服务端不存在 local
+/// 环境。此前按 url 有无推导（无 url → local）会让存量 remote 环境显示成与服务端相反的类型
 fn hosts_source_type(env: &Environment) -> HostsSourceType {
-    env.hosts_source_type.unwrap_or(if env.hosts_source_url.is_some() {
-        HostsSourceType::Remote
-    } else {
-        HostsSourceType::Local
-    })
+    env.hosts_source_type.unwrap_or(HostsSourceType::Remote)
 }
 
 fn hosts_source_type_label_inner(kind: HostsSourceType) -> &'static str {
@@ -657,4 +654,44 @@ fn session_restore(
         serde_json::to_value(&s).expect("纯数据 DTO 的序列化不会失败"),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_with(type_: Option<HostsSourceType>, url: Option<&str>) -> Environment {
+        Environment {
+            id: "env_1".into(),
+            name: "e".into(),
+            hosts_source_type: type_,
+            hosts_local_text: None,
+            hosts_source_url: url.map(str::to_string),
+            icon: None,
+            startup_args: None,
+            keep_alive: false,
+            session_capture: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// 旧服务端（无 hostsSourceType 字段）的环境必然是 remote：服务端 default 与 DB 列默认
+    /// 都是 remote，local 变体与该列同一提交引入。此前按 url 有无推导，存量 remote 环境
+    /// （url 为空）会被显示成 local——与服务端相反（F-B-07）
+    #[test]
+    fn missing_type_falls_back_to_remote() {
+        let no_url = env_with(None, None);
+        assert_eq!(hosts_source_type(&no_url), HostsSourceType::Remote);
+        assert_eq!(hosts_source_type_label(&no_url), "remote", "env get 行按 remote 显示");
+        assert_eq!(hosts_source_label(&no_url), "-", "未配源 list 列仍为 -");
+        let with_url = env_with(None, Some("http://cfg.example.com/hosts"));
+        assert_eq!(hosts_source_label(&with_url), "remote", "有 url 的 remote 不退化为 -");
+
+        // 新服务端显式类型不受影响
+        let local = env_with(Some(HostsSourceType::Local), None);
+        assert_eq!(hosts_source_type_label(&local), "local");
+        let unknown = env_with(Some(HostsSourceType::Unknown), Some("http://x/hosts"));
+        assert_eq!(hosts_source_label(&unknown), "-", "Unknown 保留给服务端未来新增类型");
+    }
 }

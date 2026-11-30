@@ -28,6 +28,8 @@ export interface HostsRefreshResult {
   environmentId: string;
   rules: number;
   updatedInstances: string[];
+  /** 启动时环境无 hosts、未挂代理的存活实例：新规则对它们不生效，需重启才吃到（旧版应用无此字段） */
+  skippedInstances?: string[];
 }
 
 export type InstanceStatus =

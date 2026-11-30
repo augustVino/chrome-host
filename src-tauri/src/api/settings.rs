@@ -44,6 +44,13 @@ pub async fn put(
     // 设置先落库——库里记着一个没生效的上游，重启后还会按它拉 hosts；存失败则切回旧值，
     // 保证「库里的 = 运行中的」始终成立。保存即切出口（运行中实例的新连接 + 之后的主机拉取）
     let upstream_changed = body.upstream_proxy.is_some();
+    // 旧值快照必须在切换之前取：update() 会把新值写进库，失败后再读 get() 拿到的是新值，
+    // 「回滚」就变成了再 apply 一遍新值
+    let prev_upstream = if upstream_changed {
+        state.settings_service.get().map(|s| s.upstream_proxy)?
+    } else {
+        String::new()
+    };
     if let Some(raw) = &body.upstream_proxy {
         state.instance_service.apply_upstream_proxy(raw)?;
     }
@@ -60,8 +67,7 @@ pub async fn put(
         Ok(v) => v,
         Err(e) => {
             if upstream_changed {
-                let prev = state.settings_service.get().map(|s| s.upstream_proxy).unwrap_or_default();
-                if let Err(re) = state.instance_service.apply_upstream_proxy(&prev) {
+                if let Err(re) = state.instance_service.apply_upstream_proxy(&prev_upstream) {
                     tracing::warn!("[settings] 保存失败后回滚上游代理出错（忽略）: {re}");
                 }
             }

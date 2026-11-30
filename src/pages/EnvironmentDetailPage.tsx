@@ -58,7 +58,13 @@ function HostsMappingCard({ env, hostsCount, onSaved }: { env: Environment; host
     setRefreshing(true);
     try {
       const r = await api.refreshHosts(env.id);
-      showToast('ok', `已刷新 ${r.rules} 条映射，热更新 ${r.updatedInstances.length} 个实例`);
+      // 被跳过的实例（启动时无 hosts）必须让用户看见：否则会误以为全部实例都已吃到新规则
+      const skipped = r.skippedInstances?.length ?? 0;
+      showToast(
+        'ok',
+        `已刷新 ${r.rules} 条映射，热更新 ${r.updatedInstances.length} 个实例` +
+          (skipped > 0 ? `，${skipped} 个实例启动时无 hosts 需重启` : ''),
+      );
       onSaved();
     } catch (e) {
       showToast('err', errorText(e));

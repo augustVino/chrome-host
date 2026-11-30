@@ -117,13 +117,19 @@ pub fn is_valid_ip(value: &str) -> bool {
     value.parse::<std::net::Ipv4Addr>().is_ok() || value.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
-/// 剔除系统/回环地址：注入会把实例内 localhost 等劫持到错误地址
+/// 剔除系统/回环地址：注入会把实例内 localhost 等劫持到错误地址。
+/// 按解析后的地址判定而非字符串前缀：`::ffff:127.0.0.1`（IPv4-mapped IPv6 回环）、`::`（unspecified）
+/// 此前都能绕过 `127.` / `::1` 前缀匹配入表。私网段（10./192.168./fc00::/7 等）继续放行——
+/// 内网映射正是 hosts 注入的用途；multicast 不扩大语义
 fn is_system_ip(ip: &str) -> bool {
-    ip == "::1"
-        || ip == "0.0.0.0"
-        || ip == "255.255.255.255"
-        || ip.starts_with("127.")
-        || ip.starts_with("fe80:")
+    if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
+        return v4.is_loopback() || v4.is_unspecified() || v4.is_broadcast() || v4.is_link_local();
+    }
+    ip.parse::<std::net::Ipv6Addr>().is_ok_and(|v6| match v6.to_ipv4_mapped() {
+        // IPv4-mapped（::ffff:a.b.c.d）按内嵌的 IPv4 判定，与直写 IPv4 同一副除标准
+        Some(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_broadcast() || v4.is_link_local(),
+        None => v6.is_loopback() || v6.is_unspecified() || v6.is_unicast_link_local(),
+    })
 }
 
 /// hostsSourceUrl 合法性：任意 http(s) URL（响应体按 hosts 文本格式解析）。
@@ -144,7 +150,13 @@ mod tests {
 10.1.1.2  a.internal.com               # 同名后者覆盖
 # 被剔除的条目
 127.0.0.1  danger.com
+::ffff:127.0.0.1  mapped.test
+0:0:0:0:0:ffff:7f00:1  mapped-hextet.test
 0.0.0.0    ads.com
+::    unspecified.test
+::ffff:0.0.0.0  mapped-unspecified.test
+255.255.255.255  broadcast.test
+169.254.1.1  linklocal-v4.test
 localhost  mine.com
 10.1.1.3  localhost
 bad_ip     x.com
@@ -162,6 +174,13 @@ bad_ip     x.com
         assert!(!json.contains("ads.com"));
         assert!(!json.contains("mine.com"));
         assert!(!json.contains("x.com"));
+        // IPv4-mapped IPv6 回环 / unspecified：此前按字符串前缀匹配可绕过入表
+        assert!(!json.contains("mapped.test"), "::ffff:127.0.0.1 不得入表");
+        assert!(!json.contains("mapped-hextet.test"), "0:0:0:0:0:ffff:7f00:1 不得入表");
+        assert!(!json.contains("unspecified.test"), ":: 不得入表");
+        assert!(!json.contains("mapped-unspecified.test"), "::ffff:0.0.0.0 不得入表");
+        assert!(!json.contains("broadcast.test"), "255.255.255.255 不得入表");
+        assert!(!json.contains("linklocal-v4.test"), "169.254.x.x 链路本地不得入表");
     }
 
     /// 查表归一化：大小写、IPv6 方括号、绝对名尾点均命中同一条；未命中 None。
