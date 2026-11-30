@@ -2756,8 +2756,12 @@ async fn eval_serializes_result_per_ts_evalstr() {
 }
 
 /// 不可序列化值（returnByValue 下无 JSON 表示）不再坍缩为 "undefined"/"null"：
-/// unserializableValue 原样；DOM 节点/Map（value 缺失或降级空壳）/Symbol/函数 →
-/// `[unserializable <type[/subtype]>: <description>]`；真 null 仍为 "null"
+/// unserializableValue 原样；真 undefined/null 字面量；无 value 但 Chrome 给了
+/// subtype/description 的 object 与 Symbol/函数 → `[unserializable <type[/subtype]>: <description>]`。
+/// 真机边界（Chrome 158，lead 实测）一并锁定：DOM 节点 / Map 等**宿主对象**在
+/// returnByValue 下为 `{"type":"object","value":{}}`（无 subtype/description）→
+/// 输出 `"{}"`（与空对象不可区分，文档已如实披露）；`Symbol()` 被 Chrome 直接
+/// 拒绝（CDP error → CDP_COMMAND_FAILED，不是 PAGE_EVAL_FAILED）
 #[tokio::test]
 async fn eval_marks_unserializable_values_instead_of_null() {
     let (svc, _w, _calls, script) = armed();
@@ -2771,15 +2775,14 @@ async fn eval_marks_unserializable_values_instead_of_null() {
             Ok(json!({ "result": { "type": "number", "unserializableValue": "NaN" } })),
             Ok(json!({ "result": { "type": "number", "unserializableValue": "Infinity" } })),
             Ok(json!({ "result": { "type": "number", "unserializableValue": "-0" } })),
-            // DOM 节点（Chrome 真机形态：无 value）
+            // DOM 节点（真机形态：value 为空对象，无 subtype/description）
+            Ok(json!({ "result": { "type": "object", "value": {} } })),
+            // Map（真机形态同上：V8ValueConverter 只遍历自有可枚举属性 → {}）
+            Ok(json!({ "result": { "type": "object", "value": {} } })),
+            // 有 description、无 value 的 object → 标记（标记形态的触发条件）
             Ok(json!({ "result": { "type": "object", "subtype": "node", "description": "div#x" } })),
-            // Map：returnByValue 下 value 为降级空壳 {}
-            Ok(json!({ "result": { "type": "object", "subtype": "map", "value": {}, "description": "Map(2)" } })),
-            // 循环引用：type=object、无 subtype、无 value
-            Ok(json!({ "result": { "type": "object", "description": "Object" } })),
-            // Symbol / function
-            Ok(json!({ "result": { "type": "symbol", "description": "Symbol(foo)" } })),
-            Ok(json!({ "result": { "type": "function", "description": "function f() { [native code] }" } })),
+            // 函数（真机形态：type=undefined）
+            Ok(json!({ "result": { "type": "undefined" } })),
             // 真 null（协议 subtype）与无 description 的 node
             Ok(json!({ "result": { "type": "object", "subtype": "null", "value": null } })),
             Ok(json!({ "result": { "type": "object", "subtype": "node" } })),
@@ -2799,24 +2802,20 @@ async fn eval_marks_unserializable_values_instead_of_null() {
     assert_eq!(eval("-0").await, json!("-0"));
     assert_eq!(
         eval("node").await,
-        json!("[unserializable object/node: div#x]"),
-        "DOM 节点不再冒充 null（元素存在性判断不再恒等）"
+        json!("{}"),
+        "DOM 节点：真机以空对象 value 返回 → pretty JSON 的空对象字面量（已知边界，与真空对象不可区分）"
     );
     assert_eq!(
         eval("map").await,
-        json!("[unserializable object/map: Map(2)]"),
-        "降级空壳 value 不当作空对象"
+        json!("{}"),
+        "Map：真机同样以空对象 value 返回 → 空对象字面量"
     );
     assert_eq!(
-        eval("circ").await,
-        json!("[unserializable object: Object]"),
-        "循环引用（无 value 的普通 object）不再冒充 null"
+        eval("nodedesc").await,
+        json!("[unserializable object/node: div#x]"),
+        "有 description 的 object 无 value → 标记（Chrome 提供 subtype/description 时才出现）"
     );
-    assert_eq!(eval("sym").await, json!("[unserializable symbol: Symbol(foo)]"));
-    assert_eq!(
-        eval("fn").await,
-        json!("[unserializable function: function f() { [native code] }]")
-    );
+    assert_eq!(eval("fn").await, json!("undefined"), "函数：真机 type=undefined");
     assert_eq!(eval("null").await, json!("null"), "真 null 判据 = subtype");
     assert_eq!(
         eval("node2").await,
@@ -2828,6 +2827,20 @@ async fn eval_marks_unserializable_values_instead_of_null() {
         eval("weird").await,
         json!("[unserializable unknown: ?]"),
         "type 缺失不 panic"
+    );
+
+    // Symbol：Chrome 直接拒绝按值返回（CDP error -32000，真机原文）→
+    // CDP_COMMAND_FAILED 透传，不进 eval_str_from_remote、不是 PAGE_EVAL_FAILED
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![Err("CDP 命令 Runtime.evaluate 被拒绝: -32000 Object couldn't be returned by value".into())],
+    );
+    let e = svc.eval(INS, "T1", "Symbol('s')").await.unwrap_err();
+    assert_eq!((e.code(), e.status()), ("CDP_COMMAND_FAILED", 500));
+    assert!(
+        e.to_string().contains("Object couldn't be returned by value"),
+        "CDP 原文透传: {e}"
     );
 }
 
@@ -3733,6 +3746,72 @@ async fn stalled_connection_is_invalidated_after_three_consecutive_timeouts() {
         _svc2.hover(INS, "T1", "#x").await.unwrap_err();
     }
     assert!(watched2.conn.lock().unwrap().is_some(), "非连续超时不得失效");
+}
+
+/// N-01（F-io-14 × F-E-10 交叉）：eval 的 PAGE_EVAL_FAILED message 是页面抛出的
+/// 任意文案（description 优先），含「超时」的页面异常（如 `new Error("请求超时")`）
+/// 不是连接停滞——连续 3 次不得计入停滞计数、不得丢弃连接。只有 ws.rs 内建
+/// 超时的固定形态「超时（N ms）」才计数。
+#[tokio::test]
+async fn page_eval_failed_with_timeout_wording_is_not_a_stall() {
+    let (svc, watched, _calls, script) = armed();
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![
+            // 真机形态：text=Uncaught + exception.description 含「超时」
+            Ok(json!({
+                "result": { "type": "undefined" },
+                "exceptionDetails": {
+                    "text": "Uncaught",
+                    "exception": { "description": "Error: 请求超时（3000ms）\n    at <anonymous>:1:1" }
+                }
+            })),
+            Ok(json!({
+                "result": { "type": "undefined" },
+                "exceptionDetails": {
+                    "text": "Uncaught",
+                    "exception": { "description": "Error: 上游超时" }
+                }
+            })),
+            // 页面文案刻意伪造 ws.rs 超时形态——仍不得计入（按错误码排除）
+            Ok(json!({
+                "result": { "type": "undefined" },
+                "exceptionDetails": {
+                    "text": "Uncaught",
+                    "exception": { "description": "Error: CDP 命令 Runtime.evaluate 超时（15000ms）" }
+                }
+            })),
+        ],
+    );
+    for i in 1..=3 {
+        let e = svc.eval(INS, "T1", "x").await.unwrap_err();
+        assert_eq!((e.code(), e.status()), ("PAGE_EVAL_FAILED", 500), "第 {i} 次");
+    }
+    assert_eq!(
+        watched.timeout_streak.load(Ordering::Relaxed),
+        0,
+        "页面异常文案含「超时」不计入停滞计数"
+    );
+    assert!(
+        watched.conn.lock().unwrap().is_some(),
+        "连续 3 次页面异常不得丢弃连接"
+    );
+    assert_eq!(watched.generation.load(Ordering::Relaxed), 0, "代际不动");
+
+    // 对照：同形态的 CDP 超时（CDP_COMMAND_FAILED）照常计数——判据收窄不误伤真停滞
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![Err("CDP 命令 Runtime.evaluate 超时（15000ms）".into())],
+    );
+    let e = svc.eval(INS, "T1", "y").await.unwrap_err();
+    assert_eq!(e.code(), "CDP_COMMAND_FAILED");
+    assert_eq!(
+        watched.timeout_streak.load(Ordering::Relaxed),
+        1,
+        "ws.rs 内建超时文案仍计数"
+    );
 }
 
 /// F-E-10 守卫：命令执行期间（被闸门挂住）他处已换上新连接时，停滞失效
@@ -5731,6 +5810,108 @@ async fn root_navigation_rebuilds_frame_table_with_root_set() {
         download_tab_of_frame(&watched, "F_NEW").as_deref(),
         Some("TAB1"),
         "root 存活 → 主帧下载可归属 tab"
+    );
+}
+
+/// attach 时补登记根帧（F-io-06）：root 平日只在根帧 frameNavigated 时写入，
+/// attach 前已加载完成的 tab / 导航触发下载（不产生 frameNavigated）的 tab
+/// 没有 root → 主帧下载归属不到 tab（记录 tab:null，按 tab 过滤退化）。attach 路径
+/// 向 Page.getFrameTree 要一次根帧 id：脚本给 F0 → root 登记 → 主帧下载可归属；
+/// 已有 root 不覆盖；getFrameTree 失败/无 id → 不登记、不 panic（best-effort）。
+#[tokio::test]
+async fn attach_registers_root_frame_for_download_attribution() {
+    let (svc, calls, script, tap) = fake_service();
+    let (watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+    given(
+        &script,
+        "Page.getFrameTree",
+        vec![
+            // TAB1：响应带根帧 id → 登记
+            Ok(json!({ "frameTree": { "frame": { "id": "F0", "loaderId": "L0" } } })),
+            // TAB2：Chrome 拒绝（如页面正在销毁）→ 不登记
+            Err("-32000 Internal error".into()),
+            // TAB3：响应形态异常（无 frameTree.frame.id）→ 不登记
+            Ok(json!({})),
+        ],
+    );
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("TAB1", "SES1", "page")).unwrap();
+    eventually("TAB1 root 补登记", || {
+        watched
+            .frames
+            .lock()
+            .unwrap()
+            .get("TAB1")
+            .is_some_and(|t| t.root.as_deref() == Some("F0"))
+    })
+    .await;
+    assert_eq!(
+        download_tab_of_frame(&watched, "F0").as_deref(),
+        Some("TAB1"),
+        "attach 补登记后主帧下载可归属 tab（此前恒 None）"
+    );
+    // getFrameTree 发到该 page 会话，且在 enable 之后（Page 域已启用）
+    let gets = calls_of(&calls, "Page.getFrameTree");
+    assert_eq!(gets.len(), 1, "每个 page attach 恰好补查一次");
+    assert_eq!(gets[0].session.as_deref(), Some("SES1"));
+    let order = |m: &str| {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .position(|r| r.method == m)
+            .unwrap()
+    };
+    assert!(order("Page.enable") < order("Page.getFrameTree"));
+
+    // 失败 / 形态异常 → 不登记、不 panic（iframe target 不发 getFrameTree）
+    tx.send(attach_event("TAB2", "SES2", "page")).unwrap();
+    tx.send(attach_event("TAB3", "SES3", "page")).unwrap();
+    tx.send(attach_event("FRM_X", "SES_FRM", "iframe")).unwrap();
+    eventually("TAB2/TAB3 的 getFrameTree 已发出", || {
+        calls_of(&calls, "Page.getFrameTree").len() == 3
+    })
+    .await;
+    let unregistered = |tid: &str| {
+        watched
+            .frames
+            .lock()
+            .unwrap()
+            .get(tid)
+            .and_then(|t| t.root.clone())
+            .is_none()
+    };
+    assert!(unregistered("TAB2") && unregistered("TAB3"));
+    assert!(
+        calls_of(&calls, "Page.getFrameTree")
+            .iter()
+            .all(|r| r.session.as_deref() != Some("SES_FRM")),
+        "iframe 会话不补查根帧（frame target 的根不属于它）"
+    );
+
+    // 已有 root（根导航 frameNavigated 写入）不被 attach 补登记覆盖：
+    // 同一 page target 再次 attach（重连场景）脚本回另一个 id → root 仍是 F0
+    given(
+        &script,
+        "Page.getFrameTree",
+        vec![Ok(json!({ "frameTree": { "frame": { "id": "F_OTHER" } } }))],
+    );
+    tx.send(attach_event("TAB1", "SES1", "page")).unwrap();
+    eventually("重连补查已发出", || {
+        calls_of(&calls, "Page.getFrameTree").len() == 4
+    })
+    .await;
+    assert_eq!(
+        watched
+            .frames
+            .lock()
+            .unwrap()
+            .get("TAB1")
+            .and_then(|t| t.root.clone())
+            .as_deref(),
+        Some("F0"),
+        "已有 root 不覆盖（以 frameNavigated 为准）"
     );
 }
 

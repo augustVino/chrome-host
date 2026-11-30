@@ -156,6 +156,13 @@ pub(crate) async fn call_fn(
 ///   ——含 value 缺失的循环引用/DOM 节点）→ `[unserializable object/<subtype>: <description>]`；
 /// - 无 subtype、无 value 的 object（循环引用）→ `[unserializable object: <description>]`；
 /// - symbol/function/bigint → `[unserializable <type>: <description>]`。
+///
+/// 真机边界（Chrome 158 实测）：returnByValue 下 DOM 节点 / Map / Set / Date /
+/// RegExp / Promise 等**宿主对象**以 `{"type":"object","value":{}}` 返回（无
+/// subtype/description）→ 走上方 pretty JSON 分支得 `"{}"`，与真空对象不可区分；
+/// 函数为 `{"type":"undefined"}`；`Symbol()` 被 Chrome 直接拒绝（CDP error →
+/// CDP_COMMAND_FAILED，不进本函数）。标记形态只在 Chrome 提供 subtype/description
+/// 时出现——文档按此如实描述，调用方需要类型信息时 eval 可序列化字段。
 fn eval_str_from_remote(result: &Value) -> String {
     let subtype = || result.get("subtype").and_then(Value::as_str);
     match result.get("value") {

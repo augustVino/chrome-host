@@ -68,8 +68,9 @@ impl TabTable {
 ///（DOM.getFrameOwner，挂接渲染与坐标投影用），解析后缓存。
 #[derive(Default, Clone)]
 pub(crate) struct FrameTable {
-    /// 根 frame 的 frameId（frameNavigated 无 parentId 路径记录；
-    /// 投影链的终止判定用）
+    /// 根 frame 的 frameId（frameNavigated 无 parentId 路径记录；attach 时
+    /// 经 Page.getFrameTree 补登记——根导航重建的表以 frameNavigated 为准；
+    /// 投影链的终止判定与下载归属用）
     pub(crate) root: Option<String>,
     /// frameId（== targetId）→ 信息
     pub(crate) frames: HashMap<String, FrameInfo>,
@@ -187,10 +188,11 @@ pub(crate) struct Watched {
     /// 接管时不动登记表/连接槽（防僵尸 loop 误删新代状态）。
     pub(crate) generation: AtomicU64,
     /// 连续超时计数（F-E-10 连接停滞自愈）：command() 骨架里每次工具失败
-    /// 且 message 含「超时」+1，成功归零；连续达 TIMEOUT_STREAK_INVALIDATE
-    /// 时把连接槽置 None + 代际 +1，下一条命令走 establish 重建。WS「停滞
-    /// 但不死」（renderer 挂死 / TCP 半开）时 watch_loop 收不到关闭信号，
-    /// 这是唯一的自愈路径。
+    /// 且 message 含 ws.rs 内建超时固定形态「超时（N ms）」（且不是
+    /// PAGE_EVAL_FAILED——页面异常文案不是连接停滞）+1，成功归零；连续达
+    /// TIMEOUT_STREAK_INVALIDATE 时把连接槽置 None + 代际 +1，下一条命令走
+    /// establish 重建。WS「停滞但不死」（renderer 挂死 / TCP 半开）时 watch_loop
+    /// 收不到关闭信号，这是唯一的自愈路径。
     pub(crate) timeout_streak: std::sync::atomic::AtomicU32,
     /// 事件总线（browser_kit 能力层的订阅面）：watch_loop 在 handle_event
     /// 后逐事件转发广播。生命周期与 Watched 相同（跨建连代存活：新一代

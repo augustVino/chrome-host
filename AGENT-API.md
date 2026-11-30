@@ -394,11 +394,14 @@ PAGE_SERVICE_UNAVAILABLE`）。
 - **`expression`**（eval）：⚠ **高权限**——可执行任意 JS，仅在 page 原语
   （snap/click/fill/press/wait/html）无法表达时使用。结果序列化：普通对象/数组 →
   pretty JSON 字符串、字符串原样、`undefined`/`null` → `"undefined"`/`"null"`、
-  数字/布尔 → JS String 形态。**不可序列化值**（returnByValue 下无 JSON 表示）不冒充
-  null/undefined：BigInt/NaN/Infinity/-0 原样（`"5n"`/`"NaN"`…）；DOM 节点/Map/Set/
-  Date/Symbol/函数/循环引用 → `[unserializable <type/subtype>: <description>]` 标记
-  （`document.querySelector('#x')` 命中元素不再恒得 `"null"`）；页面抛错 →
-  `500 PAGE_EVAL_FAILED`（message 为异常描述）。
+  数字/布尔 → JS String 形态。**不可序列化值**不冒充 null/undefined：BigInt/NaN/
+  Infinity/-0 → 原样（`"10n"`/`"NaN"`）；`Symbol` 等 Chrome 拒绝按值返回的值 →
+  `CDP_COMMAND_FAILED`（message 为 CDP 原文 `… Object couldn't be returned by value`，
+  非 `PAGE_EVAL_FAILED`）；DOM 节点 / Map / Set / Date / RegExp / Promise 等宿主对象
+  Chrome 以 `{}` 返回（无 subtype/description），与空对象不可区分——已知边界，需要时用
+  `page eval` 取其可序列化字段（如 `x.tagName` / `[...m]` / `x instanceof Element`）。
+  `[unserializable <type/subtype>: <description>]` 标记仅在 Chrome 提供 subtype/description
+  时出现（函数等无 value 的值）；页面抛错 → `500 PAGE_EVAL_FAILED`（message 为异常描述）。
 - **`browser`**（raw）：true = 发 browser 级命令（`Target.getTargets`/`Target.createTarget`
   等），不依赖 tab——`tab` 可省或不存在也不报错（实例刚启动/所有 tab 已关闭时
   仍可用），响应 `targetId` 为 null；传了有效 tab 则回显。CDP 拒绝/发送失败 →
