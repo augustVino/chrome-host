@@ -119,7 +119,65 @@ pub fn init_schema(pool: &DbPool) -> Result<(), AppError> {
     ensure_environments_hosts_source(&conn)?;
     ensure_instances_name(&conn)?;
     ensure_instances_proxy_port(&conn)?;
+    ensure_extensions_source_path_unique(&conn);
     Ok(())
+}
+
+/// 迁移：extensions.source_path 去重 + 唯一索引（服务层查重是主防线，索引是防御层）。
+///
+/// 历史上 register 不查重，存量库可能存在：
+/// - (a) 用户对内置目录也 register 过 → user 行与 system 行同路径，双重加载；
+/// - (b) 同一用户目录多次 register → 多条 user 行。
+/// 步骤：① 删与 system 行同路径的 user 行（system 行才是正本，确定性清理；
+/// 其 extension_configs 一并清理）；② 同 type 同路径保留 created_at 最早一条
+/// （= list 顺序的首条，用户在 GUI 看到的第一条）；③ 建唯一索引。
+/// 幂等：无重复时两步 DELETE 为 no-op；索引 IF NOT EXISTS。
+/// **不传播错误**：索引创建失败（极端情况下仍有无法自动去重的重复）只 warn，
+/// 不阻断启动——下次启动会重试（IF NOT EXISTS 本身幂等）。
+fn ensure_extensions_source_path_unique(conn: &PooledConnection<SqliteConnectionManager>) {
+    if let Err(e) = dedupe_extensions_source_path(conn) {
+        tracing::warn!("[schema] extensions.source_path 去重迁移执行失败（跳过，不阻断启动）: {e}");
+    }
+    // ③ 唯一索引（防御层）：失败只 warn，不传播
+    if let Err(e) = conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_extensions_source_path ON extensions(source_path)",
+        [],
+    ) {
+        tracing::warn!(
+            "[schema] extensions.source_path 唯一索引创建失败（存在无法自动去重的重复行，可用 chrome-host extension remove <id> 手动去重）: {e}"
+        );
+    }
+}
+
+/// 去重步骤 ①②（返回删除行数）。任一步失败即返回 Err——此时不做部分清理的留痕，
+/// 下次启动重试（两步均幂等）
+fn dedupe_extensions_source_path(
+    conn: &PooledConnection<SqliteConnectionManager>,
+) -> rusqlite::Result<(usize, usize)> {
+    // ① user 行指向内置目录 = 误操作残留；system 行恒存在且 enabled
+    let a = conn.execute(
+        "DELETE FROM extensions WHERE type = 'user'\n         AND source_path IN (SELECT source_path FROM extensions WHERE type = 'system')",
+        [],
+    )?;
+    // ② 同 type 同路径保留 created_at 最早一条（并列按 id 稳定排序，确保只留一条——
+    //    毫秒级碰撞时 MIN(created_at) 会保留多条，导致 ③ 的唯一索引失败）
+    let b = conn.execute(
+        "DELETE FROM extensions WHERE id NOT IN (\n             SELECT id FROM extensions x\n             WHERE x.id = (\n                 SELECT id FROM extensions y\n                 WHERE y.type = x.type AND y.source_path = x.source_path\n                 ORDER BY created_at ASC, id ASC LIMIT 1\n             )\n         )",
+        [],
+    )?;
+    if a + b > 0 {
+        tracing::info!(
+            "[schema] extensions.source_path 去重迁移：删除 {} 条指向内置目录的 user 行、{} 条同路径重复行",
+            a,
+            b
+        );
+        // 被删行的运行时配置随手清理（config 面当前不可达，严谨起见不留孤儿）
+        conn.execute(
+            "DELETE FROM extension_configs WHERE extension_id NOT IN (SELECT id FROM extensions)",
+            [],
+        )?;
+    }
+    Ok((a, b))
 }
 
 /// 迁移：删除 environments 表的历史遗留列（起始页已上收至全局设置 default_start_url）。
@@ -422,6 +480,82 @@ mod tests {
         let pool = crate::infrastructure::db::client::init_pool(&dir.join("test.db")).unwrap();
         init_schema(&pool).unwrap();
         init_schema(&pool).unwrap();
+    }
+
+    /// 迁移：extensions.source_path 去重 + 唯一索引（历史上 register 不查重）。
+    /// 存量形态：① user 行指向内置目录（与 system 行同路径）→ 删 user 行；
+    /// ② 同目录多条 user 行 → 保留 created_at 最早一条；③ 唯一索引立即生效
+    /// （二次注册同路径被索引拒绝）；被删行的 extension_configs 孤儿一并清理；幂等。
+    #[test]
+    fn legacy_extensions_deduped_and_unique_index_enforced() {
+        let dir = std::env::temp_dir().join(format!("cem-mig5-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::infrastructure::db::client::init_pool(&dir.join("test.db")).unwrap();
+        let conn = pool.get().unwrap();
+        // 模拟「旧版本已建表（无唯一索引）且有重复行」的存量库：先建表再插数据
+        conn.execute_batch(SCHEMA).unwrap();
+        let ins = |id: &str, ty: &str, path: &str, created: i64| {
+            format!(
+                "INSERT INTO extensions (id, name, type, source_path, enabled, status, created_at, updated_at)\n                 VALUES ('{id}', 'n', '{ty}', '{path}', 1, 'ready', {created}, {created})"
+            )
+        };
+        // (a) 内置目录被误 register：system + user 同路径
+        conn.execute(&ins("ext_sys", "system", "/res/extensions/environment-label", 1), []).unwrap();
+        conn.execute(&ins("ext_user_dup_sys", "user", "/res/extensions/environment-label", 2), []).unwrap();
+        // (b) 同一用户目录三次 register（created_at 递增）
+        conn.execute(&ins("ext_u3", "user", "/home/x/ext", 30), []).unwrap();
+        conn.execute(&ins("ext_u1", "user", "/home/x/ext", 10), []).unwrap();
+        conn.execute(&ins("ext_u2", "user", "/home/x/ext", 20), []).unwrap();
+        // 无关行不受影响
+        conn.execute(&ins("ext_other", "user", "/home/x/other", 5), []).unwrap();
+        // 被删行的配置（孤儿）与保留行的配置（应留）
+        conn.execute(
+            "INSERT INTO extension_configs (env_id, extension_id, config_json, updated_at) VALUES ('', 'ext_u3', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO extension_configs (env_id, extension_id, config_json, updated_at) VALUES ('', 'ext_u1', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        init_schema(&pool).unwrap();
+
+        let conn = pool.get().unwrap();
+        let ids = |conn: &rusqlite::Connection| -> Vec<String> {
+            conn.prepare("SELECT id FROM extensions ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            ids(&conn),
+            vec!["ext_other".to_string(), "ext_sys".to_string(), "ext_u1".to_string()],
+            "删指向内置目录的 user 行 + 同路径保最早（ext_u1），其余不动"
+        );
+        let cfg_ids: Vec<String> = conn
+            .prepare("SELECT extension_id FROM extension_configs ORDER BY extension_id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(cfg_ids, vec!["ext_u1".to_string()], "被删行配置被清、保留行配置留");
+        // ③ 唯一索引：同路径再插被拒（不同路径正常）
+        assert!(
+            conn.execute(&ins("ext_u4", "user", "/home/x/ext", 40), []).is_err(),
+            "唯一索引应拒绝同路径二次插入"
+        );
+        assert!(conn.execute(&ins("ext_new", "user", "/home/x/new", 40), []).is_ok());
+        drop(conn);
+
+        init_schema(&pool).unwrap(); // 幂等：去重后二次 no-op
+        let conn = pool.get().unwrap();
+        assert_eq!(ids(&conn).len(), 4);
     }
 
     /// 迁移：旧库 instances（无 name 列 + 数据）→ init_schema 后 name 列补上、

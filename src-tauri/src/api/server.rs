@@ -377,9 +377,15 @@ fn routes(state: ApiState) -> Router {
                 .patch(crate::api::extensions::patch)
                 .delete(crate::api::extensions::delete),
         )
+        // config PUT：路由级 body 上限 = 64KB + 1（配合 handler 的 Bytes 判长，让
+        // 「恰好超限」的 body 也能进 handler 返回统一形状的 400 EXTENSION_CONFIG_INVALID，
+        // 而不是 axum 默认 2MB 的 413 纯文本；再大的 body 由本层拦下，不读入内存）。
+        // layer 挂在 MethodRouter 上，只作用于本 route 的两个方法（GET 无 body 不受影响）
         .route(
             "/api/v1/extensions/{id}/config",
-            get(crate::api::extensions::get_config).put(crate::api::extensions::put_config),
+            get(crate::api::extensions::get_config)
+                .put(crate::api::extensions::put_config)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 + 1)),
         )
         .route(
             "/api/v1/environments/{id}/activity",

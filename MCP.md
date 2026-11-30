@@ -100,7 +100,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `set_keep_alive` | `environmentId`, `keepAlive: bool` | 实例意外退出自动重启（60s 窗口 3 次熔断） |
 | `stop_all_for_environment` | `environmentId` | 停止环境全部运行中实例（删除环境前置操作），返回停止的 id 列表 |
 | `refresh_hosts` | `environmentId` | 重拉 remote 源 hosts 并**热更新**该环境带代理的运行中实例（刷新页面即生效，无需重启；启动时无 hosts 的实例没有代理，不在 `updatedInstances` 内，需重启实例）；返回 `{environmentId, rules, updatedInstances, skippedInstances}`（`skippedInstances` = 启动时无 hosts、没有代理的运行中实例，新规则对它们不生效，需 `restart_instance`）。local 源 → 400 `HOSTS_SOURCE_INVALID`；拉取失败 → `HOSTS_FETCH_FAILED`，运行中实例保持旧规则 |
-| `activity` | `environmentId`；可选 `limit`（默认 50） | 环境最近事件流（创建/启动/停止/hosts 解析/快照等审计记录） |
+| `activity` | `environmentId`；可选 `limit`（默认 50，有效范围 1–200，超出被钳制） | 环境最近事件流（创建/启动/停止/hosts 解析/快照等审计记录） |
 
 ## 实例
 
@@ -226,11 +226,11 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 |---|---|---|
 | `list_extensions` | — | 已注册扩展（status: ready/missing/invalid；type: system=内置锁定 / user=用户注册） |
 | `get_extension` | `extensionId` | manifest 元数据详情 |
-| `register_extension` | `path`（**绝对路径**，须含合法 manifest.json） | 注册用户扩展；安全边界：只接受显式注册，无按任意路径加载 |
+| `register_extension` | `path`（**绝对路径**，须含合法 manifest.json） | 注册用户扩展；安全边界：只接受显式注册，无按任意路径加载。内置目录 → 400 INVALID_REQUEST；同目录已注册（含已禁用行）→ 409 `EXTENSION_ALREADY_EXISTS` |
 | `set_extension_enabled` | `extensionId`, `enabled: bool` | 启停（system → 403 EXTENSION_SYSTEM_LOCKED；只影响之后启动的实例） |
 | `delete_extension` | `extensionId` | 移除注册项（不删源文件；system → 403） |
-| `get_extension_config` | `extensionId`；可选 `environmentId` | 读运行时配置（未配置 → `config: null`；省略 `environmentId` = 全局默认） |
-| `set_extension_config` | `extensionId`, `config`（JSON 对象）；可选 `environmentId` | 写运行时配置（整体覆盖，对新启动实例生效）。仅 `configurable: true` 的 system 扩展（0.8.0 起内置扩展均不可配置，该工具为用户自注册的物化型扩展预留）；非法 → 400 `EXTENSION_CONFIG_INVALID` |
+| `get_extension_config` | `extensionId`；可选 `environmentId` | 读运行时配置（未配置 → `config: null`；省略 `environmentId` = 全局默认；未知 environmentId → 404）。仅 `configurable: true` 的扩展可读（见下） |
+| `set_extension_config` | `extensionId`, `config`（JSON 对象）；可选 `environmentId` | 写运行时配置（整体覆盖，对新启动实例生效）。仅内置 system 扩展且声明 `configFile` 才可配置——**当前内置扩展均未声明，暂无任何扩展可配置**；用户注册的扩展为 Direct Mode，`configurable` 恒为 `false`。非法 → 400 `EXTENSION_CONFIG_INVALID`（含对不可配置扩展调用） |
 
 ## 典型编排闭环
 

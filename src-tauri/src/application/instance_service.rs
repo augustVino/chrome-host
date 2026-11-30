@@ -626,7 +626,7 @@ impl InstanceService {
                                 "extension-load-failed",
                                 Some(ins.environment_id.as_str()),
                                 Some(ins.id.as_str()),
-                                &r.path.to_string_lossy(),
+                                &format!("{}: {err}", r.path.display()),
                             );
                         }
                     }

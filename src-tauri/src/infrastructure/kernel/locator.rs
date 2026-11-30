@@ -8,11 +8,15 @@
 //!   （chrome 的主二进制在部分 Linux 发行版上是转发脚本，执行环境差异大）。
 //! - 状态与启动同源：`status()` 直接复用 `locate()`，避免"设置页显示就绪但
 //!   启动报未找到"两套判定漂移。
-//! - 无状态、无缓存：每次调用现探（文件 stat + 一次子进程，毫秒级），Chrome
-//!   被卸载/升级后立即反映，省去失效通知机制。
+//! - `locate()` 无缓存（启动路径，实时性要求高且频率低）；`status()` 有 10s TTL
+//!   缓存（设置页/AgentApiPage 5s 轮询 + health + CLI status 共用，每次 fork
+//!   `--version` 的代价被轮询放大），Chrome 被卸载/升级后 ≤10s 内反映。
+//!   override_path 启动期一次读取、改动需重启，缓存不影响其时效
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -29,6 +33,9 @@ pub struct ChromeStatus {
     pub source: Option<String>,
 }
 
+/// `status()` 缓存 TTL：平衡「轮询不反复 fork」与「卸载/升级后及时反映」
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
+
 pub struct ChromeLocator {
     /// 来自 Settings.chromePath；空 = 自动探测
     override_path: Option<PathBuf>,
@@ -38,6 +45,9 @@ pub struct ChromeLocator {
     /// 测试注入时置 true：跳过 which 兜底。否则在装有 Chrome 的开发机上，
     /// 「候选全空 → 未找到」的测试会被 which 命中破坏（测试语义是"候选命中/全空"）
     skip_which: bool,
+    /// `status()` 结果缓存（写入时间 + 快照）。std Mutex：临界区极短（判 TTL + 读写），
+    /// 全程同步、不跨 await 持有
+    status_cache: Mutex<Option<(Instant, ChromeStatus)>>,
 }
 
 /// 排查提示：CLI 用户看到 message 即知道怎么办，无需查文档
@@ -124,14 +134,24 @@ fn which_bin(name: &str) -> Option<PathBuf> {
 
 impl ChromeLocator {
     pub fn new(override_path: Option<PathBuf>) -> Self {
-        ChromeLocator { override_path, candidates: default_candidates(), skip_which: false }
+        ChromeLocator {
+            override_path,
+            candidates: default_candidates(),
+            skip_which: false,
+            status_cache: Mutex::new(None),
+        }
     }
 
     /// 测试注入：用给定候选路径替换整个探测链（含 which 兜底）。
     /// 语义是"候选命中/全空"，与开发机是否装有 Chrome 无关
     #[cfg(test)]
     pub fn with_candidates_for_test(candidates: &[PathBuf]) -> Self {
-        ChromeLocator { override_path: None, candidates: candidates.to_vec(), skip_which: true }
+        ChromeLocator {
+            override_path: None,
+            candidates: candidates.to_vec(),
+            skip_which: true,
+            status_cache: Mutex::new(None),
+        }
     }
 
     /// 定位 Chrome 可执行文件。调用点：实例启动前、健康检查。
@@ -158,8 +178,23 @@ impl ChromeLocator {
     }
 
     /// 定位状态（设置页 / CLI / health 共用）。未找到时各字段为空而非 Err：
-    /// 状态查询是"如实汇报"，找不到本身不是错误
+    /// 状态查询是"如实汇报"，找不到本身不是错误。结果缓存 STATUS_CACHE_TTL；
+    /// `locate()` 不受缓存影响（启动路径实时探测）
     pub fn status(&self) -> ChromeStatus {
+        if let Some((at, cached)) = self.status_cache.lock().ok().and_then(|g| g.clone()) {
+            if at.elapsed() < STATUS_CACHE_TTL {
+                return cached;
+            }
+        }
+        let status = self.probe_status();
+        if let Ok(mut slot) = self.status_cache.lock() {
+            *slot = Some((Instant::now(), status.clone()));
+        }
+        status
+    }
+
+    /// 现探（无缓存）：`status()` 的实际探测体
+    fn probe_status(&self) -> ChromeStatus {
         let path = match self.locate() {
             Ok(p) => p,
             Err(_) => {
@@ -350,6 +385,53 @@ mod tests {
         assert_eq!(err.status(), 500);
         assert_eq!(err.code(), "KERNEL_NOT_READY");
         assert!(err.to_string().contains("chromePath"), "提示须指向设置项: {err}");
+    }
+
+    /// status() TTL 缓存：TTL 内重复调用不重新 fork（假二进制每次执行向计数文件追加一行），
+    /// locate() 始终现探；缓存对 Chrome 被删除的反映 ≤TTL（此处用直接构造过期项验证）
+    #[cfg(unix)]
+    #[test]
+    fn status_is_cached_within_ttl_but_locate_is_not() {
+        let dir = temp_dir("cache");
+        let counter = dir.join("runs.txt");
+        // 假 chrome：输出版本并向计数文件追加一行（每次 fork 一行）
+        let bin = dir.join("chrome");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\necho \"Google Chrome 1.2.3.4\"\necho x >> {}\n", counter.display()),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let locator = ChromeLocator::with_candidates_for_test(&[bin.clone()]);
+
+        let runs = || std::fs::read_to_string(&counter).map(|s| s.lines().count()).unwrap_or(0);
+
+        let s1 = locator.status();
+        assert_eq!(s1.version.as_deref(), Some("1.2.3.4"));
+        assert_eq!(runs(), 1, "首次 status fork 一次");
+        let s2 = locator.status();
+        assert_eq!(s2, s1, "TTL 内返回同快照");
+        assert_eq!(runs(), 1, "TTL 内不重新 fork");
+        // locate 不走缓存：每次现探（不 fork --version，但会 stat）
+        assert_eq!(locator.locate().unwrap(), bin);
+        assert_eq!(runs(), 1, "locate 不读版本");
+
+        // 过期：把缓存项改成「很久以前写入」，下次 status 重新 fork
+        if let Ok(mut slot) = locator.status_cache.lock() {
+            let (_, snap) = slot.take().unwrap();
+            *slot = Some((Instant::now() - STATUS_CACHE_TTL - Duration::from_secs(1), snap));
+        }
+        let s3 = locator.status();
+        assert_eq!(s3.version.as_deref(), Some("1.2.3.4"));
+        assert_eq!(runs(), 2, "过期后重新 fork");
+
+        // 未找到的结果同样被缓存（候选全空时不反复 which/fork）
+        let ghost = ChromeLocator::with_candidates_for_test(&[dir.join("nope")]);
+        assert!(!ghost.status().found);
+        assert!(!ghost.status().found);
     }
 
     /// 序列化契约：camelCase 四键，未找到时为 null/false（CLI/前端按此解码）
