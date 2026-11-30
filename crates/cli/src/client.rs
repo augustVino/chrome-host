@@ -785,7 +785,9 @@ impl AgentClient {
         ))
     }
 
-    /// POST /api/v1/environments/{id}/login-profile/capture —— 停机捕获快照。
+    /// POST /api/v1/environments/{id}/login-profile/capture —— 传统母本自我固化
+    /// （不产生新登录态，兼容保留）。**long = true**：对 ready v>0 母本仍执行完整白名单文件复制
+    /// （含 IndexedDB，可达数百 MB）且 gate 要等在途固化，与 `--from` 路径耗时同量级。
     /// 409 PROFILE_IN_USE 有多个子场景（登录浏览器运行中 / 捕获已在进行），
     /// 服务端 message 由命令层**原样透传不覆写**（统一翻译会误导）。
     pub fn login_profile_capture(&self, env_id: &str) -> Result<LoginProfileView, CliError> {
@@ -793,7 +795,7 @@ impl AgentClient {
             Method::POST,
             &format!("/api/v1/environments/{env_id}/login-profile/capture"),
             None,
-            false,
+            true,
         ))
     }
 

@@ -220,6 +220,7 @@ fn main() {
                 ins_repo.clone(),
                 reconciler.clone(),
                 profile_service.clone(),
+                session_service.clone(),
                 Arc::new(ExtensionConfigRepository::new(service_pool.clone())),
                 activity.clone(),
                 keep_alive.clone(),
