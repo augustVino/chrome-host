@@ -178,7 +178,12 @@ impl InstanceService {
         //     未 insert、不留 error 行（并发 create 撞号 / 外部抢占是重试即好的瞬时错误，409 响应体
         //     已含原因）；代理端口被占 / 与回环上游冲突 → 重分配。注意重分配分支调的 update_runtime
         //     对未插入的行是 no-op（UPDATE 匹配 0 行不报错），新端口靠 `&mut draft` 带回，随后的 insert 用新值
-        self.ensure_port_ready(&mut draft).await?;
+        if let Err(e) = self.ensure_port_ready(&mut draft).await {
+            // 行未插入：没有任何实例行引用步骤 2 已落盘的 profile 克隆——回滚目录，避免孤儿
+            //（含复制的登录态，可达数十 MB；prune 逻辑按 instances 表扫描，不会清它）
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            return Err(e);
+        }
         if let Err(e) = self.instances.insert(&draft) {
             // 兑底：并发创建同名实例漏过预检窗口时由 DB 唯一索引拦下，
             // 统一映射 409（实例表仅 PK 与 env+name 两个唯一约束，PK 为 uuid
@@ -219,11 +224,15 @@ impl InstanceService {
                     self.process.terminate(pid)?;
                 }
             }
-            for _ in 0..30 {
-                if port_allocator::is_free(port).await {
-                    return Ok(());
+            // 等待释放只对「本实例有旧进程」有意义（start 路径）；create 路径的 draft 尚无 pid，
+            // 被占即外部进程抢占，不必空等 3s
+            if ins.pid.is_some() {
+                for _ in 0..30 {
+                    if port_allocator::is_free(port).await {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             return Err(AppError::conflict(
                 "CDP_PORT_UNAVAILABLE",

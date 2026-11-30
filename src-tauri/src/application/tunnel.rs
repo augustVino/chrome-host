@@ -213,6 +213,10 @@ fn strip_forward_lines(text: &str) -> String {
 /// 调用方：隧道每次 spawn 前；remote_cli 的一次性会话（同一份配置，别名/密钥解析一致）。
 pub(crate) fn refresh_tunnel_config(data_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     let dir = data_dir?;
+    // 同进程内两处调用（supervise 每次 spawn 前 / remote_cli 一次性会话前）在不同 worker 上
+    // 真并发时会共用同一个 tmp-<pid>：后 rename 者失败、降级不带 -F。串行化整个写+rename
+    static REFRESH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serialized = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").ok()?;
     let source = std::path::Path::new(&home).join(".ssh").join("config");
     let text = std::fs::read_to_string(&source).ok()?;
