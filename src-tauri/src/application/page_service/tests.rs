@@ -83,6 +83,11 @@ struct FakeCdp {
     #[allow(dead_code)]
     events: Option<EventSink>,
     gates: Gates,
+    /// session 路由校验（可选，review F-G-04 二轮）：Some 时带 sessionId 的命令
+    /// 须通过谓词，否则**不进调用记录**、直接回错——模拟 Chrome flatten 路由
+    /// 对已不存在 session 的拒绝（target 销毁后其 session 不复存在，带该
+    /// session 的命令不送达）。None = 不校验（既有测试形态）。
+    session_ok: Option<Box<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 
 impl PageCdp for FakeCdp {
@@ -114,6 +119,16 @@ impl PageCdp for FakeCdp {
         let method = method.to_string();
         let sid = session_id.map(str::to_string);
         async move {
+            // 路由校验先于调用记录：被拒的命令视为未送达（见 session_ok 文档）
+            if let (Some(s), Some(ok)) = (sid.as_deref(), self.session_ok.as_ref()) {
+                if !ok(s) {
+                    return Err(AppError::business(
+                        500,
+                        "CDP_COMMAND_FAILED",
+                        format!("No session with given id: {s}"),
+                    ));
+                }
+            }
             self.calls.lock().unwrap().push(Recorded {
                 method: method.clone(),
                 params,
@@ -145,11 +160,24 @@ fn fake_conn(
     events: Option<EventSink>,
     gates: &Gates,
 ) -> SharedPageConn {
+    fake_conn_routing(calls, script, events, gates, None)
+}
+
+/// [`fake_conn`] 的 session 路由校验变体：`session_ok` 为 Some 时带 sessionId
+/// 的命令须通过谓词才送达（不通过 → 不记录、回错）
+fn fake_conn_routing(
+    calls: &Calls,
+    script: &Script,
+    events: Option<EventSink>,
+    gates: &Gates,
+    session_ok: Option<Box<dyn Fn(&str) -> bool + Send + Sync>>,
+) -> SharedPageConn {
     Arc::new(FakeCdp {
         calls: Arc::clone(calls),
         script: Arc::clone(script),
         events,
         gates: Arc::clone(gates),
+        session_ok,
     })
 }
 
@@ -210,6 +238,35 @@ fn armed_with_gates() -> (PageService, Arc<Watched>, Calls, Script, Gates) {
         .unwrap()
         .insert(INS.into(), Arc::clone(&watched));
     (svc, watched, calls, script, gates)
+}
+
+/// armed 变体：fake CDP 校验 session 路由——带 sessionId 的命令须命中 tabs 表
+/// 才送达（模拟 Chrome flatten 路由：target 销毁后其 session 不复存在，带该
+/// session 的命令被拒且不送达；drop_tab 摘 tab 后 S1 即失效）。用于验证
+/// browser 级直发不依赖已死 session（review F-G-04 二轮）
+fn armed_routing() -> (PageService, Arc<Watched>, Calls, Script) {
+    let (calls, script, _tap, connector) = fake_connector();
+    let svc = PageService::with_connector(setup_running(), connector);
+    let watched = Arc::new(Watched::new());
+    let weak = Arc::downgrade(&watched);
+    *watched.conn.lock().unwrap() = Some(fake_conn_routing(
+        &calls,
+        &script,
+        None,
+        &Gates::default(),
+        Some(Box::new(move |sid| {
+            weak
+                .upgrade()
+                .is_some_and(|w| w.tabs.lock().unwrap().target_of_session(sid).is_some())
+        })),
+    ));
+    watched.tabs.lock().unwrap().attach("T1", "S1");
+    watched.tabs.lock().unwrap().attach("TAB2", "S2");
+    svc.watched
+        .lock()
+        .unwrap()
+        .insert(INS.into(), Arc::clone(&watched));
+    (svc, watched, calls, script)
 }
 
 /// kit selector 链的 Runtime.evaluate 响应（returnByValue=true：RemoteObject
@@ -5403,9 +5460,13 @@ async fn profiler_double_start_conflicts() {
 
 /// 无运行中 profiler 的 stop → 409 PAGE_PROFILER_NOT_RUNNING（message 披露
 /// 废弃原因路径）；tab 关闭（drop_tab 锚点匹配）后运行态废弃、stop 同码。
+/// F-G-04 二轮：drop_tab 补发的 Tracing.end 须是 browser 级直发（session=None）
+/// ——fake CDP 开启 session 路由校验（带已销毁 tab 的 session 发 → 拒绝不送达），
+/// 旧写法（经 start 锚点 session 发）在该校验下永远到不了 fake。
 #[tokio::test]
 async fn profiler_stop_without_running_conflicts_and_tab_drop_discards() {
-    let (svc, watched, _calls, _script) = armed();    let e = svc.profiler_stop(INS, None).await.unwrap_err();
+    let (svc, watched, calls, _script) = armed_routing();
+    let e = svc.profiler_stop(INS, None).await.unwrap_err();
     assert_eq!((e.code(), e.status()), ("PAGE_PROFILER_NOT_RUNNING", 409));
     assert!(
         e.to_string().contains("tab 已关闭"),
@@ -5415,18 +5476,25 @@ async fn profiler_stop_without_running_conflicts_and_tab_drop_discards() {
     // start 后锚点 tab 关闭 → 运行态废弃（session 死，事件流无处可收）
     svc.profiler_start(INS, "T1", None).await.unwrap();
     assert!(watched.profiler.lock().unwrap().is_some());
-    let ends_before = calls_of(&_calls, "Tracing.end").len();
+    let ends_before = calls_of(&calls, "Tracing.end").len();
     drop_tab(&watched, "T1");
     assert!(
         watched.profiler.lock().unwrap().is_none(),
         "锚点 tab 关闭 → 运行态废弃"
     );
     // F-G-04：tracing 是 browser 级资源，tab 关闭不会自动停——drop_tab 补发
-    // best-effort Tracing.end（spawn 异步，等调度）
+    // best-effort Tracing.end（spawn 异步，等调度）；session 路由校验下只有
+    // browser 级直发（session=None）能送达 fake（S1 已随 drop_tab 失效）
     eventually("drop_tab 补发 Tracing.end", || {
-        calls_of(&_calls, "Tracing.end").len() == ends_before + 1
+        calls_of(&calls, "Tracing.end").len() == ends_before + 1
     })
     .await;
+    let end = calls_of(&calls, "Tracing.end").pop().unwrap();
+    assert_eq!(
+        end.session, None,
+        "Tracing.end 须 browser 级直发，不得经已销毁的锚点 session: {:?}",
+        end.session
+    );
     let e2 = svc.profiler_stop(INS, None).await.unwrap_err();
     assert_eq!((e2.code(), e2.status()), ("PAGE_PROFILER_NOT_RUNNING", 409));
 }
@@ -5544,6 +5612,66 @@ async fn profiler_stop_hits_no_progress_timeout_when_complete_is_lost() {
     // 不回填 → 可立即重新 start（不是每次重试都 30s 超时的死循环）
     svc.profiler_start(INS, "T1", None).await.unwrap();
     assert!(!out_path_exists(&out_path), "未落盘残缺文件");
+}
+
+/// R2 观察：profiler_stop_tool take() 后连接槽为 None（watch_loop 退场清槽 /
+/// 停滞自愈置空，发生在 ensure 之后）→ 409 PAGE_SERVICE_UNAVAILABLE，且**取出的
+/// 运行态回填**（tracing 仍在 Chrome 侧运行，连接恢复后可重试 stop）；旧实现
+/// 直接 `?` 返回不回填，运行态凭空丢失。直接调工具层：经 ensure 的路径会
+/// 重建连接并整清 profiler（另一条语义，见 establish）
+#[tokio::test]
+async fn profiler_stop_restores_state_when_connection_slot_is_empty() {
+    let (svc, watched, calls, _script) = armed();
+    svc.profiler_start(INS, "T1", None).await.unwrap();
+    let out_path = std::env::temp_dir()
+        .join(format!("ins-page-restore-{}.json", uuid::Uuid::new_v4()))
+        .to_string_lossy()
+        .to_string();
+    // 模拟连接槽被清（停滞自愈 / watch_loop 退场）
+    let conn = watched.conn.lock().unwrap().take().expect("armed 连接在槽");
+    let e = super::profiler::profiler_stop_tool(&watched, &out_path)
+        .await
+        .unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_SERVICE_UNAVAILABLE", 409), "{e}");
+    assert!(
+        watched.profiler.lock().unwrap().is_some(),
+        "连接不可用时取出的运行态须回填，不得丢失"
+    );
+    // 连接恢复 → 重试 stop 走完整收集（Tracing.end 到达 + tracingComplete）
+    *watched.conn.lock().unwrap() = Some(conn);
+    let calls2 = Arc::clone(&calls);
+    let bus = watched.event_bus.clone();
+    let injector = tokio::spawn(async move {
+        eventually("Tracing.end 发出（subscribe 已就绪）", || {
+            calls2
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.method == "Tracing.end")
+        })
+        .await;
+        let _ = bus.send(crate::application::browser_kit::CdpEvent {
+            method: "Tracing.dataCollected".into(),
+            params: json!({ "value": [{ "name": "a" }, { "name": "b" }] }),
+            session_id: Some("S1".into()),
+        });
+        let _ = bus.send(crate::application::browser_kit::CdpEvent {
+            method: "Tracing.tracingComplete".into(),
+            params: json!({}),
+            session_id: Some("S1".into()),
+        });
+    });
+    let r = svc
+        .profiler_stop(INS, Some(out_path.clone()))
+        .await
+        .unwrap();
+    injector.await.unwrap();
+    assert_eq!(r["eventCount"], json!(2), "回填的状态可重试完成收集: {r}");
+    assert!(
+        watched.profiler.lock().unwrap().is_none(),
+        "stop 成功后运行态终结"
+    );
+    let _ = std::fs::remove_file(&out_path);
 }
 
 fn out_path_exists(p: &str) -> bool {
@@ -7400,6 +7528,131 @@ async fn record_start_concurrent_second_conflicts_and_stop_during_starting() {
         watched.recording.lock().unwrap().is_none(),
         "失败路径 discard 清槽"
     );
+}
+
+/// F-G-08 二轮（旧 start 失败路径误清新槽）：第一个 start 占位后 attach 挂起
+/// 期间发生连接重建——establish 整清录制槽（此处直接清槽，与 establish 同款
+/// 语句）→ 第二个 start 成功写入新槽 → 放行第一个 start 且 attach 失败 →
+/// 其 discard 按**身份**清（shared_cursor ptr_eq），新槽必须仍在且可正常 stop。
+/// 旧实现 discard 无条件 take()，会把新槽清掉（新录制成为孤儿：task 继续跑、
+/// ffmpeg 持续写文件、stop 报 NOT_RUNNING）。
+#[tokio::test]
+async fn record_start_failure_discard_keeps_newer_slot_by_identity() {
+    if !ffmpeg_present() {
+        eprintln!("[skip] 本机无 ffmpeg，record 身份清槽测试跳过");
+        return;
+    }
+    let (svc, watched, calls, script, gates) = armed_with_gates();
+    given(
+        &script,
+        "Target.getTargetInfo",
+        vec![
+            Ok(json!({ "targetInfo": { "targetId": "T1" } })),
+            Ok(json!({ "targetInfo": { "targetId": "T1" } })),
+        ],
+    );
+    // attach 脚本按消费序：第二次 start 未挂闸先消费（成功）→ 第一次 start
+    // 放行后才消费（失败）
+    given(
+        &script,
+        "Target.attachToTarget",
+        vec![
+            Ok(json!({ "sessionId": "CAP_NEW" })),
+            Err("attach boom".into()),
+        ],
+    );
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![Ok(
+            json!({ "result": { "type": "object", "value": [1280.0, 800.0, 2.0] } }),
+        )],
+    );
+    given(
+        &script,
+        "Page.captureScreenshot",
+        vec![Ok(json!({ "data": b64(&solid_png(8, 8, [10, 20, 30])) }))],
+    );
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    gates
+        .lock()
+        .unwrap()
+        .insert("Target.attachToTarget".into(), VecDeque::from([gate]));
+
+    // 第一个 start：占位 + attach 挂起
+    let first = svc.record_start(INS, "T1", "/tmp/i4-f-g-08-a.webm", None, false);
+    tokio::pin!(first);
+    let calls2 = Arc::clone(&calls);
+    let reached = tokio::spawn(async move {
+        eventually("第一次 start 的 attach 已发出（挂起）", || {
+            !calls_of(&calls2, "Target.attachToTarget").is_empty()
+        })
+        .await;
+    });
+    tokio::select! {
+        _ = &mut first => panic!("first 不应在闸门放行前完成"),
+        _ = reached => {}
+    }
+    assert!(
+        watched
+            .recording
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.starting),
+        "占位 slot 已写入且 starting=true"
+    );
+
+    // 占位期间连接重建：establish 整清录制槽（mod.rs establish 同款语句）
+    *watched.recording.lock().unwrap() = None;
+
+    // 第二个 start 成功 → 新槽（starting=false）
+    let second_path = format!("/tmp/i4-f-g-08-b-{}.webm", uuid::Uuid::new_v4());
+    let r = svc
+        .record_start(INS, "T1", &second_path, None, false)
+        .await
+        .unwrap();
+    assert!(
+        r["result"].as_str().unwrap().contains("recording started"),
+        "{r}"
+    );
+    let new_cursor = {
+        let guard = watched.recording.lock().unwrap();
+        let slot = guard.as_ref().expect("新槽在");
+        assert!(!slot.starting, "新 start 完成，占位标志已清");
+        Arc::clone(&slot.state.shared_cursor)
+    };
+    eventually("新录制任务已发 startScreencast", || {
+        !calls_of(&calls, "Page.startScreencast").is_empty()
+    })
+    .await;
+
+    // 放行第一个 start：attach 失败 → discard 按身份清，不得动新槽
+    let _ = release.send(());
+    let e = first.await.unwrap_err();
+    assert_eq!(e.status(), 500, "{e}");
+    {
+        let guard = watched.recording.lock().unwrap();
+        let slot = guard
+            .as_ref()
+            .expect("旧 start 的失败路径不得清掉新槽（按身份清）");
+        assert!(
+            Arc::ptr_eq(&slot.state.shared_cursor, &new_cursor),
+            "槽仍是第二个 start 的"
+        );
+    }
+    // 新槽可正常 stop（不是孤儿）
+    let r2 = svc.record_stop(INS, false).await.unwrap();
+    assert!(
+        r2["result"].as_str().unwrap().contains("stopped"),
+        "{r2}"
+    );
+    assert_eq!(r2["path"].as_str().unwrap(), second_path);
+    assert!(
+        watched.recording.lock().unwrap().is_none(),
+        "stop 后槽位清空"
+    );
+    let _ = std::fs::remove_file(&second_path);
 }
 
 /// attach/detach 豁免：capture session 的事件不得进 tabs 生命周期

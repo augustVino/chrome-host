@@ -85,8 +85,10 @@ pub async fn get_config(
 
 /// PUT /api/v1/extensions/:id/config?environmentId=：body 即配置 JSON 对象（整体覆盖）。
 /// 仅声明 configFile 的 system 物化扩展可配置（否则 400 EXTENSION_CONFIG_INVALID）；
-/// 体 ≤64KB（路由级 DefaultBodyLimit 与此处判长双保险：超限走统一 ErrorBody，而非
-/// axum 的 413 纯文本——CLI 据此得到 400 → exit 7 而非 Protocol → exit 1）。
+/// 体 ≤64KB：路由级 DefaultBodyLimit 放行到 64KB+1 字节，此处判长 → 400 统一
+/// ErrorBody（CLI exit 7）；**>64KB+1 字节仍由 axum 层 413 纯文本拒绝**（非
+/// ErrorBody，CLI 报 Protocol → exit 1）——路由层限制只让「恰好超限」这一个
+/// 字节进 handler，该区间的差异已在 AGENT-API.md 披露，不改路由。
 /// 对新启动实例生效。
 pub async fn put_config(
     State(state): State<ApiState>,

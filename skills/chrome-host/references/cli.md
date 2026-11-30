@@ -105,9 +105,9 @@ page upload <id> <sel|@eN> <abs> [--tab t]  主机文件设入 input[type=file]�
 
 | 错误码 | 处置 |
 |---|---|
-| PAGE_TAB_NOT_FOUND / PAGE_TAB_AMBIGUOUS | 前者：连接刚建立时重试同一命令；后者：带 tab 列表，显式选一个 |
+| PAGE_TAB_NOT_FOUND / PAGE_TAB_AMBIGUOUS | 前者（404 → exit 3，处置见退出码表；此处仅因处置文案不同保留）：连接刚建立时重试同一命令；后者：带 tab 列表，显式选一个 |
 | PAGE_REF_STALE | 节点已死（导航/替换/恢复无果）：重新 snap 取新引用 |
-| PAGE_ELEMENT_NOT_FOUND / PAGE_ELEMENT_NOT_VISIBLE | 核对选择器；不可见先处理可见性 |
+| PAGE_ELEMENT_NOT_FOUND / PAGE_ELEMENT_NOT_VISIBLE | 前者（404 → exit 3，处置见退出码表；此处仅因处置文案不同保留）：核对选择器；后者：不可见先处理可见性 |
 | PAGE_ELEMENT_BLOCKED | 点击点被浮层遮挡（信息含遮挡元素）——先关浮层或改点遮挡层自身 |
 | PAGE_TARGET_NOT_FILLABLE | 目标不是可输入元素（input/textarea/contenteditable 编辑根） |
 | PAGE_FILL_VALUE_MISMATCH | 写入可能部分生效——先观察实际值再决定，勿盲目重试 |
@@ -145,7 +145,7 @@ chrome-host env session-restore <envId> <gen>       回滚 Cookie 保险库
 
 ```text
 chrome-host extension list|get <id>         列表 / 详情（ready/missing/invalid；system=内置锁定）
-chrome-host extension add <path>            注册本地目录（须含 manifest.json）
+chrome-host extension add <path>            注册本地目录（绝对路径，须含 manifest.json；同目录已注册 → exit 4，内置目录 → exit 7）
 chrome-host extension enable|disable <id>   启停（system 扩展锁定 → exit 6）
 chrome-host extension remove <id> --yes     移除注册项（不删源文件）
 chrome-host settings get                    应用设置
@@ -190,6 +190,8 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 | `CHROME_PATH_INVALID` | 保存设置时 `chromePath` 指向的路径不存在或是目录（400） | macOS 填 `.app` 包内的 `Contents/MacOS/Google Chrome`，不是 .app 目录本身 |
 | `CDP_CONNECTION_FAILED` | 实例 CDP 不可达（可能刚崩溃） | `instance status` 查看，必要时 `restart` |
 | `KERNEL_NOT_READY` | 未找到 Google Chrome（或 chromePath 指向的文件不存在/是目录） | `runtime version` 看定位结果；安装 Chrome 或在设置页指定 chromePath（需重启应用） |
+| `PAGE_PROFILER_INCOMPLETE`（exit 5） | `page profiler-stop` 事件收集期事件总线溢出吞掉完成信号，trace 不完整未落盘、本地运行态已终结 | 直接重新 `page profiler-start`（勿反复 stop——不是可重试的 TOOL_TIMEOUT；与录屏互斥，确认已 `record stop`） |
+| `PAGE_SCREENSHOT_TOO_LARGE`（exit 7） | 元素截图区域超 Chrome 光栅面上限（16384 设备像素 ÷ DPR，超高长表格） | 缩小截图目标（改选更小的容器/行）或改用 `--full` 全页（超限为截断 + `truncated`）；必要时先 `page scroll` 到目标附近再视口截图 |
 
 补充：应用启动时若 17890 被占，Agent API 降级禁用——表现为健康检查持续 exit 8，提示用户重启应用。错误为「响应格式异常」时，典型原因是**运行中的应用是旧版本**（缺 CLI 依赖的新端点），业务命令通常仍正常，请用户更新应用即可，勿误判为 API 故障。
 

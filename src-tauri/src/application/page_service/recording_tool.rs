@@ -131,8 +131,15 @@ pub(crate) async fn record_start_tool(
             starting: true,
         });
     }
+    // 失败路径撤槽按**身份**清（review F-G-08 二轮）：占位期间若发生连接重建，
+    // establish 已整清本槽，用户可重新 record-start 写入新槽——无条件 take()
+    // 会把新槽一并清掉（新录制成为孤儿：task 继续跑、ffmpeg 持续写文件、stop
+    // 报 NOT_RUNNING）。shared_cursor 是每次 start 新建的 Arc，按 ptr_eq 认领
     let discard = |w: &Watched| {
-        w.recording.lock().unwrap().take();
+        w.recording
+            .lock()
+            .unwrap()
+            .take_if(|s| Arc::ptr_eq(&s.state.shared_cursor, &shared_cursor));
     };
     // ffmpeg 预检（422，先于浏览器 attach——缺二进制不动浏览器侧状态）
     if let Err(e) = check_ffmpeg_available().await {

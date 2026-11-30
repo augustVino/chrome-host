@@ -119,7 +119,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `get_network_body` | `instanceId`, `requestId`；可选 `offset`、`limit` | 分页读响应体（脱敏后；UTF-16 单位计量不劈代理对，limit 缺省 8192/上限 65536，truncated=true 时 offset+=returned 续读）。仅 bodyState available/partial 可读：404 = requestId 不在环（进程内态重启即清）；409 = 状态不可读（message 携带 bodyState/bodyReason，如 mime/timeout/no-data/not-text/not-finished/redact-failed/evicted） |
 | `get_screenshot` | `instanceId` | 当前页面 png 截图（base64，复用常驻连接；已停止/错误/未就绪/无 http 页/后台页 5s 未渲染超时 → 409） |
 | `get_har` | `instanceId` | 请求环生成 HAR 1.2 文档（`_targetUrl` 标注归属页面；未采集字段按规范占位，语义见顶层 `_meta.uncollected`） |
-| `get_metrics` | `instanceId`；可选 `tab`（targetId） | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，相对导航起点，未发生的键不出现；查询时经页内 Performance API 现查），按标签页分组返回 `tabs[]`（每项 `targetId/targetUrl/metrics`）；多页面全部返回，不臆造当前页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；未运行 → 409 `DIAGNOSTICS_UNAVAILABLE` |
+| `get_metrics` | `instanceId`；可选 `tab`（targetId） | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，相对导航起点，未发生的键不出现；查询时经页内 Performance API 现查），按标签页分组返回 `tabs[]`（每项 `targetId/targetUrl/metrics`）；多页面全部返回，不臆造当前页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；已停止/错误 → 409 `DIAGNOSTICS_UNAVAILABLE` |
 
 ## 标签页
 
@@ -176,6 +176,12 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 | `page_clickxy` | `instanceId`, `x`, `y`；可选 `tab` | 视口坐标点击（CSS 像素；无定位/遮挡校验，坐标即意图）；跨域 iframe 元素兜底 |
 | `page_loadall` | `instanceId`, `selector`；可选 `interval`, `maxClicks`, `tab` | 循环点击直到消失（interval 缺省 `"1500ms"`，maxClicks 缺省 200）；达上限仍未消失时结果明示 still present |
 | `page_type` | `instanceId`, `text`；可选 `tab` | 向当前焦点元素直接输入（整段一次 insertText，不逐字符往返；`\n`/`\r`/`\t` 走真按键事件 Enter/Tab；无定位无校验）；跨域 iframe 内坐标级兜底（@eN 已支持帧直达，selector 不可达帧内时先 `page_clickxy` 点入）；空文本 → 400 |
+| `page_navigate` | `instanceId`, `url`；可选 `tab` | 页内导航（同一 tab 的 page session 上 Page.navigate，保留历史——区别于实例级 `navigate` 的 new+close 组合近似）：等待 load 事件至多 25s，窗口内未见 → `loaded:false`（导航已开始而非失败，用 page_snap/wait 观察）；若导航触发的是下载而非页面加载，页面不会 load——`loaded:false` 且下载在后台进行，改用 `page_download_wait`；同文档导航（#fragment）不触发 load，立即 `loaded:true`；导航失败（net::ERR_*）→ 500 `PAGE_NAV_FAILED`；URL 非法 → 400 |
+| `page_back` | `instanceId`；可选 `tab` | 导航历史后退一步：已在最早条目 → 409 `PAGE_NAV_NO_HISTORY`。新文档条目等 load 事件；同文档（SPA pushState）条目以历史索引提交 + readyState 为完成信号 |
+| `page_forward` | `instanceId`；可选 `tab` | 导航历史前进一步：已在最新条目 → 409 `PAGE_NAV_NO_HISTORY`。完成信号双轨同 `page_back` |
+| `page_reload` | `instanceId`；可选 `ignoreCache`、`tab` | 重载当前页（Page.reload）：ignoreCache=true 跳过缓存；等待 load 事件至多 25s，窗口内未见 → `loaded:false`（重载已开始而非失败，用 page_snap/wait 观察） |
+| `page_screenshot` | `instanceId`；可选 `target`、`full`、`tab` | png 截图三形态：target 省略 = 当前视口整幅；target 为 @eN 引用或 CSS 选择器时截该元素（不滚动页面，clip 文档坐标 + captureBeyondViewport）；full=true 截发起时刻的整文档（懒加载/虚拟列表未加载内容不在图——响应 documentHeight 供判断；单边超 16384 设备像素 ÷ DPR **截断**并标 `truncated`）。响应 data 为 base64 png；未命中 → 404 `PAGE_ELEMENT_NOT_FOUND`，full 与 target 同给 → 400；**元素区域超光栅面上限（超高长表格）→ 422 `PAGE_SCREENSHOT_TOO_LARGE`**（元素路径不截断、诚实报错；全页路径超限是截断 + `truncated`，语义不同——缩小选择器范围或改用 full） |
+| `page_pdf` | `instanceId`；可选 `landscape`、`printBackground`、`paperWidth`、`paperHeight`、`tab` | 整页 PDF（Page.printToPDF）：landscape 缺省纵向、printBackground 缺省 true、纸张缺省 Letter 8.5×11 英寸（paperWidth/paperHeight 可调，如 A4 = 8.27×11.69）。响应 data 为 base64 pdf |
 | `page_download_wait` | `instanceId`；可选 `timeoutMs`（缺省 30000）、`tab` | 等待**下一次**下载完成（命令式：先调本工具再另行 `page_click` 触发；等待期不阻塞其他命令；只接收归属该 tab 的下载终态——按 frameId 归属，归属未知时不过滤）。返回 filePath/fileName/bytes（落盘在实例 profile 的 downloads/；filePath 优先取 Chrome 真实落盘路径，重名时含 ` (1)`）；失败/取消 → 500 PAGE_DOWNLOAD_FAILED；超时 → 409 PAGE_DOWNLOAD_TIMEOUT |
 | `page_downloads` | `instanceId`；可选 `tab` | 下载终态记录环（最近 20 条，含已消费——matched 区分；按 tab 归属过滤，只列归属该 tab 或归属未知的条目；并发下载未被等待者拿走的在此可查） |
 | `page_upload` | `instanceId`, `target`, `filePath`；可选 `tab` | 主机文件设入 input[type=file]（触发原生 change；React 受控表单同常收到）。filePath 绝对路径且拒符号链接（422，macOS /tmp 类软链拒绝）、不存在 → 404、超 100MB → 422；非 file input → 422 PAGE_TARGET_NOT_FILE_INPUT |
@@ -186,6 +192,7 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 | `page_profiler_stop` | `instanceId`；可选 `out`（app 主机落盘路径，缺省 <实例id>-trace.json） | 停止采样并落盘（按 start 锚点路由，无需 tab）。事件收集至多 30s → traceEvents JSON。响应 `{result, path, eventCount, warning?, lagged?}`——`warning`（事件超 50 万上限丢弃）/ `lagged`（事件总线溢出跳过条数）任一存在即 trace 残缺；无运行中 → 409 PAGE_PROFILER_NOT_RUNNING；收集超时 → 504 PAGE_TOOL_TIMEOUT 可重试（tracing 仍 active）；事件流溢出吞掉完成信号 → 504 PAGE_PROFILER_INCOMPLETE（本地状态已终结，重新 start 即可） |
 | `page_record_start` | `instanceId`, `file`（app 主机路径，必填）；可选 `fps`（1-60，缺省 30）、`cursor`、`tab` | 启动页录屏（screencast 帧流 → ffmpeg 编码；常驻不占实例串行锁，录制期间其他 page 命令正常）。file 扩展名定容器（.webm/.mp4/.mov…，无扩展名 → 400）；cursor=true 合成光标（页内覆盖层动画 + click/drag/clickxy 输入采样帧间插值；大视口/高 DPR 下 CPU 不足会报 encoder lag 失败——降 fps / 缩视口 / 关 cursor）；重复 → 409 PAGE_RECORD_ALREADY_ACTIVE（启动中调 stop 同码「录制正在启动」）；**与 profiler 互斥**：采样进行中 → 409 PAGE_PROFILER_ALREADY_ACTIVE；无 ffmpeg → 422 PAGE_RECORD_NO_FFMPEG（message 带安装提示与已搜索路径） |
 | `page_record_stop` | `instanceId`；可选 `status` | 停止录屏并结算产物（按 start 锚点路由，无需 tab；编码收尾可能数秒）。响应 `{result, path, frames, capturedFrames, fps}`；status=true 附 kit 完整终态（capture 模式/设备缩放）；无运行中 → 409 PAGE_RECORD_NOT_RUNNING（含连接重建/锚点 tab 关闭致废弃，message 披露） |
+| `page_emulate` | `instanceId`；可选 `preset`、`viewport`（`{width, height}`）、`userAgent`、`mobile`、`touch`、`off`、`tab` | 设备仿真：preset（iphone-14/iphone-se/pixel-7/galaxy-s23/ipad-air/desktop-1080p，自带真实 UA 与 mobile/touch；未知 → 422 `PAGE_EMULATE_UNKNOWN_PRESET`）或 viewport+可选 userAgent/mobile/touch；off=true 恢复。只作用于该 tab 的 page session；同一 tab 重复 emulate = 覆盖（未给字段恢复默认）；连接重建/实例重启自然清除；仿真后 viewport 截图尺寸随之变化，page_pdf 输出也按仿真视口排页 |
 
 `tab` = targetId 或唯一前缀（`list_tabs` 获得）；省略 = 唯一页面标签自动选中，
 多标签 409 并在 message 列出全部 targetId。错误处置看 code 分支：`PAGE_REF_STALE`/

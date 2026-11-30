@@ -145,7 +145,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/instances/:id/console',
         desc: 'console 环（?level=&limit=&tab=）',
-        note: '常驻订阅的环形缓冲（500 条，重启即清），非 Chrome 查询接口；level 精确匹配，tab 按 targetId 归属过滤；响应 meta 恒带 dropped/capacity/since/live（证据边界契约：溢出与采集窗口显式可见）',
+        note: '常驻订阅的环形缓冲（500 条，重启即清），非 Chrome 查询接口：console API + 未捕获异常/unhandledrejection（source: "exception"，level=error）+ 页面日志；level 精确匹配，tab 按 targetId 归属过滤（只匹配该 target 自身，跨域 iframe/OOPIF 子 target 需不带 tab 全量查）；响应 meta 恒带 dropped/capacity/since/live（证据边界契约：溢出与采集窗口显式可见；live=false = watcher 未就绪/已断退避中，entries 为断连前旧数据）',
       },
       {
         method: 'GET',
@@ -163,7 +163,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/instances/:id/screenshot',
         desc: '当前页面 png 截图',
-        note: 'base64，复用常驻诊断连接；未运行/未就绪/无 http 页 → 409',
+        note: 'base64，复用常驻诊断连接的第一个 http(s) 页面 session；已停止/错误/连接未就绪/无 http 页/后台页 5s 未渲染超时 → 409（超时可重试）',
       },
       {
         method: 'GET',
@@ -379,6 +379,7 @@ export const API_CATALOG: CatalogGroup[] = [
         path: '/instances/:id/page/record/stop',
         desc: '停止录屏并落盘（编码收尾数秒；响应 path/frames/capturedFrames/fps；无运行中 → 409）（v0.7+）',
         body: '{ "status": false }',
+        note: '按 start 锚点路由，无需 tab；无运行中（从未 start / 已 stop / 连接重建或锚点 tab 关闭致运行态废弃）→ 409 PAGE_RECORD_NOT_RUNNING；启动中调 stop → 409 PAGE_RECORD_ALREADY_ACTIVE「录制正在启动」；失败不回填（capture 任务已终结，诚实报错即终态）',
       },
       {
         method: 'POST',

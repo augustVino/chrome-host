@@ -42,7 +42,7 @@
 | `meta.dropped` | number（u64） | console / network 查询、HAR `_meta` | 环溢出累计丢弃条数，自本代 watcher 挂载起算，只增不清零；≠0 即历史证据不完整 |
 | `meta.capacity` | number | 同上 | 环固定容量（console 500 / network 1000） |
 | `meta.since` | number \| null | 同上 | 本代 watcher 挂载时刻（epoch ms）；早于该时刻的数据从未被采集；未挂载时 null |
-| `meta.live` | boolean | 同上 | true=常驻采集进行中；false=watcher 未挂载（entries 是空投影，≠ 无日志） |
+| `meta.live` | boolean | 同上 | true=常驻连接在手（`conn` 已建立且 `Target.setAutoAttach` 成功）、采集进行中；false=无 watcher（entries 是空投影，≠ 无日志）或 watcher 在但连接未就绪/已断退避中（entries 为断连前旧数据，since 之后不再增长） |
 | `meta.scope` | string 常量 | network 查询、HAR `_meta` | 恒 `"completed"`：完成/失败才入环，进行中请求不可见 |
 | `_meta.uncollected` | string[] | 仅 HAR | -1/空集占位语义简述（headersSize/bodySize=-1、timings 分阶段=-1 仅 receive=总时长、空数组=未采集非确认为空） |
 | `meta.filteredByTab` / `meta.tabFilterUnavailable` / `meta.before` / `meta.after` | — | console / network（仅请求 tab 过滤时） | tab 过滤执行情况；`tabFilterUnavailable: true` = 存在无归属条目，已降级为全量。**`--tab` 只匹配该 target 自身**：跨域 iframe（OOPIF）是独立子 target（targetId ≠ 父页面），其 console/network 事件需不带 tab 全量查 |
@@ -583,7 +583,7 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 
 **config 端点的可用范围（诚实说明）**：仅**内置（system）扩展**可配置，且须在其 `chrome-host.json` 声明 `configFile`；**当前内置扩展均未声明（仅 `environment-label`，配置由全局设置组装），暂无任何扩展可配置**。用户注册的扩展为 Direct Mode（直引源目录，不物化），不支持 `configFile`，`configurable` 恒为 `false`。config 端点为未来内置可配置扩展预留——对现有任何扩展调用都会得到 `400 EXTENSION_CONFIG_INVALID`。
 
-配置形状由扩展自身定义（声明 `configFile` 的物化型扩展把 body 原样写入其 config 文件）；非法 JSON / 非对象 / >64KB → `400 EXTENSION_CONFIG_INVALID`。
+配置形状由扩展自身定义（声明 `configFile` 的物化型扩展把 body 原样写入其 config 文件）；非法 JSON / 非对象 / >64KB（至 64KB+1 字节）→ `400 EXTENSION_CONFIG_INVALID`；超过 64KB+1 字节由 HTTP 层 413 拒绝（非统一 ErrorBody，CLI 报 Protocol → exit 1）。
 
 ## Settings 应用设置
 
@@ -763,8 +763,8 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 409 | `PAGE_NAV_NO_HISTORY` | page back/forward 已在导航历史边界（无更早/更晚条目） |
 | 409 | `PAGE_PROFILER_ALREADY_ACTIVE` / `PAGE_PROFILER_NOT_RUNNING` | profiler 重复 start / 录制进行中时 start（两者互斥）/ stop 时无运行中采样（含从未 start、已 stop、连接重建或锚点 tab 关闭致运行态废弃——message 披露具体路径） |
 | 409 | `PAGE_RECORD_ALREADY_ACTIVE` / `PAGE_RECORD_NOT_RUNNING` | record 重复 start（含启动中调 stop「录制正在启动」）/ 采样进行中时 start（两者互斥）/ stop 时无运行中录制（废弃路径同 profiler，message 披露） |
-| 504 | `PAGE_PROFILER_INCOMPLETE` | profiler stop 事件收集期事件总线溢出吞掉完成信号——trace 不完整未落盘，本地运行态已终结（重新 start 即可；与 `PAGE_TOOL_TIMEOUT` 超时=tracing 仍 active 可重试严格区分） |
 | 409 | `PAGE_FOCUS_FAILED` / `PAGE_FILL_FOCUS_LOST` | page press/fill 焦点失败 / 页面在 fill 过程中抢走焦点 |
+| 504 | `PAGE_PROFILER_INCOMPLETE` | profiler stop 事件收集期事件总线溢出吞掉完成信号——trace 不完整未落盘，本地运行态已终结（重新 start 即可；与 `PAGE_TOOL_TIMEOUT` 超时=tracing 仍 active 可重试严格区分）。边界：若 tracingComplete 被溢出吞掉后页面仍持续产生 CDP 事件（动画/滚动页），无进展超时不触发，stop 会以 30s `PAGE_TOOL_TIMEOUT` 结束并**保留运行态**，可重试 stop |
 | 422 | `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_ELEMENT_DISABLED` / `PAGE_TARGET_NOT_FILLABLE` | 元素不可见 / 元素被禁用（v0.7+ kit 解析链） / fill 目标不可编辑 |
 | 422 | `PAGE_RECORD_NO_FFMPEG` | 录制前置 ffmpeg 探测失败（message 带安装提示 brew/apt install ffmpeg + 已搜索路径） |
 | 422 | `PAGE_SCREENSHOT_TOO_LARGE` | 元素截图区域超 Chrome 光栅面上限（16384 设备像素 ÷ DPR）——元素路径不截断（全页路径超限是截断 + `truncated:true`，语义不同），缩小选择器范围或改用全页 |

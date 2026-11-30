@@ -30,6 +30,10 @@ pub const BODY_TOTAL_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// 标记。CDP 对 `console.log(JSON.stringify(bigObj))` 这类字符串参数回完整值，
 /// 不设上限时 500 条环可持有数百 MB；与 network body 的分层预算不对称
 const CONSOLE_TEXT_MAX_BYTES: usize = 16 * 1024;
+/// console 截断标记（push_console 与 exceptionThrown 的预算截断同一格式）
+fn truncation_marker(original_bytes: usize) -> String {
+    format!("[truncated, original {original_bytes} bytes]")
+}
 /// network 环的采集范围声明（console/network 查询与 HAR `_meta` 的常量值）：
 /// 条目在请求完成/失败时入环，**进行中的请求不可见**——响应显式声明而非留白
 pub const NETWORK_SCOPE_COMPLETED: &str = "completed";
@@ -408,16 +412,38 @@ impl DiagBuffer {
         self.sessions.get(session_id)
     }
 
+    /// exceptionThrown 的 description 预算截断（review H N-01）：前缀（details.text
+    /// + 空格）与末尾的位置后缀 `(url:line:col)` 不参与截断，description 按剩余
+    /// 预算（再扣除截断标记长度）按字符边界截断并追加与 push_console 同格式的
+    /// 标记——截后总长 ≤ [`CONSOLE_TEXT_MAX_BYTES`]，push_console 不再二次截断，
+    /// 条目以位置后缀结尾。预算不足以容纳任何字符时不截（交由 push_console 统一
+    /// 截断兜底）。`fixed_bytes` = 前缀 + 后缀的字节数
+    fn truncate_leaving_room(desc: &str, fixed_bytes: usize) -> String {
+        let marker_len = truncation_marker(desc.len()).len();
+        let budget = CONSOLE_TEXT_MAX_BYTES
+            .saturating_sub(fixed_bytes)
+            .saturating_sub(marker_len);
+        if budget == 0 || desc.len() <= budget {
+            return desc.to_string();
+        }
+        let mut cut = budget;
+        while !desc.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}{}", &desc[..cut], truncation_marker(desc.len()))
+    }
+
     fn push_console(&mut self, mut entry: ConsoleEntry) {
         // 单冲口截断：consoleAPICalled / Log.entryAdded / exceptionThrown 三个入口
-        // 统一在此受控；证据边界要求显式标注而非静默裁剪
+        // 统一在此受控；证据边界要求显式标注而非静默裁剪（exceptionThrown 带
+        // 位置后缀时 description 已在入口按预算预截，此处不再触发）
         if entry.text.len() > CONSOLE_TEXT_MAX_BYTES {
             let original = entry.text.len();
             let mut cut = CONSOLE_TEXT_MAX_BYTES;
             while !entry.text.is_char_boundary(cut) {
                 cut -= 1;
             }
-            entry.text = format!("{}[truncated, original {original} bytes]", &entry.text[..cut]);
+            entry.text = format!("{}{}", &entry.text[..cut], truncation_marker(original));
         }
         self.console.push_back(entry);
         if self.console.len() > CONSOLE_RING {
@@ -515,21 +541,31 @@ impl DiagBuffer {
                     .and_then(Value::as_str)
                     .filter(|u| !u.is_empty())
                     .map(redact::redact_url);
-                let mut text = match description {
-                    Some(d) => format!("{text} {d}"),
-                    None => text.to_string(),
-                };
-                if let Some(url) = url {
-                    // lineNumber/columnNumber 缺省时不拼位置：完整时 (url:line:col)，否则 (url)
+                // 位置后缀：lineNumber/columnNumber 缺省时不拼位置：完整时
+                // (url:line:col)，否则 (url)；无 url 不拼
+                let location = url.map(|url| {
                     match (
                         details.get("lineNumber").and_then(Value::as_i64),
                         details.get("columnNumber").and_then(Value::as_i64),
                     ) {
-                        (Some(line), Some(column)) => {
-                            text.push_str(&format!(" ({url}:{line}:{column})"))
-                        }
-                        _ => text.push_str(&format!(" ({url})")),
+                        (Some(line), Some(column)) => format!(" ({url}:{line}:{column})"),
+                        _ => format!(" ({url})"),
                     }
+                });
+                // 不参与截断的固定部分：前缀（details.text + 空格）+ 位置后缀
+                let fixed_bytes = text.len() + 1 + location.as_deref().map_or(0, str::len);
+                let mut text = match description {
+                    // 位置后缀在末尾，push_console 的统一截断会先切掉它（长堆栈
+                    // 恰好丢掉最可靠的定位信息，review H N-01）——有后缀时按预算先
+                    // 截 description：截后总长 ≤ 上限，push_console 不再二次截断
+                    Some(d) if location.is_some() => {
+                        format!("{text} {}", Self::truncate_leaving_room(d, fixed_bytes))
+                    }
+                    Some(d) => format!("{text} {d}"),
+                    None => text.to_string(),
+                };
+                if let Some(loc) = location {
+                    text.push_str(&loc);
                 }
                 let session = self.session_of(&session_id);
                 self.push_console(ConsoleEntry {
@@ -2277,6 +2313,58 @@ mod tests {
         let c = &buf.console_entries(None, None, 10).entries[2];
         assert!(c.text.contains("[truncated, original "));
         assert!(c.text.starts_with("Uncaught yyy"));
+    }
+
+    /// review H N-01：exceptionThrown 带 >16 KiB 堆栈 + url/line/col 时，预算截断
+    /// 只作用于 description，条目末尾仍是位置后缀 `(url:line:col)`（旧实现由
+    /// push_console 从末尾统一截断，恰好切掉后缀）；总长 ≤ 上限且带同格式标记；
+    /// 无 url（无后缀可保护）时仍走 push_console 统一截断
+    #[test]
+    fn exception_thrown_long_stack_keeps_location_suffix_after_truncation() {
+        let mut buf = DiagBuffer::default();
+        buf.apply(&attached("https://a/"), 0);
+        let stack = "x".repeat(20_000);
+        buf.apply(
+            &json!({ "method": "Runtime.exceptionThrown", "sessionId": SESS,
+                "params": { "exceptionDetails": { "text": "Uncaught TypeError: x is undefined",
+                    "exception": { "description": stack },
+                    "url": "https://app.example.com/static/js/main.js", "lineNumber": 1, "columnNumber": 2345 } } }),
+            0,
+        );
+        let c = &buf.console_entries(None, None, 10).entries[0];
+        let suffix = " (https://app.example.com/static/js/main.js:1:2345)";
+        assert!(
+            c.text.ends_with(suffix),
+            "位置后缀须在截断后存活: …{}",
+            &c.text[c.text.len().saturating_sub(120)..]
+        );
+        assert!(
+            c.text.contains(&format!("[truncated, original {} bytes]", stack.len())),
+            "description 预算截断带同格式标记: …{}",
+            &c.text[c.text.len().saturating_sub(120)..]
+        );
+        assert!(
+            c.text.starts_with("Uncaught TypeError: x is undefined xxx"),
+            "前缀与堆栈前部保留"
+        );
+        assert!(
+            c.text.len() <= CONSOLE_TEXT_MAX_BYTES,
+            "总长不超过上限（push_console 不再二次截断）: {}",
+            c.text.len()
+        );
+        // 无 url：无后缀可保护，走 push_console 统一截断（行为不变）
+        buf.apply(
+            &json!({ "method": "Runtime.exceptionThrown", "sessionId": SESS,
+                "params": { "exceptionDetails": { "text": "Uncaught", "exception": { "description": stack } } } }),
+            0,
+        );
+        let c2 = &buf.console_entries(None, None, 10).entries[1];
+        let whole = format!("Uncaught {stack}").len();
+        assert!(
+            c2.text.ends_with(&format!("[truncated, original {whole} bytes]")),
+            "无后缀时统一截断、标记收尾: …{}",
+            &c2.text[c2.text.len().saturating_sub(60)..]
+        );
     }
 
     /// body 分页饱和：offset = usize::MAX 不 panic（release 下不 wrap 覆盖开头）、空切片；

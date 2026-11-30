@@ -675,6 +675,10 @@ async fn watch_loop(
             }
             Err(e) => {
                 tracing::warn!("[diagnostics] 实例 {ins_id} 常驻连接建立失败（退避重试）: {e}");
+                // start_session 在 connect 成功后即写入 conn、setAutoAttach 失败才早退
+                // ——不清会让整个退避窗口 live==true（F-H-02 要修的病，review H
+                // I-01）；与 Ok 路径同款清空，退避期间诚实报非活采集
+                *watched.conn.lock().unwrap() = None;
             }
         }
         if !watched.current.load(Ordering::Relaxed) || !alive(&repo, &ins_id) {
@@ -1443,5 +1447,83 @@ mod tests {
         assert_eq!((err.status(), err.code()), (409, "DIAGNOSTICS_UNAVAILABLE"));
         assert!(err.to_string().contains("超时"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(2), "预算生效，非命令通道 15s");
+    }
+
+    /// review H I-01：start_session 在 WS 成功后即写 conn、Target.setAutoAttach 被拒
+    /// 才早退——watch_loop 的 Err 分支须清 conn，否则整个退避窗口（首个 ≥1s）
+    /// live==true（F-H-02 要修的病）。mock 对 setAutoAttach 回 error；首个失败
+    /// 回复后、退避窗口内采样 console().meta.live 必须恒为 false（旧实现恒 true）。
+    /// mock 先 bind 再建 Router：/json/version 直接回真实端口，不依赖 PORT_HOLDER
+    ///（与其它用它的测试并发不串）
+    #[tokio::test]
+    async fn set_auto_attach_failure_clears_conn_so_live_is_false_during_backoff() {
+        use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+        use axum::routing::get;
+        use axum::Router;
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_ws = Arc::clone(&seen);
+        async fn mock_socket(mut socket: WebSocket, seen: Arc<Mutex<Vec<String>>>) {
+            while let Some(Ok(msg)) = socket.recv().await {
+                let Message::Text(text) = msg else { continue };
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let Some(id) = v.get("id").and_then(|x| x.as_u64()) else { continue };
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+                seen.lock().unwrap().push(method.clone());
+                let reply = match method.as_str() {
+                    // Chrome 关闭中 / browser 命令处理器已停：setAutoAttach 被拒
+                    "Target.setAutoAttach" => json!({ "id": id, "error": {
+                        "code": -32000, "message": "mock: setAutoAttach rejected" } }),
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = socket.send(Message::Text(reply.to_string().into())).await;
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new()
+            .route(
+                "/json/version",
+                get(move || async move {
+                    axum::Json(json!({
+                        "Browser": "Chrome/158.0.0.0",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/ws")
+                    }))
+                }),
+            )
+            .route(
+                "/ws",
+                get(move |ws: WebSocketUpgrade| {
+                    let seen = Arc::clone(&seen_ws);
+                    async move { ws.on_upgrade(move |s| mock_socket(s, seen)) }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (repo, ins) = setup();
+        let svc = DiagnosticsService::new(repo.clone(), "0.8.0".into());
+        svc.spawn(&ins.id, port);
+        // watcher 在 tauri runtime：轮询等首个 setAutoAttach 到达 mock
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !seen.lock().unwrap().is_empty() || std::time::Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !seen.lock().unwrap().is_empty(),
+            "watcher 应已连上 mock 并发 setAutoAttach"
+        );
+        // 等 watcher 收到错误回复并进入退避（首个退避 1s），再在窗口内采样
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        for _ in 0..15 {
+            let resp = svc.console(&ins.id, None, None, None).unwrap();
+            assert_eq!(
+                resp["meta"]["live"], false,
+                "setAutoAttach 失败后的退避窗口不得报活采集（conn 须清）"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

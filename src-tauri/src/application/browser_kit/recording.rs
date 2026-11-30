@@ -6,7 +6,7 @@
 // - 运行时字符串治理：光标清理表达式 globalThis.__agentBrowserRecordingCursorCleanup → __chromeHostRecordingCursorCleanup（与 recording-cursor.js 同步）。
 // - 运行时字符串治理：光标覆盖层隔离世界名前缀 agent-browser-recording- → chrome-host-recording-（页面进程可见的标识）。
 // - ffmpeg 解析（review F-G-07）：Command::new("ffmpeg") 改为 resolve_ffmpeg()——PATH 探测 → 候选目录（/opt/homebrew/bin 等，
-//   macOS GUI 启动的 app 进程 PATH 不含 brew 目录）→ Windows where；成功结果 OnceLock 缓存，失败不缓存（装后免重启）；
+//   macOS GUI 启动的 app 进程 PATH 不含 brew 目录）→ Windows：PATH 扫描（等价 where）+ %USERPROFILE% 候选；成功结果 OnceLock 缓存，失败不缓存（装后免重启）；
 //   check_ffmpeg_available 失败文案附已搜索路径。encode_stream 的 spawn 同源走 ffmpeg_command()。
 // - --cursor 像素合成（review F-G-09）：encode_stream 的 tick 分支 render_cursor_frame 调用包 spawn_blocking（decoded 缓存
 //   随闭包 move 进/出，避免每 tick 重解码）；MAX_ENCODER_LAG 500ms 报错语义保留（vendored 设计），错误文案附处置提示。
@@ -743,8 +743,9 @@ fn frame_scale(image_data: &[u8], css_width: f64) -> Option<f64> {
     (css_width.is_finite() && css_width > 0.0).then(|| width as f64 / css_width)
 }
 
-/// ffmpeg 可执行文件解析（F-G-07）。顺序：PATH（which 语义）→ 候选目录 →
-/// （Windows）`where ffmpeg`。只缓存成功结果（OnceLock）：找不到时每次重新
+/// ffmpeg 可执行文件解析（F-G-07）。顺序：PATH（which 语义；Windows 上 PATH
+/// 扫描等价 where，不另起 where 进程）→ 候选目录（含 HOME / %USERPROFILE% 下
+/// ~/.linuxbrew/bin 等）。只缓存成功结果（OnceLock）：找不到时每次重新
 /// 探测，用户装好 ffmpeg 后无需重启 app。
 fn resolve_ffmpeg() -> Option<&'static PathBuf> {
     static CELL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();

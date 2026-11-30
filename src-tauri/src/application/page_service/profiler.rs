@@ -120,7 +120,17 @@ pub(crate) async fn profiler_stop_tool(watched: &Watched, out: &str) -> Result<V
             "无运行中的 profiler（从未 start / 已 stop / 连接重建或 profiler 所在 tab 已关闭致运行态废弃）",
         ));
     };
-    let client = kit_client(watched)?;
+    let client = match kit_client(watched) {
+        Ok(c) => c,
+        Err(e) => {
+            // 连接槽 None（ensure 之后被清：watch_loop 退场 / 停滞自愈）：取出的
+            // 状态回填——tracing 仍在 Chrome 侧运行，连接在手时可重试 stop（不回填
+            // 会让运行态凭空丢失，stop 只能报 NOT_RUNNING、Chrome 侧 tracing 无人停；
+            // review R2 观察）
+            watched.profiler.lock().unwrap().replace(state);
+            return Err(e);
+        }
+    };
     match profiler_stop(&client, &state.sid, &mut state.tracing, Some(out)).await {
         Ok(v) => {
             let mut resp = json!({

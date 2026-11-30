@@ -1675,10 +1675,10 @@ fn read_json_arg(raw: &str) -> Result<String, CliError> {
 }
 
 /// 服务端落盘路径归一（F-G-10）：相对路径按 CLI 当前目录解析为绝对路径再上行
-///（record-start <file> / profiler-stop --out）。父目录必须存在且可写（否则
-/// exit 2 并提示远程接入须给 app 主机绝对路径）——远程接入时本机绝对路径在
-/// app 主机上多半不存在，服务端报错 message 含完整路径能立即看出；远程请直接
-/// 给 app 主机绝对路径。
+///（record-start <file> / profiler-stop --out）。父目录必须存在（否则 exit 2 并
+/// 提示远程接入须给 app 主机绝对路径；不探测可写性——写入权限错误由服务端
+/// 落盘时披露）——远程接入时本机绝对路径在 app 主机上多半不存在，服务端报错
+/// message 含完整路径能立即看出；远程请直接给 app 主机绝对路径。
 fn resolve_server_out_path(raw: &str, flag: &str) -> Result<String, CliError> {
     let p = std::path::Path::new(raw);
     if p.is_absolute() {

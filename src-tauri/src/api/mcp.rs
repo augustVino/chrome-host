@@ -657,7 +657,7 @@ struct PageProfilerStartArgs {
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
     #[schemars(
-        description = "追踪分类数组；缺省 = 全家桶（devtools.timeline/v8.execute/blink/latencyInfo 等，kit 默认）。同一实例同时只允许一个 profiler，重复 start → 409 PAGE_PROFILER_ALREADY_ACTIVE"
+        description = "追踪分类数组；缺省 = 全家桶（devtools.timeline/v8.execute/blink/latencyInfo 等，kit 默认）。同一实例同时只允许一个 profiler，重复 start → 409 PAGE_PROFILER_ALREADY_ACTIVE；与录屏互斥（录制进行中 → 409 PAGE_RECORD_ALREADY_ACTIVE）"
     )]
     categories: Option<Vec<String>>,
 }
@@ -668,7 +668,7 @@ struct PageProfilerStopArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
     #[schemars(
-        description = "traceEvents JSON 落盘路径（app 主机；缺省 <实例id>-trace.json）。停止按 start 时的 tab 路由，无需 tab 参数；无运行中 profiler → 409 PAGE_PROFILER_NOT_RUNNING"
+        description = "traceEvents JSON 落盘路径（app 主机；缺省 <实例id>-trace.json）。停止按 start 时的 tab 路由，无需 tab 参数；无运行中 profiler → 409 PAGE_PROFILER_NOT_RUNNING；收集超时 → 504 PAGE_TOOL_TIMEOUT 可重试（tracing 仍 active）；事件流溢出吞掉完成信号 → 504 PAGE_PROFILER_INCOMPLETE（本地状态已终结，重新 start 即可）；响应 warning?/lagged? 任一存在即 trace 残缺"
     )]
     out: Option<String>,
 }
@@ -1068,7 +1068,7 @@ impl ChromeHostMcp {
     // ── 常驻诊断 ──────────────────────────────────────────────────
 
     #[tool(
-        description = "常驻订阅的 console 环形缓冲（500 条，进程内态重启即清）：console API 输出 + 页面日志（含资源加载失败）。可选 level（error/warning/info/debug/log）、tab（targetId 按标签页过滤，由 tabs 获得）与 limit（缺省 100）"
+        description = "常驻订阅的 console 环形缓冲（500 条，进程内态重启即清）：console API 输出 + 未捕获异常/unhandledrejection（source: \"exception\"，level=error）+ 页面日志（含资源加载失败）。可选 level（error/warning/info/debug/log）、tab（targetId 按标签页过滤，由 tabs 获得）与 limit（缺省 100）；响应 meta.live=false 表示连接未就绪/已断（entries 为断连前旧数据）"
     )]
     async fn get_console(
         &self,
@@ -1116,7 +1116,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "当前页面 png 截图（base64，复用常驻诊断连接的第一个 http(s) 页面 session）。实例未运行/连接未就绪/无 http 页 → 409 DIAGNOSTICS_UNAVAILABLE"
+        description = "当前页面 png 截图（base64，复用常驻诊断连接的第一个 http(s) 页面 session）。实例已停止/错误/连接未就绪/无 http 页/后台页 5s 未渲染超时 → 409 DIAGNOSTICS_UNAVAILABLE（超时可重试）"
     )]
     async fn get_screenshot(
         &self,
@@ -1136,7 +1136,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "读取页面绘制/导航里程碑水位（接替已退役的 page-diagnostics LCP/FCP）：按标签页分组返回 tabs[]，每项 {targetId, targetUrl, metrics}，metrics 为 FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd 的整数 ms（相对导航起点，尚未发生的键不出现）。多页面时全部返回（不臆造当前页），可用 tab 参数（targetId，由 list_tabs 获得）只看指定页；无 page 会话 → tabs:[]；读不到的会话数以 meta.unreadable 标注。实例未运行 → 409 DIAGNOSTICS_UNAVAILABLE"
+        description = "读取页面绘制/导航里程碑水位（接替已退役的 page-diagnostics LCP/FCP）：按标签页分组返回 tabs[]，每项 {targetId, targetUrl, metrics}，metrics 为 FirstContentfulPaint/LargestContentfulPaint/DomContentLoadedEventEnd/LoadEventEnd 的整数 ms（相对导航起点，尚未发生的键不出现）。多页面时全部返回（不臆造当前页），可用 tab 参数（targetId，由 list_tabs 获得）只看指定页；无 page 会话 → tabs:[]；读不到的会话数以 meta.unreadable 标注。实例已停止/错误 → 409 DIAGNOSTICS_UNAVAILABLE"
     )]
     async fn get_metrics(
         &self,
@@ -1599,7 +1599,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "png 截图：target 省略 = 当前视口整幅；target 为 @eN 引用或 CSS 选择器时截该元素（不滚动页面，clip 文档坐标 + captureBeyondViewport）；full=true 截发起时刻的整文档（captureBeyondViewport，懒加载/虚拟列表未加载内容不在图中——响应 documentHeight 供判断；单边超限截断标 truncated，上限 = 16384 设备像素 ÷ DPR，Retina = 8192 CSS px）。响应 data 为 base64 png；未命中 → 404 PAGE_ELEMENT_NOT_FOUND，full 与 target 同给 → 400"
+        description = "png 截图：target 省略 = 当前视口整幅；target 为 @eN 引用或 CSS 选择器时截该元素（不滚动页面，clip 文档坐标 + captureBeyondViewport）；full=true 截发起时刻的整文档（captureBeyondViewport，懒加载/虚拟列表未加载内容不在图中——响应 documentHeight 供判断；单边超限截断标 truncated，上限 = 16384 设备像素 ÷ DPR，Retina = 8192 CSS px）。响应 data 为 base64 png；未命中 → 404 PAGE_ELEMENT_NOT_FOUND，full 与 target 同给 → 400；元素区域超光栅面上限（超高长表格）→ 422 PAGE_SCREENSHOT_TOO_LARGE（元素路径不截断、诚实报错；全页路径超限是截断 + truncated，语义不同）"
     )]
     async fn page_screenshot(
         &self,
