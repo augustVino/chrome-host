@@ -431,9 +431,11 @@ impl PageService {
     /// 连接停滞自愈（F-E-10）：WS「停滞但不死」时 watch_loop 收不到关闭信号、
     /// `conn` 永不置 None，同实例全部 page 命令逐条 15s 超时且无自愈。这里
     /// 在 `run` **之前**记下本次使用的连接 `before`；`run` 失败且 message 含
-    /// 「超时」（覆盖 kit 路径——kit 把 AppError 抽成 String 再经 map_kit_error，
-    /// 错误码不是 CDP_COMMAND_FAILED，只剩文案可辨——与 cdp_send 直发路径）
-    /// 则连续计数 +1，成功归零；连续达 [`TIMEOUT_STREAK_INVALIDATE`] 时，
+    /// ws.rs 内建超时的固定形态「超时（N ms）」（覆盖 kit 路径——kit 把 AppError
+    /// 抽成 String 再经 map_kit_error，错误码不是 CDP_COMMAND_FAILED，只剩文案
+    /// 可辨——与 cdp_send 直发路径），且错误码不是 `PAGE_EVAL_FAILED`（eval 的
+    /// message 是页面抛出的任意文案，页面异常不是连接停滞）则连续计数 +1，成功
+    /// 归零；连续达 [`TIMEOUT_STREAK_INVALIDATE`] 时，
     /// **仅当槽位仍是 `before`**（一条慢命令期间若已被他处重建，不得误清新
     /// 连接）才置 None 并代际 +1（让旧 loop 退场、下一条命令走 establish 重建）。
     async fn command<F, Fut>(
@@ -487,11 +489,18 @@ impl PageService {
                 .map(|b| b.cursor())
                 .unwrap_or(0);
             let run_result = run(Arc::clone(&watched), tid.clone(), sid).await;
-            // 停滞计数：成功归零；失败且文案含「超时」+1 → 连续达阈值则失效
-            // 本连接（仅在槽位仍是本次用的那条时）
+            // 停滞计数：成功归零；失败且为 CDP 超时文案 +1 → 连续达阈值则失效
+            // 本连接（仅在槽位仍是本次用的那条时）。只认 ws.rs 内建超时的固定
+            // 形态「超时（N ms）」且排除 PAGE_EVAL_FAILED：eval 的 message 是页面
+            // 抛出的任意文案（如「请求超时」），页面异常不是连接停滞——计入会让
+            // 连续 3 次此类 eval 误判停滞、无谓重建连接并清空会话级状态。
             match &run_result {
                 Ok(_) => watched.timeout_streak.store(0, Ordering::Relaxed),
-                Err(e) if e.to_string().contains("超时") => {
+                Err(e)
+                    if e.code() != "PAGE_EVAL_FAILED"
+                        && e.to_string().contains("超时（")
+                        && e.to_string().contains("ms）") =>
+                {
                     let streak = watched.timeout_streak.fetch_add(1, Ordering::Relaxed) + 1;
                     if streak >= TIMEOUT_STREAK_INVALIDATE {
                         let mut slot = watched.conn.lock().unwrap();

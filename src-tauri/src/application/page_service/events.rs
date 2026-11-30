@@ -330,8 +330,9 @@ async fn on_attached(watched: &Watched, params: &Value) {
 
 /// per-session 域启用（page 与 iframe attach 共用）：
 /// 对话框盲探测先行（悬挂对话框时唯一不被阻塞的命令）→ Page/DOM/CSS
-/// enable。`is_page`：仅 page target 记 css_since（hover 结算窗口起点）——
-/// frame target 不记（hover 扫描不进 frame，其样式表事件无 tab 可归属）。
+/// enable → session 级 setAutoAttach。`is_page`：仅 page target 记 css_since
+/// （hover 结算窗口起点）并补登记根帧（下载归属）——frame target 不记
+/// （hover 扫描不进 frame，其样式表事件无 tab 可归属）。
 pub(crate) async fn enable_session_domains(
     watched: &Watched,
     conn: &SharedPageConn,
@@ -384,6 +385,45 @@ pub(crate) async fn enable_session_domains(
             .lock()
             .unwrap()
             .insert(tid.to_string(), Instant::now());
+    }
+    // 根帧补登记（仅 page 会话）：`frames[tid].root` 平日只在根帧
+    // frameNavigated 时写入，attach 前已加载完成的 tab、以及导航触发下载
+    // （下载不产生 frameNavigated）的 tab 都没有 root → 主帧发起的下载归属不到
+    // tab（记录 tab:null，download-wait/downloads 的按 tab 过滤退化为不过滤）。
+    // 这里向帧树要一次根帧 id，仅在 root 尚未登记时写入（不覆盖已有——根导航
+    // 重建的表以 frameNavigated 为准）。best-effort：失败只 debug 日志。
+    if is_page && !tid.is_empty() {
+        register_root_frame(watched, conn, tid, sid).await;
+    }
+}
+
+/// attach 时补登记根帧：`Page.getFrameTree` 取 `frameTree.frame.id`，当
+/// `frames[tid].root` 尚为空时写入。不覆盖已有登记；命令失败/响应形态异常
+/// 一律静默（best-effort，归属仍可能未知——记录诚实留 tab:null）。
+async fn register_root_frame(
+    watched: &Watched,
+    conn: &SharedPageConn,
+    tid: &str,
+    sid: &str,
+) {
+    let resp = match cdp_send(conn, "Page.getFrameTree", json!({}), Some(sid)).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!("[page] tab {tid} attach 后 Page.getFrameTree 失败（root 未补登记）: {e}");
+            return;
+        }
+    };
+    let Some(fid) = resp.pointer("/frameTree/frame/id").and_then(Value::as_str) else {
+        tracing::debug!("[page] tab {tid} Page.getFrameTree 响应无 frameTree.frame.id（root 未补登记）");
+        return;
+    };
+    if fid.is_empty() {
+        return;
+    }
+    let mut tables = watched.frames.lock().unwrap();
+    let table = tables.entry(tid.to_string()).or_default();
+    if table.root.is_none() {
+        table.root = Some(fid.to_string());
     }
 }
 

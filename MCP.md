@@ -171,7 +171,7 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 | `page_tap` | `instanceId`, `target`；可选 `tab` | 触摸轻点（touchStart/touchEnd）：移动端仿真页只响应 touch 事件的控件用它替代 click；目标不可见/disabled → 422 PAGE_ELEMENT_NOT_VISIBLE / PAGE_ELEMENT_DISABLED；被遮挡 → 409 PAGE_ELEMENT_BLOCKED |
 | `page_wait` | `instanceId`, `selector`；可选 `state`, `timeout`, `tab` | 轮询等待（250ms）；timeout 如 `"10s"`（裸数字 = ms），缺省 10s；选择器语法非法 → 立即 400 INVALID_REQUEST（不轮询到超时）；超时 → 409 PAGE_WAIT_TIMEOUT |
 | `page_dialogs` | `instanceId`；可选 `tab`, `since` | 已自动应答的对话框日志（cursor + entries；since 游标增量拉取，缓冲 32 条） |
-| `page_eval` | `instanceId`, `expression`；可选 `tab` | ⚠ 高权限：任意 JS 求值，仅在 page 原语不够用时用；普通对象/数组 = pretty JSON 字符串；不可序列化值不冒充 null——BigInt/NaN/Infinity/-0 原样，DOM 节点/Map/Set/Date/Symbol/函数/循环引用 → `[unserializable <type/subtype>: <description>]`；页面抛错 → 500 `PAGE_EVAL_FAILED`（message 为异常描述） |
+| `page_eval` | `instanceId`, `expression`；可选 `tab` | ⚠ 高权限：任意 JS 求值，仅在 page 原语不够用时用；普通对象/数组 = pretty JSON 字符串；BigInt/NaN/Infinity/-0 → 原样（`10n`/`NaN`）；`Symbol` 等 Chrome 拒绝按值返回的值 → `CDP_COMMAND_FAILED`（message 为 CDP 原文）；DOM 节点 / Map / Set / Date / RegExp / Promise 等宿主对象 Chrome 以 `{}` 返回（与空对象不可区分——已知边界，需要时取其可序列化字段）；`[unserializable type/subtype: description]` 标记仅当 Chrome 提供 subtype/description 时出现；页面抛错 → 500 `PAGE_EVAL_FAILED`（message 为异常描述） |
 | `page_raw` | `instanceId`, `method`；可选 `params`（对象，缺省 {}）、`tab`、`browser`（bool，true = browser 级） | 任意 CDP 命令透传（⚠ 最高权限逃生舱）：返回 CDP 原始 result。browser=true 不依赖 tab（tab 可省或不存在也不报错，响应 targetId 为 null）；CDP 拒绝/透传失败 → 500 `PAGE_RAW_FAILED`（message 附方法名与原文）。仅 page 原语不够用时使用 |
 | `page_html` | `instanceId`；可选 `selector`, `tab` | 读 outerHTML（selector 缺省 = 整文档；未命中 → 404）；大页面响应很大，优先 snap 定位后缩小范围 |
 | `page_clickxy` | `instanceId`, `x`, `y`；可选 `tab` | 视口坐标点击（CSS 像素；无定位/遮挡校验，坐标即意图）；跨域 iframe 元素兜底 |

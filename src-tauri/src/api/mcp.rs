@@ -1479,7 +1479,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "任意 JS 求值（Runtime.evaluate，returnByValue + awaitPromise）：普通对象/数组 → pretty JSON 字符串，字符串原样，undefined/null → \"undefined\"/\"null\"，数字/布尔 → JS String 形态；不可序列化值不冒充 null——BigInt/NaN/Infinity/-0 原样（\"5n\"/\"NaN\"），DOM 节点/Map/Set/Date/Symbol/函数/循环引用 → \"[unserializable <type/subtype>: <description>]\"；页面抛错 → 500 PAGE_EVAL_FAILED（message 为异常描述）。⚠ 高权限：可执行任意 JS——仅在 page 原语（snap/click/fill/press/wait/html）不够用时使用，优先用专用原语"
+        description = "任意 JS 求值（Runtime.evaluate，returnByValue + awaitPromise）：普通对象/数组 → pretty JSON 字符串，字符串原样，undefined/null → \"undefined\"/\"null\"，数字/布尔 → JS String 形态；BigInt/NaN/Infinity/-0 → 原样（\"10n\"/\"NaN\"）；Symbol 等 Chrome 拒绝按值返回的值 → CDP_COMMAND_FAILED（message 为 CDP 原文）；DOM 节点 / Map / Set / Date / RegExp / Promise 等宿主对象 Chrome 以 {} 返回（与空对象不可区分——已知边界，需要时取其可序列化字段）；\"[unserializable type/subtype: description]\" 标记仅当 Chrome 提供 subtype/description 时出现；页面抛错 → 500 PAGE_EVAL_FAILED（message 为异常描述）。⚠ 高权限：可执行任意 JS——仅在 page 原语（snap/click/fill/press/wait/html）不够用时使用，优先用专用原语"
     )]
     async fn page_eval(
         &self,

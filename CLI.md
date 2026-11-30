@@ -239,7 +239,7 @@ accept，命令期间新弹的对话框在结果行后附 `dialogs_seen` 提示�
 | `page tap <ID> <sel\|@eN> [--tab T]` | 触摸轻点（touchStart/touchEnd）：移动端仿真页只响应 touch 事件的控件用它替代 click；目标不可见/disabled → 422 exit 7（v0.7+ 新增） |
 | `page wait <ID> <selector> [--state V] [--timeout 10s] [--tab T]` | 轮询等待（250ms 间隔）；state = visible（缺省）/hidden/attached/detached；选择器语法非法 → 立即 400 exit 7（不轮询到超时）；超时 → 409 exit 5 |
 | `page dialogs <ID> [--tab T] [--since N]` | 已自动应答的对话框日志（SEQ/TYPE/MESSAGE 表 + cursor 行；`--since` 增量拉取） |
-| `page eval <ID> <expr> [--tab T]` | 任意 JS 求值（⚠ 高权限：优先 snap/click 等专用原语，仅在不够用时用）；普通对象/数组 = pretty JSON；不可序列化值（BigInt/NaN/Infinity 原样；DOM 节点/Map/Set/Symbol/函数/循环引用 → `[unserializable …]` 标记）不冒充 null |
+| `page eval <ID> <expr> [--tab T]` | 任意 JS 求值（⚠ 高权限：优先 snap/click 等专用原语，仅在不够用时用）；普通对象/数组 = pretty JSON；BigInt/NaN/Infinity/-0 原样（`10n`/`NaN`）；`Symbol` 等 Chrome 拒绝按值返回的值 → `CDP_COMMAND_FAILED`（message 为 CDP 原文）；DOM 节点 / Map / Set / Date / RegExp / Promise 等宿主对象 Chrome 以 `{}` 返回（与空对象不可区分——已知边界，需要时取其可序列化字段）；`[unserializable type/subtype: description]` 标记仅当 Chrome 提供 subtype/description 时出现 |
 | `page raw <ID> <method> [json] [--tab T] [--browser]` | 任意 CDP 命令透传（⚠ 最高权限逃生舱）；--browser 发 browser 级（Target 域等；不依赖 tab，--tab 可省或不存在也不报错，响应 targetId 为 null），缺省发 tab 的 page session；CDP 拒绝/发送失败 → 500 `PAGE_RAW_FAILED` exit 5（原文透传）；params 非法 JSON 本地 exit 2 |
 | `page html <ID> [selector] [--tab T]` | 读 outerHTML（缺省 = 整文档；未命中 → 404 exit 3）；html 原样到 stdout，`--json` 包 `html` 字段 |
 | `page clickxy <ID> <x> <y> [--tab T]` | 视口坐标点击（CSS 像素；无定位/遮挡校验，坐标即意图） |
