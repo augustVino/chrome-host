@@ -107,6 +107,11 @@ pub(crate) struct RecordingSlot {
     /// start 时的 tab（targetId）：drop_tab 废弃判定 + 锚点披露。sid 锚点
     /// 不入槽：capture session 与采集任务均自带会话句柄，stop 无需再路由
     pub(crate) tid: String,
+    /// 占位标志（review F-G-08）：互斥检查与占槽在同一锁窗口完成，占位后
+    /// 才做 ffmpeg 预检/attach 等异步步骤；占位期间 stop → 409「录制正在
+    /// 启动」（而不是取走空壳 slot 报 500 "No frames captured"），任何失败
+    /// 路径 discard 清槽。
+    pub(crate) starting: bool,
 }
 
 /// 一个实例的全部 page 控制运行态。
@@ -203,7 +208,7 @@ pub(crate) struct Watched {
 
 /// 事件总线容量：鎴屏帧流（~30fps）+常规事件并发的安全余量。
 /// broadcast 慢订阅者收 Lagged 丢旧帧（能力层语义容忍，如 screencast）。
-const EVENT_BUS_CAPACITY: usize = 4096;
+pub(crate) const EVENT_BUS_CAPACITY: usize = 4096;
 
 /// 连续超时多少次判定连接停滞（F-E-10）：单命令内建 15s 超时，连续 3 次
 /// = 45s 内同一连接零响应——个别慢命令（页面忙、alert 阻塞）不会连中三次，

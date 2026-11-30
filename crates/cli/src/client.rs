@@ -1463,4 +1463,42 @@ impl AgentClient {
             true,
         ))
     }
+
+    /// POST /api/v1/instances/{id}/page/intercept —— body `{ rules: [...], tab? }`
+    ///（Fetch 会话层拦截规则集整表替换；空数组 = 清空；rules_json 原样嵌入——
+    /// 形态校验在服务端 domain 层）
+    pub fn page_intercept_set(
+        &self,
+        id: &str,
+        tab: Option<&str>,
+        rules_json: &str,
+    ) -> Result<serde_json::Value, CliError> {
+        let rules: serde_json::Value = serde_json::from_str(rules_json).map_err(|e| {
+            CliError::Local(format!("--rules 不是合法 JSON 数组: {e}"))
+        })?;
+        if !rules.is_array() {
+            return Err(CliError::Local(
+                "--rules 必须是 JSON 数组（清空传 '[]'）".into(),
+            ));
+        }
+        let body = serde_json::json!({ "rules": rules, "tab": tab });
+        Self::decode(self.send(
+            Method::POST,
+            &Self::page_path(id, "intercept"),
+            Some(body),
+            false,
+        ))
+    }
+
+    /// GET /api/v1/instances/{id}/page/intercept?tab= —— 规则命中/剩余/活跃 +
+    /// 干预记录环 + liveSince
+    pub fn page_intercept_get(
+        &self,
+        id: &str,
+        tab: Option<&str>,
+    ) -> Result<serde_json::Value, CliError> {
+        let query = join_query([tab.map(|t| format!("tab={t}")), None, None]);
+        let path = format!("{}{query}", Self::page_path(id, "intercept"));
+        Self::decode(self.send(Method::GET, &path, None, false))
+    }
 }

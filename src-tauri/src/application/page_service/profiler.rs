@@ -12,11 +12,15 @@
 //! 状态：`Watched.profiler`（实例级单条——Chrome tracing 是实例级单会话
 //! 资源）。start 带 TAB 路由会话；stop 无 TAB 入参，按 start 锚点路由。
 //! 生命周期：establish 整清（连接死 → tracing session 失效）；锚点 tab
-//! 关闭时废弃（drop_tab，见 state.rs 注释）。
+//! 关闭时废弃（drop_tab 补发 best-effort Tracing.end，见 events.rs）。
+//!
+//! 与录屏互斥（review F-G-03）：screencast 帧流（~30fps）会淹没事件总线，
+//! 让 stop 收集期 broadcast Lagged——两者同时常驻是残缺 trace 的主要触发源。
 
 use super::state::{ProfilerState, Watched};
 use super::{kit_client, PageService};
 use crate::application::browser_kit::tracing::{profiler_start, profiler_stop, TracingState};
+use crate::domain::page_control::PageControlError;
 use crate::error::AppError;
 use serde_json::{json, Value};
 
@@ -79,6 +83,13 @@ pub(crate) async fn profiler_start_tool(
             "profiler 已在运行（先 profiler stop 落盘再重新 start）",
         ));
     }
+    // 与录屏互斥（screencast 帧流会让 stop 收集期 Lagged，见模块注释）
+    if watched.recording.lock().unwrap().is_some() {
+        return Err(PageControlError::record_already_active(
+            "录制进行中：screencast 帧流会让 trace 收集溢出，先 record stop 再 profiler start",
+        )
+        .into());
+    }
     let client = kit_client(watched)?;
     let mut tracing_state = TracingState::new();
     let cats_desc = categories
@@ -98,7 +109,9 @@ pub(crate) async fn profiler_start_tool(
 
 /// stop 工具：take-out 模式（锁内不 await，跨 await 持有 owned 状态）→
 /// kit profiler_stop → 成功 = 终结（不回填）；失败（如 30s 收集超时）=
-/// 回填原状态，调用方可重试 stop（tracing 仍 active）。
+/// 回填原状态，调用方可重试 stop（tracing 仍 active）。事件流溢出
+///（PAGE_PROFILER_INCOMPLETE）**不回填**：本地状态与 Chrome 侧大概率已
+/// complete 的事实对齐，避免「超时→回填→重试→再超时」死循环。
 pub(crate) async fn profiler_stop_tool(watched: &Watched, out: &str) -> Result<Value, AppError> {
     let taken = watched.profiler.lock().unwrap().take();
     let Some(mut state) = taken else {
@@ -109,15 +122,28 @@ pub(crate) async fn profiler_stop_tool(watched: &Watched, out: &str) -> Result<V
     };
     let client = kit_client(watched)?;
     match profiler_stop(&client, &state.sid, &mut state.tracing, Some(out)).await {
-        Ok(v) => Ok(json!({
-            "result": "profiler stopped",
-            "path": v.get("path").cloned().unwrap_or(Value::Null),
-            "eventCount": v.get("eventCount").cloned().unwrap_or(Value::Null),
-        })),
+        Ok(v) => {
+            let mut resp = json!({
+                "result": "profiler stopped",
+                "path": v.get("path").cloned().unwrap_or(Value::Null),
+                "eventCount": v.get("eventCount").cloned().unwrap_or(Value::Null),
+            });
+            // kit 的残缺披露（超限丢弃 / Lagged）透传——调用方不得把「成功 +
+            // eventCount=N」误读为完整 trace
+            for key in ["warning", "lagged"] {
+                if let Some(val) = v.get(key) {
+                    resp[key] = val.clone();
+                }
+            }
+            Ok(resp)
+        }
         Err(e) => {
-            // 回填：kit 超时路径 active 保持 true，重试 stop 可再走完整收集
-            watched.profiler.lock().unwrap().replace(state);
-            Err(map_profiler_error(&e, "stop"))
+            let mapped = map_profiler_error(&e, "stop");
+            if mapped.code() != "PAGE_PROFILER_INCOMPLETE" {
+                // 回填：kit 超时路径 active 保持 true，重试 stop 可再走完整收集
+                watched.profiler.lock().unwrap().replace(state);
+            }
+            Err(mapped)
         }
     }
 }
@@ -127,10 +153,15 @@ pub(crate) async fn profiler_stop_tool(watched: &Watched, out: &str) -> Result<V
 /// tracing 文案）。
 fn map_profiler_error(raw: &str, op: &str) -> AppError {
     let m = raw.to_lowercase();
-    if m.contains("already active") {
-        AppError::conflict("PAGE_PROFILER_ALREADY_ACTIVE", raw.to_string())
+    if m.contains("already active") || m.contains("already started") || m.contains("tracing is already") {
+        AppError::conflict(
+            "PAGE_PROFILER_ALREADY_ACTIVE",
+            format!("{raw}（Chrome 侧 tracing 仍在运行；若本地无运行态，重启实例可恢复）"),
+        )
     } else if m.contains("no profiling in progress") {
         AppError::conflict("PAGE_PROFILER_NOT_RUNNING", raw.to_string())
+    } else if m.contains("事件流溢出") {
+        AppError::business(504, "PAGE_PROFILER_INCOMPLETE", raw.to_string())
     } else if m.contains("timed out") {
         AppError::business(
             504,

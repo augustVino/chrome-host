@@ -344,15 +344,15 @@ PAGE_SERVICE_UNAVAILABLE`）。
 | `POST /api/v1/instances/{id}/page/back` | 导航历史后退一步（无更早条目 → `409 PAGE_NAV_NO_HISTORY`）。body `{ "tab?" }` |
 | `POST /api/v1/instances/{id}/page/forward` | 导航历史前进一步（无更晚条目 → `409 PAGE_NAV_NO_HISTORY`）。body `{ "tab?" }` |
 | `POST /api/v1/instances/{id}/page/reload` | 重载当前页（等待语义同 navigate）。body `{ "ignoreCache?", "tab?" }` |
-| `POST /api/v1/instances/{id}/page/intercept` | **Fetch 会话层拦截**：规则集整表替换（空 `rules` = 清空 + `Fetch.disable`）。body `{ "rules": [...], "tab?" }`，规则模型见下 |
-| `GET /api/v1/instances/{id}/page/intercept?tab=` | 拦截状态：各规则命中计数/剩余/活跃 + 干预记录环（最近 200 条，url 已脱敏）+ `liveSince` |
+| `POST /api/v1/instances/{id}/page/intercept` | **Fetch 会话层拦截**：规则集整表替换（空 `rules` = 清空 + `Fetch.disable`）。body `{ "rules": [...], "tab?" }`，规则模型见下。CLI：`page intercept-set <ID> --rules <json|@file>` |
+| `GET /api/v1/instances/{id}/page/intercept?tab=` | 拦截状态：各规则命中计数/剩余/活跃 + 干预记录环（最近 200 条，url 已脱敏）+ `liveSince`。CLI：`page intercept-get <ID>` |
 | `POST /api/v1/instances/{id}/page/screenshot` | 元素/视口/全页 png 截图（base64）。body `{ "target?", "full?", "tab?" }`；full 与 target 互斥 |
 | `POST /api/v1/instances/{id}/page/pdf` | 整页 PDF（base64）。body `{ "landscape?", "printBackground?", "paperWidth?", "paperHeight?", "tab?" }`（英寸，缺省 Letter 8.5×11） |
 | `POST /api/v1/instances/{id}/page/diff` | 快照文本 diff：当前 snap ↔ 基线的行级 unified diff。body `{ "tab?", "selector?", "compact?", "depth?", "baseline?" }`——无 baseline = 与该 tab 上次 diff 的快照（滚动基线）比较并更新之；有 = 只比较不更新。响应 `{changed, added[], removed[], counts:{added,removed,unchanged}, diff, baselineCleared?}`；快照超 2MiB 不入基线并标 baselineCleared |
 | `POST /api/v1/instances/{id}/page/diff-shot` | 像素 diff。body `{ "tab?", "full?", "baseline" }`（baseline = 基线 png 的 base64，必填）→ 响应 `{differing, ratio, image?, dimensionMismatch?}`；尺寸不一致 → differing + ratio=100 + dimensionMismatch |
-| `POST /api/v1/instances/{id}/page/profiler/start` | 启动性能采样（Chrome tracing；常驻不占实例串行锁）。body `{ "tab?", "categories?" }`（数组，缺省全家桶）；重复 → 409 |
-| `POST /api/v1/instances/{id}/page/profiler/stop` | 停止采样并落盘 traceEvents JSON（按 start 锚点路由，无 tab 入参）。body `{ "out?" }`（app 主机路径，缺省 `<实例id>-trace.json`）；响应 `{result, path, eventCount}` |
-| `POST /api/v1/instances/{id}/page/record/start` | 启动页录屏（screencast 帧流 → ffmpeg 编码；常驻不占实例串行锁）。body `{ "file", "fps?", "cursor?", "tab?" }`——file 必填（app 主机路径，扩展名定容器 .webm/.mp4/.mov…，无扩展名 → 400）；fps 1-60 缺省 30；cursor 合成光标；重复 → 409 |
+| `POST /api/v1/instances/{id}/page/profiler/start` | 启动性能采样（Chrome tracing；常驻不占实例串行锁；**与录屏互斥**——录制进行中 → 409 `PAGE_RECORD_ALREADY_ACTIVE`）。body `{ "tab?", "categories?" }`（数组，缺省全家桶）；重复 → 409 |
+| `POST /api/v1/instances/{id}/page/profiler/stop` | 停止采样并落盘 traceEvents JSON（按 start 锚点路由，无 tab 入参）。body `{ "out?" }`（app 主机路径，缺省 `<实例id>-trace.json`）；响应 `{result, path, eventCount, warning?, lagged?}`——`warning` = 事件超 50 万上限丢弃、`lagged` = 事件总线溢出跳过条数，任一存在即 trace 残缺；事件流溢出吞掉完成信号 → 504 `PAGE_PROFILER_INCOMPLETE`（本地状态已终结，重新 start 即可） |
+| `POST /api/v1/instances/{id}/page/record/start` | 启动页录屏（screencast 帧流 → ffmpeg 编码；常驻不占实例串行锁；**与 profiler 互斥**——采样进行中 → 409 `PAGE_PROFILER_ALREADY_ACTIVE`）。body `{ "file", "fps?", "cursor?", "tab?" }`——file 必填（app 主机路径，扩展名定容器 .webm/.mp4/.mov…，无扩展名 → 400）；fps 1-60 缺省 30；cursor 合成光标（大视口/高 DPR 下 CPU 不足会报 encoder lag 失败，message 附降 fps/缩视口/关 cursor 提示）；重复 → 409（启动中调 stop 同码「录制正在启动」）；无 ffmpeg → 422（message 附已搜索路径：PATH 与 homebrew/local/snap/linuxbrew/.local/bin 常见目录） |
 | `POST /api/v1/instances/{id}/page/record/stop` | 停止录屏并结算产物（按 start 锚点路由，无 tab 入参；编码收尾可能数秒）。body `{ "status?" }`；响应 `{result, path, frames, capturedFrames, fps}`（status=true 附完整终态）；无运行中 → 409 |
 | `POST /api/v1/instances/{id}/page/emulate` | 设备仿真（preset / viewport / off 三形态互斥）。body `{ "preset?" \| "viewport"+"userAgent?"+"mobile?"+"touch?" \| "off", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/extract` | 表格结构化提取 → `{ columns, rows, coverage, meta }`。body `{ "target?", "tab?" }`（target 缺省 = 主文档最大表格自动发现；详见下文「表格提取」） |
@@ -457,7 +457,8 @@ agent 任务内动态规则（0.8.0 起唯一的网络改写面——原 net-rul
   优先，非 JSON / 二进制 body 不推断。
 - **校验**（`400 INVALID_REQUEST`，message 带规则路径）：`status` 限 2xx ∪
   4xx-599（3xx 重定向/304 不允许——mock 是终态响应）；`delayMs` 0-10000；
-  headers 黑名单（cookie/authorization/origin/content-length/host/`sec-*`/
+  headers **须为对象**（`{"Name":"value"}`；字符串/数组形态显式 400，缺省/null =
+  无头）且黑名单（cookie/authorization/origin/content-length/host/`sec-*`/
   `proxy-*`——防规则窃取凭据/破坏连接语义）；`allowOrigin` 须为非空字符串
   （origin 形态，如 `http://page.example`）；`resourceTypes` 白名单见下；
   规则 ≤32、展开 patterns ≤64；`body`（UTF-8 文本）或 `bodyBase64`（二进制）
@@ -472,7 +473,9 @@ agent 任务内动态规则（0.8.0 起唯一的网络改写面——原 net-rul
   但 0.7.x 内核（CfT 131）真机拒绝（-32602 Unknown resource type）——系统 Chrome 上
   未复核，按同集合保守使用；domain 校验直接 400 并在 message 列合法集。
 - **`times`**：命中次数上限，默认 1；`0` = 不限。耗尽后规则失效但可查询
-  （GET 披露 hits/remaining/active）。
+  （GET 披露 hits/remaining/active）。**计数在决策时、执行失败不回滚**：
+  `times=1` 的 mock 若 mock 上游初始化失败，journal 记 `failed-then-passed`
+  且规则视为已用（重新下发规则集可重置计数）。
 - **生命周期**：绑定 page 控制连接——实例重启/断连重连后规则**自动失效**
   （`Fetch.enable` 是 session 级），GET 返回空表 + `liveSince: null` + 提示；
   需要时重新 POST 下发。无规则时零开销（不 `Fetch.enable`，清空即 disable）。
@@ -494,8 +497,6 @@ agent 任务内动态规则（0.8.0 起唯一的网络改写面——原 net-rul
   (event=…)`（url 中但事件类型不在规则类型集）> `url unmatched …`
   （CDP pattern 命中但本地 glob 二次匹配未中）；GET 规则表新增
   `action.allowOrigin` 披露（缺省 null）。
-| `POST /api/v1/instances/{id}/page/intercept` | **Fetch 会话层拦截**：规则集整表替换（空 `rules` = 清空 + `Fetch.disable`）。body `{ "rules": [...], "tab?" }`，规则模型见下 |
-| `GET /api/v1/instances/{id}/page/intercept?tab=` | 拦截状态：各规则命中计数/剩余/活跃 + 干预记录环（最近 200 条，url 已脱敏）+ `liveSince` |
 
 ```json
 // POST .../page/snap 响应（v0.7+ 上游风格行 + @eN 后处理；hoverScan 见下；
@@ -748,11 +749,13 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 409 | `PAGE_REF_STALE` / `PAGE_TARGET_MOVED` | @eN 引用节点死亡且恢复无果（durable 语义，重 snap）/ 引用节点不再可解析 |
 | 409 | `PAGE_ELEMENT_BLOCKED` / `PAGE_FILL_VALUE_MISMATCH` / `PAGE_WAIT_TIMEOUT` | 点击点被遮挡 / fill 回读不一致（写入可能已部分生效，先观察再决定）/ 等待超时 |
 | 409 | `PAGE_NAV_NO_HISTORY` | page back/forward 已在导航历史边界（无更早/更晚条目） |
-| 409 | `PAGE_PROFILER_ALREADY_ACTIVE` / `PAGE_PROFILER_NOT_RUNNING` | profiler 重复 start / stop 时无运行中采样（含从未 start、已 stop、连接重建或锚点 tab 关闭致运行态废弃——message 披露具体路径） |
-| 409 | `PAGE_RECORD_ALREADY_ACTIVE` / `PAGE_RECORD_NOT_RUNNING` | record 重复 start（同实例同时只允许一路录制）/ stop 时无运行中录制（废弃路径同 profiler，message 披露） |
+| 409 | `PAGE_PROFILER_ALREADY_ACTIVE` / `PAGE_PROFILER_NOT_RUNNING` | profiler 重复 start / 录制进行中时 start（两者互斥）/ stop 时无运行中采样（含从未 start、已 stop、连接重建或锚点 tab 关闭致运行态废弃——message 披露具体路径） |
+| 409 | `PAGE_RECORD_ALREADY_ACTIVE` / `PAGE_RECORD_NOT_RUNNING` | record 重复 start（含启动中调 stop「录制正在启动」）/ 采样进行中时 start（两者互斥）/ stop 时无运行中录制（废弃路径同 profiler，message 披露） |
+| 504 | `PAGE_PROFILER_INCOMPLETE` | profiler stop 事件收集期事件总线溢出吞掉完成信号——trace 不完整未落盘，本地运行态已终结（重新 start 即可；与 `PAGE_TOOL_TIMEOUT` 超时=tracing 仍 active 可重试严格区分） |
 | 409 | `PAGE_FOCUS_FAILED` / `PAGE_FILL_FOCUS_LOST` | page press/fill 焦点失败 / 页面在 fill 过程中抢走焦点 |
 | 422 | `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_ELEMENT_DISABLED` / `PAGE_TARGET_NOT_FILLABLE` | 元素不可见 / 元素被禁用（v0.7+ kit 解析链） / fill 目标不可编辑 |
-| 422 | `PAGE_RECORD_NO_FFMPEG` | 录制前置 ffmpeg 探测失败（message 带安装提示 brew/apt install ffmpeg） |
+| 422 | `PAGE_RECORD_NO_FFMPEG` | 录制前置 ffmpeg 探测失败（message 带安装提示 brew/apt install ffmpeg + 已搜索路径） |
+| 422 | `PAGE_SCREENSHOT_TOO_LARGE` | 元素截图区域超 Chrome 光栅面上限（16384 设备像素 ÷ DPR）——元素路径不截断（全页路径超限是截断 + `truncated:true`，语义不同），缩小选择器范围或改用全页 |
 | 500 | `PAGE_ACTION_FAILED` | page 工具链未分类失败（v0.7+ kit String 错误兜底，message 原文透传） |
 | 422 | `PAGE_EMULATE_UNKNOWN_PRESET` / `PAGE_EXTRACT_NOT_A_TABLE` | 未知仿真预设 / extract 目标非表格（仅接受 table/[role=table\|grid\|treegrid]） |
 | 422 | `PAGE_TARGET_NOT_FILE_INPUT` / `PAGE_UPLOAD_PATH_INVALID` / `PAGE_UPLOAD_FILE_TOO_LARGE` | upload 目标非 input[type=file] / filePath 非绝对路径或经符号链接或非普通文件 / 超 100MB 上限 |

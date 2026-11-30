@@ -22,7 +22,8 @@
 //! - diff：摘要行（changed + counts）+ unified diff 文本，quiet =
 //!   changed 布尔串；diff-shot：differing/ratio 行 + --out 落差异图，quiet =
 //!   differing；profiler start/stop：result 型（stop 附 path/eventCount，
-//!   quiet = 落盘路径）。
+//!   quiet = 落盘路径；warning/lagged 残缺披露透传）；intercept-set/get：
+//!   result 型 / 规则表 + journal 表（quiet = 规则数 / `id\thits\tremaining` 行）。
 //! - 三态：`--json` 响应原样透传（分流收敛在 [`snap_out`]/[`result_out`]
 //!   纯函数——文本树不得直接打到 stdout，管道侧要拿到合法 JSON）；
 //!   `--quiet` 输出单行主结果（snap = targetId，其余 = result 行），
@@ -524,6 +525,33 @@ pub enum PageCommands {
         status: bool,
     },
 
+    /// Fetch 会话层拦截规则集整表下发（空数组 = 清空）
+    #[command(
+        about = "拦截规则整表下发：<ID> --rules <json|@file> [--tab T]（mock/setHeaders/block；'[]' = 清空；连接重建即失效）"
+    )]
+    InterceptSet {
+        /// 实例 id
+        id: String,
+        /// 规则集 JSON 数组（或 @file 读文件）：[{"id","match":{"urlPattern"},"action":{...}}]，wire 形态见 AGENT-API.md「Fetch 会话层拦截」
+        #[arg(long, value_name = "JSON|@FILE")]
+        rules: String,
+        /// 目标标签页（targetId 或唯一前缀；缺省 = 唯一页面标签自动选中，多标签报错列出全部）
+        #[arg(long, value_name = "TAB_ID")]
+        tab: Option<String>,
+    },
+
+    /// 拦截状态：各规则命中/剩余/活跃 + 干预记录环
+    #[command(
+        about = "拦截状态：<ID> [--tab T]（规则命中/剩余表 + 干预记录 journal）"
+    )]
+    InterceptGet {
+        /// 实例 id
+        id: String,
+        /// 目标标签页（targetId 或唯一前缀；缺省 = 唯一页面标签自动选中，多标签报错列出全部）
+        #[arg(long, value_name = "TAB_ID")]
+        tab: Option<String>,
+    },
+
     /// 表格结构化提取（表格/网格 → JSON；CSV 未做）
     #[command(
         about = "表格提取：[sel|@eN] 缺省 = 主文档最大表格；输出 { columns, rows, coverage, meta }；--out 写 JSON 文件"
@@ -838,6 +866,12 @@ pub fn run(cmd: &PageCommands, globals: &GlobalArgs, client: &AgentClient) -> Re
             tab,
         } => record_start(globals, client, id, file, *fps, *cursor, tab.as_deref()),
         PageCommands::RecordStop { id, status } => record_stop(globals, client, id, *status),
+        PageCommands::InterceptSet { id, rules, tab } => {
+            intercept_set(globals, client, id, rules, tab.as_deref())
+        }
+        PageCommands::InterceptGet { id, tab } => {
+            intercept_get(globals, client, id, tab.as_deref())
+        }
         PageCommands::Extract {
             id,
             target,
@@ -1406,7 +1440,10 @@ fn profiler_start(
 
 /// `page profiler stop <ID> [--out F]`：result 行含落盘路径；
 /// --out 缺省本地拼 <id>-trace.json（与 screenshot 缺省名同风格，CLI cwd）；
-/// quiet = 落盘路径。
+/// 相对路径按 CLI 当前目录解析为绝对路径后上行（F-G-10：服务端落盘的 cwd
+/// 是 app 进程 cwd，与终端 cwd 不同；远程接入请直接给 app 主机绝对路径）；
+/// table 无条件附「app 主机路径」提示行；warning/lagged（kit 残缺披露）透传
+/// 打印（F-G-13）；quiet = 落盘路径（响应缺 path → Protocol，不污染管道）。
 fn profiler_stop(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -1414,12 +1451,13 @@ fn profiler_stop(
     out_path: Option<&str>,
 ) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
-    let path = out_path
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{id}-trace.json"));
+    let path = resolve_server_out_path(
+        out_path.unwrap_or(&format!("{id}-trace.json")),
+        "--out",
+    )?;
     let resp = client.page_profiler_stop(id, Some(&path))?;
     if out.quiet {
-        out.print_id(resp.get("path").and_then(|v| v.as_str()).unwrap_or(&path));
+        out.print_id(&require_path(&resp, "profiler stop")?);
         return Ok(());
     }
     if out.json {
@@ -1427,7 +1465,7 @@ fn profiler_stop(
         return Ok(());
     }
     out.render_text(format!(
-        "{}\npath: {} · events: {}",
+        "{}\npath: {} · events: {}{}\n{}",
         resp.get("result")
             .and_then(|v| v.as_str())
             .unwrap_or("(响应缺少 result 字段)"),
@@ -1435,13 +1473,48 @@ fn profiler_stop(
         resp.get("eventCount")
             .map(|v| v.to_string())
             .unwrap_or_else(|| "?".into()),
+        incomplete_note(&resp),
+        SERVER_PATH_NOTE
     ));
     Ok(())
 }
 
+/// table 模式的服务端落盘路径提示行（F-G-10）：同机场景下「服务端 cwd ≠ CLI
+/// cwd」的提示同样有价值，不以 sameHost 为条件。
+const SERVER_PATH_NOTE: &str =
+    "（app 主机路径；相对路径已按 CLI 当前目录解析；远程接入请直接给 app 主机绝对路径）";
+
+/// kit 残缺披露 → table 附注（F-G-13）：warning（超限丢弃）/ lagged（总线
+/// 溢出跳过条数）任一存在即追加一行，调用方不得把「成功 + eventCount=N」
+/// 误读为完整 trace。
+fn incomplete_note(resp: &serde_json::Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(w) = resp.get("warning").and_then(|v| v.as_str()) {
+        parts.push(format!("warning: {w}"));
+    }
+    if let Some(n) = resp.get("lagged").and_then(|v| v.as_u64()) {
+        parts.push(format!("lagged: {n}（事件总线溢出跳过 {n} 条，trace 可能不完整）"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", parts.join("\n"))
+    }
+}
+
+/// quiet 模式的 path 取值（F-G-15）：响应缺 path 字段 = 协议形状异常 →
+/// `CliError::Protocol`（exit 1），不把错误文案打进 stdout 污染 `$(...)` 管道。
+fn require_path(resp: &serde_json::Value, what: &str) -> Result<String, CliError> {
+    resp.get("path")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| CliError::Protocol(format!("{what} 响应缺少 path 字段")))
+}
+
 /// `page record start <ID> <FILE> [--fps N] [--cursor] [--tab T]`：
 /// result 型渲染（path/fps/cursor 详情行）。FILE 必填（app 主机路径，
-/// 扩展名定容器——不设缺省名，静默写 <id>.webm 到未知位置比报 400 差）。
+/// 扩展名定容器——不设缺省名，静默写 <id>.webm 到未知位置比报 400 差）；
+/// 相对路径按 CLI 当前目录解析为绝对路径后上行（F-G-10）。
 fn record_start(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -1452,9 +1525,10 @@ fn record_start(
     tab: Option<&str>,
 ) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
-    let resp = client.page_record_start(id, file, fps, cursor, tab)?;
+    let file = resolve_server_out_path(file, "FILE")?;
+    let resp = client.page_record_start(id, &file, fps, cursor, tab)?;
     if out.quiet {
-        out.print_id(file);
+        out.print_id(&resp.get("path").and_then(|v| v.as_str()).unwrap_or(&file));
         return Ok(());
     }
     if out.json {
@@ -1471,11 +1545,12 @@ fn record_start(
         "off"
     };
     out.render_text(format!(
-        "{}\npath: {} · fps: {} · cursor: {}",
+        "{}\npath: {}{} · fps: {} · cursor: {}",
         resp.get("result")
             .and_then(|v| v.as_str())
             .unwrap_or("(响应缺少 result 字段)"),
-        resp.get("path").and_then(|v| v.as_str()).unwrap_or(file),
+        resp.get("path").and_then(|v| v.as_str()).unwrap_or(&file),
+        SERVER_PATH_NOTE,
         resp.get("fps")
             .map(|v| v.to_string())
             .unwrap_or_else(|| fps.map(|f| f.to_string()).unwrap_or_else(|| "30".into())),
@@ -1484,8 +1559,9 @@ fn record_start(
     Ok(())
 }
 
-/// `page record stop <ID> [--status]`：quiet = 产物路径；table =
-/// result + path/frames 详情行（--status 时 json 分支自然携带完整终态）。
+/// `page record stop <ID> [--status]`：quiet = 产物路径（缺 path → Protocol，
+/// F-G-15）；table = result + path/frames 详情行（--status 时 json 分支自然
+/// 携带完整终态）。
 fn record_stop(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -1495,11 +1571,7 @@ fn record_stop(
     let out = OutputCtx::from(globals);
     let resp = client.page_record_stop(id, status)?;
     if out.quiet {
-        out.print_id(
-            resp.get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("(响应缺少 path 字段)"),
-        );
+        out.print_id(&require_path(&resp, "record stop")?);
         return Ok(());
     }
     if out.json {
@@ -1520,6 +1592,114 @@ fn record_stop(
             .unwrap_or_else(|| "?".into()),
     ));
     Ok(())
+}
+
+/// `page intercept-set <ID> --rules <json|@file> [--tab T]`：规则集整表
+/// 下发。`@` 前缀 = 读文件（规则 JSON 在 shell 里带引号转义极易写错，文件
+/// 形态是 skill 推荐用法）；本地先验 JSON 合法且为数组（exit 2，不建连）。
+/// table = result 行 + 规则数/patterns/mockUpstream；quiet = 规则数；json 原样。
+fn intercept_set(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    id: &str,
+    rules: &str,
+    tab: Option<&str>,
+) -> Result<(), CliError> {
+    let rules_json = read_json_arg(rules)?;
+    let out = OutputCtx::from(globals);
+    let resp = client.page_intercept_set(id, tab, &rules_json)?;
+    print_page_out(&out, intercept_set_out(&resp, &out));
+    Ok(())
+}
+
+/// `page intercept-get <ID> [--tab T]`：规则命中/剩余/活跃表 + 干预记录环
+/// （journal 截断 60 字符，全量走 --json）。table = 规则表 + journal 表；
+/// 无活跃拦截时打印 note 行；quiet = 每行 `id\thits\tremaining`；json 原样。
+fn intercept_get(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    id: &str,
+    tab: Option<&str>,
+) -> Result<(), CliError> {
+    let out = OutputCtx::from(globals);
+    let resp = client.page_intercept_get(id, tab)?;
+    if out.quiet {
+        for row in intercept_rules_rows(&resp) {
+            out.print_id(&format!("{}\t{}\t{}", row.cells[0], row.cells[3], row.cells[4]));
+        }
+        return Ok(());
+    }
+    if out.json {
+        out.render_kv(&[], resp);
+        return Ok(());
+    }
+    if let Some(note) = resp.get("note").and_then(|v| v.as_str()) {
+        out.render_text(format!("note: {note}"));
+        return Ok(());
+    }
+    out.render_text(format!(
+        "liveSince: {} · rules: {}",
+        resp.get("liveSince").map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+        resp.get("rules").and_then(|v| v.as_array()).map(Vec::len).unwrap_or(0)
+    ));
+    out.render_list(
+        &["ID", "URL_PATTERN", "ACTION", "HITS", "REMAINING", "ACTIVE"],
+        &intercept_rules_rows(&resp),
+    );
+    let journal = intercept_journal_rows(&resp);
+    if !journal.is_empty() {
+        out.render_text(format!("journal ({}):", journal.len()));
+        out.render_list(&["TIME", "OUTCOME", "RULE", "URL", "DETAIL"], &journal);
+    }
+    Ok(())
+}
+
+/// `--rules` 入参：`@path` 读文件；否则原样。先验 JSON 合法 + 数组（否则 exit 2）。
+fn read_json_arg(raw: &str) -> Result<String, CliError> {
+    let text = match raw.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| CliError::Local(format!("读规则文件失败 {path}: {e}")))?,
+        None => raw.to_string(),
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| CliError::Local(format!("--rules 不是合法 JSON: {e}")))?;
+    if !parsed.is_array() {
+        return Err(CliError::Local(
+            "--rules 必须是 JSON 数组（清空传 '[]'）".into(),
+        ));
+    }
+    Ok(text)
+}
+
+/// 服务端落盘路径归一（F-G-10）：相对路径按 CLI 当前目录解析为绝对路径再上行
+///（record-start <file> / profiler-stop --out）。父目录必须存在且可写（否则
+/// exit 2 并提示远程接入须给 app 主机绝对路径）——远程接入时本机绝对路径在
+/// app 主机上多半不存在，服务端报错 message 含完整路径能立即看出；远程请直接
+/// 给 app 主机绝对路径。
+fn resolve_server_out_path(raw: &str, flag: &str) -> Result<String, CliError> {
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() {
+        return Ok(raw.to_string());
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|e| CliError::Local(format!("读取当前目录失败: {e}")))?;
+    let abs = cwd.join(p);
+    match abs.parent().map(std::fs::metadata) {
+        Some(Ok(m)) if m.is_dir() => {}
+        Some(Ok(_)) | None => {
+            return Err(CliError::Local(format!(
+                "{flag} 的父目录不存在或不是目录：{}（相对路径按 CLI 当前目录解析；远程接入请给 app 主机绝对路径）",
+                abs.display()
+            )));
+        }
+        Some(Err(e)) => {
+            return Err(CliError::Local(format!(
+                "{flag} 的父目录不可访问 {}：{e}（相对路径按 CLI 当前目录解析；远程接入请给 app 主机绝对路径）",
+                abs.display()
+            )));
+        }
+    }
+    Ok(abs.to_string_lossy().into_owned())
 }
 
 /// `page emulate <ID> (--preset P | --viewport WxH [--user-agent UA] [--mobile]
@@ -2088,6 +2268,105 @@ fn dialogs_rows(resp: &serde_json::Value) -> Vec<TableRow> {
         .unwrap_or_default()
 }
 
+/// intercept-set 三态：quiet = 规则数；json = 响应原样；table = result 行 +
+/// 规则数/patterns/mockUpstream 披露行（mock 命中会被改写到该 loopback 源，
+/// 页面侧 response.url 随之变化——诚实披露）。
+fn intercept_set_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
+    if out.quiet {
+        return PageOut::Quiet(
+            resp.get("rules")
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+    }
+    if out.json {
+        return PageOut::Json(resp.clone());
+    }
+    let mut text = result_line(resp);
+    text.push_str(&format!(
+        "\nrules: {} · patterns: {}",
+        resp.get("rules").map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+        resp.get("patterns").map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+    ));
+    if let Some(u) = resp.get("mockUpstream").and_then(|v| v.as_str()) {
+        text.push_str(&format!("\nmockUpstream: {u}"));
+    }
+    PageOut::Text(text)
+}
+
+/// intercept 规则表行：ID / URL_PATTERN(60) / ACTION / HITS / REMAINING / ACTIVE
+///（remaining 为 null = 不限，渲染 `-`；防御式缺省同 dialogs_rows）。
+fn intercept_rules_rows(resp: &serde_json::Value) -> Vec<TableRow> {
+    resp.get("rules")
+        .and_then(|v| v.as_array())
+        .map(|rules| {
+            rules
+                .iter()
+                .map(|r| {
+                    let action = r
+                        .pointer("/action/type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    let status = r
+                        .pointer("/action/status")
+                        .and_then(|v| v.as_u64())
+                        .map(|s| format!(" {s}"))
+                        .unwrap_or_default();
+                    TableRow {
+                        id: r.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        cells: vec![
+                            r.get("id").and_then(|v| v.as_str()).unwrap_or("?").to_string(),
+                            truncate(
+                                r.get("urlPattern").and_then(|v| v.as_str()).unwrap_or("?"),
+                                60,
+                            ),
+                            format!("{action}{status}"),
+                            r.get("hits").and_then(|v| v.as_u64()).unwrap_or_default().to_string(),
+                            r.get("remaining")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                            r.get("active")
+                                .and_then(|v| v.as_bool())
+                                .map(|b| if b { "yes" } else { "no" })
+                                .unwrap_or("?")
+                                .to_string(),
+                        ],
+                        json: r.clone(),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// intercept 干预记录环行：TIME(ts) / OUTCOME / RULE / URL(60 脱敏后) / DETAIL(60)
+fn intercept_journal_rows(resp: &serde_json::Value) -> Vec<TableRow> {
+    resp.get("journal")
+        .and_then(|v| v.as_array())
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|e| TableRow {
+                    id: e
+                        .get("requestId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    cells: vec![
+                        e.get("ts").and_then(|v| v.as_i64()).unwrap_or_default().to_string(),
+                        e.get("outcome").and_then(|v| v.as_str()).unwrap_or("?").to_string(),
+                        e.get("rule").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                        truncate(e.get("url").and_then(|v| v.as_str()).unwrap_or(""), 60),
+                        truncate(e.get("detail").and_then(|v| v.as_str()).unwrap_or(""), 60),
+                    ],
+                    json: e.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// download-wait 文本渲染：`文件名 (bytes) → 路径`；verified=false 时
 /// 标注（bytes 来自事件而非实测，路径为预期值）。
 fn download_wait_text(resp: &serde_json::Value) -> String {
@@ -2543,5 +2822,99 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-1.7"));
         assert!(decode_base64(&b64(b"%PDF-not-png"), PNG_MAGIC, "截图").is_err());
         assert!(decode_base64("!!not-base64!!", PNG_MAGIC, "截图").is_err());
+    }
+
+    /// intercept 渲染：set 的 quiet = 规则数、table = result + rules/patterns +
+    /// mockUpstream；get 的规则表列（remaining null → `-`）与 journal 截断。
+    #[test]
+    fn intercept_out_and_rows_render_three_modes() {
+        let set_resp = json!({
+            "result": "intercept active", "rules": 2, "patterns": 3,
+            "mockUpstream": "http://127.0.0.1:40000"
+        });
+        let quiet = OutputCtx {
+            json: false,
+            quiet: true,
+        };
+        let table = OutputCtx {
+            json: false,
+            quiet: false,
+        };
+        match intercept_set_out(&set_resp, &quiet) {
+            PageOut::Quiet(line) => assert_eq!(line, "2"),
+            other => panic!("{other:?}"),
+        }
+        match intercept_set_out(&set_resp, &table) {
+            PageOut::Text(t) => {
+                assert!(t.contains("rules: 2 · patterns: 3"), "{t}");
+                assert!(t.contains("mockUpstream: http://127.0.0.1:40000"), "{t}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let get_resp = json!({
+            "rules": [
+                { "id": "r1", "urlPattern": "https://api.foo.com/v1/*", "action": {"type":"mock","status":200},
+                  "times": 1, "hits": 1, "remaining": 0, "active": false },
+                { "id": "r2", "urlPattern": "*://*.foo.com/*", "action": {"type":"block"},
+                  "times": 0, "hits": 3, "remaining": null, "active": true }
+            ],
+            "journal": [
+                { "requestId": "req-1", "url": "https://a.com/x", "rule": "r1", "outcome": "mocked", "detail": "", "ts": 1 }
+            ],
+            "liveSince": 123
+        });
+        let rows = intercept_rules_rows(&get_resp);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cells, vec!["r1", "https://api.foo.com/v1/*", "mock 200", "1", "0", "no"]);
+        assert_eq!(rows[1].cells[3..], vec!["3", "-", "yes"], "remaining null → -");
+        let journal = intercept_journal_rows(&get_resp);
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].cells[1], "mocked");
+        assert_eq!(journal[0].cells[3], "https://a.com/x");
+    }
+
+    /// F-G-13：profiler stop 的 warning/lagged 残缺披露在 table 模式追加行；
+    /// 两者皆无时不追加（不占输出）。
+    #[test]
+    fn incomplete_note_appends_warning_and_lagged_only_when_present() {
+        assert_eq!(incomplete_note(&json!({ "eventCount": 3 })), "");
+        let n = incomplete_note(&json!({ "warning": "Events exceeded 500000 limit", "lagged": 12 }));
+        assert!(n.contains("warning: Events exceeded 500000"), "{n}");
+        assert!(n.contains("lagged: 12"), "{n}");
+    }
+
+    /// F-G-15：quiet 模式缺 path → Protocol（exit 1，不把文案打进 stdout）；
+    /// 有 path 原样返回。
+    #[test]
+    fn require_path_returns_protocol_error_when_missing() {
+        assert_eq!(require_path(&json!({ "path": "/tmp/t.json" }), "x").unwrap(), "/tmp/t.json");
+        match require_path(&json!({ "result": "x" }), "profiler stop") {
+            Err(CliError::Protocol(m)) => assert!(m.contains("profiler stop"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// F-G-10：服务端落盘路径归一——绝对路径原样；相对路径 → cwd 拼接；
+    /// 父目录不存在 → 本地错（exit 2）且提示含远程接入指引。
+    #[test]
+    fn resolve_server_out_path_normalizes_relative_and_rejects_missing_parent() {
+        assert_eq!(
+            resolve_server_out_path("/tmp/abs.webm", "FILE").unwrap(),
+            "/tmp/abs.webm"
+        );
+        let cwd = std::env::current_dir().unwrap();
+        let rel = resolve_server_out_path("rel-out.webm", "FILE").unwrap();
+        assert_eq!(rel, cwd.join("rel-out.webm").to_string_lossy());
+        let err = resolve_server_out_path("no-such-dir-xyz/out.webm", "FILE").unwrap_err();
+        assert!(matches!(err, CliError::Local(_)));
+        assert!(err.to_string().contains("远程接入"), "{err}");
+    }
+
+    /// `--rules` 入参：非法 JSON / 非数组 → 本地错（exit 2）；合法数组原样。
+    #[test]
+    fn read_json_arg_validates_array_shape() {
+        assert_eq!(read_json_arg("[]").unwrap(), "[]");
+        assert!(read_json_arg("{}").is_err(), "非数组拒绝");
+        assert!(read_json_arg("not json").is_err(), "非法 JSON 拒绝");
     }
 }

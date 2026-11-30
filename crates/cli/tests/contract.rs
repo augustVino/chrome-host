@@ -922,6 +922,36 @@ fn fixture_router() -> Router {
                     "instanceId": "ins_x", "targetId": "TAB9F" }))
             }),
         )
+        // —— intercept（F-G-01）：set 的 body 形状锁（rules 数组 + tab 恒发）；get 正常样本 ——
+        .route(
+            "/api/v1/instances/ins_pg/page/intercept",
+            post(|body: Option<Json<serde_json::Value>>| async move {
+                match body.as_ref() {
+                    Some(Json(v)) if v.get("rules").is_some_and(|r| r.is_array()) && v.get("tab").is_some() => {
+                        axum::response::IntoResponse::into_response(Json(json!({ "result": "intercept active", "rules": v["rules"].as_array().unwrap().len(), "echo": v })))
+                    }
+                    _ => axum::response::IntoResponse::into_response((
+                        StatusCode::BAD_REQUEST,
+                        Json(error_body("ECHO_SHAPE_MISMATCH")),
+                    ))
+                }
+            })
+            .get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                Json(json!({
+                    "rules": [
+                        { "id": "r1", "urlPattern": "https://api.foo.com/v1/*", "action": {"type":"mock","status":200},
+                          "times": 1, "hits": 1, "remaining": 0, "active": false },
+                        { "id": "r2", "urlPattern": "*://*.foo.com/*", "action": {"type":"block"},
+                          "times": 0, "hits": 0, "remaining": null, "active": true }
+                    ],
+                    "journal": [
+                        { "requestId": "req-1", "url": "https://a.com/x", "rule": "r1", "outcome": "mocked", "detail": "", "ts": 1 }
+                    ],
+                    "liveSince": 1700000000000i64,
+                    "meta": { "tab": q.get("tab") }
+                }))
+            }),
+        )
         // 错误样本：page 族四类代表映射（404→3 / 409→5 / 422→7 / 504→5 运行时码表）
         .route(
             "/api/v1/instances/err_tab/page/click",
@@ -1924,6 +1954,40 @@ fn page_endpoints_contract() {
         other => panic!("应为 Api 变体: {other:?}"),
     }
     assert_eq!(exit::from_cli_error(&err).as_u8(), 5);
+}
+
+/// intercept（F-G-01）：set 的 body 形状 = `{ rules: <数组>, tab }`（tab 恒发，
+/// null = 缺省）；规则 JSON 原样嵌入（wire 形态 id + match 嵌套由服务端校验）；
+/// get 解析规则表（hits/remaining null）与 journal。
+#[test]
+fn page_intercept_set_get_contract() {
+    let client = test_client();
+    let rules = r#"[{"id":"r1","match":{"urlPattern":"https://api.foo.com/v1/*"},"action":{"type":"mock","status":200,"headers":{"content-type":"application/json"},"body":"{\"ok\":true}"}}]"#;
+    let resp = client
+        .page_intercept_set("ins_pg", Some("TAB"), rules)
+        .expect("intercept set 应成功");
+    assert_eq!(resp["rules"], 1);
+    assert_eq!(resp["echo"]["tab"], "TAB");
+    assert_eq!(
+        resp["echo"]["rules"][0]["match"]["urlPattern"],
+        "https://api.foo.com/v1/*",
+        "规则 JSON 原样嵌入（wire 形态透传）"
+    );
+    // tab 缺省 → null（恒发键，不缺键）
+    let resp = client
+        .page_intercept_set("ins_pg", None, "[]")
+        .expect("清空形态应成功");
+    assert_eq!(resp["echo"]["tab"], serde_json::json!(null));
+
+    let got = client
+        .page_intercept_get("ins_pg", Some("TAB"))
+        .expect("intercept get 应成功");
+    assert_eq!(got["meta"]["tab"], "TAB");
+    assert_eq!(got["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(got["rules"][0]["hits"], 1);
+    assert_eq!(got["rules"][0]["remaining"], 0);
+    assert_eq!(got["rules"][1]["remaining"], serde_json::json!(null));
+    assert_eq!(got["journal"][0]["outcome"], "mocked");
 }
 
 // ---------------------------------------------------------------------------

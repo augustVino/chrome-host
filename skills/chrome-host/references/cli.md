@@ -80,11 +80,13 @@ page extract <id> [sel|@eN] [--tab t] [--out f.json]  表格 → 结构化 JSON�
 page pdf     <id> [--out f] [--landscape] [--no-print-background] [--paper-width 8.5] [--paper-height 11] [--tab t]  整页 PDF（缺省 Letter 纵向带背景）
 page diff    <id> [t] [-s sel] [-c] [-d n] [--baseline-file f]  快照文本 diff：当前 snap ↔ 上次基线（滚动更新；@eN 记号不剥，漂移即变化）；--baseline-file 只比较不更新；响应 {changed, added, removed, counts, diff}；快照超 2MiB 不入基线标 baselineCleared；quiet=changed
 page diff-shot <id> --baseline-file <png> [--full] [--tab t] [--out f]  像素 diff：基线 png（必填）↔ 当前截图（--full 全页）；{differing, ratio, image?, dimensionMismatch?}；--out 落差异图（红标+灰阶）
-page profiler-start <id> [t] [--categories "a,b"]  启动性能采样（Chrome tracing ReportEvents+采样；不占串行锁；缺省全家桶分类；重复 → 409 PAGE_PROFILER_ALREADY_ACTIVE）
-page profiler-stop  <id> [--out f.json]  停止采样并落盘 traceEvents JSON（按 start 锚点路由无需 tab；收集至多 30s；缺省 <id>-trace.json；无运行中 → 409 PAGE_PROFILER_NOT_RUNNING；quiet=落盘路径）
-
-| `page record-start <ID> <FILE> [--fps N] [--cursor] [--tab T]` | 启动录屏：screencast→ffmpeg；FILE 扩展名定容器（.webm/.mp4/.mov）；fps 1-60 缺省 30；--cursor 合成光标；缺 ffmpeg → 422 PAGE_RECORD_NO_FFMPEG；重复 → 409 |
-| `page record-stop <ID> [--status]` | 停止录屏落盘（编码收尾数秒；响应 path/frames/capturedFrames/fps；无运行中 → 409 PAGE_RECORD_NOT_RUNNING） |page emulate <id> --preset NAME | --viewport WxH [--user-agent UA] [--mobile] [--touch] | --off [--tab t]  设备仿真（预设：iphone-14/iphone-se/pixel-7/galaxy-s23/ipad-air/desktop-1080p；仅作用该 tab，重复=覆盖，--off 恢复）
+page profiler-start <id> [t] [--categories "a,b"]  启动性能采样（Chrome tracing ReportEvents+采样；不占串行锁；与录屏互斥；缺省全家桶分类；重复 → 409 PAGE_PROFILER_ALREADY_ACTIVE）
+page profiler-stop  <id> [--out f.json]  停止采样并落盘 traceEvents JSON（按 start 锚点路由无需 tab；收集至多 30s；缺省 <id>-trace.json，相对路径按 CLI 当前目录解析；无运行中 → 409 PAGE_PROFILER_NOT_RUNNING；输出带 warning/lagged 行 = trace 残缺；quiet=落盘路径）
+page record-start <id> <FILE> [--fps N] [--cursor] [--tab T]  启动录屏：screencast→ffmpeg；FILE 扩展名定容器（.webm/.mp4/.mov），相对路径按 CLI 当前目录解析；fps 1-60 缺省 30；--cursor 合成光标（大视口/高 DPR 下 CPU 不足会报 encoder lag 失败）；与 profiler 互斥；缺 ffmpeg → 422 PAGE_RECORD_NO_FFMPEG（message 附已搜索路径）；重复 → 409 PAGE_RECORD_ALREADY_ACTIVE
+page record-stop <id> [--status]  停止录屏落盘（编码收尾数秒；响应 path/frames/capturedFrames/fps；无运行中 → 409 PAGE_RECORD_NOT_RUNNING；quiet=产物路径）
+page intercept-set <id> --rules '<json>'|--rules @rules.json [--tab t]  拦截规则整表下发（mock/setHeaders/block；wire 形态每条带 id、urlPattern 在 match 嵌套下；'[]' = 清空；非法 JSON → exit 2；连接重建即失效；quiet=规则数）
+page intercept-get <id> [--tab t]  拦截状态：规则表 ID/URL_PATTERN/ACTION/HITS/REMAINING/ACTIVE + journal 表（60 字符截断，全量走 --json）
+page emulate <id> --preset NAME | --viewport WxH [--user-agent UA] [--mobile] [--touch] | --off [--tab t]  设备仿真（预设：iphone-14/iphone-se/pixel-7/galaxy-s23/ipad-air/desktop-1080p；仅作用该 tab，重复=覆盖，--off 恢复）
 page eval    <id> <expr> [--tab t]          执行 JS（returnByValue+awaitPromise；优先用上面的原语）
 page raw     <id> <method> [json] [--tab t] [--browser]  任意 CDP 命令透传（⚠ 最高权限逃生舱；--browser 发 browser 级，不依赖 tab；被拒 → 500 PAGE_RAW_FAILED）
 page html    <id> [selector] [--tab t]      页面/元素 outerHTML

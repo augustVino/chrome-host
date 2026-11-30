@@ -4,7 +4,7 @@ use crate::application::page_service::dialogs::on_dialog_opening;
 use crate::application::page_service::downloads::{on_download_begin, on_download_progress};
 use crate::application::page_service::intercept::on_request_paused;
 use crate::application::page_service::snap::reset_sheet_registry;
-use crate::application::page_service::state::Watched;
+use crate::application::page_service::state::{ProfilerState, Watched};
 use crate::domain::page_control::{DialogBuffer, DialogInfo};
 use crate::infrastructure::cdp::page_cdp::{PageCdp, SharedPageConn};
 use serde_json::{json, Value};
@@ -564,7 +564,11 @@ pub(crate) fn drop_tab(watched: &Watched, tid: &str) {
     // 事件流无处可收，trace 不可回收——stop 将报 NOT_RUNNING 并在 message
     // 披露废弃原因，不装作可继续）
     watched.last_snap.lock().unwrap().remove(tid);
-    watched.profiler.lock().unwrap().take_if(|p| p.tid == tid);
+    // profiler 锚点匹配时废弃（session 死后事件流无处可收，trace 不可回收——
+    // stop 将报 NOT_RUNNING 并在 message 披露废弃原因，不装作可继续）。
+    // Chrome tracing 是 browser 级资源，tab 关闭不会自动停——补发 best-effort
+    // Tracing.end（review F-G-04，见 discard_profiler）
+    discard_profiler(watched, |p| p.tid == tid);
     // 录制随锚点 tab 关闭废弃（同 profiler 语义——capture session 死于
     // 同一 target，帧流不可回收，保留只会让 stop 报误导性错误）。锁内同步
     // best-effort：发 cancel 让常驻任务自行收尾（stopScreencast/detach 由
@@ -580,6 +584,30 @@ pub(crate) fn drop_tab(watched: &Watched, tid: &str) {
         .lock()
         .unwrap()
         .retain(|_, anchor| anchor.as_str() != tid);
+}
+
+/// 废弃 profiler 运行态并 best-effort 停掉 Chrome 侧 tracing（锚点 tab
+/// 关闭 / 实例删除共用）。Tracing 是 **browser 级**资源：tab 关闭不会自动
+/// 停，不发 Tracing.end 会让高频类别（cpu_profiler.hires 等）一直跑到实例
+/// 退出。take 后 spawn 一个 best-effort 任务：经 start 锚点 session 发
+/// Tracing.end（连接已死则发不出，忽略结果）；trace 本就不可回收，不等
+/// 事件收集。`pred` 按锚点匹配（drop_tab 传 `|p| p.tid == tid`，forget 传 `|_| true`）。
+/// 锁内不 await（模块纪律）。
+pub(crate) fn discard_profiler(watched: &Watched, pred: impl Fn(&ProfilerState) -> bool) {
+    let taken = watched
+        .profiler
+        .lock()
+        .unwrap()
+        .take_if(|p| pred(p));
+    let Some(state) = taken else {
+        return;
+    };
+    let Ok(conn) = super::require_conn(watched) else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let _ = super::cdp_send(&conn, "Tracing.end", json!({}), Some(&state.sid)).await;
+    });
 }
 
 /// frame session → (tab tid, frame tid)；未登记返回 None

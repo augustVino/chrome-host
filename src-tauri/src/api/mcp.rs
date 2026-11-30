@@ -1724,7 +1724,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "启动性能采样（Chrome tracing，Tracing.start ReportEvents + 采样）：常驻任务不占实例串行锁，采样期间其他 page 命令可正常执行。categories 缺省 = 全家桶（devtools.timeline/v8/blink 等）。同一实例同时只允许一个：重复 → 409 PAGE_PROFILER_ALREADY_ACTIVE。停止用 page_profiler_stop（无需 tab，按 start 锚点路由）"
+        description = "启动性能采样（Chrome tracing，Tracing.start ReportEvents + 采样）：常驻任务不占实例串行锁，采样期间其他 page 命令可正常执行。categories 缺省 = 全家桶（devtools.timeline/v8/blink 等）。同一实例同时只允许一个：重复 → 409 PAGE_PROFILER_ALREADY_ACTIVE；与录屏互斥（录制进行中 → 409 PAGE_RECORD_ALREADY_ACTIVE）。停止用 page_profiler_stop（无需 tab，按 start 锚点路由）"
     )]
     async fn page_profiler_start(
         &self,
@@ -1741,7 +1741,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "停止采样并落盘：收集 tracing 事件（至多 30s）→ traceEvents JSON 写 out 路径（app 主机；缺省 <实例id>-trace.json）。响应 { result, path, eventCount }。无运行中 profiler → 409 PAGE_PROFILER_NOT_RUNNING；收集超时 → 504 可重试（tracing 仍 active）"
+        description = "停止采样并落盘：收集 tracing 事件（至多 30s）→ traceEvents JSON 写 out 路径（app 主机；缺省 <实例id>-trace.json）。响应 { result, path, eventCount, warning?, lagged? }——warning（事件超 50 万上限丢弃）/ lagged（事件总线溢出跳过条数）任一存在即 trace 残缺。无运行中 profiler → 409 PAGE_PROFILER_NOT_RUNNING；收集超时 → 504 PAGE_TOOL_TIMEOUT 可重试（tracing 仍 active）；事件流溢出吞掉完成信号 → 504 PAGE_PROFILER_INCOMPLETE（本地状态已终结，重新 start 即可）"
     )]
     async fn page_profiler_stop(
         &self,
@@ -1751,7 +1751,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "启动页录屏（screencast 帧流 → ffmpeg 编码）：file 路径扩展名定容器（.webm/.mp4/.mov…，无扩展名 → 400）；fps 1-60 缺省 30；cursor=true 合成光标（页内覆盖层动画 + click/drag/clickxy 输入采样插值）。常驻任务不占实例串行锁，录制期间其他 page 命令正常执行。前置 ffmpeg 探测：不可用 → 422 PAGE_RECORD_NO_FFMPEG（message 带安装提示）；同实例重复 start → 409 PAGE_RECORD_ALREADY_ACTIVE。停止用 page_record_stop"
+        description = "启动页录屏（screencast 帧流 → ffmpeg 编码）：file 路径扩展名定容器（.webm/.mp4/.mov…，无扩展名 → 400）；fps 1-60 缺省 30；cursor=true 合成光标（页内覆盖层动画 + click/drag/clickxy 输入采样插值；大视口/高 DPR 下 CPU 不足会报 encoder lag 失败——降 fps / 缩视口 / 关 cursor）。常驻任务不占实例串行锁，录制期间其他 page 命令正常执行。前置 ffmpeg 探测：不可用 → 422 PAGE_RECORD_NO_FFMPEG（message 带安装提示与已搜索路径）；同实例重复 start → 409 PAGE_RECORD_ALREADY_ACTIVE（启动中调 stop 同码「录制正在启动」）；与 profiler 互斥（采样进行中 → 409 PAGE_PROFILER_ALREADY_ACTIVE）。停止用 page_record_stop"
     )]
     async fn page_record_start(
         &self,

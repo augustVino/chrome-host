@@ -245,7 +245,7 @@ pub struct ScreenshotBody {
 }
 
 /// POST /api/v1/instances/{id}/page/pdf —— 整页 PDF。
-/// 蛇形纸张参数（paperWidth/paperHeight 英寸），缺省 Letter 8.5×11。
+/// camelCase 纸张参数（paperWidth/paperHeight 英寸），缺省 Letter 8.5×11。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfBody {

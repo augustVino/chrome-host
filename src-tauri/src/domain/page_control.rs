@@ -196,6 +196,20 @@ impl PageControlError {
         )
     }
 
+    /// 422：元素截图的 clip 超过 Chrome 光栅面上限（review F-G-14）。全页截图
+    /// 超限走截断 + truncated 披露（见 capture.rs 保留层），元素截图 kit 无
+    /// 截断入口——诚实报 422 而非 500 裸错误，调用方可区分「元素太高」与
+    /// 「真故障」。detail = CDP 原文。
+    pub fn screenshot_too_large(detail: &str) -> Self {
+        Self::business(
+            422,
+            "PAGE_SCREENSHOT_TOO_LARGE",
+            format!(
+                "元素截图区域超过 Chrome 光栅面上限（16384 设备像素 ÷ DPR；超高长表格/列表请缩小选择器范围或改用 --full 全页截断）：{detail}"
+            ),
+        )
+    }
+
     /// 409：wait 超时（504 → 409，超时文案逐字钉住）
     pub fn wait_timeout(
         selector: &str,
