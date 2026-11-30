@@ -4746,9 +4746,11 @@ async fn screenshot_selector_resolves_via_kit_and_reports_not_found() {
     assert_eq!((e.code(), e.status()), ("PAGE_ELEMENT_NOT_FOUND", 404));
 }
 
-/// 零面积 rect：kit 无退化前置校验，0 高 rect
-/// 原样进 clip → CDP 拒绝 → 500 PAGE_ACTION_FAILED 带原文（截图三形态
-/// 契约不变）。
+/// 零面积 rect：kit 无退化前置校验，0 高 rect 原样进 clip → CDP 拒绝
+/// 「Unable to capture screenshot」→ 元素分支映射 422 PAGE_SCREENSHOT_TOO_LARGE
+///（F-G-14：同一条 CDP 文案也是超高元素超光栅面的拒绝文案，kit 不区分
+/// 两种原因，统一归 4xx 并在上限提示里让调用方缩范围/改全页——比 500 裸错
+/// 误可归因；视口/全页分支不走该映射，仍 500）。
 #[tokio::test]
 async fn screenshot_zero_height_rect_fails_via_cdp_rejection() {
     let (svc, watched, _calls, script) = armed();
@@ -4772,11 +4774,13 @@ async fn screenshot_zero_height_rect_fails_via_cdp_rejection() {
         .screenshot(INS, "T1", Some("e1"), false)
         .await
         .unwrap_err();
-    assert_eq!((e.code(), e.status()), ("PAGE_ACTION_FAILED", 500));
+    assert_eq!(
+        (e.code(), e.status()),
+        ("PAGE_SCREENSHOT_TOO_LARGE", 422)
+    );
     assert!(
-        e.to_string().contains("screenshot"),
-        "tool 上下文在前缀: {}",
-        e
+        e.to_string().contains("Unable to capture screenshot"),
+        "CDP 原文透传: {e}"
     );
 }
 
@@ -5401,8 +5405,7 @@ async fn profiler_double_start_conflicts() {
 /// 废弃原因路径）；tab 关闭（drop_tab 锚点匹配）后运行态废弃、stop 同码。
 #[tokio::test]
 async fn profiler_stop_without_running_conflicts_and_tab_drop_discards() {
-    let (svc, watched, _calls, _script) = armed();
-    let e = svc.profiler_stop(INS, None).await.unwrap_err();
+    let (svc, watched, _calls, _script) = armed();    let e = svc.profiler_stop(INS, None).await.unwrap_err();
     assert_eq!((e.code(), e.status()), ("PAGE_PROFILER_NOT_RUNNING", 409));
     assert!(
         e.to_string().contains("tab 已关闭"),
@@ -5412,13 +5415,165 @@ async fn profiler_stop_without_running_conflicts_and_tab_drop_discards() {
     // start 后锚点 tab 关闭 → 运行态废弃（session 死，事件流无处可收）
     svc.profiler_start(INS, "T1", None).await.unwrap();
     assert!(watched.profiler.lock().unwrap().is_some());
+    let ends_before = calls_of(&_calls, "Tracing.end").len();
     drop_tab(&watched, "T1");
     assert!(
         watched.profiler.lock().unwrap().is_none(),
         "锚点 tab 关闭 → 运行态废弃"
     );
+    // F-G-04：tracing 是 browser 级资源，tab 关闭不会自动停——drop_tab 补发
+    // best-effort Tracing.end（spawn 异步，等调度）
+    eventually("drop_tab 补发 Tracing.end", || {
+        calls_of(&_calls, "Tracing.end").len() == ends_before + 1
+    })
+    .await;
     let e2 = svc.profiler_stop(INS, None).await.unwrap_err();
     assert_eq!((e2.code(), e2.status()), ("PAGE_PROFILER_NOT_RUNNING", 409));
+}
+
+/// F-G-03：stop 收集期 broadcast Lagged（总线容量 4096 被噪声淹没）不得当作
+/// 「收集完成」——记 lagged 后继续等 tracingComplete，最终 Ok 且响应带
+/// `lagged` > 0、eventCount 完整（dataCollected 两条都在）。
+#[tokio::test]
+async fn profiler_stop_survives_bus_lagged_and_discloses_it() {
+    let (svc, watched, calls, _script) = armed();
+    let out_path = std::env::temp_dir()
+        .join(format!("ins-page-lag-{}.json", uuid::Uuid::new_v4()))
+        .to_string_lossy()
+        .to_string();
+    svc.profiler_start(INS, "T1", None).await.unwrap();
+
+    // 注入任务：等 Tracing.end 发出（subscribe 已就绪）→ 灌满总线（容量 4096，
+    // 每帧数百 KB 的 screencast 洪峰等价）触发 Lagged → 再发 dataCollected×2
+    // + tracingComplete（在 Lagged 之后，不会被跳过）
+    let calls2 = Arc::clone(&calls);
+    let bus = watched.event_bus.clone();
+    let injector = tokio::spawn(async move {
+        eventually("Tracing.end 发出（subscribe 已就绪）", || {
+            calls2
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.method == "Tracing.end")
+        })
+        .await;
+        for i in 0..(EVENT_BUS_CAPACITY + 64) {
+            let _ = bus.send(crate::application::browser_kit::CdpEvent {
+                method: "Page.screencastFrame".into(),
+                params: json!({ "i": i }),
+                session_id: Some("CAP9".into()),
+            });
+        }
+        let _ = bus.send(crate::application::browser_kit::CdpEvent {
+            method: "Tracing.dataCollected".into(),
+            params: json!({ "value": [{ "name": "a" }, { "name": "b" }] }),
+            session_id: Some("S1".into()),
+        });
+        let _ = bus.send(crate::application::browser_kit::CdpEvent {
+            method: "Tracing.tracingComplete".into(),
+            params: json!({}),
+            session_id: Some("S1".into()),
+        });
+    });
+    let r = svc
+        .profiler_stop(INS, Some(out_path.clone()))
+        .await
+        .unwrap();
+    injector.await.unwrap();
+    assert_eq!(r["eventCount"], json!(2), "Lagged 后仍收到完整 dataCollected");
+    assert!(
+        r["lagged"].as_u64().is_some_and(|n| n > 0),
+        "响应披露 lagged: {r}"
+    );
+    assert!(
+        watched.profiler.lock().unwrap().is_none(),
+        "stop 成功后运行态终结"
+    );
+    let _ = std::fs::remove_file(&out_path);
+}
+
+/// F-G-03：噪声吞掉 tracingComplete（Lagged 跳过的恰好是它）→ 无进展超时
+/// → 504 PAGE_PROFILER_INCOMPLETE，**不回填**（本地状态与 Chrome 侧大概率
+/// 已 complete 对齐，避免超时→回填→重试死循环），再 start 可立即成功。
+#[tokio::test]
+async fn profiler_stop_hits_no_progress_timeout_when_complete_is_lost() {
+    let (svc, watched, calls, _script) = armed();
+    let out_path = std::env::temp_dir()
+        .join(format!("ins-page-np-{}.json", uuid::Uuid::new_v4()))
+        .to_string_lossy()
+        .to_string();
+    svc.profiler_start(INS, "T1", None).await.unwrap();
+
+    // 等 Tracing.end 发出 → 灌满总线触发 Lagged，**不发 tracingComplete**，
+    // 之后保持沉默（无进展 5s）
+    let calls2 = Arc::clone(&calls);
+    let bus = watched.event_bus.clone();
+    let injector = tokio::spawn(async move {
+        eventually("Tracing.end 发出（subscribe 已就绪）", || {
+            calls2
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.method == "Tracing.end")
+        })
+        .await;
+        for i in 0..(EVENT_BUS_CAPACITY + 64) {
+            let _ = bus.send(crate::application::browser_kit::CdpEvent {
+                method: "Page.screencastFrame".into(),
+                params: json!({ "i": i }),
+                session_id: Some("CAP9".into()),
+            });
+        }
+    });
+    let t0 = std::time::Instant::now();
+    let e = svc
+        .profiler_stop(INS, Some(out_path.clone()))
+        .await
+        .unwrap_err();
+    injector.await.unwrap();
+    assert_eq!((e.code(), e.status()), ("PAGE_PROFILER_INCOMPLETE", 504), "{e}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(20),
+        "无进展 5s 即返回，不等满 30s: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        watched.profiler.lock().unwrap().is_none(),
+        "INCOMPLETE 不回填运行态"
+    );
+    // 不回填 → 可立即重新 start（不是每次重试都 30s 超时的死循环）
+    svc.profiler_start(INS, "T1", None).await.unwrap();
+    assert!(!out_path_exists(&out_path), "未落盘残缺文件");
+}
+
+fn out_path_exists(p: &str) -> bool {
+    std::path::Path::new(p).exists()
+}
+
+/// F-G-03：profiler 与 record 互斥（screencast 帧流会让 trace 收集溢出）
+/// ——录制占用时 profiler start → 409 PAGE_RECORD_ALREADY_ACTIVE；profiler
+/// 占用时 record start → 409 PAGE_PROFILER_ALREADY_ACTIVE。
+#[tokio::test]
+async fn profiler_and_record_are_mutually_exclusive() {
+    let (svc, watched, calls, _script) = armed();
+    // 录制中 → profiler start 拒
+    arm_recording(&watched, "T1", Some("CAP0"));
+    let e = svc.profiler_start(INS, "T1", None).await.unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_RECORD_ALREADY_ACTIVE", 409), "{e}");
+    assert!(calls_of(&calls, "Tracing.start").is_empty(), "不动浏览器");
+    watched.recording.lock().unwrap().take();
+
+    // profiler 中 → record start 拒
+    svc.profiler_start(INS, "T1", None).await.unwrap();
+    let e2 = svc
+        .record_start(INS, "T1", "/tmp/mutex.webm", None, false)
+        .await
+        .unwrap_err();
+    assert_eq!((e2.code(), e2.status()), ("PAGE_PROFILER_ALREADY_ACTIVE", 409), "{e2}");
+    assert!(
+        watched.recording.lock().unwrap().is_none(),
+        "互斥拒在占槽之前，不留占位"
+    );
 }
 
 // ---------------- 工具：emulate-------------------------------
@@ -7113,6 +7268,7 @@ fn arm_recording(watched: &Watched, tid: &str, capture_sid: Option<&str>) {
     *watched.recording.lock().unwrap() = Some(RecordingSlot {
         state,
         tid: tid.to_string(),
+        starting: false,
     });
 }
 
@@ -7165,6 +7321,85 @@ async fn record_stop_without_running_conflicts() {
     let e = svc.record_stop(INS, false).await.unwrap_err();
     assert_eq!((e.code(), e.status()), ("PAGE_RECORD_NOT_RUNNING", 409));
     assert!(e.to_string().contains("连接重建"), "{e}");
+}
+
+/// F-G-08：并发 record start 的 TOCTOU——互斥检查与占槽在同一锁窗口，第二个
+/// 调用在第一个的异步步骤（attach 挂起）期间到达 → 409 PAGE_RECORD_ALREADY_ACTIVE；
+/// 占位期间 record stop → 409「录制正在启动」（不是取走空壳 slot 后报 500
+/// "No frames captured"）；占位失败路径（attach 失败）discard 清槽。
+#[tokio::test]
+async fn record_start_concurrent_second_conflicts_and_stop_during_starting() {
+    if !ffmpeg_present() {
+        eprintln!("[skip] 本机无 ffmpeg，record 并发测试跳过");
+        return;
+    }
+    let (svc, watched, calls, script, gates) = armed_with_gates();
+    given(
+        &script,
+        "Target.getTargetInfo",
+        vec![Ok(json!({ "targetInfo": { "targetId": "T1" } }))],
+    );
+    // attach 用闸门挂起（占位已写入、attach in-flight）
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    gates
+        .lock()
+        .unwrap()
+        .insert("Target.attachToTarget".into(), VecDeque::from([gate]));
+
+    let first = svc.record_start(INS, "T1", "/tmp/i4-race-a.webm", None, false);
+    tokio::pin!(first);
+    // 推进 first 到 attach 挂起点
+    let calls2 = Arc::clone(&calls);
+    let reached = tokio::spawn(async move {
+        loop {
+            if !calls_of(&calls2, "Target.attachToTarget").is_empty() {
+                return;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    tokio::select! {
+ _ = &mut first => panic!("first 不应在闸门放行前完成"),
+ _ = reached => {}
+    }
+    assert!(
+        watched
+            .recording
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.starting),
+        "占位 slot 已写入且 starting=true"
+    );
+
+    // 第二个 start：占位期间到达 → 409，且不发第二个 attach
+    let e = svc
+        .record_start(INS, "T1", "/tmp/i4-race-b.webm", None, false)
+        .await
+        .unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_RECORD_ALREADY_ACTIVE", 409), "{e}");
+    assert_eq!(calls_of(&calls, "Target.attachToTarget").len(), 1, "只有一路 attach");
+
+    // 占位期间 stop → 409「正在启动」，slot 仍在
+    let e2 = svc.record_stop(INS, false).await.unwrap_err();
+    assert_eq!((e2.code(), e2.status()), ("PAGE_RECORD_ALREADY_ACTIVE", 409), "{e2}");
+    assert!(e2.to_string().contains("正在启动"), "{e2}");
+    assert!(watched.recording.lock().unwrap().is_some(), "stop 不得取走占位 slot");
+
+    // 放行：attach 失败（脚本给 Err）→ discard 清槽
+    given(
+        &script,
+        "Target.attachToTarget",
+        vec![Err("attach boom".into())],
+    );
+    let _ = release.send(());
+    let e3 = first.await.unwrap_err();
+    assert_eq!(e3.status(), 500, "{e3}");
+    assert!(
+        watched.recording.lock().unwrap().is_none(),
+        "失败路径 discard 清槽"
+    );
 }
 
 /// attach/detach 豁免：capture session 的事件不得进 tabs 生命周期
@@ -7268,6 +7503,7 @@ async fn record_cursor_samples_only_during_cursor_recording() {
     *watched.recording.lock().unwrap() = Some(RecordingSlot {
         state,
         tid: "T1".into(),
+        starting: false,
     });
     record_cursor(&watched, 10.0, 20.0, 1);
     let guard = watched.recording.lock().unwrap();

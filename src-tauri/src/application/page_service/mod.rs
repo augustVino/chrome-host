@@ -419,6 +419,9 @@ impl PageService {
     pub fn forget(&self, ins_id: &str) {
         let removed = self.watched.lock().unwrap().remove(ins_id);
         if let Some(watched) = removed {
+            // profiler 运行态随实例废弃：连接尚活，best-effort 停掉 Chrome 侧
+            // tracing（与 drop_tab 同款，见 events::discard_profiler）
+            discard_profiler(&watched, |_| true);
             *watched.conn.lock().unwrap() = None;
             watched.generation.fetch_add(1, Ordering::Relaxed);
         }

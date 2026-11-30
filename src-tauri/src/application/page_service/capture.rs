@@ -24,7 +24,9 @@ use serde_json::{json, Value};
 ///   改变页面滚动位置）；clip 为 kit 浮点
 ///   rect 直传（DPR≠1 下边缘可能存在亚像素差异）；
 /// - 元素几何退化（零宽/高）不前置拦为 409 PAGE_TARGET_MOVED——kit 无
-///   该校验，0×0 clip 由 CDP 拒绝 → 500 PAGE_ACTION_FAILED 带原文；
+///   该校验，0×0 clip 由 CDP 拒绝；元素分支的 CDP「Unable to capture
+///   screenshot」文案统一映射 422 PAGE_SCREENSHOT_TOO_LARGE（F-G-14：
+///   零面积与超高元素超光栅面 kit 不区分原因，统一 4xx 可归因）；
 /// - 全页尺寸源 = getLayoutMetrics
 ///   cssContentSize（与 kit 内部 clip 同源，避免两套读数的边缘错位）；
 /// - 超限（cssContentSize 任一边 > 16384/DPR）时 kit 无法表达截断 clip
@@ -132,10 +134,22 @@ pub(crate) async fn screenshot_tool(
             let opts = kit_options(Some(t), false);
             let result = take_screenshot(&client, sid, &ref_map, &opts, &iframe_sessions)
                 .await
-                .map_err(|e| map_kit_error(&e, "screenshot"))?;
+                .map_err(|e| map_element_screenshot_error(&e))?;
             Ok(json!({ "format": "png", "data": result.base64 }))
         }
     }
+}
+
+/// 元素截图的错误映射：kit 直传 clip，超高元素（如 9000 CSS px × DPR 2 =
+/// 18000 设备 px）超 Chrome 光栅面上限 → CDP 拒绝「Unable to capture
+/// screenshot」→ 这里归 422 PAGE_SCREENSHOT_TOO_LARGE（与全页分支的
+/// 「截断 + truncated」语义区分：元素路径 kit 无截断入口，诚实报错）；
+/// 其余文案走通用 map_kit_error（not found → 404 等）。
+fn map_element_screenshot_error(raw: &str) -> AppError {
+    if raw.to_lowercase().contains("unable to capture screenshot") {
+        return crate::domain::page_control::PageControlError::screenshot_too_large(raw).into();
+    }
+    map_kit_error(raw, "screenshot")
 }
 
 /// kit ScreenshotOptions 构造（我方固定面：png、无 annotate——简洁优先，

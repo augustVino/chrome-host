@@ -260,8 +260,13 @@ fn compile_action(a: &Value, at: &str) -> Result<Action, AppError> {
 }
 
 fn compile_headers(v: Option<&Value>, at: &str) -> Result<Vec<(String, String)>, AppError> {
-    let Some(Value::Object(map)) = v else {
+    // 缺省 / null = 无头（mock 可选、setHeaders 另有非空校验）；其它非对象
+    // （字符串/数组）显式 400——否则 mock 规则写错形态会静默无头（F-G-19）
+    let Some(map) = v.filter(|x| !x.is_null()) else {
         return Ok(Vec::new());
+    };
+    let Value::Object(map) = map else {
+        return Err(invalid(format!("{at} 须为对象（{{\"Name\": \"value\"}}）")));
     };
     let mut out = Vec::with_capacity(map.len());
     for (k, val) in map {
@@ -606,6 +611,30 @@ mod tests {
         }
         // 空表 = 清空（合法）
         assert!(compile_rules(&[]).unwrap().is_empty());
+    }
+
+    /// F-G-19：`headers` 非对象（字符串/数组）显式 400 且 message 指向字段；
+    /// 缺省/null = 无头（mock 可选，仍合法）。
+    #[test]
+    fn compile_headers_rejects_non_object() {
+        let with_headers = |headers: Value| {
+            json!([{ "id": "h1", "match": {"urlPattern": "*://x/*"},
+                      "action": {"type":"mock","status":200,"headers": headers} }])
+        };
+        for bad in [json!("x"), json!([]), json!(42)] {
+            let e = compile_rules(with_headers(bad).as_array().unwrap()).unwrap_err();
+            assert_eq!((e.code(), e.status()), ("INVALID_REQUEST", 400));
+            assert!(
+                e.to_string().contains("action.headers 须为对象"),
+                "message 指向字段: {e}"
+            );
+        }
+        // null = 显式无头，合法
+        let ok = compile_rules(with_headers(Value::Null).as_array().unwrap()).unwrap();
+        match &ok[0].action {
+            Action::Mock { headers, .. } => assert!(headers.is_empty()),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// allowOrigin：可选字符串，编译进 Mock action；非法类型 400。

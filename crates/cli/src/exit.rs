@@ -71,6 +71,9 @@ const RUNTIME_ERROR_CODES: &[&str] = &[
     // 语义——独立于 PAGE_DISPATCH_FAILED）
     "PAGE_RAW_FAILED",
     "CDP_COMMAND_FAILED",
+    // page profiler stop 事件流溢出（504）：trace 不完整的运行时故障，本地状态
+    // 已终结不回填——与 PAGE_TOOL_TIMEOUT 同族，不落 GENERAL 兑底
+    "PAGE_PROFILER_INCOMPLETE",
     // 登录态文件层固化失败（母本自我固化 / 从实例固化时换名回滚、复制 IO 失败）：
     // 运行时故障而非内部错误，与 INSTANCE_START_FAILED 同族，不落 GENERAL 兑底
     "PROFILE_SNAPSHOT_FAILED",
@@ -416,6 +419,16 @@ mod tests {
                 "504 PAGE_TOOL_TIMEOUT（工具预算超时）",
                 api(504, "PAGE_TOOL_TIMEOUT"),
                 ExitCode::RUNTIME,
+            ),
+            (
+                "504 PAGE_PROFILER_INCOMPLETE（profiler stop 事件总线溢出，trace 不完整）",
+                api(504, "PAGE_PROFILER_INCOMPLETE"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "422 PAGE_SCREENSHOT_TOO_LARGE（元素截图超光栅面上限）",
+                api(422, "PAGE_SCREENSHOT_TOO_LARGE"),
+                ExitCode::VALIDATION,
             ),
             // —— Api 500：INTERNAL_ERROR / 未知 5xx 兜底 → 1 ——
             (

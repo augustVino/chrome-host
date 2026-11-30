@@ -149,30 +149,60 @@ fn inferred_content_type(headers: &[(String, String)], body: &[u8]) -> Option<&'
         .then_some("application/json")
 }
 
+/// 读 HTTP 请求头的超时（F-G-11：对端连上后不发不关不得挂死任务）
+const READ_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// 请求 body drain 上限（F-G-11：mock 响应不依赖请求体，drain 只为让 Chrome
+/// 把请求发完——超过此值不再读，直接回响应；64KB 丢弃缓冲循环，不积累）
+const BODY_DRAIN_LIMIT: usize = 1024 * 1024;
+/// chunked body drain 超时（无 Content-Length 时读到连接结束或此时长）
+const CHUNKED_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// listener 主循环：逐连接 spawn（mock 并发量 = 页面并发请求，个位数量级）。
+/// accept 失败退避（F-G-12）：100ms 起步，连续 ≥10 次失败退避到 1s（EMFILE /
+/// listener fd 失效时不忙循环刷日志），成功后归零。
 async fn listener_loop(listener: tokio::net::TcpListener, upstream: Arc<MockUpstream>) {
+    let mut streak: u32 = 0;
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!("[fetch-mock] accept 失败（继续）: {e}");
+                streak = streak.saturating_add(1);
+                let backoff = if streak >= 10 {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_millis(100)
+                };
+                tracing::warn!(
+                    "[fetch-mock] accept 失败（连续 {streak} 次，{backoff:?} 后重试）: {e}"
+                );
+                tokio::time::sleep(backoff).await;
                 continue;
             }
         };
+        streak = 0;
         tauri::async_runtime::spawn(handle_conn(stream, Arc::clone(&upstream)));
     }
 }
 
-/// 单连接处理：读一个 HTTP/1.1 请求头（body 不读——mock 响应不依赖请求体，
-/// 连接随响应关闭），回 spec 后 Connection: close。
+/// 单连接处理：读一个 HTTP/1.1 请求头（5s 超时）→ 按 Content-Length /
+/// chunked 把请求 body 读完（F-G-11：不读 body 即回响应并关闭，POST 大 body
+/// 时 Chrome 可能判连接失败；drain 上限见 [`BODY_DRAIN_LIMIT`]，超限
+/// `shutdown(Write)` 后仍回规则 status——不回 413 污染 mock 语义），回 spec
+/// 后 Connection: close。
 async fn handle_conn(mut stream: tokio::net::TcpStream, upstream: Arc<MockUpstream>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
+    // 读头：窗口 = 首字节起到头结束的整体上限（对端慢速发头不超过此时长）
+    let head_deadline = tokio::time::Instant::now() + READ_HEAD_TIMEOUT;
     loop {
-        match stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => {
+        let left = head_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        match tokio::time::timeout(left, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(n)) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
                     break;
@@ -195,7 +225,22 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, upstream: Arc<MockUpstre
     let origin_hdr = header("origin");
     let acrh = header("access-control-request-headers");
 
+    // 请求 body drain：头之后已到达的字节先算在内，再按 Content-Length /
+    // chunked 继续读。超限或对端停滞即放弃 drain（回响应照常）。
+    let body_truncated = drain_request_body(
+        &mut stream,
+        &buf,
+        header("content-length").as_deref(),
+        header("transfer-encoding").as_deref(),
+    )
+    .await;
+
     let token = path.strip_prefix("/m/").unwrap_or_default().to_string();
+    if body_truncated {
+        // 请求 body 超过 drain 上限（未读完即回响应）：trace 日志披露。journal
+        // 条目在 continueRequest 改写时刻写入（早于上游 drain），拿不到该标志
+        tracing::warn!("[fetch-mock] 请求 body 超过 {BODY_DRAIN_LIMIT} 字节未读完即响应（token 已脱敏）");
+    }
     let (status, headers, body, delay_ms) = if method == "OPTIONS" {
         // CORS preflight 统一 204 空体放行（跨源改写 + 自定义请求头必经）；
         // token 在册且声明 allowOrigin 时同口径收紧（Origin 不匹配则
@@ -270,6 +315,51 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, upstream: Arc<MockUpstre
     let resp = http_response(status, &headers, &body);
     let _ = stream.write_all(&resp).await;
     let _ = stream.shutdown().await;
+}
+
+/// 请求 body drain（F-G-11）。`head_buf` 是读头阶段已收到的全部字节（含
+/// 头结束后到达的 body 前缀）。Content-Length：按声明长度读满（受
+/// [`BODY_DRAIN_LIMIT`] 封顶）；chunked：读到结束标记或 [`CHUNKED_DRAIN_TIMEOUT`]；
+/// 无两者：视为无 body。固定 64KB 丢弃缓冲循环，**不积累**。返回是否因超限
+/// 放弃（true = 超限；对端停滞/超时不算）。
+async fn drain_request_body(
+    stream: &mut tokio::net::TcpStream,
+    head_buf: &[u8],
+    content_length: Option<&str>,
+    transfer_encoding: Option<&str>,
+) -> bool {
+    use tokio::io::AsyncReadExt;
+    let head_end = head_buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .unwrap_or(head_buf.len());
+    let already = head_buf.len().saturating_sub(head_end);
+    let chunked = transfer_encoding
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    // 本连接要 drain 的字节数（声明长度 / chunked 无上限 → 取 drain 上限）
+    let declared = match content_length.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) if !chunked => n,
+        None if !chunked => return false,
+        _ => BODY_DRAIN_LIMIT,
+    };
+    if declared > BODY_DRAIN_LIMIT {
+        return true;
+    }
+    let mut remaining = declared.saturating_sub(already);
+    let deadline = tokio::time::Instant::now() + CHUNKED_DRAIN_TIMEOUT;
+    let mut sink = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, stream.read(&mut sink)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => remaining = remaining.saturating_sub(n),
+        }
+    }
+    false
 }
 
 /// 极简 HTTP/1.1 响应拼装（字节精确：body 原样字节，头值防御性剔除 CR/LF
