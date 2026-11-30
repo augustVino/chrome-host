@@ -734,9 +734,24 @@ async fn enable_session(watched: &Watched, session_id: &str) {
     };
     for method in ["Runtime.enable", "Network.enable", "Log.enable"] {
         if let Err(e) = shared.send::<Value>(method, (), Some(session_id)).await {
+            // 实例停止/重启中 attachedToTarget 刚到就 enable：target 已销毁或连接已关闭——
+            // 这是 teardown 竞态而非「数据缺口」，后续两个域同样发不出，直接退出且不刷
+            // WARN（smoke 每停一个实例刷 3 行，连接活着却 enable 失败才值得 WARN）
+            if is_teardown_error(&e.to_string()) {
+                tracing::debug!("[diagnostics] session {session_id} 已随实例停止/连接关闭销毁，跳过 {method}");
+                break;
+            }
             tracing::warn!("[diagnostics] session {session_id} {method} 失败（该 session 此域缺数据，直到重连）: {e}");
         }
     }
+}
+
+/// enable 失败是否属于 teardown 竞态（连接已关闭 / 目标已销毁），见 [`enable_session`。
+/// CDP 层错误是字符串形态（`infrastructure/cdp/ws.rs`），只能按文案匹配
+fn is_teardown_error(e: &str) -> bool {
+    e.contains("连接已关闭")
+        || e.contains("closed connection")
+        || e.contains("Session with given id not found")
 }
 
 #[cfg(test)]
@@ -745,6 +760,16 @@ mod tests {
     use crate::domain::instance::Instance;
     use crate::infrastructure::db::client::init_pool;
     use crate::infrastructure::db::schema::init_schema;
+
+    #[test]
+    fn teardown_errors_are_classified() {
+        // ws.rs 的两种关闭文案 + Chrome 的 session 不存在
+        assert!(super::is_teardown_error("CDP 命令 Runtime.enable 被拒绝: CDP 连接已关闭"));
+        assert!(super::is_teardown_error("CDP 命令发送失败: Trying to work with closed connection"));
+        assert!(super::is_teardown_error("CDP 命令 Runtime.enable 被拒绝: -32001 Session with given id not found."));
+        // 真正的数据缺口（连接活着、域被拒）不算 teardown，仍走 WARN
+        assert!(!super::is_teardown_error("CDP 命令 Network.enable 被拒绝: -32000 Not allowed"));
+    }
 
     fn setup() -> (Arc<InstanceRepository>, Instance) {
         let dir = std::env::temp_dir().join(format!("cem-diag-svc-{}", uuid::Uuid::new_v4()));
