@@ -20,6 +20,7 @@ const ERROR_TEXT: Record<string, string> = {
   INSTANCE_ALREADY_RUNNING: '实例已在运行',
   INSTANCE_NOT_RUNNING: '实例未在运行',
   ENVIRONMENT_HAS_RUNNING_INSTANCES: '环境仍有运行中的实例，请先停止',
+  ENVIRONMENT_NOT_FOUND: '环境不存在（可能已被其它入口删除，请刷新）',
   PROFILE_IN_USE: '登录浏览器运行中，请先关闭再操作',
   PROFILE_SNAPSHOT_FAILED: '快照捕获失败',
   EXTENSION_SYSTEM_LOCKED: '系统扩展不可修改',
@@ -42,18 +43,20 @@ export function errorText(e: unknown): string {
 /** 默认请求超时 15s：对账型 GET 在 CDP 探活卡住时不无限挂起（否则 busy 态永久锁死）；长操作调用处显式传 timeoutMs */
 const DEFAULT_TIMEOUT_MS = 15_000;
 
-/** request 的扩展参数：timeoutMs 覆盖默认超时；signal 为外部取消信号（优先于内部超时信号） */
+/** request 的扩展参数：timeoutMs 覆盖默认超时；signal 为外部取消信号（与内部超时信号链接：任一 abort 即中止，外部取消透传 AbortError、不误报超时） */
 type RequestOptions = RequestInit & { timeoutMs?: number };
 
 async function request<T>(path: string, { timeoutMs = DEFAULT_TIMEOUT_MS, ...init }: RequestOptions = {}): Promise<T> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const external = init.signal;
+  external?.addEventListener('abort', () => ctl.abort(), { once: true });
   let body: unknown;
   try {
     const resp = await fetch(`${BASE}${path}`, {
       headers: { 'content-type': 'application/json' },
       ...init,
-      signal: init.signal ?? ctl.signal,
+      signal: ctl.signal,
     });
     // 2xx 空 body（如 DELETE 返回 204）→ null 当作成功；非 JSON 的 4xx/5xx 退化为 INTERNAL_ERROR。
     // body 读取阶段同样受 signal 约束：AbortError 不能被当成空 body 吞掉，需透传到下方超时判定
@@ -68,6 +71,7 @@ async function request<T>(path: string, { timeoutMs = DEFAULT_TIMEOUT_MS, ...ini
   } catch (e) {
     // 超时 abort 抛的是 DOMException（AbortError），不是 RequestError：转成统一错误对象供 errorText 映射文案
     if (e instanceof RequestError) throw e;
+    if (external?.aborted) throw e; // 调用方主动取消：透传 AbortError
     if (ctl.signal.aborted) throw new RequestError({ code: 'CLIENT_TIMEOUT', message: '请求超时，请重试' });
     throw e;
   } finally {
