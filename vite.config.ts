@@ -19,8 +19,9 @@ export default defineConfig(async () => ({
     port: 1420,
     strictPort: true,
     watch: {
-      // 3. tell vite to ignore watching `src-tauri`
-      ignored: ['**/src-tauri/**'],
+      // 3. tell vite to ignore watching `src-tauri`（以及仓库内的 git worktree `.wt/`：
+      //    其它 agent 在其中改前端文件会触发 dev server 整页重载与 tsconfig 重读）
+      ignored: ['**/src-tauri/**', '**/.wt/**'],
     },
   },
 }));
