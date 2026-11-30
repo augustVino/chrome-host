@@ -3588,8 +3588,9 @@ async fn wait_invalid_selector_is_400_on_first_poll() {
     );
 }
 
-/// F-E-09：多行值填进单行 <input>：期望值按 Chrome 的 value 清洗语义**剥离**换行
-/// （"a\nb" → "ab"），回读一致 → 成功（此前期望 "a b" 误报 409 MISMATCH）
+/// F-E-09 回归锁定：多行值填进单行 <input>，CDP insertText 真机得到换行替换为空格
+/// （"a\nb" → "a b"，Chrome 158 实测），期望值必须与之一致。曾按「HTML value 清洗
+/// = 剥离换行」改成期望 "ab"，真机回读 "a b" 误报 409，已回退；此测试锁定空格语义
 #[tokio::test]
 async fn fill_multiline_value_into_input_expects_stripped_newlines() {
     let (svc, _w, calls, script) = armed();
@@ -3624,8 +3625,8 @@ async fn fill_multiline_value_into_input_expects_stripped_newlines() {
     );
     assert_eq!(
         verify.param("arguments"),
-        json!([{ "value": "a\nb" }, { "value": "ab" }]),
-        "multiLine 原样、singleLine 剥离换行（不再是 \"a b\"）"
+        json!([{ "value": "a\nb" }, { "value": "a b" }]),
+        "multiLine 原样、singleLine 换行替换为空格（真机 insertText 语义）"
     );
 }
 

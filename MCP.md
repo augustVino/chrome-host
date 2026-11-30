@@ -162,7 +162,7 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 | `page_snap` | `instanceId`；可选 `tab`、`compact`、`interactive`、`depth`、`urls`、`selector` | AX 树快照（v0.7+ kit 管线）：上游风格文本树（`- button "Buy" @e1`）+ `refs_count` + `generation` + `removedRefs`（有旧引用消失时）+ `cursorScan`（ok / skipped=元素 >20000 时 cursor 扫描整段跳过，连带不提升隐藏 input 的 label）+ `hintsTruncated`（hint 节点 >200 被截断时）+ hover 感知（行尾 `[hover]` = hover 触发器 / `[hover-reveal]` = hover 后才变化；meta `hoverScan`：ok/truncated(预算截断 32 表/2MiB/256 规则)/skipped(无 hover 规则)/error）；`-d/-i/-c/selector` 只影响输出、不降低采集成本，`selector` 只裁剪渲染输出（@eN 表仍为全树）；跨域 iframe 内容内嵌在 Iframe 节点行下 |
 | `page_click` | `instanceId`, `target`；可选 `double`, `right`, `tab` | 原生输入点击（v0.7+ kit 内核：settle + 可见/启用/遮挡校验全开 + 对话框竞速）；target 支持 @eN 引用（durable：同文档更新仍可用，报 409 `PAGE_REF_STALE` 时重 snap）与 CSS 选择器；double=true 双击、right=true 右键 |
 | `page_fill` | `instanceId`, `target`, `value`；可选 `tab` | 聚焦→清空→输入→回读校验；空 value = 仅清空 |
-| `page_press` | `instanceId`, `key`；可选 `target`, `tab` | 键盘事件（keyDown+keyUp，可打印键带 text；F1-F12 带正确 keyCode，多字节单字符可输入；组合键如 Control+A）；target 先聚焦；未知键名 → 400 PAGE_KEY_UNKNOWN |
+| `page_press` | `instanceId`, `key`；可选 `target`, `tab` | 键盘事件（keyDown+keyUp，可打印键带 text；F1-F12 带正确 keyCode（页面 JS 可识别；浏览器级快捷键如 F5 刷新不被 CDP 合成键触发，用 page_reload），多字节单字符可输入；组合键如 Control+A）；target 先聚焦；未知键名 → 400 PAGE_KEY_UNKNOWN |
 | `page_hover` | `instanceId`, `target`；可选 `tab` | 悬停（mouseMoved 到元素中心）：菜单类页面展开 hover 菜单，展开后重 `page_snap` 拿新引用；目标不可见/被遮挡 → 422 PAGE_ELEMENT_NOT_VISIBLE / 409 PAGE_ELEMENT_BLOCKED |
 | `page_scroll` | `instanceId`, `dx`, `dy`；可选 `target`, `tab` | 滚动：有 target（@eN/选择器）滚该元素，省略滚整页；dx/dy 单位 CSS 像素可负 |
 | `page_drag` | `instanceId`, `from`, `to`；可选 `tab` | 拖拽（滑块/排序/拖放）：人类化弧线轨迹；两端点须同帧（跨帧 → 422 `PAGE_DRAG_CROSS_FRAME`） |

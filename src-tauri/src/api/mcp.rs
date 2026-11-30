@@ -1324,7 +1324,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "按键（kit keyDown+keyUp 两段，可打印键 keyDown 带 text）：key 支持 Enter/Tab/Escape/Backspace/Delete/Home/End/PageUp/PageDown/ArrowUp…/Space/F1-F12、单字符、组合键（Control+A / Meta+V / Shift+ArrowDown）；未知键名 → 400 PAGE_KEY_UNKNOWN。可选 target 先聚焦（@eN 引用或 CSS 选择器，统一 kit 解析链）再按键"
+        description = "按键（kit keyDown+keyUp 两段，可打印键 keyDown 带 text）：key 支持 Enter/Tab/Escape/Backspace/Delete/Home/End/PageUp/PageDown/ArrowUp…/Space/F1-F12、单字符、组合键（Control+A / Meta+V / Shift+ArrowDown）；未知键名 → 400 PAGE_KEY_UNKNOWN。F1-F12 带正确 keyCode/code 供页面 JS 识别，但 Chrome 浏览器级快捷键（F5 刷新 / F12 DevTools）不会被 CDP 合成键触发——刷新用 page_reload。可选 target 先聚焦（@eN 引用或 CSS 选择器，统一 kit 解析链）再按键"
     )]
     async fn page_press(
         &self,

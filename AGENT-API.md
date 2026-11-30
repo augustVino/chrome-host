@@ -331,7 +331,7 @@ PAGE_SERVICE_UNAVAILABLE`）。
 | `POST /api/v1/instances/{id}/page/check` | 勾选/取消勾选复选框、单选钮（已处于目标态 no-op 成功）。目标不可指针点击（如 display:none 的原生 input）时走 DOM click 回退（结果串明示 `via DOM click`）；disabled 目标 → `422 PAGE_ELEMENT_DISABLED`（此前坐标点击被浏览器忽略后假报成功）。body `{ "target", "uncheck?", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/tap` | 触摸轻点（touchStart/touchEnd，移动端仿真页）。body `{ "target", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/fill` | 聚焦→全选清空→insertText→回读校验。body `{ "target", "value", "tab?" }` |
-| `POST /api/v1/instances/{id}/page/press` | 键盘事件（v0.7+：keyDown+keyUp 两段，可打印键 keyDown 带 text，Ctrl/Meta 组合抑制 text；F1-F12 带正确 `windowsVirtualKeyCode`，多字节单字符可输入；--target 先聚焦，统一 kit 解析链）。body `{ "key", "target?", "tab?" }` |
+| `POST /api/v1/instances/{id}/page/press` | 键盘事件（v0.7+：keyDown+keyUp 两段，可打印键 keyDown 带 text，Ctrl/Meta 组合抑制 text；F1-F12 带正确 `windowsVirtualKeyCode`/`code`（页面 JS 可识别；Chrome 浏览器级快捷键 F5/F12 不被 CDP 合成键触发，刷新用 `page reload`），多字节单字符可输入；--target 先聚焦，统一 kit 解析链）。body `{ "key", "target?", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/wait` | 轮询等待元素状态（250ms 间隔）。body `{ "selector", "state?", "timeout?", "tab?" }` |
 | `GET /api/v1/instances/{id}/page/dialogs` | 已自动应答的对话框日志。query `tab?&since=` |
 | `POST /api/v1/instances/{id}/page/eval` | 任意 JS 求值（⚠ 高权限，见下）。body `{ "expression", "tab?" }` |

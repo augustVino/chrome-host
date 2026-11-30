@@ -342,10 +342,11 @@ async fn fill_pipeline(
     .await
     .map_err(|e| map_kit_error(&e, "fill"))?;
     // ④ 回读校验追加（契约：fill_value_mismatch / gone / fill_focus_lost）。
-    // 单行 input 的期望值：HTML 规范对 <input> 的 value 清洗是**剥离**换行
-    // （U+000A/U+000D 被删除，不是替换为空格）——期望必须与之一致，否则
-    // 多行值填进 <input> 必误报 409（"a\nb" 期望 "a b"、实际 "ab"）。
-    let single_line = multi_line.replace(['\n', '\r'], "");
+    // 单行 input 的期望值：CDP Input.insertText 把多行文本灌进 <input> 时，真机
+    // （Chrome 158）得到的是换行**替换为空格**（"a\nb" → "a b"），不是 HTML value
+    // 清洗的剥离语义——期望必须与 insertText 的实际结果一致，否则多行值填进
+    // <input> 必误报 409（曾按「剥离」改过一次，真机回读 "a b" 误报，已回退）
+    let single_line = multi_line.replace('\n', " ");
     let verify = call_fn(
         conn,
         esid,

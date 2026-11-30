@@ -105,7 +105,7 @@ URL 必须 http:// 或 https:// 开头（本地校验，非法 exit 2 且请求�
 chrome-host page snap    <id> [tab] [-c|-i|-d N|-u|-s sel]  # 可访问性树 + @eN 引用 + [hover] 提示（操作循环起点；flags：-c 压缩 / -i 只看可交互 / -d 深度 / -u 链接 url / -s 只渲染某选择器子树——@eN 表仍为全树，子树外引用照常可用；flags 只影响输出不降成本）
 chrome-host page click   <id> <sel|@eN> [--double|--right] [--tab t]  # 原生输入点击（非 el.click()；--double 双击 / --right 右键）
 chrome-host page fill    <id> <sel|@eN> <value> [--tab t]  # 聚焦+清空+输入+回读校验（表单用它，别 eval 手写）
-chrome-host page press   <id> <key> [--target <sel|@eN>] [--tab t]  # Enter/Tab/箭头/F1-F12/Control+A 组合键
+chrome-host page press   <id> <key> [--target <sel|@eN>] [--tab t]  # Enter/Tab/箭头/F1-F12/Control+A 组合键（F5 等浏览器快捷键不触发浏览器动作，刷新用 page reload）
 chrome-host page hover   <id> <sel|@eN> [--tab t]      # 悬停（mouseMoved；展开后重 snap 拿新引用）
 chrome-host page scroll  <id> [sel|@eN] <dx> <dy> [--tab t]  # 滚动：有目标滚元素，无目标滚页面（像素可负）
 chrome-host page drag    <id> <from> <to> [--tab t]   # 拖拽（滑块/排序/拖放；弧线轨迹；两端点同帧）
