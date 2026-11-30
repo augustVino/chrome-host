@@ -29,6 +29,7 @@ use super::activity::Activity;
 use super::diagnostics_service::DiagnosticsService;
 use super::extension_service::ExtensionService;
 use super::keep_alive::KeepAliveWatcher;
+use super::page_service::PageService;
 use super::profile_service::ProfileService;
 use super::reconciler::Reconciler;
 use super::session_service::SessionService;
@@ -80,6 +81,10 @@ pub struct InstanceService {
     extension_configs: Arc<ExtensionConfigRepository>,
     settings: Arc<SettingsService>,
     paths: AppPaths,
+    /// page 控制运行态登记表：实例删除时同步丢弃其 Watched（F-E-16c），
+    /// 否则反复建/删实例会让 PageService 的登记表缓慢累积（含 4096 容量
+    /// 事件通道与命令锁）。main 里 page 先于本服务构造，无 Arc 循环。
+    page: Arc<PageService>,
 }
 
 /// hosts 热更新结果：`updated` = 规则表已替换的存活实例；`skipped` = 存活但没有代理的实例
@@ -108,6 +113,7 @@ impl InstanceService {
         extension_configs: Arc<ExtensionConfigRepository>,
         settings: Arc<SettingsService>,
         paths: AppPaths,
+        page: Arc<PageService>,
     ) -> Self {
         InstanceService {
             envs,
@@ -125,6 +131,7 @@ impl InstanceService {
             extension_configs,
             settings,
             paths,
+            page,
         }
     }
 
@@ -995,6 +1002,9 @@ impl InstanceService {
         // 行已删则查不到（instance-deleted 的 environmentId 恒 null 的旧 bug）
         self.emit("instance-deleted", id);
         self.instances.delete(id)?;
+        // page 控制运行态随实例丢弃（F-E-16c）：此前 establish 失败/实例删除后
+        // Watched 永久残留在 PageService 登记表直到进程退出
+        self.page.forget(id);
         tracing::info!("实例已删除: {id}");
         Ok(())
     }

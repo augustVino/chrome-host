@@ -241,6 +241,7 @@ fn main() {
                 Arc::new(ExtensionConfigRepository::new(service_pool.clone())),
                 settings_service.clone(),
                 paths.clone(),
+                page.clone(),
             ));
 
             // 打破 Arc 循环：watcher 通过 Weak 回引服务执行重启

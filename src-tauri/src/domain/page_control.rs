@@ -5,7 +5,8 @@
 //!
 //! - [`normalize_ref`]：@eN 键归一化（ref 表本体为 browser_kit
 //!   element::RefMap，durable refs 由 kit 自管）；
-//! - [`parse_key`]/[`KeyPress`]：键名 → CDP Input.dispatchKeyEvent 三段序列；
+//! - [`parse_key`]/[`KeyPress`]：键名 → CDP Input.dispatchKeyEvent 三段序列
+//!   （`dispatch_sequence` 为参考实现，生产路径走 browser_kit 两段键序，见其文档）；
 //! - [`parse_duration`]/[`observed_matches_state`]：wait 轮询的参数与状态机；
 //! - `*_expr` 表达式生成器：locate/hit-test/fill 检查/wait 观测的内嵌 JS
 //!   ——selector 一律经 [`json_escape`]（JSON.stringify 等价）转义后嵌入，
@@ -468,6 +469,10 @@ impl KeyPress {
     /// rawKeyDown →（可选 char）→ keyUp 三段序列（绝不发
     /// 裸 keyDown：char 单独发且不带 vk，文本插入显式且可抑制）。
     /// 文本抑制：ctrl/meta/alt 组合不发 char（Ctrl+A 不能打出 "a"）；shift 不抑制。
+    ///
+    /// **参考实现，生产路径未使用**：`page press` 走 browser_kit
+    /// `interaction::press_key(_with_modifiers)`（keyDown+keyUp 两段，可打印键
+    /// keyDown 带 text）。本方法及其单测保留为键表正确性的对照规格。
     pub fn dispatch_sequence(&self) -> Vec<KeyDispatch> {
         let suppress_text = self.modifiers & (MOD_ALT | MOD_CTRL | MOD_META) != 0;
         let mut seq = Vec::with_capacity(3);
@@ -2087,6 +2092,12 @@ mod tests {
         assert!(expr.contains("style.display !== 'none'"));
         assert!(expr.contains("style.visibility !== 'hidden'"));
         assert!(expr.contains("detached"));
+        // F-E-04：选择器非法时的异常必须被捕获为 { error }（编排层直接
+        // 400），而不是让 eval 抛异常被当作 detached 轮询到超时
+        assert!(
+            expr.contains("catch (e) { return JSON.stringify({ error: String(e) }); }"),
+            "{expr}"
+        );
     }
 
     /// 状态判定矩阵：visible 只认可见；detached 只认缺席；attached 认一切已挂载；

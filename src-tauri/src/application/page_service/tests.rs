@@ -957,7 +957,7 @@ async fn watch_loop_teardown_on_channel_close() {
         INS.into(),
         Arc::clone(&registry),
         Arc::clone(&watched),
-        Arc::clone(&conn),
+        Arc::downgrade(&conn),
         rx,
         gen,
     ));
@@ -988,7 +988,7 @@ async fn watch_loop_zombie_leaves_new_generation_alone() {
         INS.into(),
         Arc::clone(&registry),
         Arc::clone(&watched),
-        Arc::clone(&old_conn),
+        Arc::downgrade(&old_conn),
         rx,
         1,
     ));
@@ -1119,6 +1119,121 @@ async fn snap_durable_refs_reuse_ids_across_snaps_same_document() {
         Some(Some(101)),
         "durable：同文档同节点复用 e1"
     );
+}
+
+/// F-E-06（finding 撤回后的行为锁定）：`-s SEL` 只裁剪**渲染输出**，@eN 表仍为
+/// 全树（kit take_snapshot 对全部 tree_nodes 分配 ref，selector 仅限定
+/// effective_roots）——子树外的主树旧 ref 在 `-s` 快照后仍可用。
+#[tokio::test]
+async fn snap_subtree_selector_keeps_full_ref_table_usable() {
+    let (svc, watched, calls, script) = armed();
+    // 全树：两个按钮 e1/e2
+    let tree = json!({ "nodes": [
+        { "nodeId": "1", "role": axv("button".into()), "name": axv("Outside".into()), "backendDOMNodeId": 101 },
+        { "nodeId": "2", "role": axv("button".into()), "name": axv("Inside".into()), "backendDOMNodeId": 102 },
+    ]});
+    // 两次快照同一文档（loaderId 不变）→ durable refs 复用 e1/e2
+    let frames = Ok(json!({ "frameTree": { "frame": { "id": "F0", "loaderId": "L1" } } }));
+    given(&script, "Page.getFrameTree", vec![frames.clone(), frames]);
+    given(&script, "Accessibility.getFullAXTree", vec![Ok(tree.clone()), Ok(tree.clone())]);
+    let r1 = svc.snap(INS, "T1", SnapParams::default()).await.unwrap();
+    assert_eq!(r1["refs_count"], json!(2));
+    assert!(r1["cursorScan"].as_str().unwrap() == "ok", "默认 ok");
+
+    // -s：kit 先 querySelector 取子树根 → describeNode(depth:-1) 收集子树 bni
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![Ok(json!({ "result": { "type": "object", "subtype": "node", "objectId": "objWrap" } }))],
+    );
+    given(
+        &script,
+        "DOM.describeNode",
+        vec![Ok(json!({ "node": { "backendNodeId": 200, "children": [
+            { "backendNodeId": 102, "children": [] }
+        ] } }))],
+    );
+    let r2 = svc
+        .snap(
+            INS,
+            "T1",
+            SnapParams {
+                selector: Some("#wrap".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let text2 = r2["text"].as_str().unwrap();
+    assert!(text2.contains("Inside") && !text2.contains("Outside"), "只渲染子树: {text2}");
+    assert!(text2.contains("@e2"), "durable：子树内按钮复用 e2: {text2}");
+    assert_eq!(r2["refs_count"], json!(2), "@eN 表仍是全树");
+    assert!(
+        watched.refs.lock().unwrap().get("T1").unwrap().get("e1").is_some(),
+        "子树外的主树 ref 仍在表里"
+    );
+
+    // 子树快照后 click @e1（子树外的按钮）仍可解析（require_ref 查表命中）
+    given(&script, "DOM.resolveNode", vec![resolve_node_ok("obj101")]);
+    given(
+        &script,
+        "Runtime.callFunctionOn",
+        vec![fn_value(json!({ "connected": true, "x": 8.0, "y": 9.0 }))],
+    );
+    let r3 = svc.click(INS, "T1", "@e1", false, false).await.unwrap();
+    assert!(r3["result"].as_str().unwrap().contains("Outside"), "{}", r3);
+    assert_eq!(calls_of(&calls, "Input.dispatchMouseEvent").len(), 3);
+}
+
+/// F-E-11：元素数超上限时 cursor 扫描整段跳过——meta `cursorScan: skipped`
+/// （非 "扫了没命中"），且不再发 DOM.getDocument/describeNode 批量解析
+#[tokio::test]
+async fn snap_reports_cursor_scan_skipped_for_huge_pages() {
+    let (svc, _w, calls, script) = armed();
+    given(
+        &script,
+        "Accessibility.getFullAXTree",
+        vec![Ok(json!({ "nodes": [
+            { "nodeId": "1", "role": axv("button".into()), "name": axv("OK".into()), "backendDOMNodeId": 101 },
+        ]}))],
+    );
+    // 页内脚本的哨兵：元素数超上限
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![Ok(json!({ "result": { "type": "object", "value": { "__cursorScanSkipped": true, "count": 50000 } } }))],
+    );
+    let r = svc.snap(INS, "T1", SnapParams::default()).await.unwrap();
+    assert_eq!(r["cursorScan"], json!("skipped"), "{}", r);
+    assert!(r.get("hintsTruncated").is_none(), "hint 未截断时省略");
+    assert!(
+        calls_of(&calls, "DOM.getDocument").is_empty() && calls_of(&calls, "DOM.describeNode").is_empty(),
+        "跳过时不做批量 bni 解析"
+    );
+}
+
+/// F-E-11 / F-E-15 集成：每次 snap 后对 page 会话发 DOM.disable（释放 Chrome 侧
+/// DOM 节点追踪），且 cursorScan 默认 ok
+#[tokio::test]
+async fn snap_disables_dom_tracking_after_hover_scan() {
+    let (svc, _w, calls, script) = armed();
+    given(
+        &script,
+        "Accessibility.getFullAXTree",
+        vec![Ok(json!({ "nodes": [
+            { "nodeId": "1", "role": axv("button".into()), "name": axv("OK".into()), "backendDOMNodeId": 101 },
+        ]}))],
+    );
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![Ok(json!({ "result": { "type": "object", "value": [] } }))],
+    );
+    let r = svc.snap(INS, "T1", SnapParams::default()).await.unwrap();
+    assert_eq!(r["cursorScan"], json!("ok"));
+    let disables = calls_of(&calls, "DOM.disable");
+    assert_eq!(disables.len(), 1, "每次 snap 一次");
+    assert_eq!(disables[0].session.as_deref(), Some("S1"), "发到 page 会话");
 }
 
 // ---------------- 工具：snap hover 感知 -----------------------------------
@@ -3278,6 +3393,419 @@ async fn loadall_rejects_bad_interval_and_empty_selector() {
 }
 
 // ---------------- 工具：hover / scroll / drag / select / check / tap--
+
+/// F-E-08：隐藏元素（ACTIONABILITY_JS 回 reason="not visible"）→ hover/tap 直接
+/// 422 PAGE_ELEMENT_NOT_VISIBLE，**零**鼠标/触摸派发（此前解析到 (0,0) 派发
+/// 真实事件并报成功）。被遮挡仍走 409（遮挡拦截不变）。
+#[tokio::test]
+async fn hover_and_tap_refuse_hidden_element_without_dispatching() {
+    let (svc, _w, calls, script) = armed();
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![eval_obj_response(
+            json!({ "x": 0.0, "y": 0.0, "reason": "not visible" }),
+        )],
+    );
+    let e = svc.hover(INS, "T1", "#hidden").await.unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_ELEMENT_NOT_VISIBLE", 422));
+    assert!(calls_of(&calls, "Input.dispatchMouseEvent").is_empty(), "隐藏元素不得派发");
+
+    let (svc2, _w2, calls2, script2) = armed();
+    given(
+        &script2,
+        "Runtime.evaluate",
+        vec![eval_obj_response(
+            json!({ "x": 0.0, "y": 0.0, "reason": "not visible" }),
+        )],
+    );
+    let e = svc2.tap(INS, "T1", "#hidden").await.unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_ELEMENT_NOT_VISIBLE", 422));
+    assert!(calls_of(&calls2, "Input.dispatchTouchEvent").is_empty());
+}
+
+/// F-E-08：check 对不可指针点击的目标（display:none 的原生 input）→ 不点 (0,0)，
+/// 走 kit 的 js_click_checkbox 回退（Runtime.callFunctionOn 带 el.click），文案明示
+/// via DOM click 且**不含** already（此前假报 "(already checked)" 或点在 (0,0)）。
+#[tokio::test]
+async fn check_hidden_input_falls_back_to_dom_click_without_coordinate_click() {
+    let (svc, _w, calls, script) = armed();
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![
+            resolve_obj_eval("objC"), // is_checked 解析
+            eval_obj_response(json!({ "x": 0.0, "y": 0.0, "reason": "not visible" })), // click 定位：不可见
+            resolve_obj_eval("objC2"), // 复查解析
+            resolve_obj_eval("objC3"), // js_click_checkbox 解析
+        ],
+    );
+    given(
+        &script,
+        "Runtime.callFunctionOn",
+        vec![
+            Ok(json!({ "result": { "type": "boolean", "value": false } })), // 初始未勾
+            Ok(json!({ "result": { "type": "boolean", "value": false } })), // 复查仍未勾
+        ],
+    );
+    let resp = svc.check(INS, "T1", "#cb", false).await.unwrap();
+    let text = resp["result"].as_str().unwrap();
+    assert_eq!(
+        text,
+        "Checked \"#cb\" (via DOM click — element not pointer-visible)",
+        "回退文案明示，不得报 already"
+    );
+    assert!(
+        calls_of(&calls, "Input.dispatchMouseEvent").is_empty(),
+        "隐藏元素零坐标点击（此前落在 (0,0)）"
+    );
+    let fns = calls_of(&calls, "Runtime.callFunctionOn");
+    let js_click = fns.iter().find(|f| {
+        f.param("functionDeclaration")
+            .as_str()
+            .is_some_and(|d| d.contains("el.click()"))
+    });
+    assert!(js_click.is_some(), "应走 js_click_checkbox（DOM click）: {:?}", fns.len());
+    assert_eq!(
+        js_click.unwrap().param("objectId"),
+        json!("objC3"),
+        "DOM click 落在重新解析的目标上"
+    );
+}
+
+/// F-E-08：check 的 disabled 目标 → 422 PAGE_ELEMENT_DISABLED（此前坐标点击被浏览器
+/// 忽略、js click 同样无效，却假报 Checked 成功）。回退判据只认 "is not visible"，
+/// 其它 actionability 错误原样传播。
+#[tokio::test]
+async fn check_disabled_target_is_422_not_fake_success() {
+    let (svc, _w, calls, script) = armed();
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![
+            resolve_obj_eval("objD"),
+            eval_obj_response(json!({ "x": 5.0, "y": 5.0, "reason": "disabled" })),
+        ],
+    );
+    given(
+        &script,
+        "Runtime.callFunctionOn",
+        vec![Ok(json!({ "result": { "type": "boolean", "value": false } }))],
+    );
+    let e = svc.check(INS, "T1", "#cb", false).await.unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_ELEMENT_DISABLED", 422));
+    assert!(calls_of(&calls, "Input.dispatchMouseEvent").is_empty());
+    // 回退不得触发：callFunctionOn 只应有 is_checked 那一次
+    assert_eq!(calls_of(&calls, "Runtime.callFunctionOn").len(), 1);
+}
+
+/// F-E-01：press F5 → windowsVirtualKeyCode=116（此前 kit 无 F 键表 → vk=0，Chrome
+/// 快捷键全部失效但报成功）；多字节单字符 press 你 → keyDown 带 text（此前 None）
+#[tokio::test]
+async fn press_function_keys_carry_windows_vk_and_multibyte_char_carries_text() {
+    let (svc, _w, calls, _script) = armed();
+    svc.press(INS, "T1", "F5", None).await.unwrap();
+    let events = calls_of(&calls, "Input.dispatchKeyEvent");
+    assert_eq!(events.len(), 2, "kit keyDown + keyUp");
+    assert_eq!(events[0].param("windowsVirtualKeyCode"), json!(116));
+    assert_eq!(events[1].param("windowsVirtualKeyCode"), json!(116));
+    assert_eq!(events[0].param("key"), json!("F5"));
+    assert_eq!(events[0].param("code"), json!("F5"));
+    assert!(events[0].params.get("text").is_none(), "功能键不带 text");
+
+    let (svc2, _w2, calls2, _s2) = armed();
+    svc2.press(INS, "T1", "Control+F5", None).await.unwrap();
+    let events2 = calls_of(&calls2, "Input.dispatchKeyEvent");
+    assert_eq!(events2[0].param("windowsVirtualKeyCode"), json!(116));
+    assert_eq!(events2[0].param("modifiers"), json!(2));
+
+    let (svc3, _w3, calls3, _s3) = armed();
+    let resp = svc3.press(INS, "T1", "你", None).await.unwrap();
+    assert_eq!(resp["result"], json!("Pressed 你"));
+    let events3 = calls_of(&calls3, "Input.dispatchKeyEvent");
+    assert_eq!(events3[0].param("text"), json!("你"), "多字节单字符必须带 text");
+    assert_eq!(events3[0].param("key"), json!("你"));
+}
+
+/// F-E-02：非法 CSS 选择器（页内 querySelector 抛 SyntaxError，exceptionDetails）→
+/// 400 INVALID_REQUEST（此前落 404 PAGE_ELEMENT_NOT_FOUND，agent 误以为元素不存在）
+#[tokio::test]
+async fn click_invalid_selector_is_400_not_404() {
+    let (svc, _w, calls, script) = armed();
+    given(
+        &script,
+        "Runtime.evaluate",
+        // 真机形态：抛异常时 result 是异常对象的 RemoteObject，exceptionDetails.exception
+        // 同为 RemoteObject（必含 type），text 恒为 "Uncaught"、描述在 description
+        vec![Ok(json!({
+            "result": { "type": "object", "subtype": "error", "className": "SyntaxError" },
+            "exceptionDetails": { "text": "Uncaught", "exception": { "type": "object", "subtype": "error", "className": "SyntaxError",
+                "description": "SyntaxError: Failed to execute 'querySelector' on 'Document': 'div[' is not a valid selector." } }
+        }))],
+    );
+    let e = svc.click(INS, "T1", "div[", false, false).await.unwrap_err();
+    assert_eq!((e.code(), e.status()), ("INVALID_REQUEST", 400), "{e}");
+    assert!(e.to_string().contains("div["), "选择器原文: {}", e);
+    assert!(e.to_string().contains("SyntaxError"), "异常描述透传: {}", e);
+    assert!(calls_of(&calls, "Input.dispatchMouseEvent").is_empty());
+
+    // fill / press --target 的对象解析链同构
+    let (svc2, _w2, _c2, script2) = armed();
+    given(
+        &script2,
+        "Runtime.evaluate",
+        vec![Ok(json!({
+            "result": { "type": "object", "subtype": "error" },
+            "exceptionDetails": { "text": "Uncaught", "exception": { "type": "object", "subtype": "error", "description": "SyntaxError: bad" } }
+        }))],
+    );
+    let e = svc2.fill(INS, "T1", "div[", "x").await.unwrap_err();
+    assert_eq!((e.code(), e.status()), ("INVALID_REQUEST", 400));
+}
+
+/// F-E-04：wait 的选择器非法 → 首轮即 400（脚本 try/catch 成 { error }），不轮询
+/// （此前把 eval 异常当 detached 轮询到超时，agent 误以为元素还没渲染）
+#[tokio::test]
+async fn wait_invalid_selector_is_400_on_first_poll() {
+    let (svc, _w, calls, script) = armed();
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![eval_response(json!({
+            "error": "SyntaxError: Failed to execute 'querySelector' on 'Document': '.item[' is not a valid selector."
+        }))],
+    );
+    let e = svc.wait(INS, "T1", ".item[", Some("visible"), Some("5s"))
+        .await
+        .unwrap_err();
+    assert_eq!((e.code(), e.status()), ("INVALID_REQUEST", 400));
+    let msg = e.to_string();
+    assert!(msg.contains("selector 非法") && msg.contains(".item["), "{msg}");
+    assert_eq!(
+        calls_of(&calls, "Runtime.evaluate").len(),
+        1,
+        "语法错误不轮询（5s 预算下只 eval 一次）"
+    );
+}
+
+/// F-E-09：多行值填进单行 <input>：期望值按 Chrome 的 value 清洗语义**剥离**换行
+/// （"a\nb" → "ab"），回读一致 → 成功（此前期望 "a b" 误报 409 MISMATCH）
+#[tokio::test]
+async fn fill_multiline_value_into_input_expects_stripped_newlines() {
+    let (svc, _w, calls, script) = armed();
+    // Runtime.evaluate 两次：resolve_fill_target 一次 + kit fill 内 resolve_element_object_id 一次
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![resolve_obj_eval("objQ"), resolve_obj_eval("objQ")],
+    );
+    // callFunctionOn 顺序：① 可填检查 ② kit focus ③ kit 清空 ④ 回读校验
+    given(
+        &script,
+        "Runtime.callFunctionOn",
+        vec![
+            fn_value(json!({ "tag": "INPUT", "kind": "native", "label": "q" })),
+            fn_value(json!(null)),
+            fn_value(json!(null)),
+            fn_value(json!({ "matches": true })),
+        ],
+    );
+    let resp = svc.fill(INS, "T1", "#q", "a\nb").await.unwrap();
+    assert_eq!(
+        resp["result"],
+        json!("Filled <INPUT> \"q\" with \"a\nb\" (3 chars)"),
+        "回读 matches → 成功（此前 409）"
+    );
+    let verify = &calls_of(&calls, "Runtime.callFunctionOn")[3];
+    assert_eq!(
+        verify.param("functionDeclaration").as_str().unwrap().contains("singleLine"),
+        true,
+        "[3] 必须是回读校验脚本"
+    );
+    assert_eq!(
+        verify.param("arguments"),
+        json!([{ "value": "a\nb" }, { "value": "ab" }]),
+        "multiLine 原样、singleLine 剥离换行（不再是 \"a b\"）"
+    );
+}
+
+/// F-E-16(a)：drop_tab 同清 intercept 运行态（此前残留 ≤32 规则 + 200 条 journal）
+#[tokio::test]
+async fn drop_tab_clears_intercept_state() {
+    use crate::application::page_service::intercept::InterceptState;
+    let (_svc, watched, _calls, _script) = armed();
+    watched
+        .intercept
+        .lock()
+        .unwrap()
+        .insert("T1".into(), InterceptState::new(vec![]));
+    handle_event(
+        &watched,
+        &json!({ "method": "Target.targetDestroyed", "params": { "targetId": "T1" } }),
+    )
+    .await;
+    assert!(watched.intercept.lock().unwrap().get("T1").is_none());
+    watched
+        .intercept
+        .lock()
+        .unwrap()
+        .insert("TAB2".into(), InterceptState::new(vec![]));
+    drop_tab(&watched, "T1");
+    assert!(
+        watched.intercept.lock().unwrap().contains_key("TAB2"),
+        "其它 tab 不受影响"
+    );
+}
+
+/// F-E-19：前缀多匹配的 PAGE_TAB_AMBIGUOUS message 列出候选 targetId（与空输入
+/// 分支对齐，文档承诺 "message 列出全部 targetId"）
+#[tokio::test]
+async fn tab_ambiguous_prefix_lists_candidate_targets() {
+    let (svc, _w, _calls, _script) = armed();
+    let e = svc.click(INS, "T", "@e1", false, false).await.unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_TAB_AMBIGUOUS", 409));
+    let msg = e.to_string();
+    assert!(msg.contains("[T1, TAB2]"), "候选列表按 attach 序: {msg}");
+    assert!(msg.contains("matches 2 targets"), "{msg}");
+}
+
+/// F-E-10：连续 3 次命令超时 → 连接槽置 None（下一条命令走 establish 重建），且不
+/// 误删他处刚换上的新连接；成功一次计数归零
+#[tokio::test]
+async fn stalled_connection_is_invalidated_after_three_consecutive_timeouts() {
+    let (svc, watched, calls, script) = armed();
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![
+            Err("CDP 命令 Runtime.evaluate 超时（15000ms）".into()),
+            Err("CDP 命令 Runtime.evaluate 超时（15000ms）".into()),
+            Err("CDP 命令 Runtime.evaluate 超时（15000ms）".into()),
+        ],
+    );
+    for i in 1..=2 {
+        let e = svc.hover(INS, "T1", "#x").await.unwrap_err();
+        assert_eq!(e.code(), "PAGE_ACTION_FAILED", "kit 路径错误码非 CDP_COMMAND_FAILED");
+        assert!(
+            watched.conn.lock().unwrap().is_some(),
+            "第 {i} 次：未达阈值不失效"
+        );
+    }
+    assert_eq!(watched.generation.load(Ordering::Relaxed), 0);
+    svc.hover(INS, "T1", "#x").await.unwrap_err();
+    assert!(
+        watched.conn.lock().unwrap().is_none(),
+        "连续 3 次超时 → 连接槽置 None"
+    );
+    assert_eq!(
+        watched.generation.load(Ordering::Relaxed),
+        1,
+        "代际 +1 让旧 watch_loop 退场"
+    );
+    // 下一条命令重建：走 connector（Target.setAutoAttach 浏览器级）
+    given(&script, "Target.setAutoAttach", vec![Ok(json!({}))]);
+    svc.hover(INS, "T1", "#x").await.unwrap_err();
+    assert!(
+        calls_of(&calls, "Target.setAutoAttach").iter().any(|c| c.session.is_none()),
+        "重建连接重发 browser 级 setAutoAttach"
+    );
+
+    // 成功一次归零：重新武装后 2 次超时 + 1 次成功 + 2 次超时 → 不失效
+    let (_svc2, watched2, _c2, script2) = armed();
+    given(
+        &script2,
+        "Runtime.evaluate",
+        vec![
+            Err("CDP 命令 Runtime.evaluate 超时（15000ms）".into()),
+            Err("CDP 命令 Runtime.evaluate 超时（15000ms）".into()),
+            eval_obj_response(json!({ "x": 1.0, "y": 1.0 })),
+            Err("CDP 命令 Runtime.evaluate 超时（15000ms）".into()),
+            Err("CDP 命令 Runtime.evaluate 超时（15000ms）".into()),
+        ],
+    );
+    for _ in 0..2 {
+        _svc2.hover(INS, "T1", "#x").await.unwrap_err();
+    }
+    _svc2.hover(INS, "T1", "#x").await.unwrap();
+    assert_eq!(watched2.timeout_streak.load(Ordering::Relaxed), 0, "成功归零");
+    for _ in 0..2 {
+        _svc2.hover(INS, "T1", "#x").await.unwrap_err();
+    }
+    assert!(watched2.conn.lock().unwrap().is_some(), "非连续超时不得失效");
+}
+
+/// F-E-10 守卫：命令执行期间（被闸门挂住）他处已换上新连接时，停滞失效
+/// 不得误清新连接——失效前核对「槽位仍是本次用的那条」
+#[tokio::test]
+async fn stall_invalidation_does_not_drop_a_replaced_connection() {
+    let (svc, watched, calls, script, gates) = armed_with_gates();
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![Err("CDP 命令 Runtime.evaluate 超时（15000ms）".into())],
+    );
+    // 预置计数：这一次超时就会达到阈值
+    watched
+        .timeout_streak
+        .store(TIMEOUT_STREAK_INVALIDATE - 1, Ordering::Relaxed);
+    // 挂住这次命令的 Runtime.evaluate（command() 已记下 before、run 已进入）
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    gates
+        .lock()
+        .unwrap()
+        .entry("Runtime.evaluate".to_string())
+        .or_default()
+        .push_back(rx);
+    // 命令 future 与「换槽位」并发推进：等 run 进入（fake 记到 evaluate 调用）
+    // 后换槽位，再放行闸门让它拿到超时文案
+    let (new_calls, new_script, _tap, _connector) = fake_connector();
+    let new_conn: SharedPageConn = fake_conn(&new_calls, &new_script, None, &Gates::default());
+    let swap = {
+        let watched = Arc::clone(&watched);
+        let new_conn = Arc::clone(&new_conn);
+        async move {
+            eventually("Runtime.evaluate 已被调用（run 已进入）", || {
+                !calls_of(&calls, "Runtime.evaluate").is_empty()
+            })
+            .await;
+            *watched.conn.lock().unwrap() = Some(new_conn);
+            let _ = tx.send(());
+        }
+    };
+    let (hover, ()) = tokio::join!(svc.hover(INS, "T1", "#x"), swap);
+    assert!(
+        watched
+            .conn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &new_conn)),
+        "槽位已换 → 不得误清新连接"
+    );
+    assert_eq!(
+        watched.generation.load(Ordering::Relaxed),
+        0,
+        "未失效则不动代际"
+    );
+    assert_eq!(
+        watched.timeout_streak.load(Ordering::Relaxed),
+        TIMEOUT_STREAK_INVALIDATE,
+        "计数照常累加（只是不失效）"
+    );
+}
+
+/// F-E-16(c)：forget 移除登记 + 清空连接槽 + 代际 +1；幂等
+#[tokio::test]
+async fn forget_drops_watched_and_connection_slot() {
+    let (svc, watched, _calls, _script) = armed();
+    assert!(svc.watched.lock().unwrap().contains_key(INS));
+    svc.forget(INS);
+    assert!(!svc.watched.lock().unwrap().contains_key(INS), "登记表移除");
+    assert!(watched.conn.lock().unwrap().is_none(), "连接槽清空（watch_loop 退场）");
+    assert_eq!(watched.generation.load(Ordering::Relaxed), 1);
+    svc.forget(INS); // 幂等
+    svc.forget("never-existed");
+}
 
 /// hover：ref 路径解析链 + 单发 mouseMoved；结果坐标 = 顶层视口
 #[tokio::test]

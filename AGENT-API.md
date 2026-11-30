@@ -322,16 +322,16 @@ PAGE_SERVICE_UNAVAILABLE`）。
 
 | 端点 | 说明 |
 |---|---|
-| `POST /api/v1/instances/{id}/page/snap` | kit 快照管线 + durable @eN refs + hover 感知标记（行尾 `[hover]` / `[hover-reveal]`，meta `hoverScan`）。body `{ "tab?", "compact?", "interactive?", "depth?", "urls?", "selector?" }`（全缺省 = 完整树）；跨域 iframe 内容内嵌在 Iframe 节点行下（@eN 跨 frame 连续编号）；响应含 `removedRefs`（本次快照消失的旧引用，非空时才有） |
+| `POST /api/v1/instances/{id}/page/snap` | kit 快照管线 + durable @eN refs + hover 感知标记（行尾 `[hover]` / `[hover-reveal]`，meta `hoverScan`）。body `{ "tab?", "compact?", "interactive?", "depth?", "urls?", "selector?" }`（全缺省 = 完整树）；`-d/-i/-c`/`selector` 只影响输出、不降低采集成本；`selector` 只裁剪渲染输出，@eN 表仍为全树（子树外引用保持可用）；元素 >20000 时 cursor 扫描自动跳过（meta `cursorScan: skipped`，连带不提升隐藏 input 的 label）；跨域 iframe 内容内嵌在 Iframe 节点行下（@eN 跨 frame 连续编号）；响应含 `removedRefs`（本次快照消失的旧引用，非空时才有）、`cursorScan`（ok/skipped）、`hintsTruncated`（hint 节点 >200 被截断时才有） |
 | `POST /api/v1/instances/{id}/page/click` | 原生输入点击（v0.7+ kit 内核：三段 ClickPhase + settle + 可见/启用/遮挡 + 对话框竞速；press→release 间弹框自动 accept 后补发 release）。body `{ "target", "double?", "right?", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/hover` | 悬停（mouseMoved 到元素中心；菜单展开后重 snap）。body `{ "target", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/scroll` | 滚动：有 target 滚元素、无 target 滚页面；dx/dy 单位 CSS 像素可负。body `{ "target?", "dx", "dy", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/drag` | 拖拽（人类化弧线轨迹；两端点须同帧，跨帧 → 422 `PAGE_DRAG_CROSS_FRAME`）。body `{ "from", "to", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/select` | 下拉选择（原生 select 与 role=combobox/listbox；value 按 value 或可见文本匹配）。body `{ "target", "value", "tab?" }` |
-| `POST /api/v1/instances/{id}/page/check` | 勾选/取消勾选复选框、单选钮（已处于目标态 no-op 成功）。body `{ "target", "uncheck?", "tab?" }` |
+| `POST /api/v1/instances/{id}/page/check` | 勾选/取消勾选复选框、单选钮（已处于目标态 no-op 成功）。目标不可指针点击（如 display:none 的原生 input）时走 DOM click 回退（结果串明示 `via DOM click`）；disabled 目标 → `422 PAGE_ELEMENT_DISABLED`（此前坐标点击被浏览器忽略后假报成功）。body `{ "target", "uncheck?", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/tap` | 触摸轻点（touchStart/touchEnd，移动端仿真页）。body `{ "target", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/fill` | 聚焦→全选清空→insertText→回读校验。body `{ "target", "value", "tab?" }` |
-| `POST /api/v1/instances/{id}/page/press` | 键盘事件（v0.7+：keyDown+keyUp 两段，Ctrl/Meta 组合抑制 text；--target 先聚焦，统一 kit 解析链）。body `{ "key", "target?", "tab?" }` |
+| `POST /api/v1/instances/{id}/page/press` | 键盘事件（v0.7+：keyDown+keyUp 两段，可打印键 keyDown 带 text，Ctrl/Meta 组合抑制 text；F1-F12 带正确 `windowsVirtualKeyCode`，多字节单字符可输入；--target 先聚焦，统一 kit 解析链）。body `{ "key", "target?", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/wait` | 轮询等待元素状态（250ms 间隔）。body `{ "selector", "state?", "timeout?", "tab?" }` |
 | `GET /api/v1/instances/{id}/page/dialogs` | 已自动应答的对话框日志。query `tab?&since=` |
 | `POST /api/v1/instances/{id}/page/eval` | 任意 JS 求值（⚠ 高权限，见下）。body `{ "expression", "tab?" }` |
@@ -715,7 +715,7 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 
 | HTTP | code | 场景 |
 |---|---|---|
-| 400 | `INVALID_REQUEST` | 请求体校验失败（含非代理端点访问 `/cdp/*`） |
+| 400 | `INVALID_REQUEST` | 请求体校验失败（含非代理端点访问 `/cdp/*`）；page 族非法 CSS/XPath 选择器（click/fill/press/hover/scroll/drag/select/check/tap 的 `Invalid selector`、wait 的 `selector 非法`——语法错误 ≠ 元素不存在，修选择器而非重 snap） |
 | 400 | `HOSTS_SOURCE_INVALID` | hosts 配置非法：`hostsSourceType` 非 local/remote、remote 源缺 url / url 非法、local 源调用 refresh（含 remote 源未配 url 时调用 refresh） |
 | 400 | `REMOTE_ACCESS_TARGET_INVALID` | 开启远程接入时 SSH 目标缺失/非法（含空白、`-` 开头、超长；已开启时置空） |
 | 400 | `REMOTE_ACCESS_UNSUPPORTED` | 主机平台不支持远程接入隧道（Windows 主机开启 `remoteAccessEnabled=true`；隧道仅支持 macOS / Linux 主机） |
@@ -756,7 +756,7 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 404 | `PAGE_UPLOAD_FILE_NOT_FOUND` | upload 的主机文件不存在 |
 | 409 | `PAGE_DOWNLOAD_TIMEOUT` | download-wait 窗口耗尽且无终态证据（有下载在进行中会在 message 披露；与失败严格区分） |
 | 500 | `PAGE_DOWNLOAD_FAILED` | 下载终态 = interrupted/canceled（或文件名不安全被拒）——下载了但失败 |
-| 500 | `PAGE_DISPATCH_FAILED` | Input 派发失败（message 附 effect_state：`none`=未发出可重试 / `unknown`=已发出禁盲目重试；v0.7+ kit click/drag 链不外露失败相位，一律保守 unknown；`page type` 中途失败披露「已插入 N/M 段」） |
+| 500 | `PAGE_DISPATCH_FAILED` | Input 派发失败——MouseEvent（click/drag）/ KeyEvent（press）/ TouchEvent（tap）/ insertText（fill/type）全部同码（message 附 effect_state：`none`=未发出可重试 / `unknown`=已发出禁盲目重试；kit 链不外露失败相位，一律保守 unknown；`page type` 中途失败披露「已插入 N/M 段」） |
 | 500 | `PAGE_RAW_FAILED` | page raw 透传命令被 Chrome 拒绝或发送失败（message 附方法名与 CDP 原文；不是 Input 派发语义，无 effect_state） |
 | 422 | `PAGE_SELECT_NO_OPTION` / `PAGE_SELECT_NOT_SELECT` | select：选项未命中（message 列出可用项） / 目标非 select 或 role=combobox/listbox 控件 |
 | 409 | `PAGE_SELECT_AMBIGUOUS` / `PAGE_DRAG_CROSS_FRAME` | select 多候选匹配 / drag 两端点在不同帧 |

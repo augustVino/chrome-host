@@ -12,6 +12,11 @@
 //        串态（A 实例的 frame 选择泄漏到 B 实例）。
 // 后续适配改动须在本文件继续登记。
 // - 运行时字符串治理：CDP objectGroup 名 "agent-browser" → "chrome-host"（RemoteObject 组标签，无行为影响）。
+// CHROME-HOST ADAPTATIONS (review E, F-E-02): 五处选择器解析点（resolve_by_selector /
+//   resolve_element_object_id 的 frame-session 与主文档分支 / resolve_center_in_same_process_frame /
+//   resolve_object_in_same_process_frame）在取坐标/objectId 前检查 exceptionDetails，非法
+//   选择器报 "Invalid selector '<sel>': <detail>"（description 优先、text 兜底）——此前
+//   不看异常，落成 "Element not found"（404），与「页面上没有」不可区分。
 
 use std::collections::HashMap;
 
@@ -355,6 +360,9 @@ async fn resolve_center_in_same_process_frame(
             Some(session_id),
         )
         .await?;
+    if let Some(detail) = exception_detail(result.get("exceptionDetails")) {
+        return Err(invalid_selector_error(selector, &detail));
+    }
     let value = result.get("result").and_then(|r| r.get("value"));
     if require_actionable {
         if let Some(reason) = value.and_then(|v| v.get("reason")).and_then(|v| v.as_str()) {
@@ -401,6 +409,9 @@ async fn resolve_object_in_same_process_frame(
             Some(session_id),
         )
         .await?;
+    if let Some(detail) = exception_detail(result.get("exceptionDetails")) {
+        return Err(invalid_selector_error(selector, &detail));
+    }
     result
         .get("result")
         .and_then(|r| r.get("objectId"))
@@ -739,6 +750,9 @@ pub async fn resolve_element_object_id(
                     Some(frame_session.as_str()),
                 )
                 .await?;
+            if let Some(detail) = typed_exception_detail(result.exception_details.as_ref()) {
+                return Err(invalid_selector_error(selector_or_ref, &detail));
+            }
             let object_id = result
                 .result
                 .object_id
@@ -763,6 +777,9 @@ pub async fn resolve_element_object_id(
             Some(session_id),
         )
         .await?;
+    if let Some(detail) = typed_exception_detail(result.exception_details.as_ref()) {
+        return Err(invalid_selector_error(selector_or_ref, &detail));
+    }
 
     let object_id = result
         .result
@@ -1140,6 +1157,12 @@ async fn resolve_by_selector(
             Some(session_id),
         )
         .await?;
+    // chrome-host: 非法选择器让页内 querySelector 同步抛 SyntaxError——
+    // 此前不看 exceptionDetails，落成 "Element not found"（404），与「页面上
+    // 没有」不可区分；与 take_snapshot 的 -s 路径同构地报 Invalid selector。
+    if let Some(detail) = typed_exception_detail(result.exception_details.as_ref()) {
+        return Err(invalid_selector_error(selector, &detail));
+    }
 
     let val = result.result.value.unwrap_or(Value::Null);
     if require_actionable {
@@ -1171,6 +1194,39 @@ fn not_actionable_error(target: &str, reason: &str) -> String {
         "Element '{}' is {}, so the click would not reach it",
         target, reason
     )
+}
+
+/// 非法选择器的错误文案（与 snapshot.rs take_snapshot 的 -s 路径同构；
+/// 集成层 map_kit_error 按 "Invalid selector" 前缀映射 400）。
+fn invalid_selector_error(selector: &str, detail: &str) -> String {
+    format!("Invalid selector '{}': {}", selector, detail)
+}
+
+/// typed 响应（`EvaluateResult.exception_details`）的异常描述：
+/// `exception.description` 优先（"SyntaxError: Failed to execute 'querySelector'…"），
+/// `text` 兜底（Chrome 对未捕获异常的 text 恒为 "Uncaught"）；无异常返回 None。
+fn typed_exception_detail(d: Option<&ExceptionDetails>) -> Option<String> {
+    let d = d?;
+    Some(
+        d.exception
+            .as_ref()
+            .and_then(|e| e.description.clone())
+            .unwrap_or_else(|| d.text.clone()),
+    )
+}
+
+/// 非类型化响应帧的 `exceptionDetails`（callFunctionOn 经 send_command 的
+/// Value 形态）→ 异常描述；无异常（或形态不像异常对象）返回 None。取值
+/// 优先级同 typed 版本。
+fn exception_detail(d: Option<&Value>) -> Option<String> {
+    let d = d?;
+    let description = d.pointer("/exception/description").and_then(Value::as_str);
+    let text = d.get("text").and_then(Value::as_str);
+    match (description, text) {
+        (Some(desc), _) | (None, Some(desc)) => Some(desc.to_string()),
+        // 两个键都没有：不是异常对象（如误传了 result 节点）
+        (None, None) => None,
+    }
 }
 
 pub async fn get_element_text(
@@ -1920,6 +1976,62 @@ mod tests {
         let js = build_count_elements_js("xpath=//li");
         assert!(js.contains("document.evaluate(\"//li\", document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null).snapshotLength"));
         assert!(!js.contains("querySelectorAll"));
+    }
+
+    /// F-E-02：非法选择器的异常描述——typed（EvaluateResult.exception_details）
+    /// 与非类型化（Value 帧）两路都 description 优先、text 兜底（Chrome 对
+    /// 未捕获异常的 text 恒为 "Uncaught"，单看它定位不了语法错误）
+    #[test]
+    fn selector_exception_detail_prefers_description_then_text() {
+        let typed = ExceptionDetails {
+            text: "Uncaught".to_string(),
+            exception: Some(RemoteObject {
+                object_type: "object".to_string(),
+                subtype: None,
+                value: None,
+                description: Some(
+                    "SyntaxError: Failed to execute 'querySelector' on 'Document': 'div[' is not a valid selector."
+                        .to_string(),
+                ),
+                object_id: None,
+                class_name: None,
+                unserializable_value: None,
+                preview: None,
+            }),
+            line_number: None,
+            column_number: None,
+        };
+        assert!(
+            typed_exception_detail(Some(&typed))
+                .unwrap()
+                .starts_with("SyntaxError")
+        );
+        let text_only = ExceptionDetails {
+            text: "Uncaught".to_string(),
+            exception: None,
+            line_number: None,
+            column_number: None,
+        };
+        assert_eq!(
+            typed_exception_detail(Some(&text_only)).as_deref(),
+            Some("Uncaught")
+        );
+        assert!(typed_exception_detail(None).is_none());
+
+        let frame = serde_json::json!({
+            "result": { "type": "object" },
+            "exceptionDetails": { "text": "Uncaught", "exception": { "description": "TypeError: boom" } }
+        });
+        assert_eq!(exception_detail(frame.get("exceptionDetails")).as_deref(), Some("TypeError: boom"));
+        // 只有 text（Chrome 对未捕获异常的常态形态：text="Uncaught"）
+        let text_only = serde_json::json!({ "exceptionDetails": { "text": "Uncaught" } });
+        assert_eq!(exception_detail(text_only.get("exceptionDetails")).as_deref(), Some("Uncaught"));
+        assert_eq!(
+            invalid_selector_error("div[", "SyntaxError: bad"),
+            "Invalid selector 'div[': SyntaxError: bad"
+        );
+        assert!(exception_detail(frame.get("result")).is_none(), "不像异常对象的节点 → None");
+        assert!(exception_detail(None).is_none());
     }
 
     // -----------------------------------------------------------------------

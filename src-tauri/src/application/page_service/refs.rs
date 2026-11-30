@@ -41,9 +41,28 @@ pub(crate) fn require_ref(
 ///   404 ref 未命中语义（否则沦为 500）；
 /// - "could not locate element"（kit 唯一匹配恢复无果的文案，仅出现在
 ///   stale 恢复路径）→ PAGE_REF_STALE——导航后旧 ref 报 stale。
+///
+/// 次序约束（防页面可控文本误触发）：
+/// - "Invalid selector" 与 select 族（no option matched / multiple options
+///   matched / is not a <select> / no visible role=option）**前移**——kit 的
+///   select 错误文案把页面所有 option 的可访问名拼进 message，含 "is stale" /
+///   "not visible" / "disabled" 字样的选项文本会误命中后置规则；
+/// - stale 族先于 not found（恢复不可判定文案里同时含两类关键词）。
 pub(crate) fn map_kit_error(raw: &str, tool: &str) -> AppError {
     let m = raw.to_lowercase();
-    if m.contains("is stale")
+    if m.contains("invalid selector") {
+        // 非法 CSS/XPath 选择器（kit 五处选择器解析点的 exceptionDetails
+        // 分支）：语法错误 ≠ 元素不存在，400 可修正而非 404 让人重 snap
+        AppError::invalid_request(raw.to_string())
+    } else if m.contains("no option matched") || m.contains("no visible role=option") {
+        // select：选项未命中（kit 原文列出可用项，透传不吞）；combobox
+        // 展开但无可选项同码
+        AppError::business(422, "PAGE_SELECT_NO_OPTION", raw.to_string())
+    } else if m.contains("multiple options matched") {
+        AppError::business(409, "PAGE_SELECT_AMBIGUOUS", raw.to_string())
+    } else if m.contains("is not a <select>") {
+        AppError::business(422, "PAGE_SELECT_NOT_SELECT", raw.to_string())
+    } else if m.contains("is stale")
         || m.contains("cannot be recovered")
         || m.contains("could not locate element")
     {
@@ -58,19 +77,13 @@ pub(crate) fn map_kit_error(raw: &str, tool: &str) -> AppError {
         AppError::business(422, "PAGE_TARGET_NOT_FILLABLE", raw.to_string())
     } else if m.contains("unknown ref") {
         PageControlError::ref_not_found(raw).into()
-    } else if m.contains("no option matched") || m.contains("no visible role=option") {
-        // select：选项未命中（kit 原文列出可用项，透传不吞）；combobox
-        // 展开但无可选项同码
-        AppError::business(422, "PAGE_SELECT_NO_OPTION", raw.to_string())
-    } else if m.contains("multiple options matched") {
-        AppError::business(409, "PAGE_SELECT_AMBIGUOUS", raw.to_string())
-    } else if m.contains("is not a <select>") {
-        AppError::business(422, "PAGE_SELECT_NOT_SELECT", raw.to_string())
-    } else if m.contains("input.dispatchmouseevent") {
-        // click/drag 的 Input 派发失败（真实链路错误文案含方法名，如
-        // "CDP 命令 Input.dispatchMouseEvent 被拒绝: …"）。kit 不外露失败
-        // 相位——effect 语义按保守 unknown 处理（绝不标 none：盲目重试 =
-        // 二次点击）。
+    } else if m.contains("input.dispatch") || m.contains("input.inserttext") {
+        // Input 派发失败：MouseEvent（click/drag）、KeyEvent（press）、
+        // TouchEvent（tap）、insertText（fill/type）——真实链路错误文案含
+        // 方法名（如 "CDP 命令 Input.dispatchTouchEvent 被拒绝: …"），按
+        // 方法族匹配（此前只认 dispatchMouseEvent，press/type/tap 落成未分类
+        // 500）。kit 不外露失败相位——effect 语义按保守 unknown 处理（绝不
+        // 标 none：盲目重试 = 二次输入）。
         AppError::business(
             500,
             "PAGE_DISPATCH_FAILED",
@@ -232,5 +245,69 @@ mod tests {
             "click",
         );
         assert_eq!(code(e), ("PAGE_REF_STALE".to_string(), 409));
+    }
+
+    /// F-E-02：非法选择器 → 400 INVALID_REQUEST（语法错误 ≠ 元素不存在，
+    /// 不得落 404 让 agent 误以为页面上没有）
+    #[test]
+    fn map_kit_error_invalid_selector_is_400() {
+        let e = map_kit_error(
+            "Invalid selector 'div[': SyntaxError: Failed to execute 'querySelector' on 'Document': 'div[' is not a valid selector.",
+            "click",
+        );
+        assert_eq!(code_ref(&e), ("INVALID_REQUEST".to_string(), 400));
+        assert!(e.to_string().contains("div["), "选择器原文透传");
+        // kit 其它文案里的 "not found" 不得被误吞（Invalid selector 前置，
+        // 但 "Selector 'x' did not match any element" 不是 Invalid selector）
+        assert_eq!(
+            code_ref(&map_kit_error(
+                "Selector '#x' did not match any element",
+                "snap"
+            )),
+            ("PAGE_ACTION_FAILED".to_string(), 500),
+            "snap 的 selector 未命中保持原兜底（本轮不改其契约）"
+        );
+    }
+
+    /// F-E-03：Input 派发失败按方法族匹配——KeyEvent（press）/ TouchEvent
+    /// （tap）/ insertText（fill/type）全部落 PAGE_DISPATCH_FAILED（保守
+    /// unknown），不再落未分类 500 PAGE_ACTION_FAILED（CLI exit 1）
+    #[test]
+    fn map_kit_error_input_dispatch_family_is_dispatch_failed() {
+        for raw in [
+            "CDP 命令 Input.dispatchMouseEvent 被拒绝: bad target",
+            "CDP 命令 Input.dispatchKeyEvent 超时（15000ms）",
+            "CDP 命令 Input.dispatchTouchEvent 被拒绝: Touch emulation is not enabled",
+            "CDP 命令 Input.insertText 超时（15000ms）",
+        ] {
+            let e = map_kit_error(raw, "tool-x");
+            assert_eq!(
+                code_ref(&e),
+                ("PAGE_DISPATCH_FAILED".to_string(), 500),
+                "{raw}"
+            );
+            assert!(e.to_string().contains("tool-x"), "tool 上下文在前缀");
+            assert!(e.to_string().contains("effect_state: unknown"));
+            assert!(!e.to_string().contains("effect_state: none"));
+        }
+    }
+
+    /// F-E-18：select 错误文案嵌入了页面 option 文本（不可信），选项名里
+    /// 恰含 "is stale" / "not visible" / "disabled" 字样不得误命中后置规则
+    #[test]
+    fn map_kit_error_select_rules_beat_embedded_option_text() {
+        let e = map_kit_error(
+            "No option matched [\"x\"]. Available options: \"a\", \"is stale option\", \"not visible one\"",
+            "select",
+        );
+        assert_eq!(code_ref(&e), ("PAGE_SELECT_NO_OPTION".to_string(), 422));
+        // 多候选文案本身不含页面文本，但同样前移（与回退分支同文案）
+        assert_eq!(
+            code_ref(&map_kit_error(
+                "Multiple options matched \"1\"",
+                "select"
+            )),
+            ("PAGE_SELECT_AMBIGUOUS".to_string(), 409)
+        );
     }
 }

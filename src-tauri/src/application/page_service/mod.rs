@@ -395,21 +395,47 @@ impl PageService {
         // 下载运行态同理重建：新连接重发 setDownloadBehavior + 新目录；
         // 等待者被 drop → 各自 download_wait 的 rx Err 分支诚实报「等待失效」
         watched.downloads.lock().unwrap().reset(dl_dir);
+        // 新连接的停滞计数从零开始（旧连接积攒的连续超时不得带过来）
+        watched.timeout_streak.store(0, Ordering::Relaxed);
         *watched.conn.lock().unwrap() = Some(Arc::clone(&conn));
+        // watch_loop 持 Weak（F-E-10/F-E-16c）：槽位清空后连接随最后一个 Arc
+        // 死亡、loop 随 reader 关闭自然退场（见 watch_loop 文档）
         tauri::async_runtime::spawn(watch_loop(
             ins_id.to_string(),
             Arc::clone(&self.watched),
             Arc::clone(watched),
-            conn,
+            Arc::downgrade(&conn),
             rx,
             gen,
         ));
         Ok(())
     }
 
+    /// 实例删除时丢弃其 page 运行态（F-E-16c）：从登记表移除 Watched + 清空
+    /// 连接槽（配合 watch_loop 的 Weak 让其退场）。由 InstanceService::delete
+    /// 调用——delete 已要求实例非存活，跨 stop/delete 的在途命令各自持
+    /// Arc<Watched> 走完自己的超时分支，无害；此后该 id 不会再有命令通过
+    /// ensure 的 Running 检查。幂等。
+    pub fn forget(&self, ins_id: &str) {
+        let removed = self.watched.lock().unwrap().remove(ins_id);
+        if let Some(watched) = removed {
+            *watched.conn.lock().unwrap() = None;
+            watched.generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// 工具命令的统一骨架：预算超时 → ensure → tab 路由 → 对话框游标打标
     /// → 执行 → 组装响应（instanceId/targetId + dialogs_seen）。
     /// 错误响应不带 dialogs_seen（AppError 无扩展字段，见模块注释偏差项）。
+    ///
+    /// 连接停滞自愈（F-E-10）：WS「停滞但不死」时 watch_loop 收不到关闭信号、
+    /// `conn` 永不置 None，同实例全部 page 命令逐条 15s 超时且无自愈。这里
+    /// 在 `run` **之前**记下本次使用的连接 `before`；`run` 失败且 message 含
+    /// 「超时」（覆盖 kit 路径——kit 把 AppError 抽成 String 再经 map_kit_error，
+    /// 错误码不是 CDP_COMMAND_FAILED，只剩文案可辨——与 cdp_send 直发路径）
+    /// 则连续计数 +1，成功归零；连续达 [`TIMEOUT_STREAK_INVALIDATE`] 时，
+    /// **仅当槽位仍是 `before`**（一条慢命令期间若已被他处重建，不得误清新
+    /// 连接）才置 None 并代际 +1（让旧 loop 退场、下一条命令走 establish 重建）。
     async fn command<F, Fut>(
         &self,
         budget: Duration,
@@ -445,6 +471,7 @@ impl PageService {
         let tool = tool.to_string();
         within_budget(budget, &tool, async move {
             let (watched, _serial) = self.ensure(ins_id).await?;
+            let before = watched.conn.lock().unwrap().clone();
             let (tid, sid) = match route {
                 TabRoute::Required => resolve_target(&watched.tabs.lock().unwrap(), tab)?,
                 TabRoute::Optional => {
@@ -459,7 +486,31 @@ impl PageService {
                 .get(&tid)
                 .map(|b| b.cursor())
                 .unwrap_or(0);
-            let mut resp = run(Arc::clone(&watched), tid.clone(), sid).await?;
+            let run_result = run(Arc::clone(&watched), tid.clone(), sid).await;
+            // 停滞计数：成功归零；失败且文案含「超时」+1 → 连续达阈值则失效
+            // 本连接（仅在槽位仍是本次用的那条时）
+            match &run_result {
+                Ok(_) => watched.timeout_streak.store(0, Ordering::Relaxed),
+                Err(e) if e.to_string().contains("超时") => {
+                    let streak = watched.timeout_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                    if streak >= TIMEOUT_STREAK_INVALIDATE {
+                        let mut slot = watched.conn.lock().unwrap();
+                        if slot
+                            .as_ref()
+                            .zip(before.as_ref())
+                            .is_some_and(|(cur, before)| Arc::ptr_eq(cur, before))
+                        {
+                            tracing::warn!(
+                                "[page] 实例 {ins_id} 连续 {streak} 次命令超时，判定连接停滞：丢弃当前连接，下一条命令重建"
+                            );
+                            *slot = None;
+                            watched.generation.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            let mut resp = run_result?;
             let seen: Vec<Value> = watched
                 .dialogs
                 .lock()
@@ -1242,8 +1293,12 @@ fn resolve_target(tabs: &TabTable, input: &str) -> Result<(String, String), AppE
         many => Err(AppError::conflict(
             "PAGE_TAB_AMBIGUOUS",
             format!(
-                "Ambiguous prefix \"{input}\" — matches {} targets. Use more characters.",
-                many.len()
+                "Ambiguous prefix \"{input}\" — matches {} targets [{}]. Use more characters.",
+                many.len(),
+                many.iter()
+                    .map(|(t, _)| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         )),
     }

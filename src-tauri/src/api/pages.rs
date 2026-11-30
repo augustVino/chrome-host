@@ -125,7 +125,8 @@ pub struct FillBody {
     pub tab: Option<String>,
 }
 
-/// POST /api/v1/instances/{id}/page/press —— 键盘三段序列（rawKeyDown/char/keyUp）。
+/// POST /api/v1/instances/{id}/page/press —— 键盘事件（keyDown+keyUp 两段，
+/// 可打印键 keyDown 带 text；Ctrl/Meta 组合抑制 text）。
 #[derive(Deserialize)]
 pub struct PressBody {
     /// 键名：Enter/Tab/单字符/组合键（Control+A 等）；未知 → 400 PAGE_KEY_UNKNOWN
