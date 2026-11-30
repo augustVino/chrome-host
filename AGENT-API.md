@@ -163,7 +163,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 | `GET /api/v1/login-profiles` | 全部快照列表（含环境名，供列表页） |
 | `GET /api/v1/environments/{id}/login-profile` | 单环境视图（惰性建行，从未配置过也返回） |
 | `POST /api/v1/environments/{id}/login-profile/capture` | 捕获快照。**登录浏览器必须已关闭**，运行中 → `409 PROFILE_IN_USE`；可选 body `{ "fromInstanceId": "ins_..." }` 从指定**已停止实例**捕获（实例即登录源，推荐路径）。无 body 的传统捕获 = 母本自我固化（不产生新登录态，兼容保留）：来源无登录数据（母本为空 / 不存在）→ `409 SESSION_CAPTURE_FAILED`，不改任何状态。含 profile 文件复制，可能耗时数十秒 |
-| `POST /api/v1/environments/{id}/login-profile/reset` | 清空身份层两层（Cookie 保险库含历史 + 文件快照，回到 not_configured）。遗留登录浏览器运行中 → `409 PROFILE_IN_USE`（校验先于任何清空动作）。先清文件层再清保险库：中途失败时报错且保险库不会被半清 |
+| `POST /api/v1/environments/{id}/login-profile/reset` | 清空身份层两层（Cookie 保险库含历史 + 文件快照，回到 not_configured）。遗留登录浏览器运行中 → `409 PROFILE_IN_USE`（校验先于任何清空动作）。先清文件层再清保险库：文件层失败时保险库不动；保险库清理自身中途失败会如实报错（不再静默报成功），重试 reset 即收敛 |
 | `GET /api/v1/environments/{id}/session` | 会话身份层状态：策略（off/first-login/always）/当前代/来源实例/Cookie 数/历史代列表 |
 | `POST /api/v1/environments/{id}/session/restore` | 回滚 Cookie 保险库到历史代：body `{ "generation": <n> }`。不存在 → `404 SESSION_GENERATION_NOT_FOUND`；仅回滚 Cookie 层，文件快照保留当前 |
 

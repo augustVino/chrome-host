@@ -986,6 +986,16 @@ impl InstanceService {
         // 同步复制到母本，抢先 remove_dir_all 会让 copier 中途 NotFound → 固化早退 → profile 置 error
         self.sessions.wait_idle().await;
         self.profiles.wait_idle().await;
+        // wait_idle 是全局等待：其它实例在途 promote（秒级到十秒级）会让本实例在「已判 stopped」
+        // 状态下挂起这段时间，期间并发 start(同一实例) 可通过 mark_starting 并 spawn Chrome 到
+        // 同一 profile_dir。等待返回后、删目录前再查一次：存活则 409（与开头同码），
+        // 不得删掉正在运行的 Chrome 的 profile
+        if self.instances.get(id)?.status.is_alive_status() {
+            return Err(AppError::conflict(
+                "INSTANCE_ALREADY_RUNNING",
+                format!("实例 {id} 运行中，必须先停止再删除"),
+            ));
+        }
 
         let dir = std::path::Path::new(&ins.profile_dir);
         if let Err(e) = std::fs::remove_dir_all(dir) {
@@ -1449,6 +1459,12 @@ mod tests {
             assert!(cas < drop_guard, "{name}: 先 CAS 判定输赢");
             assert!(drop_guard < wait, "{name}: CAS 输者必须先注销自己的预登记再 wait_idle（反了会等自己）");
             assert!(f.matches("wait_idle()").count() >= 2, "{name}: sessions 与 profiles 两个 wait_idle 都要等");
+            // `drop(g)` 只能出现在 CAS 输的 else-if 分支里，且只出现一次：若有人在 CAS 赢的分支
+            // （内联 on_instance_stopped 持 vault_lock 期间）误加 drop(g)，上方「第一个 drop( 在 wait 之前」
+            // 照样成立，但等待方会在内联 promote 拿锁前通过——窗口重现
+            let else_if = f.find("else if let Some(g) = inflight").expect("{name}: CAS 输的 else-if 分支存在");
+            assert_eq!(f.matches("drop(g)").count(), 1, "{name}: drop(g) 只允许出现一次");
+            assert!(else_if < f.find("drop(g)").unwrap(), "{name}: drop(g) 必须在 CAS 输的 else-if 分支内，CAS 赢的分支不得注销");
         }
         // 退出 watcher 回调：begin_promote 在 spawn 之前；CAS 输的分支直接 return、不碰登记
         let watcher = body("fn attach_exit_watcher(", "fn mark_error(");
@@ -1471,6 +1487,20 @@ mod tests {
         assert!(launch.find("wait_idle()").unwrap() < launch.find("chrome.locate()").unwrap(), "launch_and_wait: 等待在内核定位之前");
         let delete = body("pub async fn delete(", "pub fn prune_orphan_generated_extensions(");
         assert!(delete.find("wait_idle()").unwrap() < delete.find("remove_dir_all(dir)").unwrap(), "delete: 等待在删目录之前");
+        // 环境删除是另一条删实例 profile 目录的路径（F-D-01 覆盖缺口）：reconciler 关窗路径在
+        // 内联 promote 之前就已 CAS 置 stopped，三项预检全过时 promote 可能仍在复制。
+        // wait_idle 必须在 count_running_by_env 预检之前（预检看到的是等待后的状态）且早于 remove_dir_all；
+        // 函数必须是 async——同步 fn 里的 wait_idle 没有 .await 等于没等
+        let env_service = include_str!("environment_service.rs");
+        let s = env_service.find("pub async fn delete(").expect("environment_service::delete 必须是 async fn");
+        let env_delete = &env_service[s..];
+        let e = env_delete[1..].find("fn emit(").map(|i| i + 1).expect("delete 之后的函数边界存在");
+        let env_delete = &env_delete[..e];
+        let sessions_wait = env_delete.find("sessions.wait_idle().await").expect("env delete: 等在途 promote");
+        let profiles_wait = env_delete.find("profiles.wait_idle().await").expect("env delete: 等在途固化");
+        assert!(sessions_wait < env_delete.find("count_running_by_env").unwrap(), "env delete: 等待必须在 count_running_by_env 预检之前");
+        assert!(profiles_wait < env_delete.find("remove_dir_all").unwrap(), "env delete: 等待在删实例目录之前");
+        assert!(env_delete.matches("remove_dir_all").count() >= 2, "env delete: 实例 profile 目录与环境根目录都要删（边界识别正确）");
     }
     use crate::infrastructure::db::client::{init_pool, DbPool};
     use crate::infrastructure::db::schema::init_schema;

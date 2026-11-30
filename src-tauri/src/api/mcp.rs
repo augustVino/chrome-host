@@ -162,7 +162,7 @@ struct LoginProfileArgs {
     #[schemars(description = "get=查状态/快照版本; capture=捕获快照; reset=清空快照")]
     action: LoginProfileAction,
     #[schemars(
-        description = "capture 可选：从指定实例捕获登录态（实例即登录源，实例须已停止）。缺省 = 传统母本捕获"
+        description = "capture 可选：从指定实例捕获登录态（实例即登录源，实例须已停止）。缺省 = 传统母本自我固化（不产生新登录态，兼容保留，不推荐；母本为空 → 409 SESSION_CAPTURE_FAILED）"
     )]
     from_instance_id: Option<String>,
 }
@@ -886,7 +886,7 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<EnvironmentArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| self.state.env_service.delete(&a.environment_id))
+        run(|| self.state.env_service.delete(&a.environment_id)).await
     }
 
     #[tool(description = "设置环境 keepAlive：实例意外退出自动重启（60s 窗口 3 次熔断）")]
@@ -1145,7 +1145,7 @@ impl ChromeHostMcp {
     // ── 登录态 ──────────────────────────────────────────────────────────
 
     #[tool(
-        description = "环境登录态管理（查询/捕获/重置）。登录主路径 = 实例里登录后关闭实例自动保存（SessionService）；capture 用于显式固化（可选 fromInstanceId 从已停止实例捕获）"
+        description = "环境登录态管理（查询/捕获/重置）。登录主路径 = 实例里登录后关闭实例自动保存（SessionService）；capture 用于显式固化（可选 fromInstanceId 从已停止实例捕获；无 fromInstanceId = 传统母本自我固化，不推荐，母本为空 → 409 SESSION_CAPTURE_FAILED）"
     )]
     async fn login_profile(
         &self,

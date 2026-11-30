@@ -18,6 +18,7 @@ use super::activity::Activity;
 use super::keep_alive::KeepAliveWatcher;
 use super::profile_service::ProfileService;
 use super::reconciler::Reconciler;
+use super::session_service::SessionService;
 
 /// 环境列表视图：附带对账后的运行时摘要（运行摘要）
 #[derive(Debug, Serialize)]
@@ -34,6 +35,9 @@ pub struct EnvironmentService {
     instances: Arc<InstanceRepository>,
     reconciler: Arc<Reconciler>,
     profiles: Arc<ProfileService>,
+    /// 删除前等待在途登录态保存（promote）：reconciler 关窗路径的 CAS 置 stopped 早于内联 promote，
+    /// 预检三项全过时 promote 可能仍在从实例目录复制（见 [`Self::delete`]）
+    sessions: Arc<SessionService>,
     /// 环境删除时级联清理 extension_configs 的 per-env 行
     extension_configs: Arc<ExtensionConfigRepository>,
     activity: Arc<Activity>,
@@ -47,12 +51,13 @@ impl EnvironmentService {
         instances: Arc<InstanceRepository>,
         reconciler: Arc<Reconciler>,
         profiles: Arc<ProfileService>,
+        sessions: Arc<SessionService>,
         extension_configs: Arc<ExtensionConfigRepository>,
         activity: Arc<Activity>,
         keep_alive: Arc<KeepAliveWatcher>,
         paths: crate::infrastructure::paths::AppPaths,
     ) -> Self {
-        EnvironmentService { envs, instances, reconciler, profiles, extension_configs, activity, keep_alive, paths }
+        EnvironmentService { envs, instances, reconciler, profiles, sessions, extension_configs, activity, keep_alive, paths }
     }
 
     /// 创建。前移校验顺序：name → hostsSourceType 合法性 → hosts 终值 resolve
@@ -169,8 +174,19 @@ impl EnvironmentService {
     /// 顺序纪律：「全部预检 → 删文件 → 删行」。删文件不可逆而删行可重试，所以所有可能 409
     /// 的条件（存活实例、遗留登录浏览器）必须在动任何文件之前全部通过；否则并发 create
     /// 撞上时会留下「目录已删、行仍在」的实例，用户 start 它会在空目录上重建 profile（登录态丢失）
-    pub fn delete(&self, id: &str) -> Result<(), AppError> {
+    ///
+    /// 预检之前先等在途登录态保存（方案 D 覆盖缺口）：reconciler 关窗路径
+    /// （`check_tabs_closed`）在**内联 promote 之前**就已 CAS 置 stopped，所以 promote 进行中
+    /// （持 vault_lock + gate，从实例 profile 目录复制，数秒到十秒级）时下方三项预检全部通过；
+    /// 此时 `remove_dir_all(实例目录)` 会让 copier 中途 NotFound → 固化早退 → 母本置 error，
+    /// 随后 `profiles.delete_for_env` 的 try_lock 撞上 gate → 409 PROFILE_IN_USE，留下
+    /// 「实例目录与行已删、环境仍在、母本 error」的半完成态。等待放在 `count_running_by_env`
+    /// 之前：预检看到的必须是等待结束后的状态
+    pub async fn delete(&self, id: &str) -> Result<(), AppError> {
         self.envs.get(id)?;
+
+        self.sessions.wait_idle().await;
+        self.profiles.wait_idle().await;
 
         if self.instances.count_running_by_env(id)? > 0 {
             return Err(AppError::conflict(

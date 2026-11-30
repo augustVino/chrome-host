@@ -96,7 +96,7 @@ pub async fn delete(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.env_service.delete(&id)?;
+    state.env_service.delete(&id).await?;
     Ok(Json(json!({ "ok": true })))
 }
 

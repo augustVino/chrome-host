@@ -574,19 +574,30 @@ mod tests {
             .unwrap();
     }
 
-    /// 丢唤醒防线：登记 → 等待方 subscribe 前注销 → 等待方不得睡死
-    /// （模拟「变更落在检查与等待之间」：begin/end 紧挨着在 waiter 启动前完成）
+    /// 丢唤醒防线（「end 发生在 waiter 已订阅之后」路径）：waiter 已在途非空时进入 `changed().await`，
+    /// 随后 end 必须把它唤醒——换成会丢唤醒的 `Notify::notified()`（无 enable 模式）实现，
+    /// end 落在「检查为空」与「开始等待」之间时 waiter 会永久睡死，本测试超时失败。
+    /// 注意：真正的「检查与等待之间」竞态（waiter 在 is_empty()==false 之后、changed().await 之前
+    /// 被调度出去，恰好此时 end）需要注入调度钩子才能确定性复现，单测不覆盖；它由 `watch` 的
+    /// version 语义保证（`changed()` 以 subscribe 时刻为基线，subscribe 先于检查），靠代码结构而非测试。
+    /// 与 wait_idle_blocks_until_inflight_end 的区别：那个靠 vault_lock 挡住等待方，这里不持锁，
+    /// 纯验证「已订阅的 waiter 被 end 唤醒」
     #[tokio::test]
     async fn no_lost_wakeup_when_change_lands_before_wait() {
         let tracker = Arc::new(PromoteInflight::new());
         let vault = Arc::new(tokio::sync::Mutex::new(()));
+        // 先制造在途，waiter 才会进入等待而非在 is_empty() 直接返回
         let g = tracker.begin("ins_x");
-        drop(g);
         let tracker2 = tracker.clone();
         let waiter = tokio::spawn(async move { tracker2.wait_idle(&vault).await });
-        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+        // 等 waiter 进入 changed().await（在途仍非空，它不可能提前返回）
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "在途未清，waiter 应仍在等待");
+        drop(g); // end：唤醒已订阅的 waiter
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
             .await
-            .expect("无在途应立即返回，不因已发生的变更睡死")
+            .expect("end 后已订阅的 waiter 必须被唤醒（丢唤醒则此处超时）")
             .unwrap();
+        assert!(tracker.is_empty());
     }
 }
