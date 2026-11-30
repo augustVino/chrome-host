@@ -202,9 +202,8 @@ check "$CODE" "400" "变更类端点不代理 → 400"
 curl -s -X POST "$BASE/instances/$RA_INS/stop" > /dev/null
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/instances/$RA_INS/cdp/sessions")
 check "$CODE" "409" "实例停止后发放 → 409"
-curl -s -X DELETE "$BASE/instances/$RA_INS" > /dev/null
-curl -s -X DELETE "$BASE/environments/$RA_ENV" > /dev/null
-ok "代理冒烟资源已清理"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/environments/$RA_ENV")
+check "$CODE" "200" "代理冒烟环境已删除（实例级联）——资源已清理"
 
 if [ -n "${REMOTE_TOKEN:-}" ]; then
   echo "[10.6/10] 17891 鉴权监听器（REMOTE_TOKEN 已提供）"

@@ -56,7 +56,8 @@ function judgeResponseAssertion(a, responseText) {
 
 /** 适配器断言：步骤 saveAs 保存的外部事实取值比对 */
 function judgeAdapterAssertion(a, store) {
-  if (!(store instanceof Map) || !store.has(a.evidenceKey)) {
+  // 取不到值时 runner 会存 undefined（键存在值缺失）：与键不存在同视为「证据缺失」，不能让 exists 判 passed
+  if (!(store instanceof Map) || !store.has(a.evidenceKey) || store.get(a.evidenceKey) === undefined) {
     return unverified(a, `evidence "${a.evidenceKey}" 缺失（保存它的步骤未执行或未存值）`);
   }
   const actual = store.get(a.evidenceKey);
