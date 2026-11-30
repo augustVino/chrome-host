@@ -16,6 +16,7 @@ use once_cell::sync::Lazy;
 
 use crate::domain::hosts::HostRules;
 use crate::domain::environment::HostsSource;
+use crate::domain::redact::redact_url;
 use crate::error::AppError;
 use crate::infrastructure::proxy::parse_upstream;
 
@@ -78,9 +79,11 @@ fn is_dns_failure(err: &reqwest::Error) -> bool {
     false
 }
 
-/// HOSTS_FETCH_FAILED 的 message：基础原因 + 当前出口 + DNS 失败提示
+/// HOSTS_FETCH_FAILED 的 message：基础原因 + 当前出口 + DNS 失败提示。
+/// URL 经 `redact_url`（内网 hosts 源常以 query 携带凭据/环境标识，message 会落 Activity 与
+/// CLI 输出）；`err` 已由调用方 `without_url()` 剥掉 reqwest 自带的 URL 回显
 fn fetch_failed_message(url: &str, err: &reqwest::Error, upstream: Option<&str>) -> String {
-    let mut msg = format!("拉取 DNS 配置失败({url}): {err}");
+    let mut msg = format!("拉取 DNS 配置失败({}): {err}", redact_url(url));
     if let Some(u) = upstream {
         msg.push_str(&format!("（经上游代理 {u}）"));
     }
@@ -109,20 +112,27 @@ pub async fn fetch_remote(url: &str) -> Result<HostRules, AppError> {
 /// [`fetch_remote`] 的参数化形态（测试直接指定出口，不动进程级设置）
 pub async fn fetch_remote_via(url: &str, upstream: Option<&str>) -> Result<HostRules, AppError> {
     let client = client_for(upstream)?;
+    // 三处失败分支的 reqwest::Error 一律 without_url()：reqwest 的 Display 自带完整 URL
+    // （`error sending request for url (http://...?token=x)`），原样拼入 message 会把 query 里的
+    // 凭据写进 Activity / API 错误体 / CLI 输出。without_url 只剥 URL、不改 source 链，
+    // is_dns_failure 的遍历判定不受影响
     let resp = client
         .get(url)
         .send()
         .await
         .map_err(|e| {
+            let e = e.without_url();
             AppError::business(500, "HOSTS_FETCH_FAILED", fetch_failed_message(url, &e, upstream))
         })?
         .error_for_status()
         .map_err(|e| {
+            let e = e.without_url();
             AppError::business(500, "HOSTS_FETCH_FAILED", format!("HTTP 请求失败: {e}"))
         })?;
     // body 中途断连同样归 HOSTS_FETCH_FAILED（否则走 From<reqwest::Error> 变 INTERNAL_ERROR：
     // CLI exit 1、MCP 得内部错误，与连接失败同因不同码）
     let text = resp.text().await.map_err(|e| {
+        let e = e.without_url();
         AppError::business(500, "HOSTS_FETCH_FAILED", format!("读取 hosts 源响应体失败: {e}"))
     })?;
     Ok(HostRules::parse(&text))
@@ -162,7 +172,8 @@ fn merge_or_empty(
     if source_rules.is_empty() {
         let what = match source {
             HostsSource::Local(_) => "本地文本".to_string(),
-            HostsSource::Remote(url) => format!("源: {url}"),
+            // URL 同 fetch_failed_message：Activity 落库不留 query 里的凭据
+            HostsSource::Remote(url) => format!("源: {}", redact_url(url)),
             HostsSource::None => unreachable!("resolve 对 None 已提前返回"),
         };
         return Err(AppError::business(
@@ -345,5 +356,56 @@ mod tests {
             .expect("有有效条目 → Some");
         let json = rules.to_snapshot_json();
         assert!(json.contains("p4-remote.test") && json.contains("10.5.5.5"));
+    }
+
+    /// 拉取失败 message 不回显含 query 的原始 URL（hosts 源常以 `?token=` 携带凭据，message 会落
+    /// Activity / API 错误体 / CLI 输出）。用「连得上但 404」的假上游：reqwest 对 `error_for_status`
+    /// 的 Display 自带 `for url (http://...?token=x)`，必须 `without_url()` 剥掉；`fetch_failed_message`
+    /// 里的 URL 则经 `redact_url`。连接被拒的用例（127.0.0.1:1）Display 本来就不含 URL，证明不了脱敏生效
+    #[tokio::test]
+    async fn fetch_failure_message_never_leaks_query_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // 回 404：走 error_for_status 分支（reqwest Display 含完整 URL 的那条路径）
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut sock,
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        });
+        let err = fetch_remote_via(&format!("http://{addr}/hosts?token=abc&env=qa"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "HOSTS_FETCH_FAILED");
+        let msg = err.to_string();
+        assert!(msg.contains("404"), "保留状态码便于排查: {msg}");
+        assert!(!msg.contains("abc"), "token 值不得进 message: {msg}");
+        assert!(!msg.contains("token=abc"), "原始 query 不得回显: {msg}");
+
+        // send() 阶段失败（连接被拒）同样不带 URL；is_dns_failure 的链遍历不受 without_url 影响
+        let err = fetch_remote_via("http://127.0.0.1:1/hosts?token=abc", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "HOSTS_FETCH_FAILED");
+        assert!(!err.to_string().contains("abc"), "{}", err);
+
+        // HOSTS_EMPTY（拉成功但源无有效记录）的 message 同样不留 query 凭据
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut sock,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n# only comment\n",
+            )
+            .await;
+        });
+        let err = resolve(&HostsSource::Remote(format!("http://{addr}/hosts?token=abc")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "HOSTS_EMPTY");
+        assert!(!err.to_string().contains("abc"), "HOSTS_EMPTY message 不回显凭据: {err}");
     }
 }

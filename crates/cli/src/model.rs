@@ -28,7 +28,7 @@ pub enum HostsSourceType {
 pub struct Environment {
     pub id: String,
     pub name: String,
-    /// hosts 源类型；旧服务端无此字段 → None（命令层回退按 hostsSourceUrl 推导显示）
+    /// hosts 源类型；旧服务端无此字段 → None（命令层回退恒按 remote 显示，与服务端存储缺省一致）
     #[serde(default)]
     pub hosts_source_type: Option<HostsSourceType>,
     /// local 源 hosts 文本，可空

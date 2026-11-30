@@ -36,8 +36,9 @@ const RELEASE_WAIT_ATTEMPTS: usize = 100;
 /// 实现体用私有 `async fn` 承载逻辑，trait 方法只做 Box::pin。
 pub trait ProxyManager: Send + Sync {
     /// 在 port 上启动代理并以 rules 初始化规则表。bind 失败 → PROXY_PORT_UNAVAILABLE。
-    /// 同实例重复 start（未 shutdown）不覆盖、不报错——避免双 listener，且
-    /// 启动对账窗口内 reattach 与 launch 叠加是无害的幂等调用。
+    /// 同实例重复 start（未 shutdown）不报错、不双 listener：同端口 → 整表替换规则后 Ok
+    /// （幂等但吃到新规则）；端口不同 → warn 并 Ok（保持首代）。启动对账窗口内 reattach 与
+    /// launch 叠加是无害的幂等调用。
     fn start<'a>(
         &'a self,
         ins_id: &'a str,
@@ -97,8 +98,19 @@ impl Default for ProxyRegistry {
 impl ProxyRegistry {
     /// start 的真实实现（trait 方法只做 Box::pin）
     async fn start_inner(&self, ins_id: &str, port: u16, rules: HostRules) -> Result<(), AppError> {
-        if self.handle(ins_id).is_some() {
-            tracing::warn!("[proxy] 实例 {ins_id} 的代理已在运行（port={port}），忽略重复 start");
+        if let Some(handle) = self.handle(ins_id) {
+            if handle.port == port {
+                // 同端口重复 start = 幂等调用（启动对账窗口内 reattach 与 launch 叠加），但规则表
+                // 要换成本次的：崩溃 → shutdown → start 衔接时，若 start 先于 shutdown 完成注册表
+                // 移除，新 Chrome 进程会一直吃崩溃前的旧 hosts，与同时 emit 的 hosts-resolved 新条数矛盾
+                *handle.rules.write().unwrap() = rules;
+                tracing::info!("[proxy] 实例 {ins_id} 的代理已在运行（port={port}），重复 start 仅更新规则表");
+                return Ok(());
+            }
+            // 端口不同不是任何合法调用序会产生的状态（launch 用 ins.proxy_port；ensure_port_ready 重分配
+            // 后会先 shutdown 旧代理），只可能是两个调用方对同一实例用了不同端口的编程错误——
+            // warn 暴露它，不在这里悄悄换端口兜底
+            tracing::warn!("[proxy] 实例 {ins_id} 的代理已在运行（port={}），忽略 port={port} 的重复 start", handle.port);
             return Ok(());
         }
         if self.reserved_port() == Some(port) {
@@ -1128,5 +1140,35 @@ mod tests {
             "第二代未 bind（p1={p1} p2={p2}）"
         );
         proxy.shutdown("ins_g").await;
+    }
+
+    /// 同端口重复 start 不起第二个 listener，但规则表必须换成本次的：崩溃 → shutdown → start
+    /// 衔接时，start 可能先于 shutdown 的注册表移除执行；若此分支只 return Ok 不换规则，
+    /// 新 Chrome 进程会一直吃崩溃前的旧 hosts（F-B-06）
+    #[tokio::test]
+    async fn duplicate_start_same_port_replaces_rules() {
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        let mut rules_a = std::collections::BTreeMap::new();
+        rules_a.insert("api.test".to_string(), "10.0.0.1".to_string());
+        proxy
+            .start("ins_r", port, HostRules::from_map(rules_a))
+            .await
+            .unwrap();
+        let mut rules_b = std::collections::BTreeMap::new();
+        rules_b.insert("api.test".to_string(), "10.0.0.2".to_string());
+        proxy
+            .start("ins_r", port, HostRules::from_map(rules_b))
+            .await
+            .unwrap();
+        assert_eq!(proxy.port_of("ins_r"), Some(port), "同端口重复 start 不换端口");
+        let handle = proxy.handle("ins_r").expect("代理仍在注册表");
+        assert_eq!(
+            handle.rules.read().unwrap().lookup("api.test"),
+            Some("10.0.0.2"),
+            "重复 start 后规则表是本次传入的"
+        );
+        drop(handle);
+        proxy.shutdown("ins_r").await;
     }
 }

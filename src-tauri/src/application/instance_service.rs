@@ -157,7 +157,7 @@ impl InstanceService {
 
         // 3. 先落 starting 审计记录，后续步骤失败可见
         let now = chrono::Utc::now().timestamp_millis();
-        let draft = Instance {
+        let mut draft = Instance {
             id: id.clone(),
             name,
             environment_id: env.id.clone(),
@@ -174,6 +174,11 @@ impl InstanceService {
             created_at: now,
             updated_at: now,
         };
+        // 3.5 落库前的端口预检（与 start 路径同构）：CDP 端口被外部进程占用 → 409，此时 draft
+        //     未 insert、不留 error 行（并发 create 撞号 / 外部抢占是重试即好的瞬时错误，409 响应体
+        //     已含原因）；代理端口被占 / 与回环上游冲突 → 重分配。注意重分配分支调的 update_runtime
+        //     对未插入的行是 no-op（UPDATE 匹配 0 行不报错），新端口靠 `&mut draft` 带回，随后的 insert 用新值
+        self.ensure_port_ready(&mut draft).await?;
         if let Err(e) = self.instances.insert(&draft) {
             // 兑底：并发创建同名实例漏过预检窗口时由 DB 唯一索引拦下，
             // 统一映射 409（实例表仅 PK 与 env+name 两个唯一约束，PK 为 uuid
@@ -254,13 +259,15 @@ impl InstanceService {
                 // 永久 409（proxy_port 对用户不可见，没有"必须保留"的理由）
                 let reason = if reserved == Some(proxy_port) { "与上游代理端口冲突" } else { "被占用" };
                 let mut used = self.instances.used_proxy_ports()?;
-                used.insert(proxy_port); // 占用者未必登记在表里（外部进程），显式排除
+                used.insert(proxy_port); // 被占的旧代理端口未必登记在表里（外部进程），显式排除，否则 allocate 可能把它原样分回
                 used.extend(reserved);
                 let fresh = port_allocator::allocate(port_allocator::PROXY_START_PORT, &used).await?;
                 tracing::info!(
                     "[start] 代理端口 {proxy_port} {reason}，实例 {} 改用 {fresh}",
                     ins.id
                 );
+                // create 路径在 insert 之前调用：行尚未插入时 UPDATE 匹配 0 行、不报错（no-op），
+                // 新端口靠 `&mut ins` 带回给随后的 insert；start 路径行已存在则正常落库
                 self.instances.update_runtime(
                     &ins.id,
                     RuntimeUpdate {
@@ -1174,12 +1181,13 @@ impl InstanceService {
                 // 启动页）进程死掉也要立即收尾（关代理 + 置 stopped），否则要等满 CDP 超时
                 if row.pid == Some(pid) && row.status.is_alive_status() {
                     // 实例已死：停本实例代理（停 accept），否则 listener 残留到应用退出
-                    // （Chrome 已不在，无人再连）。keepAlive 重启路径会在同端口重新 bind
-                    let proxies = proxies.clone();
-                    let id3 = id.clone();
-                    tauri::async_runtime::spawn(async move {
-                        proxies.shutdown(&id3).await;
-                    });
+                    // （Chrome 已不在，无人再连）。keepAlive 重启路径会在同端口重新 bind。
+                    // 同步 block_on 而非 spawn：spawn 只入队，若后续 start 先于 worker 取走任务执行
+                    // remove，注册表里还是旧 handle，新 Chrome 进程会吃到崩溃前的旧 hosts 表。
+                    // 代价是本回调最多多等 1s（RELEASE_WAIT_ATTEMPTS×STEP 的端口释放等待），
+                    // 下方的 CAS 置 stopped 与 instance-stopped 事件相应推迟 ≤1s；stop 主路径
+                    // 不依赖 watcher，不受影响。reaper 是独立 std 线程，不在 runtime 内，可 block_on
+                    tauri::async_runtime::block_on(proxies.shutdown(&id));
                     let env_id = row.environment_id.clone();
                     // CAS 抢置位权：正常 stop 主路径可能已抢先（此时静默退场，
                     // 事件/promote 由主路径持有）；抢到 = 崩溃/用户关窗场景

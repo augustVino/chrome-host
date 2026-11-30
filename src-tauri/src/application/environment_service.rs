@@ -255,6 +255,8 @@ fn derive_hosts_source_type(input: &CreateEnvironmentInput) -> Result<HostsSourc
 /// 组装待插入的 Environment（name/type/sessionCapture 校验 + url 合法性），并返回
 /// hosts 解析输入供前移 resolve。纯函数：校验语义不依赖完整服务装配即可单测
 ///（与 instance_service 的 insert 唯一约束映射同款取舍）。
+/// 非空 hostsSourceUrl 无论 type 都校验（与 apply_patch 同纪律）：local 环境也能存下一个
+/// 非法 url，之后切 remote 时才在启动期爆 HOSTS_FETCH_FAILED，不如创建时就拦
 fn build_create(input: CreateEnvironmentInput) -> Result<(Environment, HostsSource), AppError> {
     let name = input.name.trim();
     if name.is_empty() {
@@ -262,11 +264,9 @@ fn build_create(input: CreateEnvironmentInput) -> Result<(Environment, HostsSour
     }
     let hosts_source_type = derive_hosts_source_type(&input)?;
     let hosts_source_url = normalize_optional(&input.hosts_source_url);
-    if hosts_source_type == HostsSourceType::Remote {
-        if let Some(url) = &hosts_source_url {
-            if !hosts::is_valid_source_url(url) {
-                return Err(source_url_invalid(url));
-            }
+    if let Some(url) = &hosts_source_url {
+        if !hosts::is_valid_source_url(url) {
+            return Err(source_url_invalid(url));
         }
     }
 
@@ -289,8 +289,10 @@ fn build_create(input: CreateEnvironmentInput) -> Result<(Environment, HostsSour
 }
 
 /// 应用 PATCH 到终值；返回 (终值, hosts 三字段是否变化)。纯函数，理由同 build_create。
-/// url 合法性只对终值校验：PATCH 传 {hostsSourceType: local} 把 remote 改 local 时，
-/// 残留的 url 不再参与解析，不因它非法而拦（它已经被架空）。
+/// url 合法性两层：① 本次提供的非空 hostsSourceUrl 一律校验（无论 type，不合法 → 400）——
+/// 否则 local 环境能落库一个非法 url，之后切 remote 时才在启动期爆 HOSTS_FETCH_FAILED；
+/// ② 终值校验保留：PATCH 传 {hostsSourceType: local} 把 remote 改 local 时，库里残留的
+/// url 不再参与解析，不因它非法而拦（它已经被架空，且不是本次提供的）
 fn apply_patch(
     mut env: Environment,
     input: UpdateEnvironmentInput,
@@ -321,6 +323,12 @@ fn apply_patch(
         env.hosts_local_text = t;
     }
     if let Some(hs) = input.hosts_source_url {
+        // 显式置空（null）/ 空白 = 清除，不校验；非空值无论当前 type 都必须是 http(s) URL
+        if let Some(url) = normalize_optional(&hs) {
+            if !hosts::is_valid_source_url(&url) {
+                return Err(source_url_invalid(&url));
+            }
+        }
         env.hosts_source_url = hs;
     }
     if let Some(icon) = input.icon {
@@ -472,15 +480,31 @@ mod tests {
         assert!(e.to_string().contains("ftp://x"), "{e}");
     }
 
-    /// url 合法性只对 remote 校验：local 类型下残留的 url 被架空，不因它非法而拦
+    /// 非空 url 无论 type 都校验（F-B-11，与 apply_patch 同纪律）：local 类型传非法 url → 400，
+    /// 不再因「被架空」而放行落库；合法 url 在 local 下正常接受（残留不参与解析）
     #[test]
-    fn create_local_type_skips_url_validation() {
-        let (env, source) = build_create(create_input(
+    fn create_local_type_still_validates_provided_url() {
+        let e = build_create(create_input(
             r#"{"name":"a","hostsSourceType":"local","hostsSourceUrl":"ftp://ignored","hostsLocalText":"10.0.0.1 a.com"}"#,
+        ))
+        .unwrap_err();
+        assert_eq!((e.status(), e.code()), (400, "HOSTS_SOURCE_INVALID"), "{e}");
+        assert!(e.to_string().contains("ftp://ignored"), "message 点名非法值: {e}");
+
+        let (env, source) = build_create(create_input(
+            r#"{"name":"a","hostsSourceType":"local","hostsSourceUrl":"https://h/hosts","hostsLocalText":"10.0.0.1 a.com"}"#,
         ))
         .unwrap();
         assert_eq!(env.hosts_source_type, HostsSourceType::Local);
-        assert_eq!(source, HostsSource::Local("10.0.0.1 a.com".into()));
+        assert_eq!(env.hosts_source_url.as_deref(), Some("https://h/hosts"), "合法 url 原样保留");
+        assert_eq!(source, HostsSource::Local("10.0.0.1 a.com".into()), "local 下 url 仍不参与解析");
+
+        // 空串 / 空白 = 未配置，不校验（normalize 后为 None）
+        let (env, _) = build_create(create_input(
+            r#"{"name":"a","hostsSourceType":"local","hostsSourceUrl":"   "}"#,
+        ))
+        .unwrap();
+        assert_eq!(env.hosts_source_url, None);
     }
 
     // ---------- 前移校验：resolve 走真网络（假上游） ----------
@@ -563,7 +587,8 @@ mod tests {
         assert_eq!(env.hosts_source_url.as_deref(), Some("https://h/hosts"), "残留 url 不删，只是不参与");
     }
 
-    /// 终值 url 合法性：改成非法 url → 400；但 remote→local 架空了非法 url → 放行
+    /// 终值 url 合法性：改成非法 url → 400；但 remote→local 架空的是**库里残留**的非法 url（本次未提供）→ 放行。
+    /// 本次提供的 url 无论 type 都校验，见 patch_validates_provided_url_regardless_of_type
     #[test]
     fn patch_validates_only_final_source() {
         let e = apply_patch(base_env(), patch_input(r#"{"hostsSourceUrl":"ftp://bad"}"#)).unwrap_err();
@@ -575,6 +600,49 @@ mod tests {
             .unwrap();
         assert!(changed);
         assert_eq!(env.hosts_source(), HostsSource::Local("10.0.0.1 a.com".into()));
+    }
+
+    /// 本次提供的非空 hostsSourceUrl 无论 type 都校验（F-B-11）：local 环境 PATCH 非法 url → 400，
+/// 不得 200 落库（smoke 第 2 步：POST 不带 type → 推导 local，再 PATCH url）；合法 url → 正常
+    /// 接受并标记热更新。显式置空 / 空白 = 清除，不校验
+    #[test]
+    fn patch_validates_provided_url_regardless_of_type() {
+        // 不带 type 创建 → 推导 local（smoke 第 2 步的形态）
+        let local_env = build_create(create_input(r#"{"name":"local-env"}"#)).unwrap().0;
+        assert_eq!(local_env.hosts_source_type, HostsSourceType::Local);
+
+        let e = apply_patch(local_env.clone(), patch_input(r#"{"hostsSourceUrl":"notaurl"}"#))
+            .unwrap_err();
+        assert_eq!((e.status(), e.code()), (400, "HOSTS_SOURCE_INVALID"), "{e}");
+        assert!(e.to_string().contains("notaurl"), "message 点名非法值: {e}");
+        // 协议非 http(s) 同样拒
+        for bad in ["ftp://bad/hosts", "example.com/hosts", "javascript:alert(1)"] {
+            let e = apply_patch(local_env.clone(), patch_input(&format!(r#"{{"hostsSourceUrl":"{bad}"}}"#)))
+                .unwrap_err();
+            assert_eq!(e.code(), "HOSTS_SOURCE_INVALID", "{bad}");
+        }
+
+        // 合法 url 在 local 环境上也正常接受（残留不参与解析，但值本身必须合法）
+        let (env, changed) = apply_patch(
+            local_env,
+            patch_input(r#"{"hostsSourceUrl":"https://cfg.example.com/hosts?env=qa"}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            env.hosts_source_url.as_deref(),
+            Some("https://cfg.example.com/hosts?env=qa")
+        );
+        assert_eq!(env.hosts_source_type, HostsSourceType::Local, "只改 url 不动 type");
+        assert_eq!(env.hosts_source(), HostsSource::None, "local 无文本且 url 不参与 → None");
+        // 变化判定看解析输入：local 下 url 不参与，before/after 都是 None → 不触发热更新（既有设计）
+        assert!(!changed, "url 被 local 架空，解析输入未变 → 不热更新");
+
+        // 显式置空 / 空白 = 清除，不走校验（空白在反序列化阶段已 trim → None）
+        let (env, _) = apply_patch(base_env(), patch_input(r#"{"hostsSourceUrl":null}"#)).unwrap();
+        assert_eq!(env.hosts_source_url, None);
+        let (env, _) = apply_patch(base_env(), patch_input(r#"{"hostsSourceUrl":"   "}"#)).unwrap();
+        assert_eq!(env.hosts_source_url, None, "空白 = 清除");
+        assert_eq!(env.hosts_source(), HostsSource::None);
     }
 
     /// 原样重传（url / 文本）→ 解析输入未变 → 不触发热更新（少一次代理表重写）

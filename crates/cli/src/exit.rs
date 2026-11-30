@@ -51,6 +51,9 @@ const RUNTIME_ERROR_CODES: &[&str] = &[
     "CDP_PORT_UNAVAILABLE",
     "CDP_CONNECTION_FAILED",
     "HOSTS_FETCH_FAILED",
+    // 实例本地代理 bind 失败（服务端 500 形态；409 形态与上游端口冲突走 status 分支）：
+    // 与 CDP_PORT_UNAVAILABLE 同族，不能落到 GENERAL（exit 1）
+    "PROXY_PORT_UNAVAILABLE",
     // hosts 源为空（Local 文本无有效行 / Remote 返回空 body）：环境配置问题而非内部错误，
     // 与 HOSTS_FETCH_FAILED 同属「可修配置后重试」的运行时错误
     "HOSTS_EMPTY",
@@ -260,8 +263,13 @@ mod tests {
                 ExitCode::RUNTIME,
             ),
             (
-                "409 PROXY_PORT_UNAVAILABLE（代理端口被占；按 409 族归类）",
+                "409 PROXY_PORT_UNAVAILABLE（代理端口与上游冲突；按 409 族归类）",
                 api(409, "PROXY_PORT_UNAVAILABLE"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "500 PROXY_PORT_UNAVAILABLE（代理端口 bind 失败；按运行时码表归类）",
+                api(500, "PROXY_PORT_UNAVAILABLE"),
                 ExitCode::RUNTIME,
             ),
             // —— page 控制族：按 status 归类（404→3 / 409→5 / 400·422→7）——
