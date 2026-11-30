@@ -322,7 +322,7 @@ PAGE_SERVICE_UNAVAILABLE`）。
 
 | 端点 | 说明 |
 |---|---|
-| `POST /api/v1/instances/{id}/page/snap` | kit 快照管线 + durable @eN refs + hover 感知标记（行尾 `[hover]` / `[hover-reveal]`，meta `hoverScan`）。body `{ "tab?", "compact?", "interactive?", "depth?", "urls?", "selector?" }`（全缺省 = 完整树）；`-d/-i/-c`/`selector` 只影响输出、不降低采集成本；`selector` 只裁剪渲染输出，@eN 表仍为全树（子树外引用保持可用）；元素 >20000 时 cursor 扫描自动跳过（meta `cursorScan: skipped`，连带不提升隐藏 input 的 label）；跨域 iframe 内容内嵌在 Iframe 节点行下（@eN 跨 frame 连续编号）；响应含 `removedRefs`（本次快照消失的旧引用，非空时才有）、`cursorScan`（ok/skipped）、`hintsTruncated`（hint 节点 >200 被截断时才有） |
+| `POST /api/v1/instances/{id}/page/snap` | kit 快照管线 + durable @eN refs + hover 感知标记（行尾 `[hover]` / `[hover-reveal]`，meta `hoverScan`）。body `{ "tab?", "compact?", "interactive?", "depth?", "urls?", "selector?" }`（全缺省 = 完整树）；`-d/-i/-c`/`selector` 只影响输出、不降低采集成本；`selector` 只裁剪渲染输出，@eN 表仍为全树（子树外引用保持可用）；元素 >20000 时 cursor 扫描自动跳过（meta `cursorScan: skipped`，连带不提升隐藏 input 的 label；任一帧（含跨域 iframe）超限即为 skipped）；跨域 iframe 内容内嵌在 Iframe 节点行下（@eN 跨 frame 连续编号）；响应含 `removedRefs`（本次快照消失的旧引用，非空时才有）、`cursorScan`（ok/skipped）、`hintsTruncated`（hint 节点 >200 被截断时才有） |
 | `POST /api/v1/instances/{id}/page/click` | 原生输入点击（v0.7+ kit 内核：三段 ClickPhase + settle + 可见/启用/遮挡 + 对话框竞速；press→release 间弹框自动 accept 后补发 release）。body `{ "target", "double?", "right?", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/hover` | 悬停（mouseMoved 到元素中心；菜单展开后重 snap）。body `{ "target", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/scroll` | 滚动：有 target 滚元素、无 target 滚页面；dx/dy 单位 CSS 像素可负。body `{ "target?", "dx", "dy", "tab?" }` |

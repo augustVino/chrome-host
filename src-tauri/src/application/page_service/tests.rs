@@ -3474,8 +3474,8 @@ async fn check_hidden_input_falls_back_to_dom_click_without_coordinate_click() {
 }
 
 /// F-E-08：check 的 disabled 目标 → 422 PAGE_ELEMENT_DISABLED（此前坐标点击被浏览器
-/// 忽略、js click 同样无效，却假报 Checked 成功）。回退判据只认 "is not visible"，
-/// 其它 actionability 错误原样传播。
+/// 忽略、js click 同样无效，却假报 Checked 成功）。回退判据只认 "is not visible" /
+/// "outside the viewport"，其它 actionability 错误原样传播。
 #[tokio::test]
 async fn check_disabled_target_is_422_not_fake_success() {
     let (svc, _w, calls, script) = armed();
@@ -3497,6 +3497,51 @@ async fn check_disabled_target_is_422_not_fake_success() {
     assert!(calls_of(&calls, "Input.dispatchMouseEvent").is_empty());
     // 回退不得触发：callFunctionOn 只应有 is_checked 那一次
     assert_eq!(calls_of(&calls, "Runtime.callFunctionOn").len(), 1);
+}
+
+/// N-01（F-E-08 遗留）：check 目标可见但滚不进视口（ACTIONABILITY_JS 回
+/// reason="outside the viewport"）→ 与 not visible 同样走 js_click_checkbox 回退，
+/// 不点 (0,0)、不 422（DOM click 对视口外元素本就有效；此前判据只认 not visible，
+/// overflow:hidden 裁剪区内的 checkbox 被 422 拦截且无自愈路径）。
+#[tokio::test]
+async fn check_outside_viewport_target_falls_back_to_dom_click_not_422() {
+    let (svc, _w, calls, script) = armed();
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![
+            resolve_obj_eval("objV"), // is_checked 解析
+            eval_obj_response(json!({ "x": 0.0, "y": 0.0, "reason": "outside the viewport" })), // click 定位
+            resolve_obj_eval("objV2"), // 复查解析
+            resolve_obj_eval("objV3"), // js_click_checkbox 解析
+        ],
+    );
+    given(
+        &script,
+        "Runtime.callFunctionOn",
+        vec![
+            Ok(json!({ "result": { "type": "boolean", "value": false } })), // 初始未勾
+            Ok(json!({ "result": { "type": "boolean", "value": false } })), // 复查仍未勾
+        ],
+    );
+    let resp = svc.check(INS, "T1", "#cb", false).await.unwrap();
+    assert_eq!(
+        resp["result"].as_str().unwrap(),
+        "Checked \"#cb\" (via DOM click — element not pointer-visible)",
+        "视口外回退文案与 not visible 一致"
+    );
+    assert!(
+        calls_of(&calls, "Input.dispatchMouseEvent").is_empty(),
+        "视口外零坐标点击"
+    );
+    let fns = calls_of(&calls, "Runtime.callFunctionOn");
+    let js_click = fns.iter().find(|f| {
+        f.param("functionDeclaration")
+            .as_str()
+            .is_some_and(|d| d.contains("el.click()"))
+    });
+    assert!(js_click.is_some(), "应走 js_click_checkbox（DOM click）");
+    assert_eq!(js_click.unwrap().param("objectId"), json!("objV3"));
 }
 
 /// F-E-01：press F5 → windowsVirtualKeyCode=116（此前 kit 无 F 键表 → vk=0，Chrome
@@ -3592,7 +3637,7 @@ async fn wait_invalid_selector_is_400_on_first_poll() {
 /// （"a\nb" → "a b"，Chrome 158 实测），期望值必须与之一致。曾按「HTML value 清洗
 /// = 剥离换行」改成期望 "ab"，真机回读 "a b" 误报 409，已回退；此测试锁定空格语义
 #[tokio::test]
-async fn fill_multiline_value_into_input_expects_stripped_newlines() {
+async fn fill_multiline_value_into_input_expects_newlines_as_spaces() {
     let (svc, _w, calls, script) = armed();
     // Runtime.evaluate 两次：resolve_fill_target 一次 + kit fill 内 resolve_element_object_id 一次
     given(
@@ -3835,8 +3880,8 @@ async fn hover_moves_pointer_to_element_center() {
     assert!(mouse[0].params.get("button").is_none());
 }
 
-/// hover 错误路径：遮挡（kit 解析链 blocker 检查；require_actionable=false
-///——hover 不要求可见性，但遮挡仍拦）→ 409
+/// hover 错误路径：遮挡（kit 解析链 blocker 检查；require_actionable=true——不可见
+/// 已先被 422 拦，但遮挡仍拦）→ 409
 #[tokio::test]
 async fn hover_reports_blocked_element() {
     let (svc, _w, calls, script) = armed();

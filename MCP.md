@@ -159,17 +159,17 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 
 | 工具 | 输入 | 说明 |
 |---|---|---|
-| `page_snap` | `instanceId`；可选 `tab`、`compact`、`interactive`、`depth`、`urls`、`selector` | AX 树快照（v0.7+ kit 管线）：上游风格文本树（`- button "Buy" @e1`）+ `refs_count` + `generation` + `removedRefs`（有旧引用消失时）+ `cursorScan`（ok / skipped=元素 >20000 时 cursor 扫描整段跳过，连带不提升隐藏 input 的 label）+ `hintsTruncated`（hint 节点 >200 被截断时）+ hover 感知（行尾 `[hover]` = hover 触发器 / `[hover-reveal]` = hover 后才变化；meta `hoverScan`：ok/truncated(预算截断 32 表/2MiB/256 规则)/skipped(无 hover 规则)/error）；`-d/-i/-c/selector` 只影响输出、不降低采集成本，`selector` 只裁剪渲染输出（@eN 表仍为全树）；跨域 iframe 内容内嵌在 Iframe 节点行下 |
+| `page_snap` | `instanceId`；可选 `tab`、`compact`、`interactive`、`depth`、`urls`、`selector` | AX 树快照（v0.7+ kit 管线）：上游风格文本树（`- button "Buy" @e1`）+ `refs_count` + `generation` + `removedRefs`（有旧引用消失时）+ `cursorScan`（ok / skipped=任一帧（含跨域 iframe）元素 >20000 时 cursor 扫描整段跳过，连带不提升隐藏 input 的 label）+ `hintsTruncated`（hint 节点 >200 被截断时）+ hover 感知（行尾 `[hover]` = hover 触发器 / `[hover-reveal]` = hover 后才变化；meta `hoverScan`：ok/truncated(预算截断 32 表/2MiB/256 规则)/skipped(无 hover 规则)/error）；`-d/-i/-c/selector` 只影响输出、不降低采集成本，`selector` 只裁剪渲染输出（@eN 表仍为全树）；跨域 iframe 内容内嵌在 Iframe 节点行下 |
 | `page_click` | `instanceId`, `target`；可选 `double`, `right`, `tab` | 原生输入点击（v0.7+ kit 内核：settle + 可见/启用/遮挡校验全开 + 对话框竞速）；target 支持 @eN 引用（durable：同文档更新仍可用，报 409 `PAGE_REF_STALE` 时重 snap）与 CSS 选择器；double=true 双击、right=true 右键 |
 | `page_fill` | `instanceId`, `target`, `value`；可选 `tab` | 聚焦→清空→输入→回读校验；空 value = 仅清空 |
 | `page_press` | `instanceId`, `key`；可选 `target`, `tab` | 键盘事件（keyDown+keyUp，可打印键带 text；F1-F12 带正确 keyCode（页面 JS 可识别；浏览器级快捷键如 F5 刷新不被 CDP 合成键触发，用 page_reload），多字节单字符可输入；组合键如 Control+A）；target 先聚焦；未知键名 → 400 PAGE_KEY_UNKNOWN |
-| `page_hover` | `instanceId`, `target`；可选 `tab` | 悬停（mouseMoved 到元素中心）：菜单类页面展开 hover 菜单，展开后重 `page_snap` 拿新引用；目标不可见/被遮挡 → 422 PAGE_ELEMENT_NOT_VISIBLE / 409 PAGE_ELEMENT_BLOCKED |
+| `page_hover` | `instanceId`, `target`；可选 `tab` | 悬停（mouseMoved 到元素中心）：菜单类页面展开 hover 菜单，展开后重 `page_snap` 拿新引用；目标不可见/disabled → 422 PAGE_ELEMENT_NOT_VISIBLE / PAGE_ELEMENT_DISABLED；被遮挡 → 409 PAGE_ELEMENT_BLOCKED |
 | `page_scroll` | `instanceId`, `dx`, `dy`；可选 `target`, `tab` | 滚动：有 target（@eN/选择器）滚该元素，省略滚整页；dx/dy 单位 CSS 像素可负 |
 | `page_drag` | `instanceId`, `from`, `to`；可选 `tab` | 拖拽（滑块/排序/拖放）：人类化弧线轨迹；两端点须同帧（跨帧 → 422 `PAGE_DRAG_CROSS_FRAME`） |
-| `page_select` | `instanceId`, `target`, `value`；可选 `tab` | 下拉选择：value 按 option 的 value 或可见文本任一匹配；原生 `<select>` 与 role=combobox/listbox 组件；未命中 → 422 `PAGE_SELECT_NO_OPTION`（message 列可用项） |
+| `page_select` | `instanceId`, `target`, `value`；可选 `tab` | 下拉选择：value 按 option 的 value 或可见文本任一匹配；原生 `<select>` 与 role=combobox/listbox 组件；未命中 → 422 `PAGE_SELECT_NO_OPTION`（message 列可用项）；多候选 → 409 `PAGE_SELECT_AMBIGUOUS` |
 | `page_check` | `instanceId`, `target`；可选 `uncheck`, `tab` | 勾选复选框/单选钮（uncheck=true 取消）；已处于目标态 no-op 成功（结果串明示 already）；目标不可指针点击（display:none 的原生 input）时走 DOM click 回退（结果串明示 via DOM click）；disabled 目标 → 422 PAGE_ELEMENT_DISABLED |
-| `page_tap` | `instanceId`, `target`；可选 `tab` | 触摸轻点（touchStart/touchEnd）：移动端仿真页只响应 touch 事件的控件用它替代 click |
-| `page_wait` | `instanceId`, `selector`；可选 `state`, `timeout`, `tab` | 轮询等待（250ms）；timeout 如 `"10s"`（裸数字 = ms），缺省 10s |
+| `page_tap` | `instanceId`, `target`；可选 `tab` | 触摸轻点（touchStart/touchEnd）：移动端仿真页只响应 touch 事件的控件用它替代 click；目标不可见/disabled → 422 PAGE_ELEMENT_NOT_VISIBLE / PAGE_ELEMENT_DISABLED；被遮挡 → 409 PAGE_ELEMENT_BLOCKED |
+| `page_wait` | `instanceId`, `selector`；可选 `state`, `timeout`, `tab` | 轮询等待（250ms）；timeout 如 `"10s"`（裸数字 = ms），缺省 10s；选择器语法非法 → 立即 400 INVALID_REQUEST（不轮询到超时）；超时 → 409 PAGE_WAIT_TIMEOUT |
 | `page_dialogs` | `instanceId`；可选 `tab`, `since` | 已自动应答的对话框日志（cursor + entries；since 游标增量拉取，缓冲 32 条） |
 | `page_eval` | `instanceId`, `expression`；可选 `tab` | ⚠ 高权限：任意 JS 求值，仅在 page 原语不够用时用；普通对象/数组 = pretty JSON 字符串；不可序列化值不冒充 null——BigInt/NaN/Infinity/-0 原样，DOM 节点/Map/Set/Date/Symbol/函数/循环引用 → `[unserializable <type/subtype>: <description>]`；页面抛错 → 500 `PAGE_EVAL_FAILED`（message 为异常描述） |
 | `page_raw` | `instanceId`, `method`；可选 `params`（对象，缺省 {}）、`tab`、`browser`（bool，true = browser 级） | 任意 CDP 命令透传（⚠ 最高权限逃生舱）：返回 CDP 原始 result。browser=true 不依赖 tab（tab 可省或不存在也不报错，响应 targetId 为 null）；CDP 拒绝/透传失败 → 500 `PAGE_RAW_FAILED`（message 附方法名与原文）。仅 page 原语不够用时使用 |

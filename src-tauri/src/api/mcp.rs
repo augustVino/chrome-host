@@ -297,7 +297,7 @@ struct PageSnapArgs {
     #[schemars(description = "link 节点附 url= 属性，默认 false")]
     urls: Option<bool>,
     #[schemars(
-        description = "只快照该 CSS 选择器命中子树（未命中 → 500 PAGE_ACTION_FAILED 带原因）"
+        description = "只快照该 CSS 选择器命中子树（选择器语法非法 → 400 INVALID_REQUEST；合法但未命中 → 500 PAGE_ACTION_FAILED 带原因）"
     )]
     selector: Option<String>,
 }
@@ -1265,7 +1265,7 @@ impl ChromeHostMcp {
     // ── 页面控制 ─────────────────────────────────────────────
 
     #[tool(
-        description = "可访问性树快照（上游风格文本树：- role \"name\" @eN，可交互节点带 @e1..@eN 引用）+ refs_count + generation + hoverScan + cursorScan + removedRefs（本次快照消失的旧引用）。引用是 durable 的：SPA 同文档更新后旧 @eN 仍可用（同 backendNodeId 或按 role/name 唯一匹配恢复）；导航/文档替换后旧引用报 409 PAGE_REF_STALE 时重 snap。跨域 iframe 内容内嵌在 Iframe 节点行下（kit 帧递归，@eN 跨帧连续）；CSS 选择器仍只查主 frame。-d/-i/-c/selector 只影响输出，不降低采集成本；元素 >20000 时 cursor 扫描自动跳过（cursorScan: skipped，连带不提升隐藏 input 的 label）。操作循环：snap → 用 @eN 引用 click/fill/press → 页面变化后重 snap（或旧引用报 STALE 时再 snap）"
+        description = "可访问性树快照（上游风格文本树：- role \"name\" @eN，可交互节点带 @e1..@eN 引用）+ refs_count + generation + hoverScan + cursorScan + removedRefs（本次快照消失的旧引用）。引用是 durable 的：SPA 同文档更新后旧 @eN 仍可用（同 backendNodeId 或按 role/name 唯一匹配恢复）；导航/文档替换后旧引用报 409 PAGE_REF_STALE 时重 snap。跨域 iframe 内容内嵌在 Iframe 节点行下（kit 帧递归，@eN 跨帧连续）；CSS 选择器仍只查主 frame。-d/-i/-c/selector 只影响输出，不降低采集成本；任一帧（含跨域 iframe）元素 >20000 时 cursor 扫描自动跳过（cursorScan: skipped，连带不提升隐藏 input 的 label）。操作循环：snap → 用 @eN 引用 click/fill/press → 页面变化后重 snap（或旧引用报 STALE 时再 snap）"
     )]
     async fn page_snap(
         &self,
@@ -1342,7 +1342,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "悬停（mouseMoved 到元素中心）：菜单类页面展开 hover 菜单用它，展开后重 page_snap 拿新引用。target 支持 @eN 引用与 CSS 选择器；不可见/被遮挡 → 422 PAGE_ELEMENT_NOT_VISIBLE / 409 PAGE_ELEMENT_BLOCKED"
+        description = "悬停（mouseMoved 到元素中心）：菜单类页面展开 hover 菜单用它，展开后重 page_snap 拿新引用。target 支持 @eN 引用与 CSS 选择器；不可见/disabled → 422 PAGE_ELEMENT_NOT_VISIBLE / PAGE_ELEMENT_DISABLED，被遮挡 → 409 PAGE_ELEMENT_BLOCKED"
     )]
     async fn page_hover(
         &self,
@@ -1430,7 +1430,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "触摸轻点（touchStart/touchEnd）：移动端仿真（page_emulate）页面上某些控件只响应 touch 事件时用它替代 page_click。target 支持 @eN 引用与 CSS 选择器"
+        description = "触摸轻点（touchStart/touchEnd）：移动端仿真（page_emulate）页面上某些控件只响应 touch 事件时用它替代 page_click。target 支持 @eN 引用与 CSS 选择器；不可见/disabled → 422 PAGE_ELEMENT_NOT_VISIBLE / PAGE_ELEMENT_DISABLED，被遮挡 → 409 PAGE_ELEMENT_BLOCKED"
     )]
     async fn page_tap(
         &self,
@@ -1445,7 +1445,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "轮询等待元素状态（250ms 间隔）：state = visible（缺省）/ hidden / attached / detached，timeout 时长字符串（如 \"10s\"、\"250ms\"，裸数字 = 毫秒，缺省 10s）。超时 → 409 PAGE_WAIT_TIMEOUT（附最后观察态与轮询数）"
+        description = "轮询等待元素状态（250ms 间隔）：state = visible（缺省）/ hidden / attached / detached，timeout 时长字符串（如 \"10s\"、\"250ms\"，裸数字 = 毫秒，缺省 10s）。选择器语法非法 → 400 INVALID_REQUEST（首轮即报、不轮询）；超时 → 409 PAGE_WAIT_TIMEOUT（附最后观察态与轮询数）"
     )]
     async fn page_wait(
         &self,
