@@ -146,7 +146,7 @@ pub enum HostsCommands {
     /// 重拉 remote hosts 并热更新运行中实例（local 源 → 400）
     #[command(about = "重拉 remote hosts 并热更新运行中实例（local 源 → 400）")]
     Refresh {
-        /// 环境 id（或唯一前缀/名称）
+        /// 环境 id（直通服务端按 id 查找，不支持前缀/名称）
         id: String,
     },
 }

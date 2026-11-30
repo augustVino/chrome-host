@@ -77,7 +77,7 @@ pub enum Commands {
     },
     /// 页面控制（snap 拿 @eN 引用 → click/fill/press 操作 → 变化后重 snap）
     Page {
-        /// page 子命令（snap/click/fill/press/wait/dialogs/eval/html/clickxy/loadall/type）
+        /// page 子命令（30+ 个，迭代频繁；清单见 `chrome-host page --help`）
         #[command(subcommand)]
         command: page::PageCommands,
     },
@@ -87,9 +87,9 @@ pub enum Commands {
         #[command(subcommand)]
         command: extension::ExtensionCommands,
     },
-    /// 登录态生命周期管理（launch → 人工登录 → capture 捕获快照 → create 的实例自动克隆）
+    /// 登录态生命周期管理（人工登录 → capture 捕获快照 → create 的实例自动克隆）
     LoginProfile {
-        /// login-profile 子命令（list/get/launch/capture/reset）
+        /// login-profile 子命令（list/get/capture/reset）
         #[command(subcommand)]
         command: login_profile::LoginProfileCommands,
     },

@@ -31,7 +31,7 @@
 
 use clap::Subcommand;
 
-use super::output::{OutputCtx, TableRow};
+use super::output::{OutputCtx, PageOut, TableRow};
 use super::GlobalArgs;
 use crate::client::AgentClient;
 use crate::error::CliError;
@@ -210,7 +210,8 @@ pub enum PageCommands {
         /// 等待状态：visible（缺省）/ hidden / attached / detached
         #[arg(long)]
         state: Option<String>,
-        /// 超时时长：10s / 250ms / 裸数字=ms（缺省 10s）
+        /// 超时时长：10s / 250ms / 裸数字=ms（缺省 10s）。客户端总上限 10 分钟，
+        /// 超过约 9m50s 会被客户端先超时（exit 8）——更长等待请用作业级超时
         #[arg(long)]
         timeout: Option<String>,
         /// 目标标签页（targetId 或唯一前缀；缺省 = 唯一页面标签自动选中，多标签报错列出全部）
@@ -610,7 +611,8 @@ pub enum PageCommands {
     DownloadWait {
         /// 实例 id
         id: String,
-        /// 等待窗口毫秒数（缺省 30000）
+        /// 等待窗口毫秒数（缺省 30000；> 590000 本地拒绝 exit 2——客户端总上限 10 分钟，
+        /// 更长等待请用作业级超时）
         #[arg(long)]
         timeout_ms: Option<u64>,
         /// 目标标签页（targetId 或唯一前缀；缺省 = 唯一页面标签自动选中，多标签报错列出全部）
@@ -1346,7 +1348,8 @@ fn pdf(
 
 /// `page diff <ID> [TAB] [-s SEL] [-c] [-d N] [--baseline-file F]`：
 /// 当前 snap ↔ 基线的行级 diff。--baseline-file 读文本文件（缺本地文件
-/// → exit 1，不建连）；无则用服务端滚动基线。table = 摘要行 + diff 文本
+/// → exit 2，不建连；本地校验失败 = Local，与 --hosts-file 读失败同族）；无则用
+/// 服务端滚动基线。table = 摘要行 + diff 文本
 //（无变化时省略）；quiet = changed 布尔串；json 原样。
 fn diff(
     globals: &GlobalArgs,
@@ -1746,6 +1749,12 @@ fn emulate(
 /// `page download-wait <ID> [--timeout-ms N] [--tab T]`：命令式等待
 /// 下一次下载完成。quiet = filePath；table = 文件行 + 落盘路径（未核证时
 /// 标注）；json 原样。
+///
+/// F-J-05：`--timeout-ms` 走 page 族 long 客户端（总上限 10 分钟），用户给的超时
+/// 若超过客户端上限，CLI 会先于服务端超时并被误归 exit 8「应用未运行」
+///（应用正在运行且仍在等待）。此处对整数毫秒做本地校验（零解析成本，不违
+/// 「时长字符串服务端解析」纪律）：> 590_000 → Local exit 2，提示缩小或用
+/// 作业级超时。`page wait --timeout` 是时长字符串，不校验（文档/--help 注明）。
 fn download_wait(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -1753,6 +1762,7 @@ fn download_wait(
     timeout_ms: Option<u64>,
     tab: Option<&str>,
 ) -> Result<(), CliError> {
+    check_download_wait_timeout(timeout_ms)?;
     let out = OutputCtx::from(globals);
     let resp = client.page_download_wait(id, timeout_ms, tab)?;
     if out.quiet {
@@ -1767,7 +1777,22 @@ fn download_wait(
     Ok(())
 }
 
-/// `page downloads <ID> [--tab T]`：终态记录环。
+/// download-wait 的本地超时上限校验（F-J-05，纯函数供单测）：page 族客户端总上限
+/// 10 分钟（client.rs LONG_OP_CEILING），留约 10s 给连接/服务端/响应，超出即
+/// 客户端先超时 → exit 8 误导。阈值取 590_000（对 download_wait 偏保守但无害）。
+/// `None` / 阈值内放行；> 阈值 → `CliError::Local`（exit 2，不建连）。
+fn check_download_wait_timeout(timeout_ms: Option<u64>) -> Result<(), CliError> {
+    const MAX_TIMEOUT_MS: u64 = 590_000;
+    match timeout_ms {
+        Some(ms) if ms > MAX_TIMEOUT_MS => Err(CliError::Local(format!(
+            "--timeout-ms {ms} 超过客户端 10 分钟兜底（上限 {MAX_TIMEOUT_MS}ms）：会被客户端先超时并误报为应用不可达，请缩小 --timeout-ms 或用作业级超时"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// `page downloads <ID> [--tab T]`：终态记录环。json = 服务端完整响应（含
+/// capacity/targetId，F-J-01，分流在 [`downloads_out`]）。
 fn downloads(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -1776,14 +1801,7 @@ fn downloads(
 ) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
     let resp = client.page_downloads(id, tab)?;
-    let rows = downloads_rows(&resp);
-    if out.quiet {
-        for row in &rows {
-            out.print_id(&row.cells.join("\t"));
-        }
-        return Ok(());
-    }
-    out.render_list(&["STATE", "FILE", "BYTES", "MATCHED"], &rows);
+    print_page_out(&out, downloads_out(&resp, &out));
     Ok(())
 }
 
@@ -1871,6 +1889,8 @@ fn decode_base64(data: &str, magic: &[u8], label: &str) -> Result<Vec<u8>, CliEr
 
 /// `page dialogs <ID> [--tab T] [--since N]`：SEQ TYPE MESSAGE 表；
 /// 表前一行 cursor（下次 --since 增量值）。quiet 每行 `seq\ttype\tmessage`。
+/// 三态分流收敛在 [`dialogs_out`]（F-J-01）：json = 服务端完整响应（含
+/// cursor/meta），不再拆 entries 成数组而丢顶层键。
 fn dialogs(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -1880,21 +1900,7 @@ fn dialogs(
 ) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
     let resp = client.page_dialogs(id, tab, since)?;
-    let rows = dialogs_rows(&resp);
-    if out.quiet {
-        for row in &rows {
-            out.print_id(&row.cells.join("\t"));
-        }
-        return Ok(());
-    }
-    if !out.json {
-        out.render_text(format!(
-            "cursor: {}（下次增量拉取：--since {}）",
-            resp.get("cursor").and_then(|v| v.as_u64()).unwrap_or(0),
-            resp.get("cursor").and_then(|v| v.as_u64()).unwrap_or(0),
-        ));
-    }
-    out.render_list(&["SEQ", "TYPE", "MESSAGE"], &rows);
+    print_page_out(&out, dialogs_out(&resp, &out));
     Ok(())
 }
 
@@ -1903,26 +1909,11 @@ fn dialogs(
 // 服务端响应为自由形状 Value，提取全部防御式缺省）
 // ---------------------------------------------------------------------------
 
-/// page 组三态分流产物：命令 shell 只调 [`print_page_out`] 打印，不自行决策
-///（F3 根因即 shell 漏判 --json，分流收敛为纯函数后单测可断言）。
-#[derive(Debug)]
-enum PageOut {
-    /// quiet 单行（snap = targetId；click/fill/press/wait = result 行）
-    Quiet(String),
-    /// json：服务端响应原样（pretty 落地归 OutputCtx::render_kv，同 instance
-    /// screenshot/har 的 json 分支先例）
-    Json(serde_json::Value),
-    /// table：自由文本（snap = 元信息 + 树；其余 = result + 可选附注）
-    Text(String),
-}
-
-/// 三态分流薄壳：按模式落 stdout（println 仍收敛在 output.rs）。
+/// page 组三态分流薄壳：按模式落 stdout（println 仍收敛在 output.rs）。
+/// 产物类型 [`PageOut`] 与落盘逻辑已提到 output.rs（instance 组 console/network
+/// 共用，F-J-01），此处保留本组调用点的既有名字。
 fn print_page_out(out: &OutputCtx, rendered: PageOut) {
-    match rendered {
-        PageOut::Quiet(line) => out.print_id(&line),
-        PageOut::Json(resp) => out.render_kv(&[], resp),
-        PageOut::Text(text) => out.render_text(text),
-    }
+    super::output::print_out(out, rendered)
 }
 
 /// snap 三态：quiet → targetId；json → 响应原样；table → 元信息 + 文本树。
@@ -2384,6 +2375,51 @@ fn download_wait_text(resp: &serde_json::Value) -> String {
     line
 }
 
+/// dialogs 三态（F-J-01）：quiet = 每行 `seq\ttype\tmessage`（多行以 \n 拼接，
+/// 与逐行 println 字节等价）；json = **服务端完整响应**（含 cursor/meta，修复前
+/// 只输出 entries 数组而丢 cursor，`--since $(... --json | jq .cursor)` 无法闭环）；
+/// table = cursor 行 + SEQ/TYPE/MESSAGE 表（空表时 comfy-table 占位）。
+fn dialogs_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
+    let rows = dialogs_rows(resp);
+    if out.quiet {
+        return PageOut::Quiet(
+            rows.iter()
+                .map(|r| r.cells.join("\t"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    if out.json {
+        return PageOut::Json(resp.clone());
+    }
+    let cursor = resp.get("cursor").and_then(|v| v.as_u64()).unwrap_or(0);
+    PageOut::Text(format!(
+        "cursor: {cursor}（下次增量拉取：--since {cursor}）\n{}",
+        crate::cli::output::list_table_string(&["SEQ", "TYPE", "MESSAGE"], &rows)
+    ))
+}
+
+/// downloads 三态（F-J-01）：quiet = 每行四列 tab 拼接；json = **服务端完整响应**
+///（含 capacity/targetId）；table = STATE/FILE/BYTES/MATCHED 表。
+fn downloads_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
+    let rows = downloads_rows(resp);
+    if out.quiet {
+        return PageOut::Quiet(
+            rows.iter()
+                .map(|r| r.cells.join("\t"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    if out.json {
+        return PageOut::Json(resp.clone());
+    }
+    PageOut::Text(crate::cli::output::list_table_string(
+        &["STATE", "FILE", "BYTES", "MATCHED"],
+        &rows,
+    ))
+}
+
 /// downloads 记录环行：STATE/FILE/BYTES/MATCHED（防御式缺省，同 dialogs_rows）。
 fn downloads_rows(resp: &serde_json::Value) -> Vec<TableRow> {
     resp.get("downloads")
@@ -2742,6 +2778,93 @@ mod tests {
         );
     }
 
+    /// F-J-01：dialogs/downloads 的 --json 必须是服务端完整响应（含 cursor/capacity），
+    /// 不能只输出 entries 数组；quiet 仍逐行；table 仍带 cursor 行。
+    #[test]
+    fn dialogs_out_and_downloads_out_json_keeps_top_level_keys() {
+        let json_mode = OutputCtx {
+            json: true,
+            quiet: false,
+        };
+        let table_mode = OutputCtx {
+            json: false,
+            quiet: false,
+        };
+        let quiet_mode = OutputCtx {
+            json: false,
+            quiet: true,
+        };
+
+        let dialogs = json!({
+            "instanceId": "ins_x",
+            "targetId": "TAB9F",
+            "cursor": 2,
+            "entries": [
+                { "tab_id": "TAB9F", "type": "prompt", "message": "名字？", "sequence": 1 },
+                { "tab_id": "TAB9F", "type": "alert", "message": "m2", "sequence": 2 }
+            ],
+            "meta": { "since": "1", "tab": "TAB9F" }
+        });
+        match dialogs_out(&dialogs, &json_mode) {
+            PageOut::Json(v) => {
+                assert_eq!(v, dialogs, "json = 服务端完整响应");
+                assert_eq!(v["cursor"], 2, "cursor 不得丢失");
+                assert!(v["meta"].is_object(), "meta 不得丢失");
+                assert_eq!(v["entries"].as_array().unwrap().len(), 2);
+            }
+            other => panic!("{other:?}"),
+        }
+        match dialogs_out(&dialogs, &quiet_mode) {
+            PageOut::Quiet(lines) => assert_eq!(lines, "1\tprompt\t名字？\n2\talert\tm2"),
+            other => panic!("{other:?}"),
+        }
+        match dialogs_out(&dialogs, &table_mode) {
+            PageOut::Text(t) => {
+                assert!(
+                    t.starts_with("cursor: 2（下次增量拉取：--since 2）\n"),
+                    "{t}"
+                );
+                assert!(t.contains("MESSAGE"), "{t}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let downloads = json!({
+            "downloads": [
+                { "guid": "g-1", "state": "completed", "fileName": "hello.txt", "bytes": 1024, "matched": true }
+            ],
+            "capacity": 20,
+            "instanceId": "ins_x",
+            "targetId": "TAB9F"
+        });
+        match downloads_out(&downloads, &json_mode) {
+            PageOut::Json(v) => {
+                assert_eq!(v, downloads);
+                assert_eq!(v["capacity"], 20, "capacity 不得丢失");
+                assert_eq!(v["targetId"], "TAB9F", "targetId 不得丢失");
+            }
+            other => panic!("{other:?}"),
+        }
+        match downloads_out(&downloads, &quiet_mode) {
+            PageOut::Quiet(lines) => assert_eq!(lines, "completed\thello.txt\t1024\tyes"),
+            other => panic!("{other:?}"),
+        }
+        match downloads_out(&downloads, &table_mode) {
+            PageOut::Text(t) => assert!(t.contains("MATCHED") && t.contains("hello.txt"), "{t}"),
+            other => panic!("{other:?}"),
+        }
+        // 空环：quiet 静默（空串），table 为 (empty) 占位
+        let empty = json!({ "downloads": [], "capacity": 20 });
+        assert!(matches!(
+            downloads_out(&empty, &quiet_mode),
+            PageOut::Quiet(s) if s.is_empty()
+        ));
+        assert!(matches!(
+            downloads_out(&empty, &table_mode),
+            PageOut::Text(s) if s == "(empty)"
+        ));
+    }
+
     /// html 三态：text/quiet = html 字段原样（不加元信息行——html 本身就是
     /// 输出物，$(...) 捕获不受污染）；json = 响应原样。
     #[test]
@@ -2892,6 +3015,22 @@ mod tests {
             Err(CliError::Protocol(m)) => assert!(m.contains("profiler stop"), "{m}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// F-J-05：download-wait 的 --timeout-ms 本地校验：None / 阈值内放行；
+    /// > 590_000 → Local exit 2（不建连），文案含「10 分钟兜底」指引。
+    #[test]
+    fn check_download_wait_timeout_rejects_over_ceiling() {
+        assert!(check_download_wait_timeout(None).is_ok());
+        assert!(check_download_wait_timeout(Some(0)).is_ok());
+        assert!(check_download_wait_timeout(Some(30_000)).is_ok());
+        assert!(check_download_wait_timeout(Some(590_000)).is_ok(), "阈值本身放行");
+        let err = check_download_wait_timeout(Some(590_001)).unwrap_err();
+        assert!(matches!(err, CliError::Local(_)), "{err:?}");
+        assert!(err.to_string().contains("10 分钟"), "{err}");
+        assert!(err.to_string().contains("590001"), "文案回显原值: {err}");
+        let err = check_download_wait_timeout(Some(700_000)).unwrap_err();
+        assert!(matches!(err, CliError::Local(_)), "{err:?}");
     }
 
     /// F-G-10：服务端落盘路径归一——绝对路径原样；相对路径 → cwd 拼接；

@@ -39,7 +39,7 @@ chrome-host instance network  <insId> --failed-only     # 失败/HTTP≥400 请�
 chrome-host instance network-body <insId> <requestId>   # 需要接口返回内容时：读脱敏响应体
 ```
 
-network-body 的 requestId 从 `instance network --quiet`（每行第三列）或 `--json` 输出取；body 中的 `[redacted]` 是落环前脱敏的安全特性，不是数据损坏。完整排障决策见 [AI Agent Skills](./skills)。
+network-body 的 requestId 从 `instance network --quiet`（每行第三列）或 `--json` 输出取（`--json` 是服务端完整响应对象，条目在 `.entries[]`，如 `jq '.entries[].requestId'`）；body 中的 `[redacted]` 是落环前脱敏的安全特性，不是数据损坏。完整排障决策见 [AI Agent Skills](./skills)。
 
 ## 数据目录与备份
 

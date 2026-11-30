@@ -89,7 +89,10 @@ pub fn run(
 }
 
 /// get / update 共用的单对象 key: value 对，键名与 JSON 字段一致（camelCase
-/// 原样，两模式无信息差）。
+/// 原样，两模式无信息差）。唯一例外：`remoteAccessToken` **table 模式脱敏**
+///（F-J-04：该令牌是远程接入 17891 监听器的唯一鉴权凭证，table 输出会进终端
+/// scrollback / 录屏 / agent 转述；`--json` 保留明文——agent 取令牌配隧道是合法
+/// 需求，经 [`serde_json::to_value`] 直出不经本函数）。空令牌显示 `-`（同其它空值）。
 fn settings_kv_pairs(s: &AppSettingsView) -> Vec<(String, String)> {
     vec![
         ("developerMode".into(), s.developer_mode.to_string()),
@@ -98,10 +101,23 @@ fn settings_kv_pairs(s: &AppSettingsView) -> Vec<(String, String)> {
         ("defaultStartUrl".into(), s.default_start_url.clone()),
         ("remoteAccessEnabled".into(), s.remote_access_enabled.to_string()),
         ("remoteAccessSshTarget".into(), s.remote_access_ssh_target.clone()),
-        ("remoteAccessToken".into(), s.remote_access_token.clone()),
+        (
+            "remoteAccessToken".into(),
+            mask_token(s.remote_access_token.as_str()),
+        ),
         ("chromePath".into(), s.chrome_path.clone()),
         ("upstreamProxy".into(), s.upstream_proxy.clone()),
     ]
+}
+
+/// `remoteAccessToken` 的 table 占位（F-J-04）：非空 → 固定脱敏文案（不含令牌任何
+/// 片段，防长度/前缀侧信道）；空 → `-`（同其它空值约定）。取真值走 `--json`。
+fn mask_token(token: &str) -> String {
+    if token.is_empty() {
+        "-".into()
+    } else {
+        "***（已配置，经 GUI 复制；取值用 --json）".into()
+    }
 }
 
 /// `chrome-host settings get`：读全局设置；json 模式输出 AppSettingsView 原样。
@@ -208,6 +224,62 @@ fn build_update_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// F-J-04：table 模式 `remoteAccessToken` 脱敏（非空 → 固定文案，不含令牌任何片段；
+    /// 空 → `-`）；其余键值原样；**`--json` 路径（`serde_json::to_value(&view)`）必须
+    /// 仍含明文**——agent 取令牌配隧道是合法路径，不得顺手把 json 也脱敏。
+    #[test]
+    fn settings_kv_masks_token_in_table_but_json_keeps_plaintext() {
+        let mut view: AppSettingsView = serde_json::from_value(json!({
+            "developerMode": false,
+            "envLabelPosition": "top-left",
+            "envLabelColor": "red",
+            "defaultStartUrl": "https://example.com/",
+            "remoteAccessEnabled": true,
+            "remoteAccessSshTarget": "user@cloud",
+            "remoteAccessToken": "s3cret-token-abcdef",
+            "chromePath": "",
+            "upstreamProxy": ""
+        }))
+        .expect("AppSettingsView 构造");
+
+        let pairs = settings_kv_pairs(&view);
+        let get = |k: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+                .expect("键存在")
+        };
+        let token_cell = get("remoteAccessToken");
+        assert!(token_cell.contains("***"), "{token_cell}");
+        assert!(token_cell.contains("--json"), "必须提示取值路径: {token_cell}");
+        assert!(
+            !token_cell.contains("s3cret") && !token_cell.contains("abcdef"),
+            "不得含令牌任何片段: {token_cell}"
+        );
+        // 其余键不受脱敏影响
+        assert_eq!(get("remoteAccessSshTarget"), "user@cloud");
+        assert_eq!(get("defaultStartUrl"), "https://example.com/");
+
+        // json 路径仍含明文（get/update 的 render_kv 第二参数即此序列化）
+        let v = serde_json::to_value(&view).expect("序列化");
+        assert_eq!(v["remoteAccessToken"], "s3cret-token-abcdef", "--json 不得脱敏");
+
+        // 空令牌 → `-`
+        view.remote_access_token = String::new();
+        assert_eq!(
+            settings_kv_pairs(&view)
+                .into_iter()
+                .find(|(k, _)| k == "remoteAccessToken")
+                .map(|(_, v)| v)
+                .unwrap(),
+            "-"
+        );
+        // 脱敏文案本身不含控制字符（F-J-08 语义一致性）
+        assert!(!mask_token("x").chars().any(|c| (c as u32) < 0x20));
+    }
 
     /// 一个 flag 都没传 → 本地 exit 2；传了的 flag 以 camelCase 键落位、没传的不出现；
     /// `--upstream-proxy ""` 是「清空 = 直连」的合法路径，键必须在且为空串
