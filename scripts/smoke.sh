@@ -205,6 +205,9 @@ if [ -n "${REMOTE_TOKEN:-}" ]; then
   check "$CODE" "200" "正确 token → 200"
   CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer wrong" "http://127.0.0.1:17891/api/v1/settings")
   check "$CODE" "401" "错误 token → 401"
+  # 17891 已就绪（上面 200 已证）→ 隧道状态的 landingReady 必为 true（监听器与隧道状态联动，防脱节）
+  LR=$(curl -s -H "Authorization: Bearer $REMOTE_TOKEN" "http://127.0.0.1:17891/api/v1/remote-access/status" | jqpy "d['landingReady']")
+  check "$LR" "True" "remote-access/status landingReady == true（17891 就绪）"
 else
   echo "[10.6/10] 跳过（可选：REMOTE_TOKEN=<令牌> 时验证 17891 三态）"
 fi
