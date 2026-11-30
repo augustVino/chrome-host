@@ -67,6 +67,9 @@ const RUNTIME_ERROR_CODES: &[&str] = &[
     // 下载已开始但终态失败/取消（与 PAGE_DOWNLOAD_TIMEOUT 超时=无
     // 终态严格区分；后者 409 走 status 分支 → 5，无需入表）
     "PAGE_DOWNLOAD_FAILED",
+    // page raw 透传命令被 Chrome 拒绝或发送失败（原文透传，非 Input 派发
+    // 语义——独立于 PAGE_DISPATCH_FAILED）
+    "PAGE_RAW_FAILED",
     "CDP_COMMAND_FAILED",
 ];
 
@@ -388,6 +391,11 @@ mod tests {
             (
                 "500 PAGE_DOWNLOAD_FAILED（下载终态失败/取消/被拒）",
                 api(500, "PAGE_DOWNLOAD_FAILED"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "500 PAGE_RAW_FAILED（page raw 透传被 Chrome 拒绝/发送失败）",
+                api(500, "PAGE_RAW_FAILED"),
                 ExitCode::RUNTIME,
             ),
             (

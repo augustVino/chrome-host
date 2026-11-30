@@ -12,8 +12,10 @@
 //!   （422 PAGE_TARGET_NOT_FILLABLE，kit 无此检查）+ contenteditable 预清空
 //!   （kit 清空只覆盖表单控件）+ 回读校验追加（PAGE_FILL_VALUE_MISMATCH /
 //!   gone / PAGE_FILL_FOCUS_LOST）。
-//! - **type**：kit `type_text_into_active_context`（逐字符：可打印字符
-//!   insertText，\n/\t 走 keyDown/keyUp——对焦点元素无定位无校验）。
+//! - **type**：我方分段派发（kit 原逐字符 `type_text_into_active_context`
+//!   对长文本必触工具预算）：按 \n/\r/\t 切段，控制符走 kit `press_key`
+//!   （Enter/Tab 真按键事件），其余段整段一次 `Input.insertText`（对焦点
+//!   元素无定位无校验）。
 //! - **press**：`parse_key` 校验（400 PAGE_KEY_UNKNOWN 契约）后走 kit
 //!   `press_key(_with_modifiers)`（keyDown+keyUp 两段，文本抑制语义：
 //!   Ctrl/Meta 组合不发 text）。
@@ -509,16 +511,31 @@ pub(crate) async fn wait_tool(
     let mut last;
     loop {
         polls += 1;
-        // eval 失败（导航中）= detached 继续轮询；返回垃圾 = unknown（永不
-        // 满足除 attached 外的任何状态）
-        last = match eval_json(&conn, sid, &expr, "wait").await {
-            Ok(v) => v
-                .get("observed")
-                .and_then(Value::as_str)
-                .map(ObservedState::parse)
-                .unwrap_or(ObservedState::Unknown),
-            Err(_) => ObservedState::Detached,
+        // 观测三类结果：
+        // - 脚本正常返回：error 键 = 选择器语法错误（queryingSelector 抛错，
+        //   wait_observe_expr 内 try/catch）→ 400，不轮询到超时；observed →
+        //   四态；垃圾 → unknown（永不满足除 attached 外的任何状态）；
+        // - PAGE_EVAL_FAILED（页面侧上下文异常：导航中 Cannot find context /
+        //   CSP 拒绝）= detached 继续轮询；
+        // - 其它错误（CDP_COMMAND_FAILED：断连 / Session not found / 超时）
+        //   ≠ 元素脱离——原样上抛，不冒充 detached 假成功。
+        let observed = match eval_json(&conn, sid, &expr, "wait").await {
+            Ok(v) => match v.get("error").and_then(Value::as_str) {
+                Some(err) => {
+                    return Err(AppError::invalid_request(format!(
+                        "selector 非法: {selector} ({err})"
+                    )));
+                }
+                None => v
+                    .get("observed")
+                    .and_then(Value::as_str)
+                    .map(ObservedState::parse)
+                    .unwrap_or(ObservedState::Unknown),
+            },
+            Err(e) if e.code() == "PAGE_EVAL_FAILED" => ObservedState::Detached,
+            Err(e) => return Err(e),
         };
+        last = observed;
         if observed_matches_state(last, state) {
             return Ok(json!({
                 "result": format!(
@@ -561,18 +578,102 @@ pub(crate) async fn clickxy_tool(
     }))
 }
 
-/// type：对当前焦点元素输入（无定位无校验），kit `type_text_into_active_context`
-/// 逐字符派发（可打印字符 insertText、
-/// \n/\t 走 keyDown/keyUp——Enter 是真按键事件，可触发提交）。
-/// 字符计数用 Unicode 标量（fill 同口径）。
+/// type：对当前焦点元素输入（无定位无校验）。按 `\n`/`\r`/`\t` 切段：
+/// 控制符段走 kit `press_key`（Enter/Tab 真按键事件 keyDown+keyUp，与 kit
+/// 原逐字符路径的事件形态一致——Enter 可触发表单提交），其余段**整段一次**
+/// `Input.insertText`（经 cdp_send；kit 逐字符往返对长文本必触 30s 预算，
+/// 且 fill 已证明整串 insertText 可行）。中途失败（第 k 段被拒）→
+/// PAGE_DISPATCH_FAILED（effect_state unknown：前 k-1 段已插入，无回滚），
+/// message 披露「已插入 N/M 段」。字符计数用 Unicode 标量（fill 同口径）。
 pub(crate) async fn type_tool(watched: &Watched, sid: &str, text: &str) -> Result<Value, AppError> {
     let client = kit_client(watched)?;
-    interaction::type_text_into_active_context(&client, sid, text, None)
-        .await
-        .map_err(|e| map_kit_error(&e, "type"))?;
+    let conn = require_conn(watched)?;
+    let segments = split_type_segments(text);
+    let total = segments.len();
+    let mut done = 0usize;
+    for seg in &segments {
+        // 失败按保守语义：前 k-1 段已插入、无回滚 → effect_state unknown（与
+        // drag 的 dispatch_failed_conservative 同构；不依赖 map_kit_error 的
+        // Input 方法名匹配，本工具已明确是输入派发）。message 附失败段的
+        // CDP 方法名（kit 路径的错误文案不一定带）
+        let (method, outcome): (&str, Result<(), String>) = match seg {
+            TypeSegment::Text(s) => (
+                "Input.insertText",
+                cdp_send(
+                    &conn,
+                    "Input.insertText",
+                    json!({ "text": s }),
+                    Some(sid),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            ),
+            TypeSegment::Key(key) => (
+                "Input.dispatchKeyEvent",
+                interaction::press_key(&client, sid, key).await,
+            ),
+        };
+        if let Err(raw) = outcome {
+            return Err(AppError::business(
+                500,
+                "PAGE_DISPATCH_FAILED",
+                format!(
+                    "type: {method} failed mid-sequence after inserting {done}/{total} segment(s): {raw} \
+                     (effect_state: unknown — earlier segments were already inserted and there is no rollback; observe the page before retrying)"
+                ),
+            ));
+        }
+        done += 1;
+    }
     Ok(json!({
         "result": format!("Typed {} characters", text.chars().count())
     }))
+}
+
+/// type 的分段：Text = 一次 insertText 的整段；Key = 控制符对应的按键名。
+enum TypeSegment {
+    Text(String),
+    Key(&'static str),
+}
+
+/// 按 `\n`/`\r`/`\t` 切段（连续控制符各自成段；`\r\n` 与 kit 原逻辑一致
+/// = 两次 Enter——与逐字符路径行为相同，不在此处归一）。
+fn split_type_segments(text: &str) -> Vec<TypeSegment> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    for ch in text.chars() {
+        let key = match ch {
+            '\n' | '\r' => Some("Enter"),
+            '\t' => Some("Tab"),
+            _ => None,
+        };
+        match key {
+            Some(k) => {
+                if !buf.is_empty() {
+                    out.push(TypeSegment::Text(std::mem::take(&mut buf)));
+                }
+                out.push(TypeSegment::Key(k));
+            }
+            None => buf.push(ch),
+        }
+    }
+    if !buf.is_empty() {
+        out.push(TypeSegment::Text(buf));
+    }
+    out
+}
+
+/// 测试读法：分段结果字符串化（"T:<text>" / "K:<key>"）
+#[cfg(test)]
+pub(super) fn split_type_segments_for_test(text: &str) -> Vec<String> {
+    split_type_segments(text)
+        .into_iter()
+        .map(|s| match s {
+            TypeSegment::Text(t) => format!("T:{t}"),
+            TypeSegment::Key(k) => format!("K:{k}"),
+        })
+        .collect()
 }
 
 /// loadall 的循环骨架。点击层走 kit click（selector 路径：定位 +

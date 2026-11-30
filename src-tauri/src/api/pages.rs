@@ -596,7 +596,7 @@ pub async fn eval(
 
 /// POST /api/v1/instances/{id}/page/raw —— 任意 CDP 命令透传（逃生舱）。
 /// ⚠ 最高权限：可发任意 CDP 命令（含 Input/Emulation 等域），仅排查未覆盖
-/// 场景时使用。
+/// 场景时使用。CDP 拒绝/透传失败 → 500 PAGE_RAW_FAILED（原文透传）。
 #[derive(Deserialize)]
 pub struct RawBody {
     /// CDP 方法名（如 "Emulation.setDeviceMetricsOverride"）
@@ -604,7 +604,8 @@ pub struct RawBody {
     /// 命令参数；缺省 = 空对象
     pub params: Option<Value>,
     pub tab: Option<String>,
-    /// true = 发 browser 级（Target.getTargets 等）；缺省 false = tab 的 page session
+    /// true = 发 browser 级（Target.getTargets 等）；缺省 false = tab 的 page session。
+    /// browser 级不依赖 tab：tab 可省或不存在也不报错（响应 targetId 为 null）
     #[serde(default)]
     pub browser: bool,
 }

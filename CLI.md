@@ -126,7 +126,7 @@ env_d4285b49-...
 | 2 | 参数错误 | clap 解析失败、`--json --quiet` 互斥、非 TTY 危险操作缺 `--yes`、本地校验失败（如 `instance open` 的 URL 缺协议） |
 | 3 | 资源不存在 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` 等 404 族（含 page 族 `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND`） |
 | 4 | 资源已存在 | 预留（服务端当前无此码，映射规则先行） |
-| 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_NAV_FAILED`；`PROXY_PORT_UNAVAILABLE` 的两种形态——500 bind 失败 / 409 与上游代理端口冲突——**均 exit 5**） |
+| 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_NAV_FAILED`、`PAGE_DOWNLOAD_FAILED`、`PAGE_RAW_FAILED`；`PROXY_PORT_UNAVAILABLE` 的两种形态——500 bind 失败 / 409 与上游代理端口冲突——**均 exit 5**） |
 | 6 | 权限拒绝 | `EXTENSION_SYSTEM_LOCKED`（内置扩展锁定） |
 | 7 | 请求校验失败 | 400 族（`INVALID_REQUEST`、`HOSTS_SOURCE_INVALID`、`CHROME_PATH_INVALID`、`UPSTREAM_PROXY_INVALID` 等）与 422 族（page 族 `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_TARGET_NOT_FILLABLE`） |
 | 8 | 服务不可达 | Agent API 连接拒绝 / 连接超时（桌面应用未运行） |
@@ -239,12 +239,12 @@ accept，命令期间新弹的对话框在结果行后附 `dialogs_seen` 提示�
 | `page tap <ID> <sel\|@eN> [--tab T]` | 触摸轻点（touchStart/touchEnd）：移动端仿真页只响应 touch 事件的控件用它替代 click（v0.7+ 新增） |
 | `page wait <ID> <selector> [--state V] [--timeout 10s] [--tab T]` | 轮询等待（250ms 间隔）；state = visible（缺省）/hidden/attached/detached；超时 → 409 exit 5 |
 | `page dialogs <ID> [--tab T] [--since N]` | 已自动应答的对话框日志（SEQ/TYPE/MESSAGE 表 + cursor 行；`--since` 增量拉取） |
-| `page eval <ID> <expr> [--tab T]` | 任意 JS 求值（⚠ 高权限：优先 snap/click 等专用原语，仅在不够用时用）；对象结果 = pretty JSON |
-| `page raw <ID> <method> [json] [--tab T] [--browser]` | 任意 CDP 命令透传（⚠ 最高权限逃生舱）；--browser 发 browser 级（Target 域等），缺省发 tab 的 page session；params 非法 JSON 本地 exit 2 |
+| `page eval <ID> <expr> [--tab T]` | 任意 JS 求值（⚠ 高权限：优先 snap/click 等专用原语，仅在不够用时用）；普通对象/数组 = pretty JSON；不可序列化值（BigInt/NaN/Infinity 原样；DOM 节点/Map/Set/Symbol/函数/循环引用 → `[unserializable …]` 标记）不冒充 null |
+| `page raw <ID> <method> [json] [--tab T] [--browser]` | 任意 CDP 命令透传（⚠ 最高权限逃生舱）；--browser 发 browser 级（Target 域等；不依赖 tab，--tab 可省或不存在也不报错，响应 targetId 为 null），缺省发 tab 的 page session；CDP 拒绝/发送失败 → 500 `PAGE_RAW_FAILED` exit 5（原文透传）；params 非法 JSON 本地 exit 2 |
 | `page html <ID> [selector] [--tab T]` | 读 outerHTML（缺省 = 整文档；未命中 → 404 exit 3）；html 原样到 stdout，`--json` 包 `html` 字段 |
 | `page clickxy <ID> <x> <y> [--tab T]` | 视口坐标点击（CSS 像素；无定位/遮挡校验，坐标即意图） |
 | `page loadall <ID> <selector> [--interval 1500ms] [--max-clicks 200] [--tab T]` | 循环点击「加载更多」直到消失；达上限仍未消失时结果明示 still present |
-| `page type <ID> <text> [--tab T]` | 向当前焦点元素输入文本（跨域 iframe 内坐标级兑底：@eN 已支持帧直达，selector 不可达帧内时先 clickxy 点入）；空文本 → 400 exit 7 |
+| `page type <ID> <text> [--tab T]` | 向当前焦点元素输入文本（整段一次 insertText，换行/制表符走真按键事件 Enter/Tab；跨域 iframe 内坐标级兑底：@eN 已支持帧直达，selector 不可达帧内时先 clickxy 点入）；空文本 → 400 exit 7 |
 | `page screenshot <ID> [sel\|@eN] [--full] [--tab T] [--out F]` | png 截图三形态：目标缺省 = 视口；@eN/选择器 = 元素；--full = 全页（截发起时刻整文档，懒加载未加载内容不在图；上限 16384 设备像素 ÷ DPR）；--full 缺省 `<id>-full.png`；与 target 互斥 exit 2 |
 | `page pdf <ID> [--landscape] [--no-print-background] [--paper-width 8.5] [--paper-height 11] [--tab T] [--out F]` | 整页 PDF（缺省 Letter 纵向带背景；缺省 `<id>.pdf`） |
 | `page diff <ID> [TAB] [-s SEL] [-c] [-d N] [--baseline-file F]` | 快照文本 diff：当前 snap ↔ 上次基线（滚动更新，@eN 记号不剥——记号漂移即真实变化）；--baseline-file 显式基线只比较不更新；响应 `{changed, added, removed, counts, diff}`；快照超 2MiB 不入基线标 baselineCleared；首次无基线 = 全部 added；quiet = changed |
@@ -254,13 +254,13 @@ accept，命令期间新弹的对话框在结果行后附 `dialogs_seen` 提示�
 | `page record-start <ID> <FILE> [--fps N] [--cursor] [--tab T]` | 启动页录屏（screencast 帧流 → ffmpeg 编码；常驻不占实例串行锁，录制期间其他 page 命令正常）。FILE 必填（app 主机路径，扩展名定容器 .webm/.mp4/.mov…，无扩展名 → 400）；fps 1-60 缺省 30；--cursor 合成光标（页内覆盖层 + click/drag/clickxy 输入采样插值）；重复 start → 409 `PAGE_RECORD_ALREADY_ACTIVE`；无 ffmpeg → 422 `PAGE_RECORD_NO_FFMPEG`（带安装提示） |
 | `page record-stop <ID> [--status]` | 停止录屏并结算产物（按 start 锚点路由无需 tab；编码收尾可能数秒——screencast teardown/ffmpeg flush）。响应 `{result, path, frames, capturedFrames, fps}`；--status 附完整终态（capture 模式/设备缩放）；无运行中 → 409 `PAGE_RECORD_NOT_RUNNING`；quiet = 产物路径 |
 | `page emulate <ID> --preset P \| --viewport WxH [--user-agent UA] [--mobile] [--touch] \| --off [--tab T]` | 设备仿真（仅作用该 tab；重复 = 覆盖，--off 恢复；预设：iphone-14/iphone-se/pixel-7/galaxy-s23/ipad-air/desktop-1080p） |
-| `page navigate <ID> <url> [--tab T]` | 页内导航（page session 上 Page.navigate，保留历史）；等 load 至多 25s，未证实 → loaded:false；导航失败（net::ERR_*）→ 500 exit 5；URL 非法 → 400 exit 7 |
+| `page navigate <ID> <url> [--tab T]` | 页内导航（page session 上 Page.navigate，保留历史）；等 load 至多 25s，未证实 → loaded:false；导航触发的是下载而非页面加载时页面不会 load——loaded:false 且下载在后台进行，改用 download-wait；导航失败（net::ERR_*）→ 500 exit 5；URL 非法 → 400 exit 7 |
 | `page back <ID> [--tab T]` | 历史后退一步；无更早条目 → 409 `PAGE_NAV_NO_HISTORY` exit 5 |
 | `page forward <ID> [--tab T]` | 历史前进一步；无更晚条目 → 409 `PAGE_NAV_NO_HISTORY` exit 5 |
 | `page reload <ID> [--ignore-cache] [--tab T]` | 重载当前页（--ignore-cache 跳过缓存）；等待语义同 navigate |
 | `page extract <ID> [sel\|@eN] [--tab T] [--out f.json]` | 表格结构化提取 → `{ columns, rows, coverage, meta }`（缺省目标 = 主文档最大表格自动发现；仅 table/[role=table\|grid\|treegrid]，非表格 → 422 exit 7；未命中 → 404 exit 3）。单元格 `null` = 被合并覆盖/空位、`""` = 真实空单元格；缺省模式摘要行 + 数据表（∅ 表 null），`--json` 全量 payload，`--out` 写 JSON 文件（quiet = 行数或文件路径）；CSV 未做（后续迭代） |
-| `page download-wait <ID> [--timeout-ms 30000] [--tab T]` | 等待下一次下载完成（命令式：先调本命令，再另行 click 触发下载）；落盘在实例 profile 的 downloads/；失败 → exit 5，超时 → exit 5（message 区分） |
-| `page downloads <ID> [--tab T]` | 下载终态记录环（最近 20 条，含已消费；STATE/FILE/BYTES/MATCHED 表） |
+| `page download-wait <ID> [--timeout-ms 30000] [--tab T]` | 等待下一次下载完成（命令式：先调本命令，再另行 click 触发下载）；落盘在实例 profile 的 downloads/，filePath 优先取 Chrome 真实落盘路径（重名时为 `name (1).ext`）；只接收归属该 tab 的下载（其它 tab 的下载不结算本等待，归属未知时不过滤）；失败 → exit 5，超时 → exit 5（message 区分） |
+| `page downloads <ID> [--tab T]` | 下载终态记录环（最近 20 条，含已消费；STATE/FILE/BYTES/MATCHED 表）；--tab 给定时只列归属该 tab 或归属未知的条目 |
 | `page upload <ID> <sel\|@eN> <主机绝对路径> [--tab T]` | 主机文件设入 input[type=file]（触发原生 change）；路径拒符号链接（422 exit 7，macOS /tmp→/private/tmp 类软链拒绝——改传物理路径）；不存在 → 404 exit 3；超 100MB → 422 exit 7 |
 
 `tab` 取值 = targetId 或唯一前缀（`instance tabs` 获得）；省略 = 唯一页面标签

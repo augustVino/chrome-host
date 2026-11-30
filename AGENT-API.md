@@ -333,12 +333,12 @@ PAGE_SERVICE_UNAVAILABLE`）。
 | `POST /api/v1/instances/{id}/page/wait` | 轮询等待元素状态（250ms 间隔）。body `{ "selector", "state?", "timeout?", "tab?" }` |
 | `GET /api/v1/instances/{id}/page/dialogs` | 已自动应答的对话框日志。query `tab?&since=` |
 | `POST /api/v1/instances/{id}/page/eval` | 任意 JS 求值（⚠ 高权限，见下）。body `{ "expression", "tab?" }` |
-| `POST /api/v1/instances/{id}/page/raw` | 任意 CDP 命令透传（⚠ 最高权限逃生舱）。body `{ "method", "params?", "tab?", "browser?" }`；browser=true 发 browser 级，缺省发 tab 的 page session；响应 = CDP 原始 result 原样透传 |
+| `POST /api/v1/instances/{id}/page/raw` | 任意 CDP 命令透传（⚠ 最高权限逃生舱）。body `{ "method", "params?", "tab?", "browser?" }`；browser=true 发 browser 级（不依赖 tab：tab 可省或不存在也不报错，响应 `targetId` 为 null），缺省发 tab 的 page session；响应 = CDP 原始 result 原样透传；CDP 拒绝/发送失败 → `500 PAGE_RAW_FAILED`（message 附方法名与原文） |
 | `POST /api/v1/instances/{id}/page/html` | 读 outerHTML（selector 缺省 = 整文档；未命中 → 404）。body `{ "selector?", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/clickxy` | 视口坐标点击（CSS 像素，无定位/遮挡校验）。body `{ "x", "y", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/loadall` | 循环点击直到选择器消失。body `{ "selector", "interval?", "maxClicks?", "tab?" }` |
-| `POST /api/v1/instances/{id}/page/type` | 向当前焦点元素输入文本（跨域 iframe 唯一输入路径）。body `{ "text", "tab?" }` |
-| `POST /api/v1/instances/{id}/page/navigate` | 页内导航（page session 上 `Page.navigate`，保留历史；区别于实例级 navigate 的 new+close 近似）。body `{ "url", "tab?" }`；等 load 至多 25s，未证实 → `loaded:false`（非失败） |
+| `POST /api/v1/instances/{id}/page/type` | 向当前焦点元素输入文本（整段一次 insertText，`\n`/`\r`/`\t` 走真按键事件 Enter/Tab；跨域 iframe 唯一输入路径）。body `{ "text", "tab?" }` |
+| `POST /api/v1/instances/{id}/page/navigate` | 页内导航（page session 上 `Page.navigate`，保留历史；区别于实例级 navigate 的 new+close 近似）。body `{ "url", "tab?" }`；等 load 至多 25s，未证实 → `loaded:false`（非失败）。若导航触发的是下载而非页面加载（Content-Disposition: attachment 等），页面不会 load：`loaded:false` 且下载在后台进行——改用 `download-wait` |
 | `POST /api/v1/instances/{id}/page/back` | 导航历史后退一步（无更早条目 → `409 PAGE_NAV_NO_HISTORY`）。body `{ "tab?" }` |
 | `POST /api/v1/instances/{id}/page/forward` | 导航历史前进一步（无更晚条目 → `409 PAGE_NAV_NO_HISTORY`）。body `{ "tab?" }` |
 | `POST /api/v1/instances/{id}/page/reload` | 重载当前页（等待语义同 navigate）。body `{ "ignoreCache?", "tab?" }` |
@@ -354,8 +354,8 @@ PAGE_SERVICE_UNAVAILABLE`）。
 | `POST /api/v1/instances/{id}/page/record/stop` | 停止录屏并结算产物（按 start 锚点路由，无 tab 入参；编码收尾可能数秒）。body `{ "status?" }`；响应 `{result, path, frames, capturedFrames, fps}`（status=true 附完整终态）；无运行中 → 409 |
 | `POST /api/v1/instances/{id}/page/emulate` | 设备仿真（preset / viewport / off 三形态互斥）。body `{ "preset?" \| "viewport"+"userAgent?"+"mobile?"+"touch?" \| "off", "tab?" }` |
 | `POST /api/v1/instances/{id}/page/extract` | 表格结构化提取 → `{ columns, rows, coverage, meta }`。body `{ "target?", "tab?" }`（target 缺省 = 主文档最大表格自动发现；详见下文「表格提取」） |
-| `GET /api/v1/instances/{id}/page/downloads` | 下载终态记录环（最近 20 条，含已消费——matched 字段区分） |
-| `POST /api/v1/instances/{id}/page/download-wait` | 等待**下一次**下载完成（命令式等待：先调本端点再触发点击）。body `{ "timeoutMs?"（缺省 30000）, "tab?" }` |
+| `GET /api/v1/instances/{id}/page/downloads` | 下载终态记录环（最近 20 条，含已消费——matched 字段区分）；`tab` 给定时按归属过滤：只列归属该 tab 或归属未知（`tab` 为 null）的条目 |
+| `POST /api/v1/instances/{id}/page/download-wait` | 等待**下一次**下载完成（命令式等待：先调本端点再触发点击）。body `{ "timeoutMs?"（缺省 30000）, "tab?" }`；只接收归属该 tab 的下载终态（归属 = 触发帧 frameId → tab，归属未知时不过滤），其它 tab 的下载只入环不结算；`filePath` 优先取 Chrome 真实落盘路径（重名时为 `name (1).ext`） |
 | `POST /api/v1/instances/{id}/page/upload` | 主机文件设入页面 file input。body `{ "target", "filePath", "tab?" }` |
 
 参数语义：
@@ -390,15 +390,26 @@ PAGE_SERVICE_UNAVAILABLE`）。
   预算 = timeout + 5s。
 - **`since`**：对话框游标，只返回 `sequence` 严格大于 N 的条目；缓冲上限 32 条。
 - **`expression`**（eval）：⚠ **高权限**——可执行任意 JS，仅在 page 原语
-  （snap/click/fill/press/wait/html）无法表达时使用。结果序列化：对象/数组 →
+  （snap/click/fill/press/wait/html）无法表达时使用。结果序列化：普通对象/数组 →
   pretty JSON 字符串、字符串原样、`undefined`/`null` → `"undefined"`/`"null"`、
-  数字/布尔 → JS String 形态；页面抛错 → `500 PAGE_EVAL_FAILED`。
+  数字/布尔 → JS String 形态。**不可序列化值**（returnByValue 下无 JSON 表示）不冒充
+  null/undefined：BigInt/NaN/Infinity/-0 原样（`"5n"`/`"NaN"`…）；DOM 节点/Map/Set/
+  Date/Symbol/函数/循环引用 → `[unserializable <type/subtype>: <description>]` 标记
+  （`document.querySelector('#x')` 命中元素不再恒得 `"null"`）；页面抛错 →
+  `500 PAGE_EVAL_FAILED`（message 为异常描述）。
+- **`browser`**（raw）：true = 发 browser 级命令（`Target.getTargets`/`Target.createTarget`
+  等），不依赖 tab——`tab` 可省或不存在也不报错（实例刚启动/所有 tab 已关闭时
+  仍可用），响应 `targetId` 为 null；传了有效 tab 则回显。CDP 拒绝/发送失败 →
+  `500 PAGE_RAW_FAILED`。
 - **`x` / `y`**（clickxy）：视口 CSS 像素坐标，直接三段鼠标派发，无 locate /
   hit-test（坐标即意图，点错不拦）；非有限数 → `400`。
 - **`interval` / `maxClicks`**（loadall）：轮询间隔时长字符串（缺省 `1500ms`）与
   点击上限（缺省 200；预算 = interval × maxClicks + 30s）。达上限仍未消失时
   result 明示 `still present`，由调用方决定是否继续。
 - **`text`**（type）：非空文本，直接输入到当前焦点元素（无定位、无校验）——
+  整段一次 `Input.insertText`（不逐字符往返，长文本不触工具预算；页面收到 1 次
+  `input` 事件），`\n`/`\r`/`\t` 切段处走真按键事件 Enter/Tab（可触发表单
+  提交/焦点切换）。
 
 #### Fetch 会话层拦截（intercept）
 
@@ -514,13 +525,6 @@ agent 任务内动态规则（0.8.0 起唯一的网络改写面——原 net-rul
 { "result": "Clicked \".load-more\" 3 time(s) until it disappeared", ... }
 { "result": "Typed 12 characters", ... }
 
-| `POST /api/v1/instances/{id}/page/navigate` | 页内导航（page session 上 `Page.navigate`，保留历史；区别于实例级 navigate 的 new+close 近似）。body `{ "url", "tab?" }`；等 load 至多 25s，未证实 → `loaded:false`（非失败） |
-| `POST /api/v1/instances/{id}/page/back` | 导航历史后退一步（无更早条目 → `409 PAGE_NAV_NO_HISTORY`）。body `{ "tab?" }` |
-| `POST /api/v1/instances/{id}/page/forward` | 导航历史前进一步（无更晚条目 → `409 PAGE_NAV_NO_HISTORY`）。body `{ "tab?" }` |
-| `POST /api/v1/instances/{id}/page/reload` | 重载当前页（等待语义同 navigate）。body `{ "ignoreCache?", "tab?" }` |
-| `POST /api/v1/instances/{id}/page/intercept` | **Fetch 会话层拦截**：规则集整表替换（空 `rules` = 清空 + `Fetch.disable`）。body `{ "rules": [...], "tab?" }`，规则模型见下 |
-| `GET /api/v1/instances/{id}/page/intercept?tab=` | 拦截状态：各规则命中计数/剩余/活跃 + 干预记录环（最近 200 条，url 已脱敏）+ `liveSince` |
-  "instanceId": "ins_...", "targetId": "ABC123" }
 ```
 
 #### 表格提取（extract）的语义契约
@@ -734,7 +738,7 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 404 | `SESSION_GENERATION_NOT_FOUND` | session/restore 目标历史代不存在 |
 | 400 | `PAGE_KEY_UNKNOWN` | page press 键名不认识（支持命名键/单字符/组合键） |
 | 404 | `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND` | page 族：tab 路由未命中 / @eN 引用不在上次 snap 表 / 选择器未命中 |
-| 409 | `PAGE_TAB_AMBIGUOUS` / `PAGE_SERVICE_UNAVAILABLE` | page 族：tab 前缀多匹配，或省略 tab 且存在多个页面标签（message 列出全部 targetId）/ 实例未运行或无 CDP 端口 |
+| 409 | `PAGE_TAB_AMBIGUOUS` / `PAGE_SERVICE_UNAVAILABLE` | page 族：tab 前缀多匹配，或省略 tab 且存在多个页面标签（message 列出全部 targetId）/ 实例未运行或无 CDP 端口或 downloads 目录不可创建（message 披露路径与原因） |
 | 409 | `PAGE_REF_STALE` / `PAGE_TARGET_MOVED` | @eN 引用节点死亡且恢复无果（durable 语义，重 snap）/ 引用节点不再可解析 |
 | 409 | `PAGE_ELEMENT_BLOCKED` / `PAGE_FILL_VALUE_MISMATCH` / `PAGE_WAIT_TIMEOUT` | 点击点被遮挡 / fill 回读不一致（写入可能已部分生效，先观察再决定）/ 等待超时 |
 | 409 | `PAGE_NAV_NO_HISTORY` | page back/forward 已在导航历史边界（无更早/更晚条目） |
@@ -749,7 +753,8 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 404 | `PAGE_UPLOAD_FILE_NOT_FOUND` | upload 的主机文件不存在 |
 | 409 | `PAGE_DOWNLOAD_TIMEOUT` | download-wait 窗口耗尽且无终态证据（有下载在进行中会在 message 披露；与失败严格区分） |
 | 500 | `PAGE_DOWNLOAD_FAILED` | 下载终态 = interrupted/canceled（或文件名不安全被拒）——下载了但失败 |
-| 500 | `PAGE_DISPATCH_FAILED` | Input 派发失败（message 附 effect_state：`none`=未发出可重试 / `unknown`=已发出禁盲目重试；v0.7+ kit click/drag 链不外露失败相位，一律保守 unknown） |
+| 500 | `PAGE_DISPATCH_FAILED` | Input 派发失败（message 附 effect_state：`none`=未发出可重试 / `unknown`=已发出禁盲目重试；v0.7+ kit click/drag 链不外露失败相位，一律保守 unknown；`page type` 中途失败披露「已插入 N/M 段」） |
+| 500 | `PAGE_RAW_FAILED` | page raw 透传命令被 Chrome 拒绝或发送失败（message 附方法名与 CDP 原文；不是 Input 派发语义，无 effect_state） |
 | 422 | `PAGE_SELECT_NO_OPTION` / `PAGE_SELECT_NOT_SELECT` | select：选项未命中（message 列出可用项） / 目标非 select 或 role=combobox/listbox 控件 |
 | 409 | `PAGE_SELECT_AMBIGUOUS` / `PAGE_DRAG_CROSS_FRAME` | select 多候选匹配 / drag 两端点在不同帧 |
 | 500 | `PAGE_EVAL_FAILED` / `CDP_COMMAND_FAILED` | page 工具页内 eval 失败 / CDP 发送失败 |

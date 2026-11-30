@@ -1224,9 +1224,13 @@ pub fn fill_fillable_check_expr() -> String {
 /// wait 单次观测脚本：detached / visible / hidden 三态判定。
 /// 可见性语义与 locate_expr 的检查同源：非零 rect 且非 display:none /
 /// visibility:hidden（display:none 祖先也会把 rect 归零，查元素自身即够）。
+/// 选择器语法错误（querySelector 抛 SyntaxError）不冒充 detached：
+/// try/catch 后返回 `{ error: String(e) }`，由 wait_tool 映射 400。
 pub fn wait_observe_expr(selector: &str) -> String {
     const TEMPLATE: &str = r#"(function() {
-  const el = document.querySelector(__SEL__);
+  let el;
+  try { el = document.querySelector(__SEL__); }
+  catch (e) { return JSON.stringify({ error: String(e) }); }
   if (!el) return JSON.stringify({ observed: 'detached' });
   const rect = el.getBoundingClientRect();
   const style = getComputedStyle(el);

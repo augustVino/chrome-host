@@ -13,6 +13,11 @@ const PORT: u16 = 9333;
 // ---------------- fixture：内存库 + Running 实例（抄 diagnostics setup）--
 
 fn setup_running() -> Arc<InstanceRepository> {
+    setup_running_with_profile("/tmp/x")
+}
+
+/// setup_running 的 profile_dir 参数化变体（establish 下载目录路径用）
+fn setup_running_with_profile(profile_dir: &str) -> Arc<InstanceRepository> {
     let dir = std::env::temp_dir().join(format!("cem-page-svc-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let pool = init_pool(&dir.join("test.db")).unwrap();
@@ -31,7 +36,7 @@ fn setup_running() -> Arc<InstanceRepository> {
         name: None,
         environment_id: "env_x".into(),
         login_profile_id: None,
-        profile_dir: "/tmp/x".into(),
+        profile_dir: profile_dir.into(),
         pid: None,
         cdp_port: Some(PORT),
         proxy_port: None,
@@ -2348,9 +2353,17 @@ async fn wait_satisfied_first_poll_and_timeout_paths() {
         "80ms 预算 + 首轮即查：第 2 轮过截止线: {msg}"
     );
 
-    // eval 异常 = detached：state=detached 首轮即满足
+    // eval 页面侧异常（导航中上下文异常：exceptionDetails）= detached：
+    // state=detached 首轮即满足
     let (svc3, _w3, _c3, script3) = armed();
-    given(&script3, "Runtime.evaluate", vec![Err("navigation".into())]);
+    given(
+        &script3,
+        "Runtime.evaluate",
+        vec![Ok(json!({
+            "result": { "type": "undefined" },
+            "exceptionDetails": { "text": "Uncaught", "exception": { "description": "Cannot find context" } }
+        }))],
+    );
     let resp3 = svc3
         .wait(INS, "T1", ".x", Some("detached"), None)
         .await
@@ -2377,6 +2390,72 @@ async fn wait_satisfied_first_poll_and_timeout_paths() {
         .unwrap_err();
     assert_eq!(bad.code(), "INVALID_REQUEST");
     assert!(bad.to_string().contains("visible|hidden|attached|detached"));
+}
+
+/// --state detached 不吞连接级错误：Runtime.enable 被拒（-32001 Session not
+/// found = tab 已关闭/会话失效）或 WS 断连/超时 → 原样上抛 CDP_COMMAND_FAILED，
+/// 而非冒充「元素已脱离」假成功（后续 snap 才 404）
+#[tokio::test]
+async fn wait_detached_does_not_swallow_connection_errors() {
+    let (svc, _w, _calls, script) = armed();
+    given(
+        &script,
+        "Runtime.enable",
+        vec![Err("被拒绝: -32001 Session not found".into())],
+    );
+    let e = svc
+        .wait(INS, "T1", ".x", Some("detached"), Some("3s"))
+        .await
+        .unwrap_err();
+    assert_eq!((e.code(), e.status()), ("CDP_COMMAND_FAILED", 500));
+    assert!(e.to_string().contains("Session not found"), "{}", e);
+
+    // 连接在命令完成前关闭（watch_loop 清槽前最后一发）同理上抛
+    let (svc2, _w2, _c2, script2) = armed();
+    given(
+        &script2,
+        "Runtime.enable",
+        vec![Err("CDP 连接在命令完成前关闭".into())],
+    );
+    let e2 = svc2
+        .wait(INS, "T1", ".x", Some("detached"), Some("3s"))
+        .await
+        .unwrap_err();
+    assert_eq!(e2.code(), "CDP_COMMAND_FAILED");
+}
+
+/// 选择器语法错误 → 400 INVALID_REQUEST 且只轮询 1 次（不再轮询到超时报
+/// PAGE_WAIT_TIMEOUT）。语法错误由 wait_observe_expr 内 try/catch 以 {error}
+/// 返回，不依赖 eval 的异常文案
+#[tokio::test]
+async fn wait_rejects_invalid_selector_without_polling() {
+    let (svc, _w, calls, script) = armed();
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![eval_response(json!({
+            "error": "SyntaxError: Failed to execute 'querySelector' on 'Document': '.item[' is not a valid selector."
+        }))],
+    );
+    let e = svc
+        .wait(INS, "T1", ".item[", Some("visible"), Some("5s"))
+        .await
+        .unwrap_err();
+    assert_eq!((e.code(), e.status()), ("INVALID_REQUEST", 400));
+    let msg = e.to_string();
+    assert!(msg.contains("selector 非法"), "{msg}");
+    assert!(msg.contains(".item["), "{msg}");
+    assert!(msg.contains("not a valid selector"), "{msg}");
+    assert_eq!(
+        calls_of(&calls, "Runtime.evaluate").len(),
+        1,
+        "首轮即 400，不继续轮询"
+    );
+
+    // domain 侧脚本形态锁定：try/catch 包住 querySelector，异常 → {error}
+    let expr = crate::domain::page_control::wait_observe_expr(".item[");
+    assert!(expr.contains("try { el = document.querySelector"), "{expr}");
+    assert!(expr.contains("catch (e) { return JSON.stringify({ error: String(e) }); }"));
 }
 
 // ---------------- 工具：dialogs + dialogs_seen 组装 ----------------------
@@ -2497,8 +2576,8 @@ fn rt_result(value: Value) -> Result<Value, String> {
     Ok(json!({ "result": { "type": "stub", "value": value } }))
 }
 
-/// eval 序列化全分支：对象 pretty JSON / 字符串原样 / undefined 与
-/// null 字面量（靠 result.type 区分）/ 数字 JS 形态 / 布尔 / 数组
+/// eval 序列化全分支：普通对象 pretty JSON / 字符串原样 / undefined 与
+/// null 字面量 / 数字 JS 形态 / 布尔 / 数组
 #[tokio::test]
 async fn eval_serializes_result_per_ts_evalstr() {
     let (svc, _w, _calls, script) = armed();
@@ -2514,6 +2593,8 @@ async fn eval_serializes_result_per_ts_evalstr() {
             rt_result(json!(2.5)),
             rt_result(json!(false)),
             rt_result(json!([1, 2])),
+            // 数组带 subtype=array（Chrome 真机形态）→ 仍 pretty JSON，不误伤
+            Ok(json!({ "result": { "type": "object", "subtype": "array", "value": [1] } })),
         ],
     );
     let r = svc.eval(INS, "T1", "({ok:true})").await.unwrap();
@@ -2552,23 +2633,197 @@ async fn eval_serializes_result_per_ts_evalstr() {
         svc.eval(INS, "T1", "4").await.unwrap()["result"],
         json!("[\n  1,\n  2\n]")
     );
+    assert_eq!(
+        svc.eval(INS, "T1", "[1]").await.unwrap()["result"],
+        json!("[\n  1\n]"),
+        "subtype=array 不被当作不可序列化"
+    );
 }
 
-/// 页面抛错 → 500 PAGE_EVAL_FAILED（文案取 exceptionDetails.text）
+/// 不可序列化值（returnByValue 下无 JSON 表示）不再坍缩为 "undefined"/"null"：
+/// unserializableValue 原样；DOM 节点/Map（value 缺失或降级空壳）/Symbol/函数 →
+/// `[unserializable <type[/subtype]>: <description>]`；真 null 仍为 "null"
+#[tokio::test]
+async fn eval_marks_unserializable_values_instead_of_null() {
+    let (svc, _w, _calls, script) = armed();
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![
+            // BigInt：unserializableValue，无 value
+            Ok(json!({ "result": { "type": "bigint", "unserializableValue": "5n" } })),
+            // NaN / Infinity / -0
+            Ok(json!({ "result": { "type": "number", "unserializableValue": "NaN" } })),
+            Ok(json!({ "result": { "type": "number", "unserializableValue": "Infinity" } })),
+            Ok(json!({ "result": { "type": "number", "unserializableValue": "-0" } })),
+            // DOM 节点（Chrome 真机形态：无 value）
+            Ok(json!({ "result": { "type": "object", "subtype": "node", "description": "div#x" } })),
+            // Map：returnByValue 下 value 为降级空壳 {}
+            Ok(json!({ "result": { "type": "object", "subtype": "map", "value": {}, "description": "Map(2)" } })),
+            // 循环引用：type=object、无 subtype、无 value
+            Ok(json!({ "result": { "type": "object", "description": "Object" } })),
+            // Symbol / function
+            Ok(json!({ "result": { "type": "symbol", "description": "Symbol(foo)" } })),
+            Ok(json!({ "result": { "type": "function", "description": "function f() { [native code] }" } })),
+            // 真 null（协议 subtype）与无 description 的 node
+            Ok(json!({ "result": { "type": "object", "subtype": "null", "value": null } })),
+            Ok(json!({ "result": { "type": "object", "subtype": "node" } })),
+            // 真 undefined（type=undefined，无 value）仍为字面量，不被标 unserializable
+            Ok(json!({ "result": { "type": "undefined" } })),
+            // type 缺失（异常形态）→ unknown 标记而非 panic
+            Ok(json!({ "result": { "description": "?" } })),
+        ],
+    );
+    let eval = |expr| {
+        let svc = &svc;
+        async move { svc.eval(INS, "T1", expr).await.unwrap()["result"].clone() }
+    };
+    assert_eq!(eval("1n").await, json!("5n"));
+    assert_eq!(eval("NaN").await, json!("NaN"));
+    assert_eq!(eval("Inf").await, json!("Infinity"));
+    assert_eq!(eval("-0").await, json!("-0"));
+    assert_eq!(
+        eval("node").await,
+        json!("[unserializable object/node: div#x]"),
+        "DOM 节点不再冒充 null（元素存在性判断不再恒等）"
+    );
+    assert_eq!(
+        eval("map").await,
+        json!("[unserializable object/map: Map(2)]"),
+        "降级空壳 value 不当作空对象"
+    );
+    assert_eq!(
+        eval("circ").await,
+        json!("[unserializable object: Object]"),
+        "循环引用（无 value 的普通 object）不再冒充 null"
+    );
+    assert_eq!(eval("sym").await, json!("[unserializable symbol: Symbol(foo)]"));
+    assert_eq!(
+        eval("fn").await,
+        json!("[unserializable function: function f() { [native code] }]")
+    );
+    assert_eq!(eval("null").await, json!("null"), "真 null 判据 = subtype");
+    assert_eq!(
+        eval("node2").await,
+        json!("[unserializable object/node: ]"),
+        "description 缺省空串"
+    );
+    assert_eq!(eval("undef").await, json!("undefined"), "真 undefined 仍为字面量");
+    assert_eq!(
+        eval("weird").await,
+        json!("[unserializable unknown: ?]"),
+        "type 缺失不 panic"
+    );
+}
+
+/// 页面抛错 → 500 PAGE_EVAL_FAILED。真机形态：exceptionDetails.text 恒为
+/// "Uncaught"，异常原文在 exception.description —— message 取 description
+/// 优先（否则调用方只看到 "Uncaught" 无法归因）
 #[tokio::test]
 async fn eval_exception_maps_to_page_eval_failed() {
     let (svc, _w, _calls, script) = armed();
     given(
         &script,
         "Runtime.evaluate",
-        vec![Ok(json!({
-            "result": { "type": "undefined" },
-            "exceptionDetails": { "text": "ReferenceError: x is not defined" }
-        }))],
+        vec![
+            // 真机形态：text="Uncaught" + exception.description
+            Ok(json!({
+                "result": { "type": "undefined" },
+                "exceptionDetails": {
+                    "text": "Uncaught",
+                    "exception": { "description": "ReferenceError: x is not defined\n    at <anonymous>:1:1" }
+                }
+            })),
+            // 兼容形态：无 exception 对象，仅 text
+            Ok(json!({
+                "result": { "type": "undefined" },
+                "exceptionDetails": { "text": "SyntaxError: unexpected token" }
+            })),
+        ],
     );
     let e = svc.eval(INS, "T1", "x").await.unwrap_err();
     assert_eq!((e.code(), e.status()), ("PAGE_EVAL_FAILED", 500));
-    assert!(e.to_string().contains("ReferenceError"));
+    let msg = e.to_string();
+    assert!(msg.contains("ReferenceError"), "message 取 description: {msg}");
+    assert!(!msg.contains("Uncaught"), "不被 text=Uncaught 遮蔽: {msg}");
+    // text 兜底
+    let e2 = svc.eval(INS, "T1", "y").await.unwrap_err();
+    assert!(e2.to_string().contains("SyntaxError"), "{}", e2);
+}
+
+// ---------------- 工具：raw -----------------------------------------
+
+/// raw --browser 不依赖 tab：tabs 表为空（实例刚启动/所有 tab 已关闭）时仍
+/// 成功，命令以 session=None 发出，响应 targetId 为 null（非空串）
+#[tokio::test]
+async fn raw_browser_mode_needs_no_tab() {
+    let (svc, watched, calls, script) = armed();
+    watched.tabs.lock().unwrap().clear();
+    given(&script, "Target.getTargets", vec![Ok(json!({ "targetInfos": [] }))]);
+    let resp = svc
+        .raw(INS, "", "Target.getTargets", json!({}), true)
+        .await
+        .unwrap();
+    assert_eq!(resp["result"]["targetInfos"], json!([]));
+    assert_eq!(resp["instanceId"], json!(INS));
+    assert_eq!(resp["targetId"], Value::Null, "未路由到 tab → null");
+    let sent = calls_of(&calls, "Target.getTargets");
+    assert_eq!((sent.len(), sent[0].session.clone()), (1, None), "browser 级无 session");
+}
+
+/// raw --browser 传了 --tab：存在则回显该 tab（不报错），不存在则忽略路由
+/// 仍成功（browser 级命令不依赖 tab，不因 tab 已关闭而 404）；非 browser
+/// 模式下同一 tab 照常 404 PAGE_TAB_NOT_FOUND
+#[tokio::test]
+async fn raw_browser_with_missing_tab_still_succeeds() {
+    let (svc, _w, _calls, script) = armed();
+    given(&script, "Target.getTargetInfo", vec![Ok(json!({})), Ok(json!({}))]);
+    let hit = svc
+        .raw(INS, "T1", "Target.getTargetInfo", json!({}), true)
+        .await
+        .unwrap();
+    assert_eq!(hit["targetId"], json!("T1"), "有效 tab 回显");
+    let miss = svc
+        .raw(INS, "GONE", "Target.getTargetInfo", json!({}), true)
+        .await
+        .unwrap();
+    assert_eq!(miss["targetId"], Value::Null, "不存在的 tab 忽略 → null");
+    let strict = svc
+        .raw(INS, "GONE", "Runtime.evaluate", json!({}), false)
+        .await
+        .unwrap_err();
+    assert_eq!((strict.code(), strict.status()), ("PAGE_TAB_NOT_FOUND", 404));
+}
+
+/// raw 的 CDP 拒绝 → 500 PAGE_RAW_FAILED（message 附方法名 + 原文），
+/// 不再冒充 PAGE_DISPATCH_FAILED/effect_state:none（命令已发出并被拒，
+/// 「未发出可重试」语义错位）
+#[tokio::test]
+async fn raw_cdp_error_is_not_dispatch_failed() {
+    let (svc, _w, _calls, script) = armed();
+    given(
+        &script,
+        "Emulation.setDeviceMetricsOverride",
+        vec![Err("-32602 Invalid parameters".into())],
+    );
+    let e = svc
+        .raw(
+            INS,
+            "T1",
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": -1 }),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_RAW_FAILED", 500));
+    let msg = e.to_string();
+    assert!(msg.contains("Emulation.setDeviceMetricsOverride"), "{msg}");
+    assert!(msg.contains("-32602"), "{msg}");
+    assert!(
+        !msg.contains("effect_state"),
+        "不是 Input 派发失败码族: {msg}"
+    );
 }
 
 // ---------------- 工具：html---------------------------------------
@@ -2810,8 +3065,8 @@ async fn clickxy_rejects_non_finite_coordinates() {
 
 // ---------------- 工具：type---------------------------
 
-/// kit type_text_into_active_context：对焦点元素逐字符派发（可打印字符
-/// insertText，\n/\t 走真按键事件），无任何定位/校验 eval
+/// type 分段派发：普通文本整段一次 insertText（不逐字符往返），
+/// \n/\r/\t 切段处走真按键事件 keyDown+keyUp（Enter/Tab）；无任何定位/校验 eval
 #[tokio::test]
 async fn type_inserts_text_into_focused_element() {
     let (svc, _w, calls, _script) = armed();
@@ -2820,12 +3075,14 @@ async fn type_inserts_text_into_focused_element() {
     let insert = calls_of(&calls, "Input.insertText");
     assert_eq!(
         insert.iter().map(|c| c.param("text")).collect::<Vec<_>>(),
-        vec![json!("h"), json!("e"), json!("l"), json!("l"), json!("o")],
-        "逐字符 insertText"
+        vec![json!("hello")],
+        "整段一次 insertText（段数 = 1，非字符数）"
     );
     assert_eq!(insert[0].session.as_deref(), Some("S1"));
+    assert_eq!(calls_of(&calls, "Input.dispatchKeyEvent").len(), 0);
 
-    // 换行走真按键（keyDown+keyUp）而非字面插入——表单提交语义可达
+    // 换行走真按键（keyDown+keyUp）而非字面插入——表单提交语义可达；
+    // 段数 = 非控制符段数
     let (svc2, _w2, calls2, _s2) = armed();
     svc2.r#type(INS, "T1", "a\nb").await.unwrap();
     let keys = calls_of(&calls2, "Input.dispatchKeyEvent");
@@ -2834,7 +3091,61 @@ async fn type_inserts_text_into_focused_element() {
         (2, json!("keyDown"), json!("Enter")),
         "\\n = Enter keyDown/keyUp"
     );
-    assert_eq!(calls_of(&calls2, "Input.insertText").len(), 2);
+    // kit press_key 的 Enter：keyDown 带 text=\r（与逐字符路径事件形态一致）
+    assert_eq!(keys[0].param("text"), json!("\r"));
+    assert_eq!(keys[0].session.as_deref(), Some("S1"));
+    let texts2: Vec<Value> = calls_of(&calls2, "Input.insertText")
+        .iter()
+        .map(|c| c.param("text"))
+        .collect();
+    assert_eq!(texts2, vec![json!("a"), json!("b")]);
+
+    // 制表符 → Tab；连续控制符各成段；前后空段不产生 insertText；长文本仍 1 次
+    let (svc3, _w3, calls3, _s3) = armed();
+    let long: String = "x".repeat(20_000);
+    svc3.r#type(INS, "T1", &format!("\t\n{long}\r")).await.unwrap();
+    let keys3 = calls_of(&calls3, "Input.dispatchKeyEvent");
+    let key_names: Vec<Value> = keys3.iter().map(|k| k.param("key")).collect();
+    assert_eq!(
+        key_names,
+        vec![json!("Tab"), json!("Tab"), json!("Enter"), json!("Enter"), json!("Enter"), json!("Enter")],
+        "\\t → Tab×2(keyDown/Up)，\\n → Enter×2，\\r → Enter×2"
+    );
+    let ins3 = calls_of(&calls3, "Input.insertText");
+    assert_eq!(ins3.len(), 1, "2 万字符仍整段一次，不触发工具预算");
+    assert_eq!(ins3[0].param("text").as_str().unwrap().len(), 20_000);
+
+    // 分段函数纯逻辑矩阵
+    use super::input::split_type_segments_for_test as split;
+    assert_eq!(
+        split("a\nb\tc"),
+        vec!["T:a", "K:Enter", "T:b", "K:Tab", "T:c"]
+    );
+    assert_eq!(split(""), Vec::<String>::new());
+    assert_eq!(split("\n"), vec!["K:Enter"]);
+}
+
+/// type 中途失败（第 3 段 insertText 被拒；a / Enter / b 共 3 段）→
+/// PAGE_DISPATCH_FAILED（effect_state unknown：前 2 段已插入无回滚），message
+/// 披露「已插入 2/3 段」+ 失败段的 CDP 方法名 + 原文
+#[tokio::test]
+async fn type_midway_failure_discloses_inserted_segments() {
+    let (svc, _w, calls, script) = armed();
+    given(
+        &script,
+        "Input.insertText",
+        vec![Ok(json!({})), Err("boom".into())],
+    );
+    let e = svc.r#type(INS, "T1", "a\nb").await.unwrap_err();
+    assert_eq!(e.code(), "PAGE_DISPATCH_FAILED", "{}", e);
+    let msg = e.to_string();
+    assert!(msg.contains("after inserting 2/3 segment(s)"), "{msg}");
+    assert!(msg.contains("effect_state: unknown"), "{msg}");
+    assert!(msg.contains("Input.insertText"), "附失败的 CDP 方法名: {msg}");
+    assert!(msg.contains("boom"), "CDP 原文透传: {msg}");
+    // 首段 insertText + Enter 两段 + 失败的第二段 insertText（未再发后续）
+    assert_eq!(calls_of(&calls, "Input.insertText").len(), 2);
+    assert_eq!(calls_of(&calls, "Input.dispatchKeyEvent").len(), 2);
 }
 
 /// 空文本 → 400（'text required'）
@@ -3559,6 +3870,44 @@ async fn back_commit_timeout_reports_loaded_false() {
         .as_str()
         .unwrap()
         .contains("commit not confirmed"));
+}
+
+/// 提交确认轮询期间 tab 被关闭（Page.getNavigationHistory 回 -32001 Session
+/// not found）→ 立即 404 PAGE_TAB_NOT_FOUND，而非挂满窗口后报 loaded:false
+///（"commit not confirmed" 会误导调用方以为只是慢）；其它错误仍按未提交继续轮询
+#[tokio::test]
+async fn back_poll_tab_closed_reports_404_immediately() {
+    let (_svc, watched, _calls, script) = armed();
+    given(
+        &script,
+        "Page.getNavigationHistory",
+        vec![hist(1, &[1, 2]), Err("-32001 Session not found".into())],
+    );
+    given(&script, "Page.navigateToHistoryEntry", vec![Ok(json!({}))]);
+    let t0 = Instant::now();
+    let e = history_step_tool(&watched, "T1", "S1", -1, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_TAB_NOT_FOUND", 404));
+    assert!(e.to_string().contains("T1"), "{}", e);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "应立即返回而非等满窗口: {:?}",
+        t0.elapsed()
+    );
+
+    // 连接在命令完成前关闭（断连）同理立即上报，不冒充未提交
+    let (_svc2, watched2, _c2, script2) = armed();
+    given(
+        &script2,
+        "Page.getNavigationHistory",
+        vec![hist(1, &[1, 2]), Err("CDP 连接在命令完成前关闭".into())],
+    );
+    given(&script2, "Page.navigateToHistoryEntry", vec![Ok(json!({}))]);
+    let e2 = history_step_tool(&watched2, "T1", "S1", -1, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(e2.code(), "PAGE_TAB_NOT_FOUND");
 }
 
 /// reload：等 load 事件 → loaded:true（params 携带 ignoreCache）；
@@ -5283,6 +5632,27 @@ async fn establish_sends_download_behavior_pointing_at_profile_downloads() {
     assert_eq!(set[0].param("downloadPath"), "/tmp/x/downloads");
 }
 
+/// establish 的 downloads 目录创建失败（profile_dir 指向普通文件路径 →
+/// create_dir_all 返回 NotADirectory/AlreadyExists）→ 409
+/// PAGE_SERVICE_UNAVAILABLE（与同函数其它前置失败同码；此前裸 io::Error 落
+/// 500 INTERNAL_ERROR/exit 1，调用方无法归因），且不留半开状态（连接槽仍 None）
+#[tokio::test]
+async fn establish_download_dir_failure_is_409() {
+    let file = temp_upload_file("not-a-dir", b"");
+    let (_calls, _script, _tap, connector) = fake_connector();
+    let svc = PageService::with_connector(setup_running_with_profile(&file.display().to_string()), connector);
+    let e = svc.ensure(INS).await.map(|_| ()).unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_SERVICE_UNAVAILABLE", 409));
+    let msg = e.to_string();
+    assert!(msg.contains("downloads 目录不可创建"), "{msg}");
+    assert!(msg.contains("downloads"), "路径披露: {msg}");
+    // 失败不留半开状态：下一条命令会重试建连（连接槽仍 None）
+    let watched = svc.watched.lock().unwrap().get(INS).cloned();
+    if let Some(w) = watched {
+        assert!(w.conn.lock().unwrap().is_none(), "连接槽未装槽");
+    }
+}
+
 /// 主路径：先注册等待者，WillBegin + Progress(completed) 到达 → 返回记录
 ///（bytes 取落盘实测值；url 脱敏；记录环同步留痕）
 #[tokio::test]
@@ -5547,6 +5917,245 @@ async fn download_records_tab_attribution_from_frame_registry() {
     handle_event(&watched, &progress("g1", "completed", 1)).await;
     let ring = svc.downloads_list(INS, "T1").await.unwrap();
     assert_eq!(ring["downloads"][0]["tab"], "T1");
+}
+
+/// progress 事件带可选 filePath（Chrome completed 时给出真实落盘路径）
+fn progress_with_path(guid: &str, state: &str, received: u64, path: &str) -> Value {
+    json!({ "method": "Browser.downloadProgress", "params": {
+            "guid": guid, "state": state, "receivedBytes": received, "totalBytes": received,
+            "filePath": path } })
+}
+
+/// 重名场景：suggestedFilename=report.pdf 但 Chrome 实际落盘 "report (1).pdf"
+/// （CDP filePath 给出真实路径）→ filePath 指向 (1) 文件且 verified:true；
+/// 旧逻辑猜 dir/report.pdf 会指向不存在的文件且 verified:false
+#[tokio::test]
+async fn download_wait_prefers_cdp_file_path() {
+    let (svc, watched, _c, _s) = armed();
+    let svc = std::sync::Arc::new(svc);
+    let dir = temp_download_dir();
+    let real = dir.join("report (1).pdf");
+    std::fs::write(&real, vec![1u8; 2048]).unwrap();
+    set_download_dir(&watched, &dir);
+    let task = tokio::spawn({
+        let svc = std::sync::Arc::clone(&svc);
+        async move { svc.download_wait(INS, "T1", Some(3000)).await }
+    });
+    eventually("等待者登记", || {
+        !watched.downloads.lock().unwrap().waiters.is_empty()
+    })
+    .await;
+    handle_event(&watched, &will_begin("g1", "report.pdf", "")).await;
+    handle_event(
+        &watched,
+        &progress_with_path("g1", "completed", 2048, &real.display().to_string()),
+    )
+    .await;
+    let resp = task.await.unwrap().unwrap();
+    assert_eq!(resp["fileName"], "report.pdf", "展示名仍为 suggestedFilename");
+    assert_eq!(resp["filePath"], real.display().to_string(), "路径取 CDP 真实落盘路径");
+    assert_eq!(resp["bytes"], 2048);
+    assert_eq!(resp["verified"], true);
+}
+
+/// filePath 比对两侧 canonicalize：st.dir 以软链形态登记（macOS tmp 类），Chrome
+/// 给物理路径 → 仍判为目录内，采纳；目录外路径（含 ../ 逃逸形态）→ 拒绝回退猜测
+#[cfg(unix)]
+#[tokio::test]
+async fn download_cdp_file_path_canonicalizes_symlinked_dir() {
+    use std::os::unix::fs::symlink;
+    let (_svc, watched, _c, _s) = armed();
+    let physical = temp_download_dir();
+    let real = physical.join("a.bin");
+    std::fs::write(&real, vec![3u8; 10]).unwrap();
+    // 软链别名目录 → 同一物理目录
+    let link = std::env::temp_dir().join(format!("cem-dl-link-{}", uuid::Uuid::new_v4()));
+    symlink(&physical, &link).unwrap();
+    set_download_dir(&watched, &link);
+    handle_event(&watched, &will_begin("g1", "a.bin", "")).await;
+    handle_event(
+        &watched,
+        &progress_with_path("g1", "completed", 10, &real.display().to_string()),
+    )
+    .await;
+    {
+        let st = watched.downloads.lock().unwrap();
+        let rec = &st.history[0];
+        assert_eq!(rec["filePath"], real.display().to_string(), "物理路径经 canonicalize 比对后采纳");
+        assert_eq!(rec["verified"], true);
+    }
+
+    // 目录外（另一临时目录）→ 不采纳，回退 dir/suggestedFilename 猜测（猜测路径
+    // 未落盘 → verified:false；用不同文件名确保猜测路径不存在）
+    let other = temp_download_dir();
+    let outside = other.join("b.bin");
+    std::fs::write(&outside, vec![3u8; 10]).unwrap();
+    handle_event(&watched, &will_begin("g2", "b.bin", "")).await;
+    handle_event(
+        &watched,
+        &progress_with_path("g2", "completed", 10, &outside.display().to_string()),
+    )
+    .await;
+    {
+        let st = watched.downloads.lock().unwrap();
+        let rec = &st.history[1];
+        assert_eq!(
+            rec["filePath"],
+            link.join("b.bin").display().to_string(),
+        "目录外路径被拒绝，回退猜测路径"
+        );
+        assert_eq!(rec["verified"], false, "猜测路径未落盘");
+        assert_eq!(rec["bytes"], 10, "bytes 用事件值");
+    }
+    let _ = std::fs::remove_file(&link);
+}
+
+/// 按 tab 过滤（等待侧）：T1 的等待者不接收归属 TAB2 的下载终态（只入环，
+/// 等待者存活）；随后 T1 归属的终态到达才被它拿走。记录归属 = WillBegin.frameId
+/// → 帧登记表（root 或子帧）
+#[tokio::test]
+async fn download_wait_ignores_other_tab_terminal() {
+    let (svc, watched, _c, _s) = armed();
+    let svc = std::sync::Arc::new(svc);
+    set_download_dir(&watched, &temp_download_dir());
+    register_frame(&watched, "T1", "F1", "FRM", None, "F1", None);
+    register_frame(&watched, "TAB2", "F2", "FRM", None, "F2", None);
+    let task = tokio::spawn({
+        let svc = std::sync::Arc::clone(&svc);
+        async move { svc.download_wait(INS, "T1", Some(3000)).await }
+    });
+    eventually("等待者登记", || {
+        !watched.downloads.lock().unwrap().waiters.is_empty()
+    })
+    .await;
+    // TAB2 的下载先完成 → 不结算 T1 的等待者
+    handle_event(&watched, &will_begin("g2", "other.bin", "F2")).await;
+    handle_event(&watched, &progress("g2", "completed", 7)).await;
+    assert!(
+        !task.is_finished(),
+        "其它 tab 的终态不得结算本 tab 的等待者"
+    );
+    assert_eq!(
+        watched.downloads.lock().unwrap().waiters.len(),
+        1,
+        "等待者仍存活（未被弹出丢弃）"
+    );
+    {
+        let st = watched.downloads.lock().unwrap();
+        assert_eq!(st.history.len(), 1, "其它 tab 的终态仍入环");
+        assert_eq!(st.history[0]["matched"], false);
+    }
+    // 失败终态（canceled）同样按 tab 过滤：TAB2 的取消不报给 T1 等待者
+    handle_event(&watched, &will_begin("g3", "other2.bin", "F2")).await;
+    handle_event(&watched, &progress("g3", "canceled", 1)).await;
+    assert!(!task.is_finished(), "其它 tab 的失败终态同样不结算");
+    // T1 的下载完成 → 等待者拿走
+    handle_event(&watched, &will_begin("g1", "mine.bin", "F1")).await;
+    handle_event(&watched, &progress("g1", "completed", 42)).await;
+    let resp = task.await.unwrap().unwrap();
+    assert_eq!(resp["fileName"], "mine.bin");
+    assert_eq!(resp["tab"], "T1");
+    assert_eq!(resp["targetId"], "T1");
+}
+
+/// 结算循环遍历而非 pop_front：T2 的等待者在队首，T1 的终态先到达 → T2 等待者
+/// 存活（旧 pop_front 写法会把它弹出丢弃，T2 挂到自己的超时）；随后 T2 终态
+/// 到达被它拿到
+#[tokio::test]
+async fn download_wait_keeps_front_waiter_of_other_tab() {
+    let (svc, watched, _c, _s) = armed();
+    let svc = std::sync::Arc::new(svc);
+    set_download_dir(&watched, &temp_download_dir());
+    register_frame(&watched, "T1", "F1", "FRM", None, "F1", None);
+    register_frame(&watched, "TAB2", "F2", "FRM", None, "F2", None);
+    let t2 = tokio::spawn({
+        let svc = std::sync::Arc::clone(&svc);
+        async move { svc.download_wait(INS, "TAB2", Some(3000)).await }
+    });
+    eventually("T2 等待者登记（队首）", || {
+        watched.downloads.lock().unwrap().waiters.len() == 1
+    })
+    .await;
+    let t1 = tokio::spawn({
+        let svc = std::sync::Arc::clone(&svc);
+        async move { svc.download_wait(INS, "T1", Some(3000)).await }
+    });
+    eventually("T1 等待者登记", || {
+        watched.downloads.lock().unwrap().waiters.len() == 2
+    })
+    .await;
+    handle_event(&watched, &will_begin("g1", "one.bin", "F1")).await;
+    handle_event(&watched, &progress("g1", "completed", 1)).await;
+    let r1 = t1.await.unwrap().unwrap();
+    assert_eq!(r1["fileName"], "one.bin");
+    assert_eq!(
+        watched.downloads.lock().unwrap().waiters.len(),
+        1,
+        "队首 T2 等待者未被弹出"
+    );
+    assert!(!t2.is_finished());
+    handle_event(&watched, &will_begin("g2", "two.bin", "F2")).await;
+    handle_event(&watched, &progress("g2", "completed", 1)).await;
+    let r2 = t2.await.unwrap().unwrap();
+    assert_eq!(r2["fileName"], "two.bin");
+    assert_eq!(r2["targetId"], "TAB2");
+}
+
+/// 归属未知的终态（frameId 无法归属，tab=null）不过滤：投给队首任意等待者
+#[tokio::test]
+async fn download_wait_unknown_tab_terminal_goes_to_front_waiter() {
+    let (svc, watched, _c, _s) = armed();
+    let svc = std::sync::Arc::new(svc);
+    set_download_dir(&watched, &temp_download_dir());
+    let task = tokio::spawn({
+        let svc = std::sync::Arc::clone(&svc);
+        async move { svc.download_wait(INS, "TAB2", Some(3000)).await }
+    });
+    eventually("等待者登记", || {
+        !watched.downloads.lock().unwrap().waiters.is_empty()
+    })
+    .await;
+    handle_event(&watched, &will_begin("g9", "anon.bin", "F_UNKNOWN")).await;
+    handle_event(&watched, &progress("g9", "completed", 1)).await;
+    let resp = task.await.unwrap().unwrap();
+    assert_eq!(resp["fileName"], "anon.bin");
+    assert_eq!(resp["tab"], Value::Null, "归属诚实留空");
+}
+
+/// downloads --tab 按 tab 归属过滤：只列归属该 tab 或归属未知的条目
+#[tokio::test]
+async fn downloads_list_filters_by_tab() {
+    let (svc, watched, _c, _s) = armed();
+    set_download_dir(&watched, &temp_download_dir());
+    register_frame(&watched, "T1", "F1", "FRM", None, "F1", None);
+    register_frame(&watched, "TAB2", "F2", "FRM", None, "F2", None);
+    for (guid, name, frame) in [
+        ("g1", "mine1.bin", "F1"),
+        ("g2", "other.bin", "F2"),
+        ("g3", "mine2.bin", "F1"),
+        ("g4", "anon.bin", "F_WAT"),
+    ] {
+        handle_event(&watched, &will_begin(guid, name, frame)).await;
+        handle_event(&watched, &progress(guid, "completed", 1)).await;
+    }
+    let t1 = svc.downloads_list(INS, "T1").await.unwrap();
+    let names: Vec<&str> = t1["downloads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["fileName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["mine1.bin", "mine2.bin", "anon.bin"], "本 tab + 归属未知");
+    let t2 = svc.downloads_list(INS, "TAB2").await.unwrap();
+    let names2: Vec<&str> = t2["downloads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["fileName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names2, vec!["other.bin", "anon.bin"]);
+    assert_eq!(t1["capacity"], 20);
+    assert_eq!(t1["targetId"], "T1");
 }
 
 /// upload 主路径（selector）：定位链 → describeNode 校验 → setFileInputFiles

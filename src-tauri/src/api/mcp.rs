@@ -1479,7 +1479,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "任意 JS 求值（Runtime.evaluate，returnByValue + awaitPromise）：对象/数组 → pretty JSON 字符串，字符串原样，undefined/null → \"undefined\"/\"null\"，数字/布尔 → JS String 形态；页面抛错 → 500 PAGE_EVAL_FAILED。⚠ 高权限：可执行任意 JS——仅在 page 原语（snap/click/fill/press/wait/html）不够用时使用，优先用专用原语"
+        description = "任意 JS 求值（Runtime.evaluate，returnByValue + awaitPromise）：普通对象/数组 → pretty JSON 字符串，字符串原样，undefined/null → \"undefined\"/\"null\"，数字/布尔 → JS String 形态；不可序列化值不冒充 null——BigInt/NaN/Infinity/-0 原样（\"5n\"/\"NaN\"），DOM 节点/Map/Set/Date/Symbol/函数/循环引用 → \"[unserializable <type/subtype>: <description>]\"；页面抛错 → 500 PAGE_EVAL_FAILED（message 为异常描述）。⚠ 高权限：可执行任意 JS——仅在 page 原语（snap/click/fill/press/wait/html）不够用时使用，优先用专用原语"
     )]
     async fn page_eval(
         &self,
@@ -1496,7 +1496,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "任意 CDP 命令透传（D5 逃生舱）：method + params 原样发送，返回 CDP 原始 result。browser=true 发 browser 级（Target.getTargets 等），缺省发到 tab 的 page session（Runtime/DOM/Input/Emulation 全域可达）。⚠ 最高权限：仅在 page 原语不够用时使用"
+        description = "任意 CDP 命令透传（D5 逃生舱）：method + params 原样发送，返回 CDP 原始 result。browser=true 发 browser 级（Target.getTargets 等；不依赖 tab——tab 可省或不存在也不报错，响应 targetId 为 null），缺省发到 tab 的 page session（Runtime/DOM/Input/Emulation 全域可达）。CDP 拒绝/透传失败 → 500 PAGE_RAW_FAILED（message 附方法名与 CDP 原文）。⚠ 最高权限：仅在 page 原语不够用时使用"
     )]
     async fn page_raw(
         &self,
@@ -1566,7 +1566,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "向当前焦点元素逐字符输入（可打印字符 insertText、\\n/\\t 走真按键事件，无定位无校验）：跨域 iframe 输入的唯一路径（eval/fill 的 selector 均不可达跨域 frame）——先用 page_clickxy 点入 iframe 获得焦点再 type；空文本 → 400"
+        description = "向当前焦点元素输入文本（整段一次 insertText，不逐字符往返；\\n/\\r/\\t 走真按键事件 Enter/Tab，无定位无校验）：跨域 iframe 输入的唯一路径（eval/fill 的 selector 均不可达跨域 frame）——先用 page_clickxy 点入 iframe 获得焦点再 type；空文本 → 400"
     )]
     async fn page_type(
         &self,
@@ -1581,7 +1581,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "页内导航（同一 tab 的 page session 上 Page.navigate，保留历史——区别于实例级 navigate 的 new+close 组合近似）：等待 load 事件至多 25s，窗口内未见 → loaded:false（导航已开始而非失败，用 page_snap/wait 观察）；同文档导航（#fragment）不触发 load，立即 loaded:true；导航失败（net::ERR_*）→ 500 PAGE_NAV_FAILED；URL 非法 → 400"
+        description = "页内导航（同一 tab 的 page session 上 Page.navigate，保留历史——区别于实例级 navigate 的 new+close 组合近似）：等待 load 事件至多 25s，窗口内未见 → loaded:false（导航已开始而非失败，用 page_snap/wait 观察）；若导航触发的是下载而非页面加载，页面不会 load——loaded:false 且下载在后台进行，改用 page_download_wait；同文档导航（#fragment）不触发 load，立即 loaded:true；导航失败（net::ERR_*）→ 500 PAGE_NAV_FAILED；URL 非法 → 400"
     )]
     async fn page_navigate(
         &self,
@@ -1828,7 +1828,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "等待下一次下载完成（命令式等待：先调本工具，再另行 click 触发下载）：返回 { filePath, fileName, bytes, mimeType, state, url, tab, startedAt, completedAt, verified }（落盘在实例 profile 的 downloads/ 目录）。失败/取消 → 500 PAGE_DOWNLOAD_FAILED；超时（窗口内无终态）→ 409 PAGE_DOWNLOAD_TIMEOUT；等待期间连接重建 → 409 可重试"
+        description = "等待下一次下载完成（命令式等待：先调本工具，再另行 click 触发下载；只接收归属该 tab 的下载终态——按 frameId 归属，归属未知时不过滤）：返回 { filePath, fileName, bytes, mimeType, state, url, tab, startedAt, completedAt, verified }（落盘在实例 profile 的 downloads/ 目录；filePath 优先取 Chrome 真实落盘路径，重名时含 \" (1)\"）。失败/取消 → 500 PAGE_DOWNLOAD_FAILED；超时（窗口内无终态）→ 409 PAGE_DOWNLOAD_TIMEOUT；等待期间连接重建 → 409 可重试"
     )]
     async fn page_download_wait(
         &self,
@@ -1845,7 +1845,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "查询下载终态记录环（最近 20 条：完成/取消/中断均入环，含已被 download-wait 消费的——matched 字段区分）；并发下载未被等待者拿走的也在此可查"
+        description = "查询下载终态记录环（最近 20 条：完成/取消/中断均入环，含已被 download-wait 消费的——matched 字段区分；按 tab 归属过滤，只列归属该 tab 或归属未知的条目）；并发下载未被等待者拿走的也在此可查"
     )]
     async fn page_downloads(
         &self,

@@ -86,14 +86,14 @@ page profiler-stop  <id> [--out f.json]  停止采样并落盘 traceEvents JSON�
 | `page record-start <ID> <FILE> [--fps N] [--cursor] [--tab T]` | 启动录屏：screencast→ffmpeg；FILE 扩展名定容器（.webm/.mp4/.mov）；fps 1-60 缺省 30；--cursor 合成光标；缺 ffmpeg → 422 PAGE_RECORD_NO_FFMPEG；重复 → 409 |
 | `page record-stop <ID> [--status]` | 停止录屏落盘（编码收尾数秒；响应 path/frames/capturedFrames/fps；无运行中 → 409 PAGE_RECORD_NOT_RUNNING） |page emulate <id> --preset NAME | --viewport WxH [--user-agent UA] [--mobile] [--touch] | --off [--tab t]  设备仿真（预设：iphone-14/iphone-se/pixel-7/galaxy-s23/ipad-air/desktop-1080p；仅作用该 tab，重复=覆盖，--off 恢复）
 page eval    <id> <expr> [--tab t]          执行 JS（returnByValue+awaitPromise；优先用上面的原语）
-page raw     <id> <method> [json] [--tab t] [--browser]  任意 CDP 命令透传（⚠ 最高权限逃生舱；--browser 发 browser 级）
+page raw     <id> <method> [json] [--tab t] [--browser]  任意 CDP 命令透传（⚠ 最高权限逃生舱；--browser 发 browser 级，不依赖 tab；被拒 → 500 PAGE_RAW_FAILED）
 page html    <id> [selector] [--tab t]      页面/元素 outerHTML
 page clickxy <id> <x> <y> [--tab t]         视口 CSS 像素坐标点击（无 hit-test；跨域 iframe 入口）
-page type    <id> <text> [--tab t]          当前焦点处输入（clickxy 点入跨域 iframe 后用它）
+page type    <id> <text> [--tab t]          当前焦点处输入（整段插入，换行/制表符走真按键；clickxy 点入跨域 iframe 后用它）
 page loadall <id> <sel> [--interval 1.5s] [--tab t]  循环点击直到元素消失
 page dialogs <id> [--tab t] [--since N]     自动接管弹窗历史（近 32 条；--since 增量拉取）
-page download-wait <id> [--timeout-ms 30000] [--tab t]  等下一次下载完成（命令式：先调它，再另行 click 触发下载；落盘实例 profile/downloads/；超时 409 = 无下载发生，失败 500 = 下载了但失败）
-page downloads <id> [--tab t]               下载终态记录环（近 20 条；STATE/FILE/BYTES/MATCHED；含失败与已被 download-wait 消费的）
+page download-wait <id> [--timeout-ms 30000] [--tab t]  等下一次下载完成（命令式：先调它，再另行 click 触发下载；落盘实例 profile/downloads/，filePath 取 Chrome 真实落盘路径（重名时带 (1)）；只结算归属该 tab 的下载；超时 409 = 无下载发生，失败 500 = 下载了但失败）
+page downloads <id> [--tab t]               下载终态记录环（近 20 条；STATE/FILE/BYTES/MATCHED；含失败与已被 download-wait 消费的；--tab 只列归属该 tab 或归属未知的）
 page upload <id> <sel|@eN> <abs> [--tab t]  主机文件设入 input[type=file]（触发原生 change；必须物理绝对路径——macOS /tmp、/var 软链拒绝改传 /private/...；拒软链/目录/超100MB → 422，不存在 → 404）
 ```
 
@@ -115,7 +115,8 @@ page upload <id> <sel|@eN> <abs> [--tab t]  主机文件设入 input[type=file]�
 | PAGE_NAV_NO_HISTORY | back/forward 已在历史边界（409），换方向或继续任务 |
 | PAGE_NAV_FAILED | Page.navigate 返回 net::ERR_*（导航未发生）；与 loaded:false（已开始未证实）严格区分 |
 | PAGE_EMULATE_UNKNOWN_PRESET | 预设名不在表内（422），message 列出全部可用预设 |
-| PAGE_DISPATCH_FAILED | 附 effect_state：none=未发出可重试；unknown=已发出禁盲目重试，先观察 |
+| PAGE_DISPATCH_FAILED | 附 effect_state：none=未发出可重试；unknown=已发出禁盲目重试，先观察（page type 中途失败时 message 披露已插入 N/M 段） |
+| PAGE_RAW_FAILED | page raw 透传命令被 Chrome 拒绝/发送失败（500）：核对方法名与参数（-32602 类），不是输入派发问题 |
 | PAGE_DOWNLOAD_TIMEOUT | download-wait 窗口耗尽且无终态（409）：确认触发动作是否执行；有下载在进行中会在 message 披露——加大 --timeout-ms 再试 |
 | PAGE_DOWNLOAD_FAILED | 下载了但终态失败（interrupted/canceled/文件名不安全被拒，500）：重触发下载，勿盲目重试 |
 | PAGE_UPLOAD_PATH_INVALID | 路径非绝对/经符号链接/非普通文件（422）：message 附物理路径提示，改传物理绝对路径 |
@@ -123,7 +124,7 @@ page upload <id> <sel|@eN> <abs> [--tab t]  主机文件设入 input[type=file]�
 | PAGE_UPLOAD_FILE_TOO_LARGE | 超 100MB 上限（422）：拆分或换文件 |
 | PAGE_TARGET_NOT_FILE_INPUT | upload 目标非 input[type=file]（422）：重 snap 核对目标元素 |
 | CDP_COMMAND_FAILED（大面积超时 + dialogs 无记录） | 疑似无主对话框卡死（对话框在应用断连期间弹出，CDP 通道不注册）：用 page raw 发 Page.navigate 强制导航恢复，或让用户在浏览器点掉 |
-| PAGE_EVAL_FAILED | 表达式抛异常（信息含异常文本） |
+| PAGE_EVAL_FAILED | 表达式抛异常（信息含异常描述原文） |
 
 ### 登录态
 
