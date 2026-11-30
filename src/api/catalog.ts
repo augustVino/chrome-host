@@ -422,7 +422,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/remote-access/status',
         desc: '隧道实时状态',
-        note: '{ enabled, target, state: disabled/connecting/connected/reconnecting, lastError, since, pid, restarts }',
+        note: '{ enabled, target, state: disabled/connecting/connected/reconnecting/unsupported, lastError, since, pid, restarts, landingReady }',
       },
       {
         method: 'POST',

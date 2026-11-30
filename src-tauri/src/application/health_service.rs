@@ -224,9 +224,9 @@ impl HealthService {
         }
     }
 
-    /// 远程接入：disabled → ok（未启用）；connected → ok（含目标）；
-    /// 其余（connecting / reconnecting）→ 不 ok 并给出排查建议，
-    /// 使 `chrome-host doctor` 能报出隧道故障
+    /// 远程接入：disabled → ok（未启用）；connected 且落地监听器就绪 → ok（含目标）；
+    /// 其余（connecting / reconnecting / unsupported / connected 但落地监听器未就绪）
+    /// → 不 ok 并给出排查建议，使 `chrome-host doctor` 能报出隧道故障
     fn check_remote_access(&self) -> HealthCheck {
         let st = self.tunnel.status();
         if !st.enabled {
@@ -238,6 +238,16 @@ impl HealthService {
             };
         }
         match st.state.as_str() {
+            "connected" if !st.landing_ready => HealthCheck {
+                name: "remote_access".into(),
+                ok: false,
+                detail: format!(
+                    "隧道已连接，但本机落地监听器 {LOCAL_LANDING_PORT} 未就绪（被占用或尚未启动）",
+                ),
+                suggestion: Some(format!(
+                    "检查本机端口 {LOCAL_LANDING_PORT} 是否被其它进程占用，释放后重启应用"
+                )),
+            },
             "connected" => HealthCheck {
                 name: "remote_access".into(),
                 ok: true,
@@ -246,6 +256,12 @@ impl HealthService {
                     st.target
                 ),
                 suggestion: None,
+            },
+            "unsupported" => HealthCheck {
+                name: "remote_access".into(),
+                ok: false,
+                detail: st.last_error.unwrap_or_else(|| "当前平台不支持远程接入隧道".into()),
+                suggestion: Some("远程接入隧道当前仅支持 macOS/Linux 主机".into()),
             },
             state => HealthCheck {
                 name: "remote_access".into(),
@@ -455,5 +471,52 @@ mod tests {
 
         std::fs::write(svc.paths.host_id_file(), "").unwrap();
         assert_eq!(svc.snapshot().host_id, None, "文件被清空 → None，不缓存旧值");
+    }
+
+    /// 远程接入 health 判定：enabled=false 恒 ok；connected 但落地监听器未就绪 → 不 ok
+    /// （detail 点名 17891）；unsupported → 不 ok 且 suggestion 点明平台限制。
+    /// 状态由 force_state_for_test 直接写入（supervise 需 tauri runtime，此处只测判定分支）
+    #[test]
+    fn remote_access_check_covers_landing_and_unsupported() {
+        let ghost = std::env::temp_dir()
+            .join(format!("cem-health-ra-{}", uuid::Uuid::new_v4()))
+            .join("chrome");
+        let (svc, _pool) = setup(Arc::new(ChromeLocator::with_candidates_for_test(&[ghost])));
+        let tunnel = &svc.tunnel;
+        let remote = |svc: &HealthService| {
+            svc.snapshot().checks.into_iter().find(|c| c.name == "remote_access").unwrap()
+        };
+
+        // 未启用：恒 ok（先判 enabled，再判 state——disabled 态的 connected 残留不影响）
+        tunnel.force_state_for_test("connected", None);
+        assert!(remote(&svc).ok, "未启用 → ok");
+
+        // enabled + connected + 落地就绪 → ok
+        tunnel.force_enabled_for_test("user@example.com");
+        tunnel.set_landing_ready(true);
+        let c = remote(&svc);
+        assert!(c.ok, "connected + landing_ready → ok: {c:?}");
+        assert!(c.detail.contains("user@example.com"));
+
+        // enabled + connected + 落地未就绪 → 不 ok，detail 点名端口
+        tunnel.set_landing_ready(false);
+        let c = remote(&svc);
+        assert!(!c.ok, "connected 但落地未就绪 → 不 ok: {c:?}");
+        assert!(c.detail.contains("17891"), "{c:?}");
+        assert!(c.suggestion.is_some());
+
+        // unsupported → 不 ok，suggestion 点明平台限制
+        tunnel.force_state_for_test(
+            "unsupported",
+            Some("当前平台不支持远程接入隧道（仅 macOS/Linux 主机）".into()),
+        );
+        let c = remote(&svc);
+        assert!(!c.ok && c.detail.contains("不支持"), "{c:?}");
+        assert!(c.suggestion.as_deref().unwrap().contains("macOS/Linux"), "{c:?}");
+
+        // 其余状态仍走原分支
+        tunnel.force_state_for_test("reconnecting", Some("ssh 启动失败".into()));
+        let c = remote(&svc);
+        assert!(!c.ok && c.detail.contains("ssh 启动失败"), "{c:?}");
     }
 }

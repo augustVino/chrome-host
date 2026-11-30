@@ -685,10 +685,14 @@ curl -N http://127.0.0.1:17890/api/v1/events      # 挂住订阅（-N 禁用缓�
 
 | 端点 | 说明 |
 |---|---|
-| `GET /api/v1/remote-access/status` | 隧道实时状态：`{ enabled, target, state: disabled/connecting/connected/reconnecting, lastError, since, pid, restarts }` |
+| `GET /api/v1/remote-access/status` | 隧道实时状态：`{ enabled, target, state: disabled/connecting/connected/reconnecting/unsupported, lastError, since, pid, restarts, landingReady }`。`unsupported` = 主机平台不支持隧道（Windows，不 spawn 不重试）；`landingReady=false` 且 `connected` = 本机 17891 落地监听器未就绪（被占用），远端流量不会到达本应用 |
 | `POST /api/v1/remote-access/token` | 轮换访问令牌（旧令牌立即失效；同时清空全部活跃 CDP 会话） |
 | `POST /api/v1/instances/{id}/cdp/sessions` | 发放 CDP 会话（见 Instances 节） |
-| `GET /cdp/{ins}/{sid}/json*`、`WS /cdp/{ins}/{sid}/devtools/*` | CDP 会话代理（白名单端点；变更类不代理） |
+| `GET /cdp/{ins}/{sid}/json*`、`WS /cdp/{ins}/{sid}/devtools/*` | CDP 会话代理（白名单端点；变更类不代理。`devtools/` 路径段含空段/`.`/`..`/`%` 一律 400） |
+
+主机平台：隧道守尸包裹依赖 `/bin/sh` + socketpair + 进程组，**仅 macOS / Linux 主机**可开启远程接入（Windows 主机 `PUT settings remoteAccessEnabled=true` → 400 `REMOTE_ACCESS_UNSUPPORTED`；数据目录迁移带来的已开启状态在 status 中如实报 `unsupported`）。云桌面 / 远程机器侧平台不限。
+
+安全边界注意：实例自身的 CDP 端口（`--remote-debugging-port`，带 `--remote-allow-origins=*`）仅绑本机回环，但对**本机进程与网页不设防**——远程接入的 Bearer / 会话 key 保护的是 17890/17891 这一层，不覆盖本机直连实例 CDP。
 
 远程探活三态（CLI 退出码）：连接拒绝 = 隧道断或应用停（exit 8）；`401 UNAUTHORIZED` = **隧道与应用均在线**、仅凭证问题（CLI exit 10）；正常 = exit 0。
 
@@ -708,6 +712,7 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 400 | `INVALID_REQUEST` | 请求体校验失败（含非代理端点访问 `/cdp/*`） |
 | 400 | `HOSTS_SOURCE_INVALID` | hosts 配置非法：`hostsSourceType` 非 local/remote、remote 源缺 url / url 非法、local 源调用 refresh |
 | 400 | `REMOTE_ACCESS_TARGET_INVALID` | 开启远程接入时 SSH 目标缺失/非法（含空白、`-` 开头、超长；已开启时置空） |
+| 400 | `REMOTE_ACCESS_UNSUPPORTED` | 主机平台不支持远程接入隧道（Windows 主机开启 `remoteAccessEnabled=true`；隧道仅支持 macOS / Linux 主机） |
 | 400 | `EXTENSION_CONFIG_INVALID` | 扩展配置写入非法（非 configFile 扩展 / 非 JSON 对象 / >64KB） |
 | 400 | `CHROME_PATH_INVALID` | Settings `chromePath` 指向的文件不存在或是目录 |
 | 400 | `UPSTREAM_PROXY_INVALID` | Settings `upstreamProxy` 非 http/socks5、缺主机、端口 0、带路径/查询串或账号密码；回环上游指向运行中实例的代理端口（会形成回环） |

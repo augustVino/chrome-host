@@ -596,11 +596,27 @@ export default function SettingsPage() {
                 <span className="size-2 shrink-0 rounded-full bg-status-stopped" />
                 <span className="text-ink-3">未启用</span>
               </>
-            ) : remoteStatus.state === 'connected' ? (
+            ) : remoteStatus.state === 'unsupported' ? (
+              // 非 unix 主机：后端不 spawn 不重试，红点 + 原因（不再落入「重连中」分支）
               <>
-                <span className="size-2 shrink-0 rounded-full bg-status-running" />
-                <span className="text-run-text">已连接 {remoteStatus.target}</span>
+                <span className="size-2 shrink-0 rounded-full bg-status-error" />
+                <span className="truncate text-status-error" title={remoteStatus.lastError ?? undefined}>
+                  {remoteStatus.lastError ?? '当前平台不支持远程接入隧道'}
+                </span>
               </>
+            ) : remoteStatus.state === 'connected' ? (
+              // connected 但本机落地监听器未就绪（17891 被占/尚未启动）：远端流量到不了本应用，黄点提示
+              remoteStatus.landingReady === false ? (
+                <>
+                  <span className="size-2 shrink-0 rounded-full bg-status-starting" />
+                  <span className="text-ink-2">已连接 {remoteStatus.target}，但本机落地监听器未就绪</span>
+                </>
+              ) : (
+                <>
+                  <span className="size-2 shrink-0 rounded-full bg-status-running" />
+                  <span className="text-run-text">已连接 {remoteStatus.target}</span>
+                </>
+              )
             ) : (
               <>
                 <span className="size-2 shrink-0 animate-pulse rounded-full bg-status-starting" />

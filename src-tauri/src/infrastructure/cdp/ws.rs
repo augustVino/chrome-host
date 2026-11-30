@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -74,10 +74,17 @@ impl Drop for RawPendingGuard {
 }
 
 /// 一次性 CDP 命令连接（可共享：`Arc<CdpConnection>` 直接发命令，无锁包裹）。
+///
+/// 生命周期：最后一个引用 drop 时发送 Close 帧并取消 reader 任务，底层
+/// `WebSocketStream`（`split()` 的 `BiLock` Arc，两个半部都 drop 才释放）随即释放——
+/// 否则 browser 级 WS 上 Chrome 持续推送 `Target.*` 事件，`read.next()` 永不返回 None，
+/// 每次短连接都会泄漏 1 条 TCP/WS 连接 + 1 个 tokio 任务直到实例退出。
 pub struct CdpConnection {
     /// 写半部短锁：只覆盖「写一帧」，不等响应——若把等响应也留在锁内，
     /// in-flight 长命令会重新串行化整条连接。
     write: tokio::sync::Mutex<SplitSink<WsStream, tokio_tungstenite::tungstenite::Message>>,
+    /// reader 任务句柄：Drop 时 abort（取消即 drop `SplitStream`，见 [`CdpConnection::drop`]）
+    reader: tokio::task::JoinHandle<()>,
     next_id: AtomicU64,
     pending: Pending,
     /// raw 响应表（send_raw 路径）：reader 优先于此表路由 id 帧
@@ -137,9 +144,10 @@ impl CdpConnection {
         let (write, read) = ws.split();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let raw_pending: RawPending = Arc::new(Mutex::new(HashMap::new()));
-        tokio::spawn(reader_loop(read, Arc::clone(&pending), Arc::clone(&raw_pending), events));
+        let reader = tokio::spawn(reader_loop(read, Arc::clone(&pending), Arc::clone(&raw_pending), events));
         Ok(Self {
             write: tokio::sync::Mutex::new(write),
+            reader,
             next_id: AtomicU64::new(0),
             pending,
             raw_pending,
@@ -283,6 +291,25 @@ impl CdpConnection {
     }
 }
 
+/// Drop 约束（硬性，改动前先读）：**全程非阻塞、不 await、不重入任何 `std::sync::Mutex`**。
+/// 最后一个 `Arc<CdpConnection>` 的 drop 点可能在 `std::sync::Mutex` 守卫内执行
+/// （diagnostics_service 的 `*watched.conn.lock().unwrap() = None`），此处一旦阻塞/await
+/// 或再拿同把 std 锁就是死锁。因此：Close 帧用 `now_or_never()` 尽力而为（写缓冲满则放弃，
+/// abort 后 TCP 关闭对端同样能感知）；`abort()` 只是同步打标记，任务在下一个 yield 点才取消。
+///
+/// 语义：reader 被 abort 时不走末尾的 pending drain，pending 表随任务 drop → oneshot sender
+/// drop → 在途等待者收到 `RecvError` → `send` 返回「CDP 连接在命令完成前关闭」。`send` 借 `&self`，
+/// 有在途命令时 Arc 计数 > 0、Drop 不会触发，两者一致。
+impl Drop for CdpConnection {
+    fn drop(&mut self) {
+        // 写半部可能被在途 send 持有（不可能：见上），try_lock 失败即跳过 Close
+        if let Some(mut write) = self.write.try_lock().ok() {
+            let _ = SinkExt::close(&mut *write).now_or_never();
+        }
+        self.reader.abort();
+    }
+}
+
 /// 读循环：响应（带 id）路由回 pending 等待者；事件（无 id）——短连接无消费方
 /// 丢弃，常驻连接透传给事件通道。事件通道随 reader 结束而 drop，
 /// 消费侧 recv 返回 None 即连接已死的信号。
@@ -360,8 +387,9 @@ fn fast_id_probe(text: &str) -> Option<u64> {
         return None;
     }
     // serde_json 序列化的帧文本格式固定：{"id":N,...}（payload 由本模块构造）。
-    // 扫描前 32 字符内 "id": 后的十进制数
-    let head = &text[..text.len().min(32)];
+    // 扫描前 32 字节内 "id": 后的十进制数。切片起点取 ≤32 内最大的字符边界
+    //（前 32 字节含多字节字符时裸 `[..32]` 会 panic，杀死 reader 并让在途命令挂到超时）
+    let head = &text[..(0..=text.len().min(32)).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0)];
     let pos = head.find("\"id\":")?;
     let rest = &head[pos + 5..];
     let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
@@ -431,6 +459,80 @@ mod tests {
             .unwrap();
         assert_eq!(out["hello"], "world");
         assert_eq!(out["n"], 42);
+    }
+
+    /// fast_id_probe 的 head 切片必须落在字符边界：前 32 字节含多字节字符时
+    /// 旧实现 `&text[..32]` panic，会杀死 reader 并让在途命令挂到超时。
+    /// 样本枚举前缀长度找「32 落在字符中间」的输入，断言不 panic 且 id 解析正确
+    #[test]
+    fn fast_id_probe_never_splits_multibyte_char() {
+        // 前缀 `{"id":1,"result":{"k":"` 为 ASCII，后续填多字节；32 字节处落在字符内部即命中 panic 样本
+        let prefix = "{\"id\":1,\"result\":{\"k\":\"";
+        let mut hit_split = false;
+        for pad in 0..prefix.len() {
+            let text = format!("{}{}", &prefix[..pad], "中".repeat(40));
+            if text.len() > 32 && !text.is_char_boundary(32) {
+                hit_split = true;
+            }
+            let id = fast_id_probe(&text);
+            if prefix[..pad].contains("\"id\":") {
+                // id 后尚未跟数字（截断在冒号后）→ None；至少完整 `{"id":1` 才能解析
+                if pad >= 7 {
+                    assert_eq!(id, Some(1), "pad={pad}");
+                }
+            }
+        }
+        assert!(hit_split, "样本集应覆盖「32 字节落在多字节字符内部」的情形");
+        // 正常形态回归
+        assert_eq!(fast_id_probe("{\"id\":1,\"result\":{}}"), Some(1));
+        assert_eq!(fast_id_probe("{\"method\":\"X\"}"), None);
+        assert_eq!(fast_id_probe("{}"), None);
+    }
+
+    /// 短连接生命周期回归：`CdpConnection` drop 后应向对端发送 Close 并取消 reader，
+    /// mock 服务端观察到连接关闭（recv 返回 None 或 Close）——不再泄漏到实例退出。
+    /// abort 是异步取消，用 timeout(1s) 等待而非即时断言
+    #[tokio::test]
+    async fn drop_closes_connection_and_cancels_reader() {
+        // mock：回显命令；连接关闭（Close 帧 / TCP 断开）时通过 oneshot 通知测试侧
+        async fn closing_socket(mut socket: WebSocket, closed: oneshot::Sender<()>) {
+            while let Some(Ok(msg)) = socket.recv().await {
+                let Message::Text(text) = msg else { break };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                let Some(id) = v.get("id").and_then(|x| x.as_u64()) else { continue };
+                let _ = socket
+                    .send(Message::Text(json!({ "id": id, "result": v["params"] }).to_string().into()))
+                    .await;
+            }
+            let _ = closed.send(());
+        }
+        let tx_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<oneshot::Sender<()>>));
+        let handler_slot = tx_slot.clone();
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let tx_slot = handler_slot.clone();
+                async move {
+                    let tx = std::mem::replace(&mut *tx_slot.lock().unwrap(), None).unwrap();
+                    ws.on_upgrade(move |s| closing_socket(s, tx))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("ws://127.0.0.1:{}/ws", addr.port());
+
+        let (tx, rx) = oneshot::channel();
+        *tx_slot.lock().unwrap() = Some(tx);
+        let conn = CdpConnection::connect_ws(&url, DEFAULT_TIMEOUT).await.unwrap();
+        let out: Value = conn.send("Echo.ok", json!({ "n": 1 }), None).await.unwrap();
+        assert_eq!(out["n"], 1, "关闭前命令正常");
+        drop(conn);
+        tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .expect("drop 后 1s 内 mock 应观察到连接关闭（Close 帧或 TCP 关闭）")
+            .unwrap();
     }
 
     #[tokio::test]

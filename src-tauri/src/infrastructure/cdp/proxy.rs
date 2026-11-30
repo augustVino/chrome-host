@@ -30,13 +30,24 @@ pub enum ProxyKind {
 }
 
 /// 分类 `/cdp/{ins}/{sid}/` 之后的路径段。`rest` 为 axum 通配捕获（无前导 /）。
+/// `devtools/` 分支按段校验：任一段为空 / `.` / `..` / 含 `%` → 拒绝——否则
+/// `devtools/../../json/close/<id>` 经 `url` crate 规范化后会直达 Chrome 变更类端点
+/// （`%2e` 变体同样含 `%`，axum 已 percent-decode 一层，双重编码后残留的 `%2e` 亦被拦）。
+/// DevTools 路径段只可能是 `page|browser` 与 hex id，无需百分号编码，白名单不会误拒。
 pub fn classify_proxy_path(rest: &str) -> ProxyKind {
     let r = rest.trim_start_matches('/');
     match r {
         "json" => ProxyKind::Json,
         "json/list" => ProxyKind::JsonList,
         "json/version" => ProxyKind::JsonVersion,
-        _ if r.starts_with("devtools/") => ProxyKind::DevToolsWs(format!("/{r}")),
+        _ if r.starts_with("devtools/") => {
+            let sane = r.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != ".." && !seg.contains('%'));
+            if sane {
+                ProxyKind::DevToolsWs(format!("/{r}"))
+            } else {
+                ProxyKind::Rejected
+            }
+        }
         _ => ProxyKind::Rejected,
     }
 }
@@ -210,6 +221,15 @@ mod tests {
         assert_eq!(classify_proxy_path("json/close/ABC"), ProxyKind::Rejected);
         assert_eq!(classify_proxy_path("json/protocol"), ProxyKind::Rejected);
         assert_eq!(classify_proxy_path(""), ProxyKind::Rejected);
+        // devtools/ 前缀下的穿越 / 编码变体 / 空段一律拒绝（url crate 会规范化 dot-segments，
+        // 否则 `devtools/../../json/close/X` 直达 Chrome 变更类端点）
+        assert_eq!(classify_proxy_path("devtools/../../json/close/X"), ProxyKind::Rejected);
+        assert_eq!(classify_proxy_path("devtools/page/%2e%2e/x"), ProxyKind::Rejected);
+        assert_eq!(classify_proxy_path("devtools//page/X"), ProxyKind::Rejected, "空段");
+        assert_eq!(classify_proxy_path("devtools/page/X/"), ProxyKind::Rejected, "尾空段");
+        assert_eq!(classify_proxy_path("devtools/./page/X"), ProxyKind::Rejected);
+        assert_eq!(classify_proxy_path("devtools/page/../browser/X"), ProxyKind::Rejected);
+        assert_eq!(classify_proxy_path("devtools/page/%2E%2E/x"), ProxyKind::Rejected, "大小写变体");
     }
 
     #[test]

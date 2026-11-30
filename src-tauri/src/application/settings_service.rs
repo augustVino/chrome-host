@@ -190,6 +190,16 @@ impl SettingsService {
             self.set_str(KEY_UPSTREAM_PROXY, &raw)?;
         }
         // ---- 远程接入：前置校验 → 写入（顺序保证失败时不落半套状态）----
+        // 非 unix 主机无法运行守尸包裹（/bin/sh + socketpair + 进程组）：开启一律拒绝，
+        // 而不是让 supervise 进入无限重连。已开启（数据目录迁移）时改 target 不受影响
+        #[cfg(not(unix))]
+        if remote_access_enabled == Some(true) {
+            return Err(AppError::business(
+                400,
+                "REMOTE_ACCESS_UNSUPPORTED",
+                "当前平台不支持远程接入隧道（仅 macOS/Linux 主机）",
+            ));
+        }
         let incoming_target = remote_access_ssh_target
             .as_deref()
             .map(validate_ssh_target)

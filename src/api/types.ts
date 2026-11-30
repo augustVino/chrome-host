@@ -132,13 +132,16 @@ export interface AppSettings {
 export interface RemoteAccessStatus {
   enabled: boolean;
   target: string;
-  state: 'disabled' | 'connecting' | 'connected' | 'reconnecting';
+  /** unsupported：非 unix 主机（Windows）不支持隧道，不 spawn 不重试 */
+  state: 'disabled' | 'connecting' | 'connected' | 'reconnecting' | 'unsupported';
   lastError: string | null;
   /** 进入当前状态的时刻（epoch ms） */
   since: number;
   pid: number | null;
-  /** 重连次数（本次 enabled 会话累计） */
+  /** 重连次数（本次 enabled 会话累计；关闭再开启归零） */
   restarts: number;
+  /** 本机落地监听器 17891 是否就绪：connected 但为 false 时远端流量不会到达本应用 */
+  landingReady: boolean;
 }
 
 /** Login Profiles 页行 */
