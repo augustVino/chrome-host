@@ -134,7 +134,7 @@ struct SetKeepAliveArgs {
 #[serde(rename_all = "camelCase")]
 struct ActivityArgs {
     environment_id: String,
-    #[schemars(description = "返回条数，默认 50")]
+    #[schemars(description = "返回条数，默认 50，有效范围 1–200（超出被钳制）")]
     limit: Option<i64>,
 }
 
@@ -831,7 +831,14 @@ impl ChromeHostMcp {
     /// create_instance 的前置判断：未找到系统 Chrome 时实例创建会失败（KERNEL_NOT_READY）
     #[tool(description = "查询浏览器内核状态（系统 Google Chrome 是否可定位：版本/路径/来源）")]
     async fn kernel_status(&self) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| Ok(self.state.chrome.status()))
+        // status() 阻塞（fork --version），移出 tokio worker；JoinError → INTERNAL_ERROR 语义
+        let chrome = self.state.chrome.clone();
+        run(|| async move {
+            tokio::task::spawn_blocking(move || chrome.status())
+                .await
+                .map_err(|e| AppError::internal(format!("内核状态探测任务异常终止: {e}")))
+        })
+        .await
     }
 
     // ── 环境 ────────────────────────────────────────────────────────────
@@ -871,12 +878,8 @@ impl ChromeHostMcp {
                 .instance_service
                 .update_hosts_runtime(&a.environment_id, &rules)
                 .await;
-            Ok(serde_json::json!({
-                "environmentId": env.id,
-                "rules": rules.len(),
-                "updatedInstances": rt.updated,
-                "skippedInstances": rt.skipped,
-            }))
+            // 与 REST handler 共用同一响应组装（api 层纯函数），不手拼第二份 JSON
+            Ok(super::environments::refresh_hosts_response(&env, &rules, &rt))
         })
         .await
     }
@@ -1200,7 +1203,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "注册用户扩展（服务端读 manifest 提取元数据；注册后对新启动实例生效）。安全边界：只接受显式注册，无按任意路径加载"
+        description = "注册用户扩展（服务端读 manifest 提取元数据；注册后对新启动实例生效）。path 须为绝对路径；内置目录 → 400 INVALID_REQUEST；同目录已注册（含已禁用行）→ 409 EXTENSION_ALREADY_EXISTS。安全边界：只接受显式注册，无按任意路径加载"
     )]
     async fn register_extension(
         &self,
@@ -1232,7 +1235,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "读取扩展运行时配置（可选 environmentId，省略 = 全局默认；未配置 → config: null）。仅声明 configFile 的 system 扩展可配置（list_extensions 的 configurable 字段）"
+        description = "读取扩展运行时配置（可选 environmentId，省略 = 全局默认；未配置 → config: null；未知 environmentId → 404）。仅内置 system 扩展且声明 configFile 才可配置——当前内置扩展均未声明，暂无任何扩展可配置；用户注册的扩展为 Direct Mode，configurable 恒为 false（list_extensions 的 configurable 字段）"
     )]
     async fn get_extension_config(
         &self,
@@ -1246,7 +1249,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "写入扩展运行时配置（整体覆盖；可选 environmentId 省略 = 全局默认；对新启动实例生效）。body 即扩展自定义 JSON 对象，语法参考 list_extensions 透出的 configDocsUrl；非法（非对象 / 超 64KB / 扩展不可配置）→ 400 EXTENSION_CONFIG_INVALID"
+        description = "写入扩展运行时配置（整体覆盖；可选 environmentId 省略 = 全局默认；对新启动实例生效）。config 即扩展自定义 JSON 对象，语法参考 list_extensions 透出的 configDocsUrl。仅内置 system 扩展且声明 configFile 才可配置——当前内置扩展均未声明，暂无任何扩展可配置；用户注册的扩展为 Direct Mode。非法（非对象 / 超 64KB / 扩展不可配置）→ 400 EXTENSION_CONFIG_INVALID"
     )]
     async fn set_extension_config(
         &self,

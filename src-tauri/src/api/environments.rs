@@ -3,10 +3,30 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde_json::json;
 
-use crate::domain::environment::{CreateEnvironmentInput, UpdateEnvironmentInput};
+use crate::application::instance_service::HostsRuntimeUpdate;
+use crate::domain::environment::{CreateEnvironmentInput, Environment, UpdateEnvironmentInput};
+use crate::domain::hosts::HostRules;
 use crate::error::AppError;
 
 use super::server::ApiState;
+
+/// `POST /environments/{id}/hosts/refresh` 的响应体（REST handler 与 MCP `refresh_hosts`
+/// 共用，避免两处手拼 JSON 漂移）：
+/// - `rules`：本次解析出的 hosts 规则条数
+/// - `updatedInstances`：规则表被替换的存活实例 id（未运行的不在内，下次 start 现拉）
+/// - `skippedInstances`：存活但没有代理的实例（启动时环境没有 hosts）——新规则对它们不生效
+pub(crate) fn refresh_hosts_response(
+    env: &Environment,
+    rules: &HostRules,
+    rt: &HostsRuntimeUpdate,
+) -> serde_json::Value {
+    json!({
+        "environmentId": env.id,
+        "rules": rules.len(),
+        "updatedInstances": rt.updated,
+        "skippedInstances": rt.skipped,
+    })
+}
 
 /// POST /api/v1/environments
 pub async fn create(
@@ -58,12 +78,7 @@ pub async fn refresh_hosts(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let (env, rules) = state.env_service.refresh_hosts(&id).await?;
     let rt = state.instance_service.update_hosts_runtime(&id, &rules).await;
-    Ok(Json(json!({
-        "environmentId": env.id,
-        "rules": rules.len(),
-        "updatedInstances": rt.updated,
-        "skippedInstances": rt.skipped,
-    })))
+    Ok(Json(refresh_hosts_response(&env, &rules, &rt)))
 }
 
 /// GET /api/v1/environments/{id}/status

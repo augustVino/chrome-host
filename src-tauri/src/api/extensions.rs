@@ -1,3 +1,4 @@
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::Deserialize;
@@ -84,13 +85,26 @@ pub async fn get_config(
 
 /// PUT /api/v1/extensions/:id/config?environmentId=：body 即配置 JSON 对象（整体覆盖）。
 /// 仅声明 configFile 的 system 物化扩展可配置（否则 400 EXTENSION_CONFIG_INVALID）；
-/// 体 ≤64KB。对新启动实例生效。
+/// 体 ≤64KB（路由级 DefaultBodyLimit 与此处判长双保险：超限走统一 ErrorBody，而非
+/// axum 的 413 纯文本——CLI 据此得到 400 → exit 7 而非 Protocol → exit 1）。
+/// 对新启动实例生效。
 pub async fn put_config(
     State(state): State<ApiState>,
     Path(id): Path<String>,
     Query(q): Query<ConfigQuery>,
-    body: String,
+    body: Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    // 与 service 层 CONFIG_MAX_BYTES 同码同文案（handler 先拦，service 层校验仍保留作兜底）
+    if body.len() > 64 * 1024 {
+        return Err(AppError::business(
+            400,
+            "EXTENSION_CONFIG_INVALID",
+            "配置体超过 64KB 上限",
+        ));
+    }
+    let body = String::from_utf8(body.to_vec()).map_err(|_| {
+        AppError::business(400, "EXTENSION_CONFIG_INVALID", "配置体不是合法 UTF-8 文本")
+    })?;
     state.extension_service.set_config(&id, q.environment_id.as_deref(), &body)?;
     Ok(Json(json!({ "ok": true })))
 }

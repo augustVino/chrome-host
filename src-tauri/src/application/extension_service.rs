@@ -146,10 +146,39 @@ impl ExtensionService {
     }
 
     /// 注册用户扩展：读取 manifest 提取元数据（Direct Mode，只存路径引用）。
-    /// 校验失败 → 400，不产生半注册状态。
+    /// 校验（任一失败 → 4xx，不产生半注册状态）：
+    /// - 须为绝对路径（服务端进程 cwd 与调用方不同，相对路径无法解析）→ 400
+    /// - 内置目录（resources/extensions 下）由 sync 自动注册，无需手动注册 → 400
+    /// - 同一目录（规范化后）已有注册行（无论 enabled/disabled）→ 409
+    ///   `EXTENSION_ALREADY_EXISTS`（message 携带既有 id；CLI 按后缀映射 exit 4）
+    /// 存在目录落库前 canonicalize（消解 `..`/符号链接变体，与 CLI add 对齐），
+    /// 从源头避免同一目录多种写法形成多行
     pub fn register(&self, path: &str) -> Result<Extension, AppError> {
         let dir = PathBuf::from(path);
+        if !dir.is_absolute() {
+            return Err(AppError::invalid_request(format!(
+                "扩展目录须为绝对路径（服务端进程 cwd 与调用方不同，相对路径无法解析）: {path}"
+            )));
+        }
+        // 目录不存在 → read_manifest 的既有 400（文案点名路径）
         let manifest = extension::read_manifest(&dir)?;
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if self.is_bundled_dir(&canonical) {
+            return Err(AppError::invalid_request(format!(
+                "内置扩展无需注册（应用启动时自动发现并注册）: {}",
+                canonical.display()
+            )));
+        }
+        if let Some(existing) = self.find_registered_by_path(&canonical)? {
+            return Err(AppError::conflict(
+                "EXTENSION_ALREADY_EXISTS",
+                format!(
+                    "扩展目录已注册: {}（{}）",
+                    existing.id, existing.source_path
+                ),
+            ));
+        }
+        let source_path = canonical.to_string_lossy().to_string();
         let now = chrono::Utc::now().timestamp_millis();
         let ext = Extension {
             id: format!("ext_{}", uuid::Uuid::new_v4()),
@@ -158,7 +187,7 @@ impl ExtensionService {
             version: manifest.version,
             manifest_version: manifest.manifest_version,
             extension_type: ExtensionType::User,
-            source_path: path.to_string(),
+            source_path,
             enabled: true,
             status: ExtensionStatus::Ready,
             configurable: false,
@@ -167,8 +196,31 @@ impl ExtensionService {
             updated_at: now,
         };
         self.repo.insert(&ext)?;
-        tracing::info!("扩展已注册: {} → {}", ext.name, path);
+        tracing::info!("扩展已注册: {} → {}", ext.name, ext.source_path);
         Ok(self.with_fresh_status(ext))
+    }
+
+    /// 路径是否位于内置扩展目录（`<resource_root>/extensions/`）下。
+    /// 两侧都 canonicalize：dev 模式 resource_root 可能经 `target/debug` 符号链接或
+    /// 含 `..` 形态，与用户传入的规范路径直接做前缀比较会漏判
+    fn is_bundled_dir(&self, canonical: &Path) -> bool {
+        let bundled_root = self.resource_root.join(extension::BUNDLED_EXTENSIONS_DIR);
+        let bundled_root = bundled_root.canonicalize().unwrap_or(bundled_root);
+        canonical.starts_with(&bundled_root)
+    }
+
+    /// 注册表内是否已有同一目录（规范化后）的行。已落库的旧行可能是相对/带 `..`
+    /// 的原串（canonicalize 前的历史数据）：目录仍存在则 canonicalize 比对，
+    /// 否则回退原串比较
+    fn find_registered_by_path(&self, canonical: &Path) -> Result<Option<Extension>, AppError> {
+        for row in self.repo.list()? {
+            let registered = Path::new(&row.source_path);
+            let registered = registered.canonicalize().unwrap_or_else(|_| registered.to_path_buf());
+            if registered == canonical {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
     }
 
     pub fn list(&self) -> Result<Vec<Extension>, AppError> {
@@ -318,13 +370,18 @@ impl ExtensionService {
         }
     }
 
-    /// 读取扩展运行时配置（environmentId 缺省 = 全局默认行；未配置 → null）
+    /// 读取扩展运行时配置（environmentId 缺省 = 全局默认行；未配置 → null）。
+    /// 未知 environmentId → 404（与 set_config 同款：拼写错误立即暴露，而不是返回
+    /// `config: null` 让调用方误以为「该环境未配置」）
     pub fn get_config(
         &self,
         extension_id: &str,
         environment_id: Option<&str>,
     ) -> Result<serde_json::Value, AppError> {
         let env_key = self.config_scope(extension_id, environment_id)?;
+        if let Some(env) = environment_id {
+            self.envs.get(env)?;
+        }
         let config = self
             .config_repo
             .get(&env_key, extension_id)?
@@ -442,6 +499,8 @@ mod tests {
         settings: Arc<SettingsService>,
         templates: PathBuf,
         config_repo: Arc<ExtensionConfigRepository>,
+        /// 用户扩展目录的父目录（不能在 resource_root/extensions 下，否则被判为内置目录）
+        user_root: PathBuf,
     }
 
     fn setup() -> Ctx {
@@ -493,7 +552,7 @@ mod tests {
             dir.clone(),
             dir.join("templates"),
         );
-        Ctx { svc, settings, templates, config_repo }
+        Ctx { svc, settings, templates, config_repo, user_root: dir.clone() }
     }
 
     fn sample_ins(env_id: &str) -> Instance {
@@ -620,13 +679,13 @@ mod tests {
         let err = ctx.svc.register("/nonexistent/dir").unwrap_err();
         assert_eq!(err.status(), 400, "目录不存在 → 400");
 
-        let bad = ctx.templates.parent().unwrap().join("bad-ext");
+        let bad = ctx.user_root.join("bad-ext");
         std::fs::create_dir_all(&bad).unwrap();
         std::fs::write(bad.join("manifest.json"), "not-json").unwrap();
         let err = ctx.svc.register(bad.to_str().unwrap()).unwrap_err();
         assert_eq!(err.status(), 400, "manifest 非法 → 400");
 
-        let good = ctx.templates.parent().unwrap().join("good-ext");
+        let good = ctx.user_root.join("good-ext");
         write_user_ext(&good, "My Ext");
         let ext = ctx.svc.register(good.to_str().unwrap()).unwrap();
         assert_eq!(ext.name, "My Ext");
@@ -635,10 +694,54 @@ mod tests {
         assert_eq!(ext.status, ExtensionStatus::Ready);
     }
 
+    /// register 查重与路径校验（F-I-01 / F-I-07）：
+    /// - 相对路径 → 400 且文案含「绝对路径」（服务端 cwd 与调用方不同）
+    /// - 同目录二次 register → 409 EXTENSION_ALREADY_EXISTS（message 携带既有 id）；
+    ///   禁用行同样算已注册；`..`/多余分隔符变体经 canonicalize 后也识别为同目录
+    /// - 内置目录（resource_root/extensions 下）→ 400「内置扩展无需注册」
+    /// - 落库路径为规范化的绝对路径
+    #[test]
+    fn register_rejects_relative_duplicate_and_bundled() {
+        let ctx = setup();
+
+        // 相对路径
+        let err = ctx.svc.register("./relative-ext").unwrap_err();
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "INVALID_REQUEST");
+        assert!(err.to_string().contains("绝对路径"), "{}", err);
+
+        // 同目录二次
+        let good = ctx.user_root.join("good-ext");
+        write_user_ext(&good, "My Ext");
+        let first = ctx.svc.register(good.to_str().unwrap()).unwrap();
+        let err = ctx.svc.register(good.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.status(), 409);
+        assert_eq!(err.code(), "EXTENSION_ALREADY_EXISTS", "命中 CLI *_ALREADY_EXISTS → exit 4");
+        assert!(err.to_string().contains(&first.id), "message 携带既有 id: {err}");
+
+        // `..` 变体 + 禁用行同样命中
+        ctx.svc.set_enabled(&first.id, false).unwrap();
+        let variant = good.join("..").join("good-ext");
+        let err = ctx.svc.register(variant.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.status(), 409, "canonicalize 后同目录: {err}");
+
+        // 落库为规范路径（macOS temp_dir 是 /var → /private/var 符号链接，canonicalize 会展开）
+        let stored = ctx.svc.repo.get(&first.id).unwrap().source_path;
+        assert_eq!(stored, good.canonicalize().unwrap().to_string_lossy(), "source_path 规范化存储");
+        assert_eq!(ctx.svc.repo.list().unwrap().len(), 1, "重复注册不产生新行");
+
+        // 内置目录：sync 后对 system 行同目录 register → 400
+        ctx.svc.sync_system_extensions_with(TPL_LIST).unwrap();
+        let err = ctx.svc.register(ctx.templates.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.status(), 400, "内置扩展无需注册");
+        assert_eq!(err.code(), "INVALID_REQUEST");
+        assert!(err.to_string().contains("内置"), "{}", err);
+    }
+
     #[test]
     fn status_refreshes_lazily_and_delete_keeps_source() {
         let ctx = setup();
-        let good = ctx.templates.parent().unwrap().join("good-ext");
+        let good = ctx.user_root.join("good-ext");
         write_user_ext(&good, "My Ext");
         let ext = ctx.svc.register(good.to_str().unwrap()).unwrap();
 
@@ -677,9 +780,9 @@ mod tests {
             .unwrap()
             .id;
 
-        let on = ctx.templates.parent().unwrap().join("ext-on");
-        let off = ctx.templates.parent().unwrap().join("ext-off");
-        let broken = ctx.templates.parent().unwrap().join("ext-broken");
+        let on = ctx.user_root.join("ext-on");
+        let off = ctx.user_root.join("ext-off");
+        let broken = ctx.user_root.join("ext-broken");
         write_user_ext(&on, "On");
         write_user_ext(&off, "Off");
         write_user_ext(&broken, "Broken");
@@ -788,7 +891,7 @@ mod tests {
         assert_eq!(err.status(), 400);
         assert_eq!(err.code(), "EXTENSION_CONFIG_INVALID");
         // user 扩展不可配置
-        let good = ctx.templates.parent().unwrap().join("good-ext");
+        let good = ctx.user_root.join("good-ext");
         write_user_ext(&good, "My Ext");
         let user_ext = ctx.svc.register(good.to_str().unwrap()).unwrap();
         let err = ctx.svc.set_config(&user_ext.id, None, "{}").unwrap_err();
@@ -797,6 +900,17 @@ mod tests {
         let err = ctx.svc.set_config(&static_id, Some("env_missing"), "{}").unwrap_err();
         assert_eq!(err.status(), 404);
         assert_eq!(err.code(), "ENVIRONMENT_NOT_FOUND");
+        // GET 同样校验（F-I-08）：未知 env → 404，而不是 200 + config:null
+        // （否则 Agent 无法区分「该环境未配置」与「该环境不存在」）
+        let err = ctx.svc.get_config(&static_id, Some("env_missing")).unwrap_err();
+        assert_eq!(err.status(), 404, "GET 未知 env → 404");
+        assert_eq!(err.code(), "ENVIRONMENT_NOT_FOUND");
+        // 已知 env 正常返回（此处 env_test 已配置 {k:b}；未配置的 env 同样 200 + null）
+        assert_eq!(
+            ctx.svc.get_config(&static_id, Some("env_test")).unwrap()["config"],
+            serde_json::json!({"k":"b"}),
+            "已配置的 env 正常返回"
+        );
         // 拒绝后表内无脏数据
         assert_eq!(ctx.config_repo.get("", &env_label_id).unwrap(), None);
     }

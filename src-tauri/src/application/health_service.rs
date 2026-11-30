@@ -14,11 +14,11 @@ use serde::Serialize;
 use crate::domain::extension::ExtensionStatus;
 use crate::infrastructure::db::client::DbPool;
 use crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository;
-use crate::infrastructure::db::repositories::extension_repository::ExtensionRepository;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
 use crate::infrastructure::kernel::ChromeLocator;
 use crate::infrastructure::paths::AppPaths;
 
+use super::extension_service::ExtensionService;
 use super::tunnel::{TunnelService, LOCAL_LANDING_PORT, REMOTE_PORT};
 
 /// 单项检查结果
@@ -64,7 +64,8 @@ pub struct HealthService {
     paths: AppPaths,
     env_repo: Arc<EnvironmentRepository>,
     ins_repo: Arc<InstanceRepository>,
-    extensions: Arc<ExtensionRepository>,
+    /// 经 ExtensionService 而非仓储：status 按目录现状惰性刷新（与 `extension list` / doctor 同口径）
+    extensions: Arc<ExtensionService>,
     app_version: String,
     tunnel: Arc<TunnelService>,
 }
@@ -77,7 +78,7 @@ impl HealthService {
         paths: AppPaths,
         env_repo: Arc<EnvironmentRepository>,
         ins_repo: Arc<InstanceRepository>,
-        extensions: Arc<ExtensionRepository>,
+        extensions: Arc<ExtensionService>,
         app_version: String,
         tunnel: Arc<TunnelService>,
     ) -> Self {
@@ -201,7 +202,8 @@ impl HealthService {
     }
 
     /// 扩展：注册行计数 + 非 ready 状态行计数。
-    /// status 为注册表存储值（惰性刷新属 ExtensionService 职责），此处只读注册表
+    /// status 经 ExtensionService 按目录现状惰性刷新（源目录丢失 → missing、manifest 损坏
+    /// → invalid），与 `extension list` / `doctor` 同口径——直接读注册表会恒为 ready 而漏报
     fn check_extensions(&self) -> HealthCheck {
         match self.extensions.list() {
             Ok(rows) => {
@@ -297,10 +299,14 @@ impl HealthService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::settings_service::SettingsService;
     use crate::domain::environment::Environment;
     use crate::domain::extension::{Extension, ExtensionType};
     use crate::domain::instance::{Instance, InstanceStatus};
     use crate::infrastructure::db::client::init_pool;
+    use crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository;
+    use crate::infrastructure::db::repositories::extension_config_repository::ExtensionConfigRepository;
+    use crate::infrastructure::db::repositories::extension_repository::ExtensionRepository;
     use crate::infrastructure::db::schema::init_schema;
 
     fn sample_env(id: &str) -> Environment {
@@ -358,7 +364,9 @@ mod tests {
     }
 
     /// 公共装配：临时 DB + 临时目录（AppPaths 两目录就绪）+ 指定 ChromeLocator。
-    /// 返回 pool 供测试用例插入数据（DbPool 是 Arc 包装，clone 廉价）
+    /// 返回 pool 供测试用例插入数据（DbPool 是 Arc 包装，clone 廉价）。
+    /// 扩展面经完整 ExtensionService（status 惰性刷新）；resource_root 指向不存在的目录即可
+    /// ——HealthService 不调 sync_system_extensions，不会读它
     fn setup(chrome: Arc<ChromeLocator>) -> (HealthService, DbPool) {
         let dir = std::env::temp_dir().join(format!("cem-health-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -368,13 +376,21 @@ mod tests {
 
         let pool = init_pool(&paths.db_file()).unwrap();
         init_schema(&pool).unwrap();
+        let extension_service = Arc::new(ExtensionService::new(
+            Arc::new(ExtensionRepository::new(pool.clone())),
+            Arc::new(EnvironmentRepository::new(pool.clone())),
+            Arc::new(ExtensionConfigRepository::new(pool.clone())),
+            Arc::new(SettingsService::new(pool.clone())),
+            dir.clone(),
+            dir.join("resources"),
+        ));
         let svc = HealthService::new(
             pool.clone(),
             chrome,
             paths,
             Arc::new(EnvironmentRepository::new(pool.clone())),
             Arc::new(InstanceRepository::new(pool.clone())),
-            Arc::new(ExtensionRepository::new(pool.clone())),
+            extension_service,
             "0.0.0-test".into(),
             Arc::new(TunnelService::with_sink(Arc::new(|_: &str| {}))),
         );
@@ -397,7 +413,8 @@ mod tests {
         }
         let (svc, pool) = setup(Arc::new(ChromeLocator::with_candidates_for_test(&[bin.clone()])));
 
-        // 1 环境 + 2 实例（1 running / 1 stopped）+ 1 扩展
+        // 1 环境 + 2 实例（1 running / 1 stopped）+ 1 扩展（真实目录 + 合法 manifest：
+        // status 经目录现状惰性刷新，指向不存在的路径会被正确报为 missing）
         let envs = EnvironmentRepository::new(pool.clone());
         let instances = InstanceRepository::new(pool.clone());
         let extensions = ExtensionRepository::new(pool.clone());
@@ -408,7 +425,10 @@ mod tests {
         instances
             .insert(&sample_instance("env_1", "ins_stopped", 9334, InstanceStatus::Stopped))
             .unwrap();
-        extensions.insert(&sample_extension("/tmp/ext-a")).unwrap();
+        let ext_dir = svc.paths.root.join("ext-a");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("manifest.json"), r#"{"name":"A"}"#).unwrap();
+        extensions.insert(&sample_extension(ext_dir.to_str().unwrap())).unwrap();
 
         let report = svc.snapshot();
         assert!(report.ok, "全健康场景 report.ok 应为 true: {:?}", report.checks);
@@ -471,6 +491,42 @@ mod tests {
 
         std::fs::write(svc.paths.host_id_file(), "").unwrap();
         assert_eq!(svc.snapshot().host_id, None, "文件被清空 → None，不缓存旧值");
+    }
+
+    /// 注册行 status 经目录现状惰性刷新（F-I-02）：注册后源目录被删 → extensions 项
+    /// ok=false 且 detail 点名「1 个状态非 ready」（直接读注册表会恒为 ready 漏报）；
+    /// manifest 损坏同样被报出；目录恢复后 ok。其余检查不受影响（不短路）
+    #[test]
+    fn extensions_check_refreshes_status_from_filesystem() {
+        let ghost = std::env::temp_dir()
+            .join(format!("cem-health-ext-{}", uuid::Uuid::new_v4()))
+            .join("chrome");
+        let (svc, pool) = setup(Arc::new(ChromeLocator::with_candidates_for_test(&[ghost])));
+
+        // 注册一个临时目录（经仓储插入，与 register 落库形态一致），然后删掉目录
+        let ext_dir = svc.paths.root.join("ext-a");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("manifest.json"), r#"{"name":"A"}"#).unwrap();
+        ExtensionRepository::new(pool.clone()).insert(&sample_extension(ext_dir.to_str().unwrap())).unwrap();
+        let ext_check = |svc: &HealthService| {
+            svc.snapshot().checks.into_iter().find(|c| c.name == "extensions").unwrap()
+        };
+        assert!(ext_check(&svc).ok, "目录在 → ok");
+
+        std::fs::remove_dir_all(&ext_dir).unwrap();
+        let c = ext_check(&svc);
+        assert!(!c.ok, "源目录丢失 → 不 ok（与 extension list 同口径）: {c:?}");
+        assert!(c.detail.contains("1 个状态非 ready"), "{}", c.detail);
+        assert!(!svc.snapshot().ok, "doctor 整体应为不健康");
+
+        // 目录回来但 manifest 坏 → invalid，同样被报出
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("manifest.json"), "{").unwrap();
+        assert!(!ext_check(&svc).ok, "manifest 损坏 → 不 ok");
+
+        // 修复 → ok
+        std::fs::write(ext_dir.join("manifest.json"), r#"{"name":"A"}"#).unwrap();
+        assert!(ext_check(&svc).ok, "修复后 ok");
     }
 
     /// 远程接入 health 判定：enabled=false 恒 ok；connected 但落地监听器未就绪 → 不 ok

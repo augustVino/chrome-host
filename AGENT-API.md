@@ -140,7 +140,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
     "environmentId": "env_...", "targetId": "ins_...", "message": "..." } ]
 ```
 
-`event` 取值：`environment-created/updated/deleted`、`instance-created/started/stopped/deleted`、hosts 解析、快照操作等；`limit` 默认 50。
+`event` 取值：`environment-created/updated/deleted`、`instance-created/started/stopped/deleted`、hosts 解析、快照操作等；`limit` 默认 50，有效范围 1–200（超出被钳制到边界值）。
 
 ### `POST /api/v1/environments/{id}/open` — 快捷创建
 
@@ -567,11 +567,11 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 |---|---|
 | `GET /api/v1/extensions` | 列表 |
 | `GET /api/v1/extensions/{id}` | 详情 |
-| `POST /api/v1/extensions` | 注册：`{ "path": "/abs/path/to/ext" }`（目录须含合法 `manifest.json`，服务端读出元数据；`400` = 目录/manifest 非法） |
+| `POST /api/v1/extensions` | 注册：`{ "path": "/abs/path/to/ext" }`（目录须为绝对路径且含合法 `manifest.json`，服务端读出元数据；`400` = 相对路径 / 目录不存在 / manifest 非法 / 内置目录；同目录已注册（含已禁用行）→ `409 EXTENSION_ALREADY_EXISTS`，message 携带既有 id；落库为规范化路径） |
 | `PATCH /api/v1/extensions/{id}` | `{ "enabled": false }` 启停。system → `403 EXTENSION_SYSTEM_LOCKED` |
 | `DELETE /api/v1/extensions/{id}` | 移除注册项（**不删源文件**）。system → 403 |
-| `GET /api/v1/extensions/{id}/config?environmentId=` | 读运行时配置 → `{ environmentId, config }`（未配置 → `config: null`；省略 query = 全局默认） |
-| `PUT /api/v1/extensions/{id}/config?environmentId=` | 写运行时配置（body 即 JSON 对象，整体覆盖；仅列表中 `configurable: true` 的扩展（0.8.0 内置扩展均不可配置，为用户自注册的物化型扩展预留）；体 ≤64KB；未知 environmentId → 404）。**对新启动实例生效** |
+| `GET /api/v1/extensions/{id}/config?environmentId=` | 读运行时配置 → `{ environmentId, config }`（未配置 → `config: null`；省略 query = 全局默认；未知 environmentId → 404）。仅 `configurable: true` 的扩展可读（见下） |
+| `PUT /api/v1/extensions/{id}/config?environmentId=` | 写运行时配置（body 即 JSON 对象，整体覆盖；体 ≤64KB；未知 environmentId → 404）。**对新启动实例生效**。仅 `configurable: true` 的扩展可写（见下） |
 
 ```json
 { "id": "ext_...", "name": "My Dev Helper", "description": "...", "version": "0.3.1",
@@ -579,7 +579,9 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
   "enabled": true, "status": "ready", "configurable": false, "createdAt": ..., "updatedAt": ... }
 ```
 
-`status` 是读取时按文件系统现状惰性计算的展示值：`ready` / `missing`（目录没了）/ `invalid`（manifest 损坏）；`configurable: true` 仅限声明了 configFile 的内置物化扩展（0.8.0 起内置仅 `environment-label`，无内置可配置扩展；原 net-rules 已退役），这类扩展可经 config 端点按环境写入运行时配置。
+`status` 是读取时按文件系统现状惰性计算的展示值：`ready` / `missing`（目录没了）/ `invalid`（manifest 损坏）。
+
+**config 端点的可用范围（诚实说明）**：仅**内置（system）扩展**可配置，且须在其 `chrome-host.json` 声明 `configFile`；**当前内置扩展均未声明（仅 `environment-label`，配置由全局设置组装），暂无任何扩展可配置**。用户注册的扩展为 Direct Mode（直引源目录，不物化），不支持 `configFile`，`configurable` 恒为 `false`。config 端点为未来内置可配置扩展预留——对现有任何扩展调用都会得到 `400 EXTENSION_CONFIG_INVALID`。
 
 配置形状由扩展自身定义（声明 `configFile` 的物化型扩展把 body 原样写入其 config 文件）；非法 JSON / 非对象 / >64KB → `400 EXTENSION_CONFIG_INVALID`。
 
@@ -668,17 +670,26 @@ curl -N http://127.0.0.1:17890/api/v1/events      # 挂住订阅（-N 禁用缓�
   "version": "0.1.5", "ok": true,
   "checks": [
     { "name": "database", "ok": true, "detail": "SQLite 完整性校验通过（integrity_check: ok）", "suggestion": null },
-    { "name": "kernel", "ok": true, "detail": "Chrome 142.0.7444.60 就绪: /Applications/Google Chrome.app/...", "suggestion": null },
-    { "name": "directories", "ok": true, "detail": "3 个数据目录均存在且可写", "suggestion": null },
-    { "name": "extensions", "ok": true, "detail": "共 4 个扩展注册，0 个状态非 ready", "suggestion": null }
+    { "name": "kernel", "ok": true, "detail": "Google Chrome 142.0.7444.60 就绪: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome（来源：detected）", "suggestion": null },
+    { "name": "directories", "ok": true, "detail": "2 个数据目录均存在且可写", "suggestion": null },
+    { "name": "extensions", "ok": true, "detail": "共 1 个扩展注册，0 个状态非 ready", "suggestion": null },
+    { "name": "remote_access", "ok": true, "detail": "未启用", "suggestion": null }
   ],
-  "counts": { "environments": 2, "instances": 1, "running": 0, "extensions": 4 },
+  "counts": { "environments": 2, "instances": 1, "running": 0, "extensions": 1 },
   "hostId": "6f1c2d8e-3b7a-4c55-9d21-0a8e7f6b5c4d",
   "dataDir": "/Users/vino/Library/Application Support/com.chromehost.dev"
 }
 ```
 
-各项检查独立执行不短路；失败项 `ok: false` 且 `suggestion` 给出建议动作。
+五项检查（固定顺序）独立执行不短路；失败项 `ok: false` 且 `suggestion` 给出建议动作：
+
+| name | ok 条件 | 不 ok 的典型场景 |
+|---|---|---|
+| `database` | 连接池可用 + `PRAGMA integrity_check` = ok | 库文件损坏 |
+| `kernel` | 系统 Google Chrome 可定位（detail 含版本/路径/来源 `settings`/`detected`） | 未安装 / `chromePath` 指向失效 |
+| `directories` | 数据根目录 + environments 目录存在且可写（探测写删临时文件） | 权限/磁盘问题 |
+| `extensions` | 全部注册行 status = ready（status 按目录现状惰性刷新，与 `GET /extensions` 同口径） | 源目录被移走（missing）/ manifest 损坏（invalid） |
+| `remote_access` | 未启用 → ok；已启用且 `connected` 且本机落地监听器就绪 → ok | connecting / reconnecting / unsupported / connected 但 17891 未就绪 |
 
 **同机判定**：`hostId` 是应用数据目录内 `host-id` 文件的内容（每次启动重生成的随机 UUID，非凭证）；客户端读**本地** `<dataDir>/host-id`，与 `hostId` 相等即为与应用同机（本地文件路径可直接用于 `page upload` 等主机侧操作），读不到或不等即为远程；读不到也包括数据目录对当前用户不可读——同样按远程处置（路径不可互换）。`chrome-host status` 把这个比对结果输出为 `sameHost`（`--json` 同名字段）。
 
@@ -731,6 +742,7 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 401 | `UNAUTHORIZED` | 17891 访问缺少/错误 Bearer token（隧道与应用均在线的信号） |
 | 404 | `SESSION_NOT_FOUND` | CDP 会话不存在或已过期（30 分钟），或实例与会话不匹配 |
 | 403 | `EXTENSION_SYSTEM_LOCKED` | 内置扩展不可启停/移除 |
+| 409 | `EXTENSION_ALREADY_EXISTS` | 扩展目录已注册（`POST /extensions` 对同目录重复注册；含已禁用行。CLI `extension add` → exit 4） |
 | 404 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` / `LOGIN_PROFILE_NOT_FOUND` | 资源不存在 |
 | 409 | `ENVIRONMENT_HAS_RUNNING_INSTANCES` | 删环境前须 stop-all |
 | 409 | `INSTANCE_NAME_CONFLICT` | 创建实例时 `name` 与同环境既有实例重名（NULL 不参与唯一约束） |

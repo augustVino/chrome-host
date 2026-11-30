@@ -1,0 +1,29 @@
+name: CI
+
+# 契约守护（零 Rust 依赖，秒级）：push 到 main 与全部 PR 触发。
+#   1. pnpm check:api    —— server.rs 路由 ↔ src/api/catalog.ts 目录一致（GUI Agent API 目录不漂移）
+#   2. pnpm check:mcp    —— mcp.rs #[tool] ↔ MCP.md 总览一致（MCP 工具清单不漂移）
+#   3. tsc --noEmit      —— 前端类型检查（catalog.ts 等纯 TS 改动不被 vite build 的宽松性掩盖）
+# 不跑 cargo：Rust 测试由本地/lead 统一跑（target 共享、构建慢），避免 CI 排队。
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4 # pnpm 版本取 package.json 的 packageManager 字段
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check:api
+      - run: pnpm check:mcp
+      - run: pnpm exec tsc --noEmit

@@ -125,7 +125,7 @@ env_d4285b49-...
 | 1 | 一般错误 | 响应协议破坏、未知 5xx、doctor 存在失败检查项 |
 | 2 | 参数错误 | clap 解析失败、`--json --quiet` 互斥、非 TTY 危险操作缺 `--yes`、本地校验失败（如 `instance open` 的 URL 缺协议） |
 | 3 | 资源不存在 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` 等 404 族（含 page 族 `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND`） |
-| 4 | 资源已存在 | 预留（服务端当前无此码，映射规则先行） |
+| 4 | 资源已存在 | `EXTENSION_ALREADY_EXISTS`（`extension add` 对同目录重复注册；也覆盖未来 `*_ALREADY_EXISTS` 后缀的新码——后缀规则优先于 status 分支） |
 | 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`SESSION_CAPTURE_FAILED`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` / `PAGE_PROFILER_ALREADY_ACTIVE` / `PAGE_RECORD_ALREADY_ACTIVE` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PROFILE_SNAPSHOT_FAILED`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_PROFILER_INCOMPLETE`、`PAGE_NAV_FAILED`、`PAGE_DOWNLOAD_FAILED`、`PAGE_RAW_FAILED`；`PROXY_PORT_UNAVAILABLE` 的两种形态——500 bind 失败 / 409 与上游代理端口冲突——**均 exit 5**） |
 | 6 | 权限拒绝 | `EXTENSION_SYSTEM_LOCKED`（内置扩展锁定） |
 | 7 | 请求校验失败 | 400 族（`INVALID_REQUEST`、`HOSTS_SOURCE_INVALID`、`CHROME_PATH_INVALID`、`UPSTREAM_PROXY_INVALID` 等；含 page 族非法 CSS 选择器——click/fill/hover/tap/wait 等的 `Invalid selector`，是语法错误不是元素不存在）与 422 族（page 族 `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_ELEMENT_DISABLED` / `PAGE_TARGET_NOT_FILLABLE` / `PAGE_SELECT_NO_OPTION`） |
@@ -324,16 +324,18 @@ chrome-host page extract ins_xxx @e3 --out orders.json   # 全量 payload 落文
 |---|---|
 | `extension list` | 全部扩展（type: system/user，status: ready/missing/invalid，configurable 标记可配置性） |
 | `extension get <ID>` | 扩展详情（manifest 元数据） |
-| `extension add <PATH>` | 注册用户扩展目录。本地先校验目录存在且含 `manifest.json`；路径会转为绝对路径存储 |
+| `extension add <PATH>` | 注册用户扩展目录。本地先校验目录存在且含 `manifest.json`；路径会转为绝对路径存储。同目录已注册（含已禁用）→ 409 `EXTENSION_ALREADY_EXISTS`（exit 4，message 携带既有 id）；内置目录 → 400 |
 | `extension enable <ID>` / `extension disable <ID>` | 启停。仅 user 扩展可用；system 扩展 → exit 6 |
 | `extension remove <ID> [--yes]` | 移除注册项（**不删除源目录文件**） |
-| `extension config get <ID> [--env <ENV_ID>]` | 读运行时配置（未配置 → `config: null`；省略 `--env` = 全局默认） |
-| `extension config set <ID> <JSON> [--env <ENV_ID>]` | 写运行时配置（JSON 对象，整体覆盖；仅 `configurable: true` 的扩展（0.8.0 内置扩展均不可配置）；非法 → 400 exit 7）。**对新启动实例生效** |
+| `extension config get <ID> [--env <ENV_ID>]` | 读运行时配置（未配置 → `config: null`；省略 `--env` = 全局默认；未知 env → 404 exit 3） |
+| `extension config set <ID> <JSON> [--env <ENV_ID>]` | 写运行时配置（JSON 对象，整体覆盖；非法 → 400 exit 7）。**对新启动实例生效** |
 
 ```bash
 chrome-host extension add ~/projects/my-dev-helper
 chrome-host extension disable <ext_id>     # 只影响之后启动的实例
-# 0.8.0：内置扩展只剩 environment-label（不可配置）；config 命令为用户自注册的物化型扩展预留
+# config 命令：仅内置 system 扩展且声明 configFile 才可配置——当前内置扩展均未声明，暂无任何扩展可配置；
+# 用户注册的扩展为 Direct Mode（直引源目录，不物化），不支持 configFile，configurable 恒为 false。
+# 端点为未来内置可配置扩展预留，对现有任何扩展调用均 400 EXTENSION_CONFIG_INVALID（exit 7）
 ```
 
 ### login-profile — 登录态生命周期
@@ -372,14 +374,24 @@ chrome-host extension disable <ext_id>     # 只影响之后启动的实例
 | 命令 | 说明 | 退出码 |
 |---|---|---|
 | `status` | 系统状态摘要：应用版本 / 内核 / 资源计数（environments、instances、running、extensions）/ `sameHost`（本机是否即应用所在主机：`true` 本地路径可直接用于 `page upload`；`false` 经隧道接入的远程 shell，上传路径须为主机路径、下载落主机；`null` 服务端过旧，按远程处理） | 0 / 错误码 |
-| `doctor` | 全项诊断：database 完整性、内核就绪、目录可写、扩展注册表健康。失败项附**建议动作**（suggestion） | 全过 → 0；存在失败项 → **1** |
+| `doctor` | 全项诊断（五项，不短路）：database 完整性、内核就绪、目录可写、扩展注册表健康（status 按目录现状惰性刷新）、远程接入隧道。失败项附**建议动作**（suggestion） | 全过 → 0；存在失败项 → **1** |
 
 ```bash
 $ chrome-host doctor
 ✓ database — SQLite 完整性校验通过（integrity_check: ok）
-✓ kernel — Chrome 142.0.7444.60 就绪: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
-✓ directories — 3 个数据目录均存在且可写
-✗ extensions — 共 4 个扩展注册，1 个状态非 ready
+✓ kernel — Google Chrome 142.0.7444.60 就绪: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome（来源：detected）
+✓ directories — 2 个数据目录均存在且可写
+✓ extensions — 共 1 个扩展注册，0 个状态非 ready
+✓ remote_access — 未启用
+No problems found.
+```
+
+扩展源目录被移走 / manifest 损坏时 `extensions` 项会如实报出（与 `extension list` 同口径，而不是只看注册表存储值）：
+
+```bash
+$ chrome-host doctor
+...
+✗ extensions — 共 1 个扩展注册，1 个状态非 ready
   suggestion: 运行 chrome-host extension list 查看状态异常的扩展
 1 problem(s) found.
 ```
@@ -441,6 +453,6 @@ chrome-host instance delete "$INS_ID" --yes || true
 ## 兼容性承诺
 
 - **JSON 输出字段只增不删、不改名**（camelCase 稳定契约）。新增字段属于兼容变更；破坏性变更会伴随主版本升级并在本文件与 Release Notes 中公告。
-- **Exit Code 表只增不改义**。预留的 4（Already Exists）启用时不会改变既有映射；9（Timeout）为预留契约值（原 `runtime install` 轮询超时启用，0.8.0 起该命令移除）。
+- **Exit Code 表只增不改义**。预留的 4（Already Exists）已由 `EXTENSION_ALREADY_EXISTS` 启用（`*_ALREADY_EXISTS` 后缀规则）；9（Timeout）为预留契约值（原 `runtime install` 轮询超时启用，0.8.0 起该命令移除）。
 - 服务端错误码新增时 CLI 同步映射表（有契约测试护栏）；未知错误码按兜底规则归类（未知 4xx → 7、未知 5xx → 1），不会出现未定义退出码。
 - CLI 版本与桌面应用版本独立演进；接入方建议锁定 CLI 版本并跟进 Release Notes。
