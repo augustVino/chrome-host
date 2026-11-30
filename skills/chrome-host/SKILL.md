@@ -158,7 +158,7 @@ chrome-host page upload <id> <sel|@eN> <主机绝对路径> [--tab t]  # 文件�
 页面报错/白屏/接口失败时，**实例在后台持续记录 console 与全部请求**（环形缓冲，进程内态）——直接查历史即可，重新加载页面会破坏现场（spa 状态丢失、错误可能不再复现）：
 
 ```bash
-chrome-host instance console  <insId> --level error        # JS 错误（含 unhandledrejection）
+chrome-host instance console  <insId> --level error        # JS 错误（含未捕获异常/unhandledrejection，SOURCE=exception）
 chrome-host instance network  <insId> --failed-only        # 失败请求或 HTTP ≥400（table 含 BODY 列 = bodyState）
 chrome-host instance network-body <insId> <requestId> [--offset N]  # 读响应体（已脱敏；分页续读看 truncated）
 chrome-host instance screenshot <insId> --out /tmp/now.png # 不动页面看当前现场（png）
@@ -167,6 +167,8 @@ chrome-host instance metrics <insId>                       # Performance 水位�
 ```
 
 选择顺序：console/network 先定位直接证据 → 需要看接口返回内容时 `network-body`（requestId 从 network 输出拿；仅 bodyState=available/partial 可读，响应已自动脱敏——敏感字段值变 [redacted] 是安全特性不是 bug）→ screenshot 看视觉现场 → metrics 拿绘制里程碑（FCP/LCP/DCL/Load）→ har 导出做完整时序分析。
+
+**`--tab` 的边界**：console/network 的 `--tab` **只匹配该 target 自身**。跨域 iframe（OOPIF）在 CDP 里是独立子 target（targetId ≠ 父页面），它发出的请求/异常归属到子 target——用父页面的 tab 过滤看不到。排「支付弹窗/广告/第三方登录 iframe 里的接口 500 或报错」时**不带 `--tab` 全量查**，按条目 `targetUrl` 分辨来源。
 
 **证据边界意识（诚实证据）**：console/network 的 `--json` 输出带 meta（dropped=环溢出丢弃数、since=采集窗口起点、live=采集是否存活、scope="completed"=进行中请求不可见）；条目的 bodyState 披露响应体可用性（available/partial/evicted/unavailable + reason）。**meta 里 dropped≠0 或 since 晚于事发时刻时，明确告知用户"证据不完整"而不是当作"没有问题"**——这不是额外负担，是防止把"没采到"误读成"没发生"。缓冲随实例重启清空；har 未采集字段以 -1/空集占位（语义见 har 顶层 _meta）。
 

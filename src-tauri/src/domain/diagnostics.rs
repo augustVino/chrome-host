@@ -26,6 +26,10 @@ const NETWORK_RING: usize = 1000;
 pub const BODY_ITEM_MAX_BYTES: usize = 256 * 1024;
 /// 环级 body 总预算（字节）：超预算从最旧条目驱逐 body（元数据永不驱逐）
 pub const BODY_TOTAL_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// console 单条文本上限（字节）：超限按字符边界截断并追加 `[truncated, original N bytes]`
+/// 标记。CDP 对 `console.log(JSON.stringify(bigObj))` 这类字符串参数回完整值，
+/// 不设上限时 500 条环可持有数百 MB；与 network body 的分层预算不对称
+const CONSOLE_TEXT_MAX_BYTES: usize = 16 * 1024;
 /// network 环的采集范围声明（console/network 查询与 HAR `_meta` 的常量值）：
 /// 条目在请求完成/失败时入环，**进行中的请求不可见**——响应显式声明而非留白
 pub const NETWORK_SCOPE_COMPLETED: &str = "completed";
@@ -183,12 +187,18 @@ pub struct ConsoleEntry {
 pub struct NetworkEntry {
     /// 请求开始时刻（wallTime，epoch ms）
     pub ts: i64,
+    /// CDP requestId。注：重定向链各跳共用同一 requestId（3xx 后的下一跳
+    /// requestWillBeSent 带 redirectResponse），每跳各自入环为独立条目
     pub request_id: String,
     pub method: String,
     /// **脱敏后**的 URL（query 敏感参数值已替换；原始 URL 不落进程内存）
     pub url: String,
     pub status: Option<i64>,
     pub mime_type: Option<String>,
+    /// 重定向跳（由 redirectResponse 结算入环）的 Location 头（已脱敏）；
+    /// 非重定向条目为 None。HAR `response.redirectURL` 的数据源
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_url: Option<String>,
     pub failed: bool,
     /// CDP errorText（loadingFailed 时）
     pub error: Option<String>,
@@ -276,11 +286,14 @@ pub fn slice_utf16(text: &str, offset: usize, limit: usize) -> Utf16Slice {
     let mut out = String::new();
     let mut returned = 0usize;
     let mut pos = 0usize;
+    // 饱和加法：release 构建无 overflow-checks，offset + limit 在 usize::MAX 附近
+    // 静默 wrap 为小值会让窗口意外覆盖正文开头
+    let window_end = offset.saturating_add(limit);
     for c in text.chars() {
         let len = c.len_utf16();
         let end = pos + len;
-        // 字符的 [pos, end) 与窗口 [offset, offset+limit) 有交集则包含
-        if limit > 0 && pos < offset + limit && end > offset {
+        // 字符的 [pos, end) 与窗口 [offset, window_end) 有交集则包含
+        if limit > 0 && pos < window_end && end > offset {
             out.push(c);
             returned += len;
         }
@@ -395,7 +408,17 @@ impl DiagBuffer {
         self.sessions.get(session_id)
     }
 
-    fn push_console(&mut self, entry: ConsoleEntry) {
+    fn push_console(&mut self, mut entry: ConsoleEntry) {
+        // 单冲口截断：consoleAPICalled / Log.entryAdded / exceptionThrown 三个入口
+        // 统一在此受控；证据边界要求显式标注而非静默裁剪
+        if entry.text.len() > CONSOLE_TEXT_MAX_BYTES {
+            let original = entry.text.len();
+            let mut cut = CONSOLE_TEXT_MAX_BYTES;
+            while !entry.text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            entry.text = format!("{}[truncated, original {original} bytes]", &entry.text[..cut]);
+        }
         self.console.push_back(entry);
         if self.console.len() > CONSOLE_RING {
             self.console.pop_front();
@@ -474,6 +497,51 @@ impl DiagBuffer {
                 });
                 ApplyOutcome::None
             }
+            "Runtime.exceptionThrown" => {
+                // 未捕获异常 / 未处理 Promise rejection（CDP 协议层与 consoleAPICalled
+                // 是两个独立事件，console.error 捕不到真正 throw 出来的错误）。
+                // ts 用应用层接收时刻（与 consoleAPICalled/Log.entryAdded 同纪律）：
+                // 事件自带的 timestamp 是 CDP 单调时钟，不能换算 wall clock
+                let details = params.get("exceptionDetails").cloned().unwrap_or(Value::Null);
+                let text = details.get("text").and_then(Value::as_str).unwrap_or_default();
+                let description = details
+                    .get("exception")
+                    .and_then(|e| e.get("description"))
+                    .and_then(Value::as_str);
+                // 脚本 URL 常带 ?v=token / SSO 参数：与 Log.entryAdded 的 entry.url 同一纪律，
+                // 拼接前脱敏
+                let url = details
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|u| !u.is_empty())
+                    .map(redact::redact_url);
+                let mut text = match description {
+                    Some(d) => format!("{text} {d}"),
+                    None => text.to_string(),
+                };
+                if let Some(url) = url {
+                    // lineNumber/columnNumber 缺省时不拼位置：完整时 (url:line:col)，否则 (url)
+                    match (
+                        details.get("lineNumber").and_then(Value::as_i64),
+                        details.get("columnNumber").and_then(Value::as_i64),
+                    ) {
+                        (Some(line), Some(column)) => {
+                            text.push_str(&format!(" ({url}:{line}:{column})"))
+                        }
+                        _ => text.push_str(&format!(" ({url})")),
+                    }
+                }
+                let session = self.session_of(&session_id);
+                self.push_console(ConsoleEntry {
+                    ts: now_ms,
+                    level: "error".into(),
+                    text,
+                    source: "exception".into(),
+                    target_url: session.map(|s| s.target_url.clone()).unwrap_or_default(),
+                    target_id: session.map(|s| s.target_id.clone()),
+                });
+                ApplyOutcome::None
+            }
             "Log.entryAdded" => {
                 let entry = params.get("entry").cloned().unwrap_or(Value::Null);
                 let level = entry.get("level").and_then(Value::as_str).unwrap_or("info");
@@ -489,10 +557,13 @@ impl DiagBuffer {
                     text: text.to_string(),
                     source: source.to_string(),
                     // 落环前脱敏：CDP 网络资源加载失败日志的 url 携完整
-                    // query（签名 CDN、token 化接口极常见），与请求 URL 同权
+                    // query（签名 CDN、token 化接口极常见），与请求 URL 同权；
+                    // 非网络来源（javascript/deprecation）的 entry.url 常为空串，
+                    // 回退 session URL 而非落空
                     target_url: entry
                         .get("url")
                         .and_then(Value::as_str)
+                        .filter(|u| !u.is_empty())
                         .map(redact::redact_url)
                         .unwrap_or_else(|| {
                             session.map(|s| s.target_url.clone()).unwrap_or_default()
@@ -521,6 +592,42 @@ impl DiagBuffer {
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0)
                     * 1000.0) as i64;
+                // 重定向：3xx 后的下一跳带同 requestId + redirectResponse（上一跳的响应，
+                // 上一跳不发独立 responseReceived/loadingFinished）。先把上一跳结算入环
+                // （status/mime/Location 取 redirectResponse；时长 = 本次 timestamp −
+                // 上一跳 mono_start，同源单调时钟），再登记新跳——否则直接覆盖会把整条
+                // 链折叠成一跳、丢掉中间 3xx 的状态码与 Location
+                if let Some(redirect) = params.get("redirectResponse") {
+                    if let Some(mut prev) = self.pending.remove(&(session_id.clone(), request_id.to_string())) {
+                        prev.entry.status = redirect.get("status").and_then(Value::as_i64);
+                        prev.entry.mime_type = redirect
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        prev.entry.redirect_url = redirect
+                            .get("headers")
+                            .and_then(Value::as_object)
+                            // CDP 回原样大小写的头名（Location / location 均可能）
+                            .and_then(|h| {
+                                h.iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                                    .and_then(|(_, v)| v.as_str())
+                            })
+                            .filter(|u| !u.is_empty())
+                            .map(redact::redact_url);
+                        let now = params
+                            .get("timestamp")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(prev.mono_start);
+                        prev.entry.duration_ms =
+                            Some(((now - prev.mono_start).max(0.0) * 1000.0).round() as i64);
+                        // 该跳已被重定向结算，无独立 body 可拉：终态 no-data（不走
+                        // BodyFetch；store_body 只命中 not-finished 态，不会被下一跳误命中）
+                        prev.entry.body_state = BodyState::Unavailable;
+                        prev.entry.body_reason = Some(REASON_NO_DATA);
+                        self.settle(prev.entry);
+                    }
+                }
                 let session = self.session_of(&session_id);
                 self.pending.insert(
                     (session_id.clone(), request_id.to_string()),
@@ -543,6 +650,7 @@ impl DiagBuffer {
                             ),
                             status: None,
                             mime_type: None,
+                            redirect_url: None,
                             failed: false,
                             error: None,
                             duration_ms: None,
@@ -772,14 +880,17 @@ impl DiagBuffer {
         }
     }
 
-    /// 截图目标选择：第一个 http(s) 页面 session（与查询端点同语义）
+    /// 截图目标选择：第一个 http(s) 页面 session（与查询端点同语义）。复用
+    /// [`Self::page_sessions`]：限 `type == page`（browser 级 autoAttach 还会挂上
+    /// service_worker/iframe，对其发 Page.captureScreenshot 会被拒）且按 attach 序
+    /// 确定性选取（sessions 是 HashMap，直接迭代序不确定）
     pub fn pick_page_session(&self) -> Option<String> {
-        self.sessions
-            .iter()
+        self.page_sessions(None)
+            .into_iter()
             .find(|(_, info)| {
                 info.target_url.starts_with("http://") || info.target_url.starts_with("https://")
             })
-            .map(|(sid, _)| sid.clone())
+            .map(|(sid, _)| sid)
     }
 
     /// console 查询投影：level 精确过滤（None = 全量）+ tab 归属过滤，
@@ -848,12 +959,20 @@ impl DiagBuffer {
 /// 目标（CDP session 归属）；body 可用（available/partial）时
 /// `response.content.text` 填**脱敏后**内容（含非 ASCII → base64 + encoding，
 /// HAR 惯例），否则不填 text（HAR 兼容占位，bodyState 语义见 network 查询）。
+/// entries 按 `startedDateTime` 稳定排序（规范要求，环内是完成序）；`redirectURL`
+/// 仅重定向跳（见 [`NetworkEntry::redirect_url`]）非空，其余为规范空串
 pub fn build_har(entries: &[NetworkEntry], creator_version: &str) -> Value {
-    let entries: Vec<Value> = entries
-        .iter()
+    // HAR 1.2：entries 按 startedDateTime 升序。环内顺序是完成序（慢请求会排在
+    // 它之后发起的快请求后面），稳定排序保证同 ms 的条目保留完成序
+    let mut sorted: Vec<&NetworkEntry> = entries.iter().collect();
+    sorted.sort_by_key(|e| e.ts);
+    let entries: Vec<Value> = sorted
+        .into_iter()
         .map(|e| {
+            // size = 脱敏+截断后文本的字节数；未保留（unavailable/evicted）按规范 -1
+            // （写 0 会被消费方读成「空响应体」，与 bodySize=-1 自相矛盾）
             let mut content = json!({
-                "size": e.body.as_ref().map_or(0, |b| b.len()),
+                "size": e.body.as_ref().map_or(-1, |b| b.len() as i64),
                 "mimeType": e.mime_type.clone().unwrap_or_default(),
             });
             if let Some(body) = &e.body {
@@ -885,7 +1004,7 @@ pub fn build_har(entries: &[NetworkEntry], creator_version: &str) -> Value {
                     "httpVersion": "unknown",
                     "headers": [],
                     "content": content,
-                    "redirectURL": "",
+                    "redirectURL": e.redirect_url.clone().unwrap_or_default(),
                     "headersSize": -1,
                     "bodySize": -1,
                 },
@@ -1149,6 +1268,75 @@ mod tests {
             3,
             "detach 后无 session 归属，pending 已随 detach 清理"
         );
+    }
+
+    // ---------- Runtime.exceptionThrown：未捕获异常 / unhandledrejection ----------
+
+    /// exceptionThrown 入 console 环为 error/exception（文档承诺 console --level error
+    /// 含 JS 错误与 unhandledrejection）：text = details.text + exception.description
+    /// （缺省项省略），url 脱敏后以 (url:line:col) 拼接、无 url 不拼；ts 用接收时刻；
+    /// 未登记 session 的帧无归属（与 consoleAPICalled 同降级）
+    #[test]
+    fn exception_thrown_lands_in_console_ring_as_error() {
+        let mut buf = DiagBuffer::default();
+        buf.apply(&attached("https://app.example.com/"), 1);
+        buf.apply(
+            &json!({
+                "method": "Runtime.exceptionThrown", "sessionId": SESS,
+                "params": { "timestamp": 1.0, "exceptionDetails": {
+                    "text": "Uncaught",
+                    "exception": { "type": "object", "description": "TypeError: x is undefined" },
+                    "url": "https://app.example.com/app.js?token=secret1",
+                    "lineNumber": 3, "columnNumber": 5
+                } }
+            }),
+            42,
+        );
+        // unhandledrejection：description 含换行堆栈，text 为 "Uncaught (in promise)"，无 url
+        buf.apply(
+            &json!({
+                "method": "Runtime.exceptionThrown", "sessionId": SESS,
+                "params": { "exceptionDetails": {
+                    "text": "Uncaught (in promise)",
+                    "exception": { "type": "object", "description": "Error: boom-promise" }
+                } }
+            }),
+            43,
+        );
+        let errs = buf.console_entries(Some("error"), None, 100).entries;
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert_eq!(errs[0].source, "exception");
+        assert_eq!(errs[0].level, "error");
+        assert_eq!(errs[0].ts, 42, "ts = 应用层接收时刻（非 CDP 单调时钟）");
+        assert_eq!(
+            errs[0].text,
+            "Uncaught TypeError: x is undefined (https://app.example.com/app.js?token=[redacted]:3:5)",
+            "text + description 拼接；url 脱敏后拼 line:col"
+        );
+        assert_eq!(errs[0].target_id.as_deref(), Some(TAB), "归属 = attach 登记的 targetId");
+        assert_eq!(
+            errs[1].text, "Uncaught (in promise) Error: boom-promise",
+            "无 url 不拼括号，description 不被截掉"
+        );
+        // 缺 description 时只留 text；有 url 但无行列时只拼 (url)
+        buf.apply(
+            &json!({ "method": "Runtime.exceptionThrown", "sessionId": SESS,
+                "params": { "exceptionDetails": { "text": "Script error.", "url": "https://cdn.example.com/x.js" } } }),
+            44,
+        );
+        let errs = buf.console_entries(Some("error"), None, 100).entries;
+        assert_eq!(errs[2].text, "Script error. (https://cdn.example.com/x.js)");
+        // 未登记 session：入环但无归属（tab 过滤降级路径与 consoleAPICalled 一致）
+        buf.apply(
+            &json!({ "method": "Runtime.exceptionThrown", "sessionId": "ghost",
+                "params": { "exceptionDetails": { "text": "Uncaught", "exception": { "description": "late" } } } }),
+            45,
+        );
+        let all = buf.console_entries(None, None, 100).entries;
+        assert_eq!(all[3].target_id, None);
+        assert_eq!(all[3].target_url, "");
+        // --level 过滤只看 error 级；非 error 级不命中
+        assert!(buf.console_entries(Some("log"), None, 100).entries.is_empty());
     }
 
     /// 环形上限：console 500 / network 1000，超限丢最旧；溢出计数随 meta 透出
@@ -1911,6 +2099,247 @@ mod tests {
             e1["response"]["content"].get("text").is_none(),
             "不可用条目无 text"
         );
+        assert_eq!(
+            e1["response"]["content"]["size"], -1,
+            "body 未保留 → size = -1（HAR 规范 not available，写 0 会被读成空响应体）"
+        );
+    }
+
+    // ---------- 重定向链 / HAR 排序 / console 截断 / 分页饱和 / Log url 回退 ----------
+
+    /// 重定向链逐跳入环：3xx 跳由下一跳的 redirectResponse 结算（status/mime/Location
+    /// 取 redirectResponse，时长 = 两跳 timestamp 差，同 requestId），新跳独立 pending；
+    /// 第一跳 bodyState 终态 no-data、不被第二跳的 body 结算误命中；HAR redirectURL
+    /// 取第一跳的 Location（大小写不敏感、已脱敏）且 entries 按 startedDateTime 排序
+    #[test]
+    fn redirect_chain_settles_each_hop_and_har_sorts_by_started_time() {
+        let mut buf = DiagBuffer::default();
+        buf.apply(&attached("https://app.example.com/"), 0);
+        // 第一跳：/short（wallTime 1710000000.400）
+        buf.apply(
+            &json!({ "method": "Network.requestWillBeSent", "sessionId": SESS,
+                "params": { "requestId": "r1", "wallTime": 1710000000.400, "timestamp": 100.0,
+                    "request": { "method": "GET", "url": "https://a/short" } } }),
+            0,
+        );
+        // 一个先发起后完成的慢请求（wallTime 1710000000.300，早于 r1 两跳，完成序却在后面）→ HAR 排序验证
+        buf.apply(
+            &json!({ "method": "Network.requestWillBeSent", "sessionId": SESS,
+                "params": { "requestId": "slow", "wallTime": 1710000000.300, "timestamp": 100.0,
+                    "request": { "method": "GET", "url": "https://a/slow" } } }),
+            0,
+        );
+        // 第二跳：同 r1 + redirectResponse（302，location 小写头名，带 token）
+        buf.apply(
+            &json!({ "method": "Network.requestWillBeSent", "sessionId": SESS,
+                "params": { "requestId": "r1", "wallTime": 1710000000.500, "timestamp": 100.2,
+                    "redirectResponse": { "status": 302, "statusText": "Found", "mimeType": "",
+                        "headers": { "location": "https://a/final?token=hop1" }, "headersText": "" },
+                    "request": { "method": "GET", "url": "https://a/final?token=hop1" } } }),
+            0,
+        );
+        buf.apply(
+            &json!({ "method": "Network.responseReceived", "sessionId": SESS,
+                "params": { "requestId": "r1", "response": { "status": 200, "mimeType": "text/html" } } }),
+            0,
+        );
+        assert_eq!(
+            buf.apply(
+                &json!({ "method": "Network.loadingFinished", "sessionId": SESS,
+                    "params": { "requestId": "r1", "timestamp": 100.7 } }),
+                0,
+            ),
+            ApplyOutcome::BodyFetch { session_id: SESS.into(), request_id: "r1".into() },
+            "只有最终跳走 body 拉取"
+        );
+        buf.apply(
+            &json!({ "method": "Network.loadingFinished", "sessionId": SESS,
+                "params": { "requestId": "slow", "timestamp": 102.0 } }),
+            0,
+        );
+
+        // 环内 3 条（完成序）：302 跳 → 200 跳 → slow
+        let es = buf.network_entries(false, None, 100).entries;
+        assert_eq!(es.len(), 3, "{es:?}");
+        let (hop1, hop2, slow) = (&es[0], &es[1], &es[2]);
+        assert_eq!(hop1.request_id, "r1");
+        assert_eq!(hop1.url, "https://a/short");
+        assert_eq!(hop1.status, Some(302));
+        assert_eq!(hop1.mime_type, Some("".into()), "mime 取 redirectResponse");
+        assert_eq!(hop1.duration_ms, Some(200), "100.2 - 100.0");
+        assert_eq!(hop1.ts, 1710000000400, "第一跳保留自己的 wallTime");
+        assert_eq!(hop1.redirect_url.as_deref(), Some("https://a/final?token=[redacted]"));
+        assert_eq!(
+            (hop1.body_state, hop1.body_reason),
+            (BodyState::Unavailable, Some(REASON_NO_DATA)),
+            "重定向跳无独立 body：终态 no-data"
+        );
+        assert_eq!(hop2.url, "https://a/final?token=[redacted]");
+        assert_eq!(hop2.status, Some(200));
+        assert_eq!(hop2.ts, 1710000000500);
+        assert_eq!(hop2.duration_ms, Some(500), "100.7 - 100.2");
+        assert_eq!(hop2.redirect_url, None);
+        assert_eq!(
+            (hop2.body_state, hop2.body_reason),
+            (BodyState::Unavailable, Some(REASON_NOT_FINISHED)),
+            "最终跳仍待 body 结算"
+        );
+        assert_eq!(slow.duration_ms, Some(2000), "慢请求 pending 不受重定向结算影响");
+
+        // body 结算只命中最新 not-finished 条目（最终跳），不会回写第一跳
+        assert_eq!(buf.pending_body_mime("r1"), Some(Some("text/html".into())));
+        settle_and_store(
+            &mut buf,
+            "r1",
+            BodyPayload::Raw {
+                body: "<html>final</html>".into(),
+                base64_encoded: false,
+            },
+        );
+        let es = buf.network_entries(false, None, 100).entries;
+        assert_eq!(es[0].body_state, BodyState::Unavailable, "第一跳终态不被覆盖");
+        assert_eq!(es[1].body_state, BodyState::Available);
+
+        // HAR：按 startedDateTime 排序（slow 最早 → 跳到首位），同 ms 保留完成序；
+        // redirectURL 取 Location；第一跳 size = -1，最终跳 size = 文本字节数
+        let har = build_har(&buf.har_snapshot(), "t");
+        let entries = har["log"]["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["request"]["url"], "https://a/slow", "按 startedDateTime 升序，而非完成序");
+        assert_eq!(entries[1]["request"]["url"], "https://a/short");
+        assert_eq!(entries[1]["response"]["status"], 302);
+        assert_eq!(entries[1]["response"]["redirectURL"], "https://a/final?token=[redacted]");
+        assert_eq!(entries[1]["response"]["content"]["size"], -1);
+        assert_eq!(entries[2]["response"]["redirectURL"], "", "非重定向跳为规范空串");
+        assert_eq!(entries[2]["response"]["content"]["size"], 18);
+        assert_eq!(entries[1]["startedDateTime"], "2024-03-09T16:00:00.400Z");
+        assert_eq!(entries[2]["startedDateTime"], "2024-03-09T16:00:00.500Z");
+    }
+
+    /// 重定向跳在 session 已 detach（pending 已清）时不结算、不 panic（迟到帧丢弃）
+    #[test]
+    fn redirect_late_after_detach_is_dropped() {
+        let mut buf = DiagBuffer::default();
+        buf.apply(&attached("https://a/"), 0);
+        buf.apply(&req("r1", "https://a/short"), 0);
+        buf.apply(
+            &json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": SESS } }),
+            0,
+        );
+        buf.apply(
+            &json!({ "method": "Network.requestWillBeSent", "sessionId": SESS,
+                "params": { "requestId": "r1", "wallTime": 1.0, "timestamp": 1.0,
+                    "redirectResponse": { "status": 302 }, "request": { "method": "GET", "url": "https://a/final" } } }),
+            0,
+        );
+        assert!(buf.network_entries(false, None, 10).entries.is_empty());
+    }
+
+    /// console 单条文本上限 16 KiB：超限按字符边界截断并追加 `[truncated, original N bytes]`
+    /// （覆盖 consoleAPICalled 与 exceptionThrown 两个入口）；未超限条目原样
+    #[test]
+    fn console_text_is_truncated_with_marker() {
+        let mut buf = DiagBuffer::default();
+        buf.apply(&attached("https://a/"), 0);
+        // 多字节字符：截断不得跨 UTF-8 序列
+        buf.apply(
+            &json!({ "method": "Runtime.consoleAPICalled", "sessionId": SESS,
+                "params": { "type": "log", "args": [{ "type": "string", "value": "密".repeat(10_000) }] } }),
+            0,
+        );
+        let c = &buf.console_entries(None, None, 10).entries[0];
+        let original = "密".repeat(10_000).len();
+        assert_eq!(original, 30_000);
+        assert!(
+            c.text.ends_with(&format!("[truncated, original {original} bytes]")),
+            "{}",
+            &c.text[c.text.len().saturating_sub(60)..]
+        );
+        let kept = &c.text[..c.text.len() - format!("[truncated, original {original} bytes]").len()];
+        assert!(kept.len() <= CONSOLE_TEXT_MAX_BYTES && kept.len() >= CONSOLE_TEXT_MAX_BYTES - 3);
+        assert!(kept.chars().all(|ch| ch == '密'), "字符边界截断");
+        // 未超限：原样
+        buf.apply(
+            &json!({ "method": "Runtime.consoleAPICalled", "sessionId": SESS,
+                "params": { "type": "log", "args": [{ "type": "string", "value": "x".repeat(CONSOLE_TEXT_MAX_BYTES) }] } }),
+            0,
+        );
+        assert_eq!(
+            buf.console_entries(None, None, 10).entries[1].text.len(),
+            CONSOLE_TEXT_MAX_BYTES,
+            "恰等于上限不截断"
+        );
+        // exceptionThrown 入口同样受控
+        buf.apply(
+            &json!({ "method": "Runtime.exceptionThrown", "sessionId": SESS,
+                "params": { "exceptionDetails": { "text": "Uncaught", "exception": { "description": "y".repeat(CONSOLE_TEXT_MAX_BYTES + 10) } } } }),
+            0,
+        );
+        let c = &buf.console_entries(None, None, 10).entries[2];
+        assert!(c.text.contains("[truncated, original "));
+        assert!(c.text.starts_with("Uncaught yyy"));
+    }
+
+    /// body 分页饱和：offset = usize::MAX 不 panic（release 下不 wrap 覆盖开头）、空切片；
+    /// truncated 以饱和加法计算
+    #[test]
+    fn network_body_offset_saturation_is_safe() {
+        let mut buf = DiagBuffer::default();
+        buf.apply(&attached("https://a/"), 0);
+        buf.apply(&req("r1", "https://a/t"), 0);
+        buf.apply(
+            &json!({ "method": "Network.responseReceived", "sessionId": SESS,
+                "params": { "requestId": "r1", "response": { "status": 200, "mimeType": "text/plain" } } }),
+            0,
+        );
+        buf.apply(
+            &json!({ "method": "Network.loadingFinished", "sessionId": SESS,
+                "params": { "requestId": "r1", "timestamp": 1.0 } }),
+            0,
+        );
+        settle_and_store(
+            &mut buf,
+            "r1",
+            BodyPayload::Raw {
+                body: "abcdef".into(),
+                base64_encoded: false,
+            },
+        );
+        let v = buf.network_body("r1", usize::MAX, 1).unwrap();
+        assert_eq!((v.slice.returned, v.slice.text.as_str()), (0, ""), "出界窗口为空，不 wrap 回开头");
+        assert_eq!(v.slice.total, 6);
+        let v = buf.network_body("r1", usize::MAX - 1, usize::MAX).unwrap();
+        assert_eq!(v.slice.returned, 0, "offset+limit 饱和后仍出界");
+        // 纯函数层同款保证
+        assert_eq!(slice_utf16("abcdef", usize::MAX, 1).returned, 0);
+        assert_eq!(slice_utf16("abcdef", 2, usize::MAX).text, "cdef");
+    }
+
+    /// Log.entryAdded 的 entry.url 为空串（非网络来源）时回退 session URL，而非落空
+    #[test]
+    fn log_entry_with_empty_url_falls_back_to_session_url() {
+        let mut buf = DiagBuffer::default();
+        buf.apply(&attached("https://app.example.com/page?token=s1"), 0);
+        buf.apply(
+            &json!({ "method": "Log.entryAdded", "sessionId": SESS,
+                "params": { "entry": { "level": "warning", "source": "deprecation", "text": "deprecated API", "url": "" } } }),
+            0,
+        );
+        let c = &buf.console_entries(None, None, 10).entries[0];
+        assert_eq!(c.target_url, "https://app.example.com/page?token=[redacted]");
+        // 无 url 键同款回退；非空 url 仍优先
+        buf.apply(
+            &json!({ "method": "Log.entryAdded", "sessionId": SESS,
+                "params": { "entry": { "level": "warning", "source": "deprecation", "text": "x" } } }),
+            0,
+        );
+        buf.apply(
+            &json!({ "method": "Log.entryAdded", "sessionId": SESS,
+                "params": { "entry": { "level": "error", "source": "network", "text": "y", "url": "https://cdn/x.js" } } }),
+            0,
+        );
+        let cs = buf.console_entries(None, None, 10).entries;
+        assert_eq!(cs[1].target_url, "https://app.example.com/page?token=[redacted]");
+        assert_eq!(cs[2].target_url, "https://cdn/x.js");
     }
 
     // ---------- Performance metrics：page session 快照（值由服务层经 CDP 现查） ----------
@@ -1944,5 +2373,41 @@ mod tests {
         );
         let ids: Vec<String> = buf.page_sessions(None).into_iter().map(|(sid, _)| sid).collect();
         assert_eq!(ids, vec!["s1".to_string()], "detach 后不再出现");
+    }
+
+    /// 截图目标选择：跳过 service_worker/iframe（对其发 Page.captureScreenshot
+    /// 会被 CDP 拒绝），只选 page；多 page 按 attach 序取最先的 http(s) 页
+    /// （HashMap 迭代序不确定，不能直接迭代 sessions）；非 http(s) 的 page 跳过
+    #[test]
+    fn pick_page_session_skips_non_pages_and_picks_oldest_http_page() {
+        let mut buf = DiagBuffer::default();
+        // 只有一个 https 的 SW：不得被选中（旧实现按 url 前缀会选中 → 500）
+        buf.apply(
+            &json!({ "method": "Target.attachedToTarget",
+                "params": { "sessionId": "s_sw", "targetInfo": { "targetId": "sw-1", "type": "service_worker", "url": "https://app.example.com/sw.js" } } }),
+            0,
+        );
+        buf.apply(
+            &json!({ "method": "Target.attachedToTarget",
+                "params": { "sessionId": "s_frame", "targetInfo": { "targetId": "f-1", "type": "iframe", "url": "https://pay.example.com/frame" } } }),
+            0,
+        );
+        assert_eq!(buf.pick_page_session(), None, "SW/iframe 不是截图目标");
+
+        // 先开 devtools 页（非 http）再开业务页：跳过非 http page
+        buf.apply(&attached_as("s_dt", "tab-dt", "devtools://devtools/bundled/inspector.html"), 0);
+        buf.apply(&attached_as("s_late", "tab-late", "https://late.example.com/"), 0);
+        buf.apply(&attached_as("s_early", "tab-early", "https://early.example.com/"), 0);
+        assert_eq!(
+            buf.pick_page_session().as_deref(),
+            Some("s_late"),
+            "多 page 按 attach 序取最先的 http(s) 页，而非 HashMap 任意序"
+        );
+        // detach 后回退到次序的 page
+        buf.apply(
+            &json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": "s_late" } }),
+            0,
+        );
+        assert_eq!(buf.pick_page_session().as_deref(), Some("s_early"));
     }
 }
