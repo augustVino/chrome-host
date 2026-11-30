@@ -768,6 +768,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "similar",
  "socket2 0.5.10",
  "tauri",

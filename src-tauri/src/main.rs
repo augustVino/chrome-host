@@ -22,6 +22,7 @@ use application::page_service::PageService;
 use application::profile_service::ProfileService;
 use application::activity::Activity;
 use application::reconciler::Reconciler;
+use application::remote_cli::{self, RemoteCliService};
 use application::session_service::SessionService;
 use application::settings_service::SettingsService;
 use application::tray::{self, TrayState};
@@ -95,6 +96,11 @@ fn main() {
             let paths = AppPaths::new(root);
             let pool: DbPool = infrastructure::db::client::init_pool(&paths.db_file())?;
             infrastructure::db::schema::init_schema(&pool)?;
+            // 主机标识（CLI 同机判定依据）：须早于 API 起来落盘，保证 API 能返回 hostId 时文件必已存在。
+            // 失败不阻塞启动：health 返回 hostId=null，CLI 显示「未知」而不是误判为远程
+            if let Err(e) = paths.write_host_id() {
+                tracing::warn!("写入主机标识失败（{}）：CLI 同机判定将显示未知 - {e}", paths.host_id_file().display());
+            }
 
             // 仓储
             let env_repo = Arc::new(EnvironmentRepository::new(pool.clone()));
@@ -132,6 +138,14 @@ fn main() {
             ));
             // 同时写入退出钩子通道（见 main 尾部 tunnel_slot 说明）
             let _ = tunnel_slot_for_setup.set(tunnel.clone());
+
+            // 云桌面 CLI 探测/安装/令牌同步（设置页「远程接入」）：与隧道共用净化 ssh 配置，
+            // 须在 settings_service move 进 ApiState 之前注册
+            handle.manage(RemoteCliService::new(
+                settings_service.clone(),
+                activity.clone(),
+                paths.root.clone(),
+            ));
 
             // CDP 会话服务（token 下级凭证：单实例作用域 + TTL；后台清扫过期项）
             let sessions = Arc::new(CdpSessionService::new(activity.clone()));
@@ -384,6 +398,9 @@ fn main() {
             infrastructure::cli_tool::cli_tool_status,
             infrastructure::cli_tool::cli_tool_install,
             infrastructure::cli_tool::cli_tool_uninstall,
+            remote_cli::remote_cli_probe,
+            remote_cli::remote_cli_install,
+            remote_cli::remote_cli_sync_token,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

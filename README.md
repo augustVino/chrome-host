@@ -38,8 +38,8 @@ CLI 内置于桌面应用（v0.1.7 起），**不随安装自动可用，需在�
 ## 远程接入（云桌面 / CI）
 
 设置页「远程接入」一键开启：应用自动守护 SSH 隧道（仅转发 17890）+ Bearer 令牌鉴权 +
-CDP 会话代理（实例端口零暴露）。远程机器 `export CHROME_HOST_TOKEN=…` 后 CLI / MCP /
-CDP 全部可用，详见 [AGENT-API.md](AGENT-API.md) 的「远程接入」章节。
+CDP 会话代理（实例端口零暴露）。远程机器在设置页「云桌面 CLI」一键安装/更新（令牌自动写入，
+版本与应用对齐）后 CLI / CDP 全部可用，MCP 直连需复制令牌文本，详见 [AGENT-API.md](AGENT-API.md) 的「远程接入」章节。
 
 ## AI 接入（Agent API / MCP）
 

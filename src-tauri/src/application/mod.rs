@@ -11,6 +11,7 @@ pub mod keep_alive;
 pub mod page_service;
 pub mod profile_service;
 pub mod reconciler;
+pub mod remote_cli;
 pub mod session_service;
 pub mod settings_service;
 pub mod tray;

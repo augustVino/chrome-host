@@ -89,10 +89,10 @@ chrome-host env delete <env_id> --yes
 | `--no-color` | 禁用 ANSI 颜色。当前版本本就不输出颜色（纯文本 + 表格），管道/重定向下天然无转义符 |
 | `--yes` | 跳过危险操作确认。适用范围：`env/instance/extension delete(remove)`、`login-profile capture/reset`（覆盖已有快照/不可逆）等危险或覆盖性操作；非 TTY 环境（CI/脚本）执行此类操作时缺失则 exit 2，绝不静默执行。子命令级 `--yes` 与全局 `--yes` 等效，任一放行即跳过确认流 |
 | `--api-url <URL>` | Agent API 基地址（隐藏参数）；环境变量 `CHROME_HOST_API_URL` 是其回退，优先级低于 flag |
-| `--token <TOKEN>` | 远程访问令牌（隐藏参数）：经 SSH 隧道接入（目标机 127.0.0.1:17890 → 本机 17891 鉴权监听器）时必需；环境变量 `CHROME_HOST_TOKEN` 是其回退。本地直连无需 |
+| `--token <TOKEN>` | 远程访问令牌（隐藏参数）：经 SSH 隧道接入（目标机 127.0.0.1:17890 → 本机 17891 鉴权监听器）时必需；环境变量 `CHROME_HOST_TOKEN` 是其回退，两者皆无时读 `~/.config/chrome-host/token`（桌面应用「远程接入 → 云桌面 CLI」一键写入）。本地直连无需 |
 
 环境变量优先级：`--api-url` > `CHROME_HOST_API_URL` > 默认 `http://127.0.0.1:17890`；
-令牌同理：`--token` > `CHROME_HOST_TOKEN` > 不携带（本地直连语义）。
+令牌同理：`--token` > `CHROME_HOST_TOKEN` > `~/.config/chrome-host/token` > 不携带（本地直连语义）。
 
 **TTY 语义**：stdin 为终端时，危险操作交互询问 `[y/N]`（默认 N）；stdin 非 TTY（CI、管道、定时任务）时，缺 `--yes` 直接拒绝（exit 2），保证自动化环境零意外交互。
 
@@ -369,7 +369,7 @@ chrome-host extension disable <ext_id>     # 只影响之后启动的实例
 
 | 命令 | 说明 | 退出码 |
 |---|---|---|
-| `status` | 系统状态摘要：应用版本 / 内核 / 资源计数（environments、instances、running、extensions） | 0 / 错误码 |
+| `status` | 系统状态摘要：应用版本 / 内核 / 资源计数（environments、instances、running、extensions）/ `sameHost`（本机是否即应用所在主机：`true` 本地路径可直接用于 `page upload`；`false` 经隧道接入的远程 shell，上传路径须为主机路径、下载落主机；`null` 服务端过旧，按远程处理） | 0 / 错误码 |
 | `doctor` | 全项诊断：database 完整性、内核就绪、目录可写、扩展注册表健康。失败项附**建议动作**（suggestion） | 全过 → 0；存在失败项 → **1** |
 
 ```bash

@@ -244,6 +244,12 @@ pub struct HealthReport {
     pub ok: bool,
     pub checks: Vec<HealthCheck>,
     pub counts: Counts,
+    /// 主机标识：服务端数据目录 `host-id` 文件的内容（非凭证，随机 UUID）。旧服务端缺字段 → None
+    #[serde(default)]
+    pub host_id: Option<String>,
+    /// 应用数据目录（主机侧路径）；CLI 据此读本地 `<dataDir>/host-id` 做同机判定（见 diag::same_host）
+    #[serde(default)]
+    pub data_dir: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

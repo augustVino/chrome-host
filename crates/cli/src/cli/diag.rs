@@ -21,14 +21,17 @@ use crate::model::HealthReport;
 // （命令面就是裸的 `chrome-host status` / `chrome-host doctor`），本文件只提供
 // 两个 handler，不需要组内子命令枚举（也就不需要 clap::Subcommand 导入）。
 
-/// `chrome-host status`：健康摘要（table 模式 kv 块；json 模式 HealthReport 原样）。
+/// `chrome-host status`：健康摘要（table 模式 kv 块；json 模式 HealthReport 原样 + CLI 计算的 `sameHost`）。
 pub fn run_status(globals: &GlobalArgs, client: &AgentClient) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
     let report: HealthReport = client.health()?;
-    out.render_kv(
-        &status_kv_pairs(&report),
-        serde_json::to_value(&report).expect("纯数据 DTO 的序列化不会失败"),
-    );
+    let same_host = same_host(&report);
+    let mut json = serde_json::to_value(&report).expect("纯数据 DTO 的序列化不会失败");
+    // sameHost 是 CLI 侧本地判定（服务端不知道客户端的文件系统），不进 DTO，只在 status 输出追加
+    if let serde_json::Value::Object(map) = &mut json {
+        map.insert("sameHost".into(), serde_json::Value::from(same_host));
+    }
+    out.render_kv(&status_kv_pairs(&report, same_host), json);
     Ok(())
 }
 
@@ -58,7 +61,13 @@ pub fn run_doctor(globals: &GlobalArgs, client: &AgentClient) -> Result<ExitCode
 /// status 摘要块的 kv 对。键名与 JSON 字段一致（camelCase 单词，两模式无信息差）；
 /// kernel 行取 checks 中 name == "kernel" 项的 detail（服务端已拼好人类可读文案，
 /// CLI 不二次组装）；该项缺失（契约漂移/未来改名）显示 `-` 占位而非 panic。
-fn status_kv_pairs(report: &HealthReport) -> Vec<(String, String)> {
+/// sameHost 行是 CLI 本地判定结果（true 同机 / false 远程 / null 未知），与 json 模式追加的键同名。
+fn status_kv_pairs(report: &HealthReport, same_host: Option<bool>) -> Vec<(String, String)> {
+    let same_host = match same_host {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    };
     vec![
         ("version".into(), report.version.clone()),
         ("ok".into(), report.ok.to_string()),
@@ -67,7 +76,47 @@ fn status_kv_pairs(report: &HealthReport) -> Vec<(String, String)> {
         ("instances".into(), report.counts.instances.to_string()),
         ("running".into(), report.counts.running.to_string()),
         ("extensions".into(), report.counts.extensions.to_string()),
+        ("sameHost".into(), same_host.into()),
     ]
+}
+
+/// 服务端数据目录内的主机标识文件名（与 src-tauri `paths::HOST_ID_FILE` 一致）。
+const HOST_ID_FILE: &str = "host-id";
+/// 读取上限（与服务端 paths.rs `HOST_ID_MAX_LEN` 一致）：路径来自 API 响应，属不可信输入
+const HOST_ID_MAX_LEN: u64 = 256;
+
+/// 同机判定：本机能否读到与服务端自报一致的主机标识。
+/// - `None`：服务端未提供 hostId / dataDir（旧版本）——未知，不猜；
+/// - `Some(false)`：读不到（文件不存在 / 无权限 / 非普通文件 / 超限 / 内容不一致）。
+///   对使用者而言「读不到主机文件」与「不是同一台机器」后果相同：本地路径不可用于 page upload。
+///
+/// 回答的其实是「我的文件系统是不是主机的」，与鉴权模型 / 端口 / 隧道方式无关：
+/// 旧做法 `env -u CHROME_HOST_TOKEN status` 用「免鉴权能否通」做代理指标，令牌文件与手工 -L 隧道都会让它误判。
+fn same_host(report: &HealthReport) -> Option<bool> {
+    let id = report.host_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let dir = report.data_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    Some(read_host_id(std::path::Path::new(dir)).as_deref() == Some(id))
+}
+
+/// 读 `<data_dir>/host-id`（服务端 paths.rs `read_host_id_from` 的镜像，格式契约必须一致）：
+/// 仅普通文件、至多 HOST_ID_MAX_LEN 字节、trim 后非空；任何失败 → None。
+/// 先 stat 再 open：FIFO 的 open 会阻塞到有写者为止；限长读则防伪造响应把 CLI 指向 /dev/zero 之类读爆内存。
+/// 只返回比对结果，不回显文件内容。
+fn read_host_id(data_dir: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let path = data_dir.join(HOST_ID_FILE);
+    let md = std::fs::metadata(&path).ok()?;
+    if !md.is_file() || md.len() > HOST_ID_MAX_LEN {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(HOST_ID_MAX_LEN + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// 按 name 查检查项 detail，查不到返回 `-`（防御：服务端检查项改名时不让 status 崩）。
@@ -139,6 +188,8 @@ mod tests {
                 running: 1,
                 extensions: 5,
             },
+            host_id: None,
+            data_dir: None,
         }
     }
 
@@ -225,11 +276,11 @@ No problems found.";
 
     #[test]
     fn status_kv_pairs_shape_and_kernel_detail() {
-        let pairs = status_kv_pairs(&all_ok());
+        let pairs = status_kv_pairs(&all_ok(), Some(true));
         let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             keys,
-            ["version", "ok", "kernel", "environments", "instances", "running", "extensions"]
+            ["version", "ok", "kernel", "environments", "instances", "running", "extensions", "sameHost"]
         );
         // kernel 行取 checks 中 kernel 项的 detail
         assert_eq!(pairs[2], ("kernel".into(), "Google Chrome 142.0.7444.60 就绪: /usr/bin/google-chrome（来源：detected）".into()));
@@ -237,11 +288,106 @@ No problems found.";
         assert_eq!(pairs[5], ("running".into(), "1".into()));
     }
 
+    /// sameHost 行三态的表格呈现：与 json 模式的 true / false / null 字面一致（两模式无信息差）
+    #[test]
+    fn status_kv_same_host_tri_state_matches_json_literals() {
+        let r = all_ok();
+        let row = |v: Option<bool>| {
+            status_kv_pairs(&r, v)
+                .into_iter()
+                .find(|(k, _)| k == "sameHost")
+                .map(|(_, v)| v)
+                .unwrap()
+        };
+        assert_eq!(row(Some(true)), "true");
+        assert_eq!(row(Some(false)), "false");
+        assert_eq!(row(None), "null");
+    }
+
     #[test]
     fn status_kv_missing_kernel_check_falls_back_to_dash() {
         // 契约漂移防御：checks 里没有 kernel 项时不 panic，占位 `-`
         let r = report(vec![check("database", true, "ok", None)]);
-        let pairs = status_kv_pairs(&r);
+        let pairs = status_kv_pairs(&r, None);
         assert_eq!(pairs[2], ("kernel".into(), "-".into()));
+    }
+
+    // ---- 同机判定（same_host）----
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ch-cli-same-host-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn with_host(mut r: HealthReport, id: &str, dir: std::path::PathBuf) -> HealthReport {
+        r.host_id = Some(id.to_string());
+        r.data_dir = Some(dir.to_string_lossy().into_owned());
+        r
+    }
+
+    /// 旧服务端缺字段 / 空白字段 → 未知（None），不能猜成远程：
+    /// 否则本地 CLI 会被引导去走「远程」处置（上传路径换成主机路径等）
+    #[test]
+    fn same_host_unknown_without_server_fields() {
+        let base = report(vec![]);
+        assert_eq!(same_host(&base), None, "旧服务端无 hostId/dataDir");
+        assert_eq!(same_host(&with_host(base.clone(), "  ", temp_dir("blank"))), None, "空白 id 视同未提供");
+        let mut no_dir = base.clone();
+        no_dir.host_id = Some("abc".into());
+        assert_eq!(same_host(&no_dir), None, "缺 dataDir 无法定位文件 → 未知");
+    }
+
+    /// 本机文件与 API 自报一致 → 同机；不一致 → 远程（克隆的数据目录会带上旧 id，但不等于运行中主机的新 id）
+    #[test]
+    fn same_host_true_only_when_local_file_matches() {
+        let dir = temp_dir("match");
+        std::fs::write(dir.join(HOST_ID_FILE), "  abc\n").unwrap();
+        let base = report(vec![]);
+        assert_eq!(same_host(&with_host(base.clone(), "abc", dir.clone())), Some(true), "两侧以 trim 后的值比对");
+        assert_eq!(same_host(&with_host(base, "xyz", dir)), Some(false));
+    }
+
+    /// 读不到就是远程：文件不存在 / 空文件 / 超限 / 路径是目录——对使用者后果相同（本地路径不可用于 upload）
+    #[test]
+    fn same_host_false_when_local_proof_missing_or_invalid() {
+        let base = report(vec![]);
+        let missing = temp_dir("missing");
+        assert_eq!(same_host(&with_host(base.clone(), "abc", missing.clone())), Some(false));
+
+        let empty = temp_dir("empty");
+        std::fs::write(empty.join(HOST_ID_FILE), "").unwrap();
+        assert_eq!(same_host(&with_host(base.clone(), "abc", empty)), Some(false));
+
+        let big = temp_dir("big");
+        std::fs::write(big.join(HOST_ID_FILE), "x".repeat(300)).unwrap();
+        assert_eq!(same_host(&with_host(base.clone(), "abc", big)), Some(false), "超限不读");
+
+        let is_dir = temp_dir("is-dir");
+        std::fs::create_dir(is_dir.join(HOST_ID_FILE)).unwrap();
+        assert_eq!(same_host(&with_host(base, "abc", is_dir)), Some(false), "非普通文件不读");
+    }
+
+    /// 路径来自 API 响应（不可信）：FIFO 的 open 会阻塞到有写者为止，必须 stat 在前按类型拒绝。
+    /// 读在子线程里跑并限时——若实现回退成先 open，此处超时失败而不是挂死测试进程。
+    #[cfg(unix)]
+    #[test]
+    fn same_host_does_not_block_on_fifo() {
+        let dir = temp_dir("fifo");
+        let ok = std::process::Command::new("mkfifo")
+            .arg(dir.join(HOST_ID_FILE))
+            .status()
+            .expect("mkfifo");
+        assert!(ok.success());
+        let r = with_host(report(vec![]), "abc", dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(same_host(&r));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("读取阻塞：实现先 open 后判类型");
+        assert_eq!(got, Some(false));
     }
 }

@@ -26,6 +26,100 @@ type CliToolStatus = {
   upToDate: boolean;
 };
 
+/** 后端 remote_cli_* 命令返回值（camelCase 序列化；src-tauri application/remote_cli.rs） */
+type RemoteCliStatus = {
+  os: string;
+  arch: string;
+  /** 有 Release 产物的目标三元组；null = 该平台无 CLI 产物 */
+  targetTriple: string | null;
+  installedPath: string | null;
+  version: string | null;
+  appVersion: string;
+  upToDate: boolean;
+  /** 远端 `chrome-host status` 退出码：0 正常 / 8 隧道不可达 / 10 令牌缺失或失效；未安装为 null */
+  apiExit: number | null;
+};
+
+type RemoteCliBusy = 'probe' | 'install' | 'token';
+
+/** 云桌面 CLI 状态行：版本判断优先于令牌（版本不一致时点「更新」即顺带同步令牌） */
+function RemoteCliIndicator({
+  s,
+  busy,
+  error,
+}: {
+  s: RemoteCliStatus | null;
+  busy: RemoteCliBusy | null;
+  error: string | null;
+}) {
+  if (error) {
+    return (
+      <span className="truncate text-status-error" title={error}>
+        {error}
+      </span>
+    );
+  }
+  if (!s) return <span className="text-ink-3">{busy ? '处理中…' : '尚未检测'}</span>;
+  const dot = (cls: string) => <span className={`size-2 shrink-0 rounded-full ${cls}`} />;
+  const platform = `${s.os}-${s.arch}`;
+  if (!s.targetTriple) {
+    return (
+      <>
+        {dot('bg-status-stopped')}
+        <span className="text-ink-3">该平台（{platform}）暂无 CLI 产物，请手动安装</span>
+      </>
+    );
+  }
+  if (!s.installedPath) {
+    return (
+      <>
+        {dot('bg-status-stopped')}
+        <span className="text-ink-3">未安装（{platform}）</span>
+      </>
+    );
+  }
+  const path = (
+    <span className="truncate font-mono text-ink-3" title={s.installedPath}>
+      {s.installedPath}
+    </span>
+  );
+  if (!s.upToDate) {
+    return (
+      <>
+        {dot('bg-status-starting')}
+        <span className="text-amber">
+          已安装 v{s.version}，与应用 v{s.appVersion} 不一致
+        </span>
+        {path}
+      </>
+    );
+  }
+  // 退出码契约（crates/cli exit.rs）：0 正常 / 8 隧道不可达 / 10 令牌缺失或失效；其余码不是令牌问题，
+  // 「同步令牌」解决不了，给排查指引而不是误导性的按钮
+  const [dotCls, textCls, text] =
+    s.apiExit === 0
+      ? ['bg-status-running', 'text-run-text', '隧道与令牌正常']
+      : s.apiExit === 10
+        ? ['bg-status-starting', 'text-amber', '令牌未同步或已失效']
+        : s.apiExit === 8
+          ? ['bg-status-stopped', 'text-ink-2', '隧道未就绪，暂无法校验令牌']
+          : s.apiExit === null
+            ? ['bg-status-stopped', 'text-ink-2', '远端校验结果未知']
+            : [
+                'bg-status-stopped',
+                'text-ink-2',
+                `远端校验异常（exit ${s.apiExit}，非令牌问题），请在云桌面执行 chrome-host status 排查`,
+              ];
+  return (
+    <>
+      {dot(dotCls)}
+      <span className={textCls}>v{s.version}</span>
+      <span className="text-ink-3">· {text}</span>
+      {path}
+    </>
+  );
+}
+
 export default function SettingsPage() {
   const { kernel, fetchKernel, showToast, settings, fetchSettings, updateSettings } = useStore();
   const root = useRef<HTMLDivElement>(null);
@@ -54,6 +148,12 @@ export default function SettingsPage() {
   const [savingRemote, setSavingRemote] = useState(false);
   /** 隧道实时状态：页面挂载期间 5s 轮询；null = 未加载 */
   const [remoteStatus, setRemoteStatus] = useState<RemoteAccessStatus | null>(null);
+  /** 云桌面 CLI 状态：null = 尚未检测成功（失败原因单独存 remoteCliError） */
+  const [remoteCli, setRemoteCli] = useState<RemoteCliStatus | null>(null);
+  const [remoteCliBusy, setRemoteCliBusy] = useState<RemoteCliBusy | null>(null);
+  const [remoteCliError, setRemoteCliError] = useState<string | null>(null);
+  /** 已自动探测过的远程接入配置（开关|SSH 目标）：同一配置只自动探测一次，配置变化后允许再探 */
+  const probedRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (settings && startUrl === null) setStartUrl(settings.defaultStartUrl);
@@ -152,7 +252,10 @@ export default function SettingsPage() {
   const rotateToken = useCallback(async () => {
     const ok = await confirm({
       title: '轮换访问令牌',
-      message: ['现有令牌立即失效，使用旧令牌的远程客户端将全部掉线，需更新配置后重连。'],
+      message: [
+        '现有令牌立即失效，使用旧令牌的远程客户端将全部掉线，需更新配置后重连。',
+        '云桌面上的 CLI 令牌同样失效，轮换后请在下方「云桌面 CLI」重新同步。',
+      ],
       confirmText: '轮换',
     });
     if (!ok) return;
@@ -170,6 +273,53 @@ export default function SettingsPage() {
     await copyText(settings.remoteAccessToken);
     showToast('ok', '令牌已复制');
   }, [settings, showToast]);
+
+  const runRemoteCli = useCallback(
+    async (kind: RemoteCliBusy) => {
+      setRemoteCliBusy(kind);
+      setRemoteCliError(null);
+      try {
+        const cmd =
+          kind === 'probe' ? 'remote_cli_probe' : kind === 'install' ? 'remote_cli_install' : 'remote_cli_sync_token';
+        const s = await invoke<RemoteCliStatus>(cmd);
+        setRemoteCli(s);
+        if (kind === 'install') showToast('ok', `云桌面 CLI 已安装 v${s.appVersion}，访问令牌已同步`);
+        if (kind === 'token') showToast('ok', '访问令牌已同步到云桌面');
+      } catch (e) {
+        setRemoteCliError(String(e));
+      } finally {
+        setRemoteCliBusy(null);
+      }
+    },
+    [showToast],
+  );
+
+  /** 当前远程接入配置键：开关或 SSH 目标任一变化即视为新配置（保存后才变，输入框草稿不算） */
+  const remoteKey = settings
+    ? `${settings.remoteAccessEnabled ? 1 : 0}|${settings.remoteAccessSshTarget}`
+    : null;
+
+  // 配置变化 → 清掉旧目标的探测结果（否则状态行会显示上一台机器的 CLI / 令牌状态）。
+  // 必须声明在自动探测 effect 之前：初次加载时先清空再探测，不会被后声明的 effect 重置 ref
+  useEffect(() => {
+    setRemoteCli(null);
+    setRemoteCliError(null);
+  }, [remoteKey]);
+
+  // 隧道 connected 后自动探测一次：探测只需 SSH 可达，但隧道没起来时装好了也用不了，不必提前打扰。
+  // 切换目标时状态行可能尚未刷新（≤5s 轮询窗口，仍是旧进程的 connected），会立即对新目标探测——无误，
+  // 探测走独立 ssh 会话、按 settings 里的当前目标执行
+  useEffect(() => {
+    if (
+      remoteStatus?.state === 'connected' &&
+      settings?.remoteAccessEnabled &&
+      remoteKey &&
+      probedRef.current !== remoteKey
+    ) {
+      probedRef.current = remoteKey;
+      void runRemoteCli('probe');
+    }
+  }, [remoteStatus?.state, settings?.remoteAccessEnabled, remoteKey, runRemoteCli]);
 
   const checkApi = useCallback(async () => {
     try {
@@ -469,6 +619,51 @@ export default function SettingsPage() {
                 )}
               </>
             )}
+          </div>
+        )}
+        {/* 云桌面 CLI：探测 / 安装更新 / 令牌同步（后端 remote_cli_*；仅远程接入开启时显示） */}
+        {settings?.remoteAccessEnabled && (
+          <div className="mt-3 space-y-1.5 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="shrink-0 text-ink-2">云桌面 CLI：</span>
+              <RemoteCliIndicator s={remoteCli} busy={remoteCliBusy} error={remoteCliError} />
+              <button
+                className={`${btnGhost} shrink-0`}
+                disabled={remoteCliBusy !== null}
+                onClick={() => void runRemoteCli('probe')}
+              >
+                {remoteCliBusy === 'probe' ? '检测中…' : '检测'}
+              </button>
+              {remoteCli?.targetTriple && (!remoteCli.installedPath || !remoteCli.upToDate) && (
+                <button
+                  className={`${btnPrimary} shrink-0`}
+                  disabled={remoteCliBusy !== null}
+                  onClick={() => void runRemoteCli('install')}
+                >
+                  {remoteCliBusy === 'install'
+                    ? '安装中…'
+                    : remoteCli.installedPath
+                      ? `更新至 v${remoteCli.appVersion}`
+                      : `安装 v${remoteCli.appVersion}`}
+                </button>
+              )}
+              {/* 同步令牌只对 exit 10（令牌问题）与 null（结果未知，尝试无害）开放；其余退出码同步解决不了 */}
+              {remoteCli?.targetTriple &&
+                remoteCli.upToDate &&
+                (remoteCli.apiExit === 10 || remoteCli.apiExit === null) && (
+                <button
+                  className={`${btnPrimary} shrink-0`}
+                  disabled={remoteCliBusy !== null}
+                  onClick={() => void runRemoteCli('token')}
+                >
+                  {remoteCliBusy === 'token' ? '同步中…' : '同步令牌'}
+                </button>
+              )}
+            </div>
+            <p className="text-[11px] text-ink-3">
+              安装 = 本机下载与本应用同版本的 CLI 推送到云桌面并写入访问令牌，云桌面终端可直接使用
+              chrome-host；仅 MCP / curl 直调需要上方的令牌文本。
+            </p>
           </div>
         )}
       </section>

@@ -81,6 +81,59 @@ impl AppPaths {
     pub fn instance_cookies(&self, env_id: &str, ins_id: &str) -> std::path::PathBuf {
         self.instance_profile(env_id, ins_id).join("chrome-host-cookies.json")
     }
+
+    pub fn host_id_file(&self) -> std::path::PathBuf {
+        self.root.join(HOST_ID_FILE)
+    }
+
+    /// 每次启动生成新标识并原子覆写（tmp + rename）。调用点：main.rs 启动装配，须早于 API 起来——
+    /// 保证 API 能返回 hostId 时文件必已存在。
+    ///
+    /// 为什么不「存在则不重写」：数据目录会随 Migration Assistant / 备份恢复被整体克隆到另一台
+    /// 机器，持久化标识等于把身份一起复制过去（同机误判）。每启动重写把窗口收窄到
+    /// 「主机运行中被克隆、且另一端的应用从未启动」。
+    pub fn write_host_id(&self) -> std::io::Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let tmp = self.root.join(format!("{HOST_ID_FILE}.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, &id)?;
+        match std::fs::rename(&tmp, self.host_id_file()) {
+            Ok(()) => Ok(id),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+
+    /// 读标识（API 侧每份快照读一次；文件是唯一事实源，不缓存——与 CLI 读到的永远同一份）。
+    pub fn read_host_id(&self) -> Option<String> {
+        read_host_id_from(&self.host_id_file())
+    }
+}
+
+/// 主机标识文件名（数据目录内）。API 经 /api/v1/health 原样透出，CLI 读**本地**同名文件比对：
+/// 相等 = CLI 与应用同机，本地路径可直接用于 page upload 等主机侧操作。
+/// 格式契约（长度上限 / trim / 非空）两侧必须一致：CLI 侧镜像实现在 crates/cli diag.rs `read_host_id`。
+pub const HOST_ID_FILE: &str = "host-id";
+/// 读取上限：UUID 36 字符；上限只防异常 / 恶意大文件（路径经 API 传到远端 CLI，属不可信输入）。
+const HOST_ID_MAX_LEN: u64 = 256;
+
+/// 读标识：仅普通文件、至多 HOST_ID_MAX_LEN 字节、trim 后非空；否则 None。
+/// 先 stat 再 open：FIFO 的 open 会阻塞到有写者为止，不能等 open 之后再判类型。
+fn read_host_id_from(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let md = std::fs::metadata(path).ok()?;
+    if !md.is_file() || md.len() > HOST_ID_MAX_LEN {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(HOST_ID_MAX_LEN + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// 实例物化扩展目录：<data_root>/generated-extensions/<ins_id>。
@@ -129,5 +182,65 @@ mod tests {
 
         let none = std::env::temp_dir().join(format!("cem-paths-{}", uuid::Uuid::new_v4()));
         assert_eq!(AppPaths::new(none).prune_orphan_generated_extensions(&[]), 0, "根目录不存在 → 0");
+    }
+
+    fn temp_paths(tag: &str) -> AppPaths {
+        let root = std::env::temp_dir().join(format!("cem-paths-host-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        AppPaths::new(root)
+    }
+
+    /// 写入 → 可读回同一标识；无临时文件残留；再写一次标识必变（每启动重生成，防克隆误判）
+    #[test]
+    fn host_id_is_regenerated_per_write_and_leaves_no_tmp() {
+        let paths = temp_paths("regen");
+        assert!(paths.read_host_id().is_none(), "未写入 → None");
+        let a = paths.write_host_id().unwrap();
+        assert_eq!(paths.read_host_id().as_deref(), Some(a.as_str()));
+        assert_eq!(a.len(), 36, "UUID v4 文本形态");
+        let b = paths.write_host_id().unwrap();
+        assert_ne!(a, b, "每次写入重生成");
+        assert_eq!(paths.read_host_id().as_deref(), Some(b.as_str()));
+        let leftovers: Vec<_> = std::fs::read_dir(&paths.root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("host-id."))
+            .collect();
+        assert!(leftovers.is_empty(), "不得残留临时文件：{leftovers:?}");
+    }
+
+    /// 读取契约：trim 后非空；空文件 / 目录 / 超限文件一律 None（CLI 侧镜像实现须与此一致）
+    #[test]
+    fn host_id_read_rejects_invalid_shapes() {
+        let paths = temp_paths("shapes");
+        std::fs::write(paths.host_id_file(), "  abc\n").unwrap();
+        assert_eq!(paths.read_host_id().as_deref(), Some("abc"), "两侧以 trim 后的值比对");
+        std::fs::write(paths.host_id_file(), "  \n").unwrap();
+        assert!(paths.read_host_id().is_none(), "空白 → None");
+        std::fs::write(paths.host_id_file(), "x".repeat(300)).unwrap();
+        assert!(paths.read_host_id().is_none(), "超限 → None");
+        std::fs::remove_file(paths.host_id_file()).unwrap();
+        std::fs::create_dir(paths.host_id_file()).unwrap();
+        assert!(paths.read_host_id().is_none(), "非普通文件 → None");
+    }
+
+    /// FIFO 的 open 会阻塞到有写者为止：必须 stat 在前、按类型拒绝。读在子线程里跑并限时——
+    /// 若实现回退成先 open，此处会超时失败而不是挂死整个测试进程。
+    #[cfg(unix)]
+    #[test]
+    fn host_id_read_does_not_block_on_fifo() {
+        let paths = temp_paths("fifo");
+        let fifo = paths.host_id_file();
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(paths.read_host_id());
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("读取阻塞：实现先 open 后判类型");
+        assert_eq!(got, None);
     }
 }

@@ -51,6 +51,11 @@ pub struct HealthReport {
     pub ok: bool,
     pub checks: Vec<HealthCheck>,
     pub counts: Counts,
+    /// 主机标识（数据目录 host-id 文件的内容；写入失败 / 文件丢失 → None）。
+    /// CLI 同机判定的依据：本地读到相同标识 = 与应用同机。非凭证，随机 UUID，可经隧道透出
+    pub host_id: Option<String>,
+    /// 应用数据目录（主机侧路径）。CLI 据此定位本地 host-id 文件
+    pub data_dir: String,
 }
 
 pub struct HealthService {
@@ -89,7 +94,14 @@ impl HealthService {
             self.check_remote_access(),
         ];
         let ok = checks.iter().all(|c| c.ok);
-        HealthReport { version: self.app_version.clone(), ok, checks, counts: self.counts() }
+        HealthReport {
+            version: self.app_version.clone(),
+            ok,
+            checks,
+            counts: self.counts(),
+            host_id: self.paths.read_host_id(),
+            data_dir: self.paths.root.to_string_lossy().into_owned(),
+        }
     }
 
     /// 数据库：连接池可用 + 完整性校验（经 r2d2 连接执行 PRAGMA integrity_check）
@@ -422,5 +434,26 @@ mod tests {
             let c = report.checks.iter().find(|c| c.name == name).unwrap();
             assert!(c.ok, "{name} 不应受 kernel 失败影响（不短路）: {c:?}");
         }
+    }
+
+    /// 快照携带主机身份：dataDir = 数据目录；hostId = 文件内容，未写入 / 空文件 → None。
+    /// CLI 同机判定完全依赖这两个字段的一致性（本地 <dataDir>/host-id 与 hostId 比对）
+    #[test]
+    fn snapshot_exposes_host_identity_from_file() {
+        let ghost = std::env::temp_dir()
+            .join(format!("cem-health-host-{}", uuid::Uuid::new_v4()))
+            .join("chrome");
+        let (svc, _pool) = setup(Arc::new(ChromeLocator::with_candidates_for_test(&[ghost])));
+        let report = svc.snapshot();
+        assert_eq!(report.host_id, None, "启动未写入标识 → None（CLI 输出未知，而不是猜远程）");
+        assert!(!report.data_dir.is_empty(), "dataDir 恒有值（目录由 setup 创建）");
+
+        let id = svc.paths.write_host_id().unwrap();
+        let report = svc.snapshot();
+        assert_eq!(report.host_id.as_deref(), Some(id.as_str()));
+        assert_eq!(report.data_dir, svc.paths.root.to_string_lossy());
+
+        std::fs::write(svc.paths.host_id_file(), "").unwrap();
+        assert_eq!(svc.snapshot().host_id, None, "文件被清空 → None，不缓存旧值");
     }
 }

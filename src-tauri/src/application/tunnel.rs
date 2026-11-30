@@ -186,7 +186,8 @@ fn strip_forward_lines(text: &str) -> String {
 /// ~/.ssh/config → <data_dir>/ssh-tunnel-config（0600）。
 /// 无用户配置或写入失败 → None（降级直用用户配置：仅当其中无冲突转发时可用，
 /// 记 warn）。Include 指令引入的转发不在此净化范围（已知边界）。
-fn refresh_tunnel_config(data_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+/// 调用方：隧道每次 spawn 前；remote_cli 的一次性会话（同一份配置，别名/密钥解析一致）。
+pub(crate) fn refresh_tunnel_config(data_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     let dir = data_dir?;
     let home = std::env::var("HOME").ok()?;
     let source = std::path::Path::new(&home).join(".ssh").join("config");

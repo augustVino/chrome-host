@@ -27,7 +27,7 @@ chrome-host status
 - **exit 10**（未授权）→ 本机是远程接入客户端（经 SSH 隧道连主机），`CHROME_HOST_TOKEN` 缺失/错误。隧道与应用均在线，只是凭证问题——勿按 exit 8 处置。核对令牌后 page/instance 命令直接用（API 经隧道可达，无需额外配置）。
 - **其他**（多为 exit 1）→ 应用在跑但内部异常。错误行格式 `[CODE] message（HTTP status）`，把 CODE + message 原样转述给用户——应用自身故障 agent 修不了，不要建议"重试"掩盖问题，也不要编造数据。需要细节跑 `chrome-host doctor`。
 
-> **判断 shell 与浏览器是否同机**（token 存在时 status 的 exit 0 区分不了）：`env -u CHROME_HOST_TOKEN chrome-host status` → exit 0 = 同机；exit 10 = 远程 shell（API 经隧道同样可达，page/instance 命令直接用，无需额外配置）。
+> **判断 shell 与浏览器是否同机**：看 `chrome-host status` 的 `sameHost`（`--json` 同名字段）。`true` = 本机：本地文件路径可直接给 `page upload`，下载落在本机实例 profile。`false` = 远程 shell（经隧道接入）：`page upload` 的路径必须是**主机**上的路径、下载落在主机、首次登录需用户在主机操作；page/instance 命令本身远程同用，无需额外配置。`null` = 服务端过旧，按远程处理。不要用「去掉令牌再探活」之类的推理代替。
 
 ## 核心模型
 

@@ -39,7 +39,7 @@ SSH 隧道转发的请求到达 app 时，来源地址恒为 `127.0.0.1`（本�
 
 | 云桌面上的 Agent 形态 | 需要安装 | 说明 |
 |---|---|---|
-| 用 `chrome-host` CLI 命令 | **装 CLI**（Release 下载独立产物，见下方安装方法） | 与本地同构体验，`CHROME_HOST_TOKEN` 注入令牌 |
+| 用 `chrome-host` CLI 命令 | **设置页「云桌面 CLI」一键安装/更新**（令牌自动写入，版本与应用对齐；手动安装见下方） | 与本地同构体验，装完即用 |
 | MCP 客户端（Claude Code / Cursor 等） | **不装 CLI** | `claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-host http://127.0.0.1:17890/mcp` 直接接 |
 | 自研脚本 / curl 直调 REST | **什么都不装** | `curl -H "Authorization: Bearer <token>" http://127.0.0.1:17890/api/v1/...` |
 | 外部 CDP 客户端（Playwright 等） | 不装 CLI | 经会话代理 URL 接入（`instance cdp-session` 需由控制面下发——REST 调用即可） |
@@ -93,7 +93,24 @@ Host yun
 
 **故障对照**：状态行/`doctor` 的 remote_access 项 + stderr 环形缓冲会给出 `Permission denied (publickey)`（密钥/口令问题）、`remote port forwarding failed`（云桌面 17891 被 stale 进程占用，app 会自动一次性清理）等原文特征。
 
-### CLI 独立安装（无桌面 app 的机器）
+### 云桌面安装 CLI
+
+**应用内一键（推荐）**：设置页「远程接入」开启后出现「云桌面 CLI」状态行——隧道连上自动探测一次，也可手动「检测」：
+
+| 状态 | 含义 | 操作 |
+|---|---|---|
+| 未安装（linux-x86_64） | 云桌面 PATH 与常见用户目录都没有 chrome-host | 「安装 vX.Y.Z」 |
+| 已安装 vA.B.C，与应用 vX.Y.Z 不一致 | 应用升级后云桌面 CLI 落后（或相反） | 「更新至 vX.Y.Z」 |
+| vX.Y.Z · 隧道与令牌正常 | 远端 `chrome-host status` exit 0：隧道可达、令牌有效 | — |
+| vX.Y.Z · 令牌未同步或已失效 | exit 10：令牌轮换过或从未写入 | 「同步令牌」 |
+| vX.Y.Z · 隧道未就绪 | exit 8：隧道未建立，暂无法校验令牌 | 等隧道状态行变绿后重新检测 |
+| 该平台暂无 CLI 产物 | 非 Linux x86_64 / macOS（Release 仅发这三个目标） | 手动编译安装 |
+
+安装/更新由**本机**下载与当前应用同版本的 Release 产物（与 Release 附带的 `.sha256` 比对后才推送），经 SSH 推到云桌面解包、`--version` 自检后原子替换——云桌面**不需要**能访问 GitHub，也不需要 curl/wget，只要 sh + tar。安装目录：已有 CLI 则原目录覆盖（避免 PATH 里新旧两份互相遮蔽），否则 `~/.local/bin`；目录不可写会显式报错。下载出口跟随「上游代理」设置。
+
+令牌随安装一并写入 `~/.config/chrome-host/token`（0600），CLI 按 `--token` > `CHROME_HOST_TOKEN` > 令牌文件 的顺序取用——非交互 ssh 与 agent 拉起的 shell 读不到 `.zshrc`，所以不走 rc 文件。轮换令牌后需回到该状态行点「同步令牌」（不自动推送：轮换是吊销动作）。MCP / curl 直调仍需上方的令牌文本。
+
+### CLI 手动安装（无桌面 app 可点的机器 / 无产物平台）
 
 Release 附带独立 CLI 产物（v0.7.5 起，每个版本三平台）：
 
@@ -120,9 +137,8 @@ chrome-host --version                       # 验证
 echo 'ClientAliveInterval 30\nClientAliveCountMax 3' | sudo tee /etc/ssh/sshd_config.d/90-chrome-host.conf
 sudo systemctl reload sshd
 
-# ② 安装 CLI 并注入令牌
-cargo install --path crates/cli        # 或交叉编译产物 scp 过来
-echo 'export CHROME_HOST_TOKEN=<Settings 页复制的令牌>' >> ~/.zshrc
+# ② 安装 CLI 并注入令牌（推荐在主机设置页「云桌面 CLI」一键安装，令牌自动写入；手动方式：
+#    下载上方 Release 产物放到 PATH 目录，再 export CHROME_HOST_TOKEN）
 
 # ③（可选）MCP 客户端带令牌接入
 claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-host http://127.0.0.1:17890/mcp
@@ -142,7 +158,7 @@ chrome-host page click "$INS_ID" @e1                 # 原生输入点击
 chrome-host instance delete "$INS_ID" --yes           # 收尾
 ```
 
-令牌注入：环境变量 `CHROME_HOST_TOKEN`，或隐藏 flag `--token`（优先级更高，同 `--api-url` 模式）；本地直连两者都不需要。MCP 客户端同样可用 `page_*` 工具族直接操控。
+令牌注入：桌面应用写入的令牌文件 `~/.config/chrome-host/token`，或环境变量 `CHROME_HOST_TOKEN`，或隐藏 flag `--token`（优先级依次更高）；本地直连都不需要。MCP 客户端同样可用 `page_*` 工具族直接操控。
 
 外部 CDP 客户端（Playwright / DevTools）仍经会话代理接入：`chrome-host instance cdp-session "$INS_ID" --quiet` 输出代理 URL（30 分钟有效，过期重取）；page 命令族不需要它。用户在远程全程零参与；仅当环境首次登录时需要**在主机本地点击**。
 

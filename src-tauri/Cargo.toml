@@ -50,6 +50,8 @@ tauri-plugin-process = "2.3.1"
 uuid = { version = "1", features = ["v4"] }
 # body 拉取的 base64 解码（Network.getResponseBody base64Encoded 形态）与 HAR 编码
 base64 = "0.22"
+# 云桌面 CLI 产物完整性：与 Release 附带的 .sha256 比对（已是依赖树内的间接依赖，零额外编译）
+sha2 = "0.10"
 # CDP 会话代理（方案 §4/§7.2）：axum ws(server) + tokio-tungstenite(client) 帧级桥
 tokio-tungstenite = "0.26"
 futures-util = "0.3"

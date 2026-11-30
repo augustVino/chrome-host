@@ -662,11 +662,15 @@ curl -N http://127.0.0.1:17890/api/v1/events      # 挂住订阅（-N 禁用缓�
     { "name": "directories", "ok": true, "detail": "3 个数据目录均存在且可写", "suggestion": null },
     { "name": "extensions", "ok": true, "detail": "共 4 个扩展注册，0 个状态非 ready", "suggestion": null }
   ],
-  "counts": { "environments": 2, "instances": 1, "running": 0, "extensions": 4 }
+  "counts": { "environments": 2, "instances": 1, "running": 0, "extensions": 4 },
+  "hostId": "6f1c2d8e-3b7a-4c55-9d21-0a8e7f6b5c4d",
+  "dataDir": "/Users/vino/Library/Application Support/com.chromehost.dev"
 }
 ```
 
 各项检查独立执行不短路；失败项 `ok: false` 且 `suggestion` 给出建议动作。
+
+**同机判定**：`hostId` 是应用数据目录内 `host-id` 文件的内容（每次启动重生成的随机 UUID，非凭证）；客户端读**本地** `<dataDir>/host-id`，与 `hostId` 相等即为与应用同机（本地文件路径可直接用于 `page upload` 等主机侧操作），读不到或不等即为远程；读不到也包括数据目录对当前用户不可读——同样按远程处置（路径不可互换）。`chrome-host status` 把这个比对结果输出为 `sameHost`（`--json` 同名字段）。
 
 ## 远程接入（Remote Access）
 
@@ -691,7 +695,7 @@ curl -N http://127.0.0.1:17890/api/v1/events      # 挂住订阅（-N 禁用缓�
 典型远程闭环（目标机器上）：
 
 ```bash
-export CHROME_HOST_TOKEN=<Settings 页令牌>
+export CHROME_HOST_TOKEN=<Settings 页令牌>   # 经桌面应用「云桌面 CLI」安装的 CLI 已自带令牌文件，此行可省
 chrome-host status                                          # exit 0 = 隧道+应用在线
 chrome-host instance cdp-session <ins_id> --quiet           # 输出代理 URL
 CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP 客户端使用

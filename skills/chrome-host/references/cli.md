@@ -11,14 +11,14 @@
 | `--verbose` | stderr 追加请求摘要（method/path/耗时，不含敏感内容） |
 | `--yes` | 全局跳过确认（危险操作闸门，见 SKILL.md） |
 | `--api-url` / `CHROME_HOST_API_URL` | 改基地址——**不要使用**，恒连默认本机地址（远程接入场景下默认地址恰好就是隧道入口） |
-| `CHROME_HOST_TOKEN` | 远程接入令牌（环境变量；隐藏 flag `--token` 优先级更高；本地直连不需要） |
+| `CHROME_HOST_TOKEN` | 远程接入令牌（环境变量；隐藏 flag `--token` 优先级更高；两者皆无时读 `~/.config/chrome-host/token`，桌面应用「远程接入」一键写入；本地直连不需要） |
 
 ## 命令速查
 
 ### 诊断
 
 ```text
-chrome-host status     健康摘要（exit 0 / 8 / 10 分支见 SKILL.md 第零步）
+chrome-host status     健康摘要 + sameHost 同机判定（exit 0 / 8 / 10 分支见 SKILL.md 第零步）
 chrome-host doctor     逐项诊断 + 修复建议（存在失败项 → exit 1）
 ```
 
@@ -222,7 +222,7 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 - exit 10 → 仅令牌问题：核对 `CHROME_HOST_TOKEN`，或请用户在主机端 Settings 页轮换后重发；这同时证明隧道与应用都在线
 - exit 0 → 一切正常
 
-**exit 0 的二义性**：token 存在时它只证明「隧道 + 授权正常」。同机判别：`env -u CHROME_HOST_TOKEN chrome-host status` → exit 0 = 同机；exit 10 = 远程 shell。page/instance 命令远程同用（API 经隧道可达），无需区分处置。
+**exit 0 的二义性**：token 存在时它只证明「隧道 + 授权正常」，不证明同机。同机判别看 `chrome-host status` 的 `sameHost`（`--json` 同名字段）：服务端在 health 里给出数据目录内随机标识 `hostId` 与目录 `dataDir`，CLI 读本地 `<dataDir>/host-id` 比对——`true` 同机（本地路径可用于 upload、下载在本机）、`false` 远程（上传路径须为主机路径、下载落主机、登录需用户在主机操作）、`null` 服务端过旧按远程处理。与令牌、隧道方式无关。page/instance 命令远程同用（API 经隧道可达），无需区分处置。
 
 要点：
 

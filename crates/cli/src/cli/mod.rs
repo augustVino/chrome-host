@@ -45,7 +45,7 @@ pub const ENV_TOKEN: &str = "CHROME_HOST_TOKEN";
     about = "chrome-host 命令行 — Developer-first Chrome Runtime Control Interface",
     // 无子命令声明时 bare 调用打印帮助并按 clap 默认退出（帮助 2 / --help 0），绝不静默空跑
     arg_required_else_help = true,
-    after_help = "环境变量:\n  CHROME_HOST_API_URL  Agent API 基地址回退（优先级低于 --api-url，默认 http://127.0.0.1:17890）\n  CHROME_HOST_TOKEN    远程访问令牌（经 SSH 隧道接入时需要；优先级低于 --token，本地直连无需）"
+    after_help = "环境变量:\n  CHROME_HOST_API_URL  Agent API 基地址回退（优先级低于 --api-url，默认 http://127.0.0.1:17890）\n  CHROME_HOST_TOKEN    远程访问令牌（经 SSH 隧道接入时需要；优先级低于 --token，本地直连无需）\n  两者皆无时读 ~/.config/chrome-host/token（桌面应用「远程接入」一键写入）"
 )]
 pub struct Cli {
     /// 全局参数：flatten 在根上，位于子命令名之前。
@@ -148,7 +148,7 @@ pub struct GlobalArgs {
 
     /// 远程访问令牌（Bearer）。隐藏出帮助正文；经 SSH 隧道接入（目标机 127.0.0.1:17890
     /// → 本机 17891 鉴权监听器）时必需，本地直连无需。
-    /// 解析顺序与 --api-url 同构：flag > 环境变量 > 不携带。
+    /// 解析顺序与 --api-url 同构：flag > 环境变量 > 令牌文件 > 不携带。
     #[arg(long, hide = true, value_name = "TOKEN")]
     pub token: Option<String>,
 }
@@ -165,14 +165,39 @@ impl GlobalArgs {
             .unwrap_or_else(|| DEFAULT_API_URL.to_string())
     }
 
-    /// 解析最终令牌：flag > 环境变量 > 不携带（空串视为未设置）。
+    /// 解析最终令牌：flag > 环境变量 > 令牌文件 > 不携带（空串/全空白视为未设置，落到下一级）。
     /// None = 不注入 Authorization 头（本地直连语义，服务端不校验）。
     pub fn token(&self) -> Option<String> {
-        self.token
-            .clone()
-            .or_else(|| std::env::var(ENV_TOKEN).ok())
-            .filter(|t| !t.trim().is_empty())
+        non_blank(self.token.clone())
+            .or_else(|| non_blank(std::env::var(ENV_TOKEN).ok()))
+            .or_else(token_from_file)
     }
+}
+
+/// 令牌文件路径：固定 `~/.config/chrome-host/token`（不读 XDG_CONFIG_HOME）。
+/// 写入方是桌面应用发起的**非交互** ssh 会话（设置页「远程接入 → 云桌面 CLI」），
+/// 该环境里 XDG 变量未必与交互 shell 一致，两侧必须对同一路径达成共识。
+fn token_file_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join(".config")
+            .join("chrome-host")
+            .join("token"),
+    )
+}
+
+/// 令牌文件是可选回退源：不存在 / 读取失败 / 空白一律静默视为未设置。
+fn token_from_file() -> Option<String> {
+    read_token_file(&token_file_path()?)
+}
+
+fn read_token_file(path: &std::path::Path) -> Option<String> {
+    non_blank(std::fs::read_to_string(path).ok())
+}
+
+fn non_blank(raw: Option<String>) -> Option<String> {
+    raw.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -292,4 +317,19 @@ mod tests {
 
     // 真实 TTY 的端到端交互（eprint 提示 + 终端读行）不自动化：依赖真终端，
     // 留给 scripts/smoke-cli.sh 人工 smoke。
+
+    /// 令牌文件回退：桌面应用写入时可能不带换行/带空白，两侧以 trim 后的值一致为准；
+    /// 空白文件必须视同未设置——否则会把空白串当 Bearer 发出去，服务端判 401 却查不出原因。
+    #[test]
+    fn token_file_is_trimmed_and_blank_means_absent() {
+        let dir = std::env::temp_dir().join(format!("ch-cli-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("token");
+        assert!(read_token_file(&p).is_none(), "文件不存在 → 未设置");
+        std::fs::write(&p, "  abc\n").unwrap();
+        assert_eq!(read_token_file(&p).as_deref(), Some("abc"));
+        std::fs::write(&p, "  \n").unwrap();
+        assert!(read_token_file(&p).is_none(), "空白文件 → 未设置（不携带令牌）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
