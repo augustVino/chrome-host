@@ -1,6 +1,7 @@
 use super::{cdp_send, nav_failed, nav_no_history, require_conn};
 use crate::application::page_service::eval::eval_raw;
 use crate::application::page_service::state::Watched;
+use crate::domain::page_control::PageControlError;
 use crate::error::AppError;
 use crate::infrastructure::cdp::page_cdp::SharedPageConn;
 use serde_json::{json, Value};
@@ -170,10 +171,19 @@ pub(crate) async fn history_step_tool(
     // 提交确认轮询：currentIndex 到位 = 目标条目已激活（同文档条目同步到位，
     // 新文档条目在提交时到位）
     loop {
+        // 轮询期错误：tab 已关闭/会话失效（-32001 Session not found / 连接在
+        // 命令完成前关闭）≠「未提交」——立即 404 而非挂满窗口后报
+        // loaded:false；其它错误（连接抖动）按未提交继续（要么恢复要么超时）
         let committed =
             match cdp_send(&conn, "Page.getNavigationHistory", json!({}), Some(sid)).await {
                 Ok(h) => h.get("currentIndex").and_then(Value::as_i64) == Some(target),
-                Err(_) => false, // 轮询期连接抖动按未提交继续（要么恢复要么超时）
+                Err(e)
+                    if e.to_string().contains("Session not found")
+                        || e.to_string().contains("关闭") =>
+                {
+                    return Err(PageControlError::tab_not_found(tid).into());
+                }
+                Err(_) => false,
             };
         if committed {
             let ready_complete = matches!(

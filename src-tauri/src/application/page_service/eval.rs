@@ -45,10 +45,13 @@ async fn eval_remote_object(
     )
     .await?;
     if let Some(d) = resp.get("exceptionDetails") {
+        // description 优先（真机形态：text 恒为 "Uncaught"，异常原文在
+        // exception.description）；text 兜底（无 exception 对象的形态，如
+        // "Uncaught"仅有的 compile 错误/部分旧版 Chrome）
         let text = d
-            .get("text")
+            .pointer("/exception/description")
             .and_then(Value::as_str)
-            .or_else(|| d.pointer("/exception/description").and_then(Value::as_str))
+            .or_else(|| d.get("text").and_then(Value::as_str))
             .unwrap_or("unknown error");
         return Err(AppError::business(
             500,
@@ -140,23 +143,53 @@ pub(crate) async fn call_fn(
 // （复用既有 eval 基件与 click 派发链）
 // ============================================================================
 
-/// eval 的结果序列化：对象/数组 → pretty JSON 字符串（
+/// eval 的结果序列化：普通对象/数组 → pretty JSON 字符串（
 /// JSON.stringify(v, null, 2) 的 2 空格缩进）、字符串原样、
 /// undefined/null → "undefined"/"null"、数字/布尔 → JS String
 /// 形态（undefined 取字面量而非空串——空串与「无返回」
 /// 不可区分，字面量更诚实）。
+/// 不可序列化值（returnByValue 下无 JSON 表示）不冒充 null/undefined：
+/// - `unserializableValue`（BigInt/NaN/Infinity/-0）→ 原样（"5n"/"NaN"…）；
+/// - 真 undefined（type）/ null（协议 `subtype == "null"`）→ 字面量（不依赖
+///   value 键存在性）；
+/// - 其余 type==object 且 subtype 非空且非 array/null（node/map/set/date…
+///   ——含 value 缺失的循环引用/DOM 节点）→ `[unserializable object/<subtype>: <description>]`；
+/// - 无 subtype、无 value 的 object（循环引用）→ `[unserializable object: <description>]`；
+/// - symbol/function/bigint → `[unserializable <type>: <description>]`。
 fn eval_str_from_remote(result: &Value) -> String {
+    let subtype = || result.get("subtype").and_then(Value::as_str);
     match result.get("value") {
-        // returnByValue 下 undefined 无 value 键、null 的 value 为 JSON null，
-        // 二者在 Value 上坍缩，用 result.type 区分
-        None | Some(Value::Null) => match result.get("type").and_then(Value::as_str) {
-            Some("object") => "null".to_string(),
-            _ => "undefined".to_string(),
-        },
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => js_num(n.as_f64().unwrap_or(0.0)),
         Some(Value::Bool(b)) => b.to_string(),
-        Some(v) => serde_json::to_string_pretty(v).unwrap_or_else(|_| "null".into()),
+        // 普通对象/数组（无 subtype 或 subtype=array）→ pretty JSON
+        Some(v) if matches!(subtype(), None | Some("array")) => {
+            serde_json::to_string_pretty(v).unwrap_or_else(|_| "null".into())
+        }
+        // 其余（value 缺失 / JSON null / 降级空壳 value:{}）
+        _ => {
+            if let Some(u) = result
+                .get("unserializableValue")
+                .and_then(Value::as_str)
+            {
+                return u.to_string();
+            }
+            let ty = result.get("type").and_then(Value::as_str).unwrap_or("unknown");
+            // 真 undefined / null：协议 type/subtype 判定（与既有契约
+            // \"undefined\"/\"null\" 字面量一致；returnByValue 下两者均无可用 value）
+            if ty == "undefined" {
+                return "undefined".to_string();
+            }
+            if ty == "object" && subtype() == Some("null") {
+                return "null".to_string();
+            }
+            let sub = subtype().map(|s| format!("/{s}")).unwrap_or_default();
+            let desc = result
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("[unserializable {ty}{sub}: {desc}]")
+        }
     }
 }
 
@@ -174,6 +207,10 @@ pub(crate) async fn eval_tool(
 /// browser=true 发 browser 级（Target.getTargets 等），
 /// 否则发到 tab 的 page session（Runtime/DOM/Input/Emulation 全域可达）。
 /// 响应 = CDP 原始 result 对象，原样透传不裁剪。
+/// 失败（Chrome 拒绝 -32602 等 / 连接关闭 / 超时）→ 500 PAGE_RAW_FAILED，
+/// message 附方法名 + CDP 原文。不借 PAGE_DISPATCH_FAILED：那是 Input
+/// 派发失败码（effect_state 语义），对「已被 Chrome 拒绝的任意命令」
+/// 标 none 会误导重试。
 pub(crate) async fn raw_tool(
     watched: &Watched,
     sid: &str,
@@ -189,7 +226,9 @@ pub(crate) async fn raw_tool(
         if browser { None } else { Some(sid) },
     )
     .await
-    .map_err(|e| AppError::from(PageControlError::dispatch_failed(&e.to_string(), false)))?;
+    .map_err(|e| {
+        AppError::business(500, "PAGE_RAW_FAILED", format!("{method}: {e}"))
+    })?;
     Ok(json!({ "result": result }))
 }
 

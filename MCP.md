@@ -152,7 +152,9 @@ accept，命令期间新弹的附在成功响应 `dialogs_seen`，历史查 `pag
 `page_navigate`/`page_back`/`page_forward`/`page_reload` 为导航四件套：同一
 标签的 page session 内导航/历史回退/重载，**保留历史**（实例级 `navigate` 的
 new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → 响应 `loaded:false`
-（已开始而非失败，用 `page_snap`/`page_wait` 观察）。SPA 路由切换（pushState）
+（已开始而非失败，用 `page_snap`/`page_wait` 观察）。若导航触发的是下载而非
+页面加载，页面不会 load——`loaded:false` 且下载在后台进行，改用
+`page_download_wait`。SPA 路由切换（pushState）
 不触发 load，同文档历史条目以历史索引 + readyState 为完成信号。
 
 | 工具 | 输入 | 说明 |
@@ -169,15 +171,15 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 | `page_tap` | `instanceId`, `target`；可选 `tab` | 触摸轻点（touchStart/touchEnd）：移动端仿真页只响应 touch 事件的控件用它替代 click |
 | `page_wait` | `instanceId`, `selector`；可选 `state`, `timeout`, `tab` | 轮询等待（250ms）；timeout 如 `"10s"`（裸数字 = ms），缺省 10s |
 | `page_dialogs` | `instanceId`；可选 `tab`, `since` | 已自动应答的对话框日志（cursor + entries；since 游标增量拉取，缓冲 32 条） |
-| `page_eval` | `instanceId`, `expression`；可选 `tab` | ⚠ 高权限：任意 JS 求值，仅在 page 原语不够用时用；对象结果 = pretty JSON 字符串；页面抛错 → 500 `PAGE_EVAL_FAILED` |
-| `page_raw` | `instanceId`, `method`；可选 `params`（对象，缺省 {}）、`tab`、`browser`（bool，true = browser 级） | 任意 CDP 命令透传（⚠ 最高权限逃生舱）：返回 CDP 原始 result。仅 page 原语不够用时使用 |
+| `page_eval` | `instanceId`, `expression`；可选 `tab` | ⚠ 高权限：任意 JS 求值，仅在 page 原语不够用时用；普通对象/数组 = pretty JSON 字符串；不可序列化值不冒充 null——BigInt/NaN/Infinity/-0 原样，DOM 节点/Map/Set/Date/Symbol/函数/循环引用 → `[unserializable <type/subtype>: <description>]`；页面抛错 → 500 `PAGE_EVAL_FAILED`（message 为异常描述） |
+| `page_raw` | `instanceId`, `method`；可选 `params`（对象，缺省 {}）、`tab`、`browser`（bool，true = browser 级） | 任意 CDP 命令透传（⚠ 最高权限逃生舱）：返回 CDP 原始 result。browser=true 不依赖 tab（tab 可省或不存在也不报错，响应 targetId 为 null）；CDP 拒绝/透传失败 → 500 `PAGE_RAW_FAILED`（message 附方法名与原文）。仅 page 原语不够用时使用 |
 | `page_html` | `instanceId`；可选 `selector`, `tab` | 读 outerHTML（selector 缺省 = 整文档；未命中 → 404）；大页面响应很大，优先 snap 定位后缩小范围 |
 | `page_clickxy` | `instanceId`, `x`, `y`；可选 `tab` | 视口坐标点击（CSS 像素；无定位/遮挡校验，坐标即意图）；跨域 iframe 元素兜底 |
 | `page_loadall` | `instanceId`, `selector`；可选 `interval`, `maxClicks`, `tab` | 循环点击直到消失（interval 缺省 `"1500ms"`，maxClicks 缺省 200）；达上限仍未消失时结果明示 still present |
-| `page_type` | `instanceId`, `text`；可选 `tab` | 向当前焦点元素直接输入（无定位无校验）；跨域 iframe 内坐标级兜底（@eN 已支持帧直达，selector 不可达帧内时先 `page_clickxy` 点入）；空文本 → 400 |
+| `page_type` | `instanceId`, `text`；可选 `tab` | 向当前焦点元素直接输入（整段一次 insertText，不逐字符往返；`\n`/`\r`/`\t` 走真按键事件 Enter/Tab；无定位无校验）；跨域 iframe 内坐标级兜底（@eN 已支持帧直达，selector 不可达帧内时先 `page_clickxy` 点入）；空文本 → 400 |
 - [工具总览（70 个）](#工具总览70-个)
-| `page_download_wait` | `instanceId`；可选 `timeoutMs`（缺省 30000）、`tab` | 等待**下一次**下载完成（命令式：先调本工具再另行 `page_click` 触发；等待期不阻塞其他命令）。返回 filePath/fileName/bytes（落盘在实例 profile 的 downloads/）；失败/取消 → 500 PAGE_DOWNLOAD_FAILED；超时 → 409 PAGE_DOWNLOAD_TIMEOUT |
-| `page_downloads` | `instanceId`；可选 `tab` | 下载终态记录环（最近 20 条，含已消费——matched 区分；并发下载未被等待者拿走的在此可查） |
+| `page_download_wait` | `instanceId`；可选 `timeoutMs`（缺省 30000）、`tab` | 等待**下一次**下载完成（命令式：先调本工具再另行 `page_click` 触发；等待期不阻塞其他命令；只接收归属该 tab 的下载终态——按 frameId 归属，归属未知时不过滤）。返回 filePath/fileName/bytes（落盘在实例 profile 的 downloads/；filePath 优先取 Chrome 真实落盘路径，重名时含 ` (1)`）；失败/取消 → 500 PAGE_DOWNLOAD_FAILED；超时 → 409 PAGE_DOWNLOAD_TIMEOUT |
+| `page_downloads` | `instanceId`；可选 `tab` | 下载终态记录环（最近 20 条，含已消费——matched 区分；按 tab 归属过滤，只列归属该 tab 或归属未知的条目；并发下载未被等待者拿走的在此可查） |
 | `page_upload` | `instanceId`, `target`, `filePath`；可选 `tab` | 主机文件设入 input[type=file]（触发原生 change；React 受控表单同常收到）。filePath 绝对路径且拒符号链接（422，macOS /tmp 类软链拒绝）、不存在 → 404、超 100MB → 422；非 file input → 422 PAGE_TARGET_NOT_FILE_INPUT |
 | `page_extract` | `instanceId`；可选 `target`（@eN / CSS，缺省 = 最大表格自动发现）、`tab` | 表格 → 结构化 JSON：columns（name/path/source）/rows（null = 被合并覆盖，"" = 真实空单元格）/meta（spans 锚点）/coverage（datasetComplete 只有 unknown/incomplete，永不装作取全）。非表格目标 → 422 PAGE_EXTRACT_NOT_A_TABLE |
 | `page_diff` | `instanceId`；可选 `tab`、`selector`、`compact`、`depth`、`baseline` | 快照文本 diff：当前 snap（与 page_snap 同管线，@eN 正常演进）↔ 基线的行级 unified diff。无 baseline = 与该 tab 上次 diff 的快照（滚动基线）比较并更新之；有 = 只比较不更新。响应 `{changed, added[], removed[], counts, diff, baselineCleared?}`；@eN 记号不剥（记号漂移即真实变化）；首次无基线 = 全部 added；快照超 2MiB 不入基线并标 baselineCleared |
@@ -192,7 +194,8 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 `PAGE_REF_NOT_FOUND` 重 snap；`PAGE_ELEMENT_BLOCKED` 先处理遮挡；
 `PAGE_FILL_VALUE_MISMATCH` 写入可能已部分生效，先观察再决定；
 `PAGE_DISPATCH_FAILED` 附 effect_state（none 可重试 / unknown 禁盲目重试
-——kit click/drag 链一律 conservative unknown）；`PAGE_SELECT_NO_OPTION`
+——kit click/drag 链一律 conservative unknown）；`PAGE_RAW_FAILED` 是 raw
+透传被 Chrome 拒绝/发送失败（500，原文透传，无 effect_state）；`PAGE_SELECT_NO_OPTION`
 检查选项值/文本拼写（message 列出可用项）；`PAGE_DRAG_CROSS_FRAME` 两端
 点改同帧目标。
 

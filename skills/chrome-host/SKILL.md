@@ -130,7 +130,7 @@ chrome-host page eval    <id> <expr> [--tab t]         # 执行 JS（优先用�
 chrome-host page raw     <id> <method> [json] [--tab t] [--browser]  # 任意 CDP 命令透传（最高权限逃生舱，未覆盖场景用）
 chrome-host page html    <id> [selector] [--tab t]     # 页面/元素 HTML
 chrome-host page clickxy <id> <x> <y> [--tab t]        # 视口 CSS 像素坐标点击（跨域 iframe 用它+type）
-chrome-host page type    <id> <text> [--tab t]         # 焦点处输入（clickxy 点入跨域 iframe 后用它）
+chrome-host page type    <id> <text> [--tab t]         # 焦点处输入（整段插入，换行/制表符走真按键；clickxy 点入跨域 iframe 后用它）
 chrome-host page loadall <id> <sel> [--interval 1.5s] [--tab t]  # 反复点"加载更多"直到消失
 chrome-host page dialogs <id> [--tab t] [--since N]    # 自动接管的弹窗历史（近 32 条）
 chrome-host page download-wait <id> [--timeout-ms 30000] [--tab t]  # 等下一次下载完成（命令式：先调它再 click 触发；落盘实例 profile/downloads/）

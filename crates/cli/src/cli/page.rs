@@ -260,7 +260,7 @@ pub enum PageCommands {
         /// 目标标签页（targetId 或唯一前缀；缺省 = 唯一页面标签自动选中，多标签报错列出全部）
         #[arg(long, value_name = "TAB_ID")]
         tab: Option<String>,
-        /// 发 browser 级（Target.getTargets 等）；缺省发到 tab 的 page session
+        /// 发 browser 级（Target.getTargets 等）；缺省发到 tab 的 page session。browser 级不依赖 tab：--tab 可省，传了但不存在也不报错（响应 targetId 为 null）
         #[arg(long)]
         browser: bool,
     },
