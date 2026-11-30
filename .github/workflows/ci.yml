@@ -18,6 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gitleaks 需全历史（新泄漏可能在更早 commit 引入）
       - uses: pnpm/action-setup@v4 # pnpm 版本取 package.json 的 packageManager 字段
       - uses: actions/setup-node@v4
         with:
@@ -27,3 +29,8 @@ jobs:
       - run: pnpm check:api
       - run: pnpm check:mcp
       - run: pnpm exec tsc --noEmit
+      # 开源泄漏扫描（pre-commit denylist 的远程兜底）：密钥/令牌/凭据模式库 + 本仓 denylist
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
