@@ -240,9 +240,12 @@ export default function SettingsPage() {
   const saveRemoteTarget = useCallback(async () => {
     if (remoteTarget === null) return;
     setSavingRemote(true);
-    await updateSettings({ remoteAccessSshTarget: remoteTarget.trim() });
+    // 错误（如目标为空 400）由 store.updateSettings 统一 Toast；按钮仅在值变化时可点，成功即反馈
+    if (await updateSettings({ remoteAccessSshTarget: remoteTarget.trim() })) {
+      showToast('ok', 'SSH 目标已保存');
+    }
     setSavingRemote(false);
-  }, [remoteTarget, updateSettings]);
+  }, [remoteTarget, updateSettings, showToast]);
 
   const toggleRemote = useCallback(() => {
     // 错误（如目标为空 400）由 store.updateSettings 统一 Toast
@@ -539,7 +542,11 @@ export default function SettingsPage() {
               开启后实例行显示 PID / CDP 端口 / Profile 目录等技术字段
             </p>
           </div>
-          <Switch checked={settings?.developerMode ?? false} onClick={() => updateSettings({ developerMode: !settings?.developerMode })} />
+          <Switch
+            checked={settings?.developerMode ?? false}
+            disabled={settings === null}
+            onClick={() => updateSettings({ developerMode: !settings?.developerMode })}
+          />
         </div>
       </section>
 
@@ -553,7 +560,7 @@ export default function SettingsPage() {
               实例 CDP 由会话代理提供，不开放额外端口。
             </p>
           </div>
-          <Switch checked={settings?.remoteAccessEnabled ?? false} onClick={toggleRemote} />
+          <Switch checked={settings?.remoteAccessEnabled ?? false} onClick={toggleRemote} disabled={settings === null} />
         </div>
         <div className="mt-3 flex gap-2">
           <input

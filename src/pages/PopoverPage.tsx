@@ -26,6 +26,11 @@ function displayName(list: Instance[], id: string): string {
   return `Chrome #${idx + 1}`;
 }
 
+/** 占用中的实例计数（删除前需先停止的范围）：含 starting，与后端 DELETE 预检（running + starting）一致 */
+function aliveCount(list: Instance[]): number {
+  return list.filter((i) => i.status === 'running' || i.status === 'starting').length;
+}
+
 /**
  * 托盘 Popover 内容：高频四件事——查看摘要 / New / Focus / Stop；
  * 删除为低频高危入口，采用原地两段式确认（无弹层，见 PopEnv）。
@@ -33,7 +38,8 @@ function displayName(list: Instance[], id: string): string {
  */
 export default function PopoverPage() {
   const { envs, envsLoaded, instancesByEnv, fetchEnvs, initEvents, showToast } = useStore();
-  const [busyId, setBusyId] = useState<string | null>(null);
+  /** 进行中的操作 key 集合（环境 id / 实例 id）：单值会让并发操作互相提前解禁 */
+  const [busy, setBusy] = useState<Set<string>>(() => new Set());
   /** 根容器显式像素高度：不依赖 100vh（程序化 resize 后 vh 不可靠） */
   const [contentH, setContentH] = useState<number | null>(null);
   const headerRef = useRef<HTMLDivElement>(null);
@@ -78,47 +84,74 @@ export default function PopoverPage() {
     };
   }, [syncHeight]);
 
+  const inflight = useRef(false);
   const refresh = useCallback(async () => {
-    const s = useStore.getState();
-    await s.fetchEnvs();
-    s.envs.forEach((e) => s.fetchInstances(e.id));
+    // 上一轮未完成则跳过本轮：对账型 GET 可能 >2s，无背压会让请求随环境数线性叠加
+    if (inflight.current) return;
+    inflight.current = true;
+    try {
+      const s = useStore.getState();
+      await s.fetchEnvs();
+      await Promise.all(s.envs.map((e) => s.fetchInstances(e.id)));
+    } finally {
+      inflight.current = false;
+    }
   }, [fetchEnvs]);
 
   useEffect(() => {
-    refresh();
-    initEvents();
+    void refresh();
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    // initEvents 是 async：resolve 时组件可能已卸载，已卸载则立即解绑，否则监听泄漏（与 Shell 同构）
+    initEvents().then((fn) => {
+      if (alive) unlisten = fn;
+      else fn();
+    });
     const t = setInterval(refresh, 2000);
     void syncHeight();
-    return () => clearInterval(t);
+    return () => {
+      alive = false;
+      clearInterval(t);
+      unlisten?.();
+    };
   }, [refresh, initEvents, syncHeight]);
 
   const act = useCallback(
     async (fn: () => Promise<unknown>, key: string) => {
-      setBusyId(key);
+      setBusy((prev) => new Set(prev).add(key));
       try {
         await fn();
       } catch (e) {
         showToast('err', errorText(e));
       } finally {
-        setBusyId(null);
-        refresh();
+        setBusy((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+        void refresh();
       }
     },
     [showToast, refresh],
   );
 
   const removeEnv = useCallback(
-    async (envId: string, running: number) => {
-      setBusyId(envId);
+    async (envId: string) => {
+      setBusy((prev) => new Set(prev).add(envId));
       try {
-        await deleteEnv(envId, running);
+        await deleteEnv(envId);
         showToast('ok', '环境已删除');
       } catch (e) {
         showToast('err', errorText(e));
       } finally {
-        setBusyId(null);
+        setBusy((prev) => {
+          const next = new Set(prev);
+          next.delete(envId);
+          return next;
+        });
       }
-      refresh();
+      // 失败路径不发事件（成功由 environment-deleted 驱动重拉），这里兑底回正
+      void refresh();
     },
     [showToast, refresh],
   );
@@ -173,7 +206,7 @@ export default function PopoverPage() {
               g={g}
               instances={instancesByEnv[g.key] ?? []}
               loaded={g.key in instancesByEnv}
-              busyId={busyId}
+              busy={busy}
               onRelease={envList.release}
               onNew={(env, el) => {
                 markLaunch(env.id, el);
@@ -182,9 +215,7 @@ export default function PopoverPage() {
                   showToast('ok', '实例已启动');
                 }, env.id);
               }}
-              onDelete={(env, instances) =>
-                removeEnv(env.id, instances.filter((i) => i.status === 'running').length)
-              }
+              onDelete={(env) => removeEnv(env.id)}
               act={act}
             />
           ))}
@@ -317,19 +348,22 @@ function PopRow({ ins, name, envId, busy, g, onRelease, act }: {
 /** 删除按钮 armed 态自动复位时限（ms）：超时未确认回到"删除" */
 const ARM_TIMEOUT = 3000;
 
-function PopEnv({ g, instances, loaded, busyId, onRelease, onNew, onDelete, act }: {
+function PopEnv({ g, instances, loaded, busy, onRelease, onNew, onDelete, act }: {
   g: GhostItem<EnvironmentSummary>;
   instances: Instance[];
   loaded: boolean;
-  busyId: string | null;
+  busy: Set<string>;
   onRelease: (key: string) => void;
   onNew: (env: EnvironmentSummary, el: Element) => void;
-  onDelete: (env: EnvironmentSummary, instances: Instance[]) => void;
+  onDelete: (env: EnvironmentSummary) => void;
   act: (fn: () => Promise<unknown>, key: string) => Promise<void>;
 }) {
   const env = g.item;
   const el = useRef<HTMLDivElement>(null);
   const running = instances.filter((i) => i.status === 'running').length;
+  /** 删除前需先停止的实例数（含 starting）：确认按钮文案与主窗口 confirmDeleteEnv 同口径 */
+  const alive = aliveCount(instances);
+  const envBusy = busy.has(env.id);
   const rows = useGhostList(instances, (i) => i.id, loaded);
   /** 两段式删除：首次点击 arm（实心 danger 确认态），再次点击执行；超时/失焦/窗口隐藏自动复位 */
   const [armed, setArmed] = useState(false);
@@ -382,14 +416,14 @@ function PopEnv({ g, instances, loaded, busyId, onRelease, onNew, onDelete, act 
         <button
           className={armed ? `${btnDanger} btn-xs` : btnQuietDanger}
           title={armed ? '将删除登录快照与全部实例数据，不可恢复' : '删除环境'}
-          disabled={busyId === env.id}
+          disabled={envBusy}
           onBlur={disarm}
-          onClick={() => (armed ? (disarm(), onDelete(env, instances)) : arm())}
+          onClick={() => (armed ? (disarm(), onDelete(env)) : arm())}
         >
-          {busyId === env.id ? '…' : armed ? (running ? '停止并删除' : '确认删除') : '删除'}
+          {envBusy ? '…' : armed ? (alive > 0 ? '停止并删除' : '确认删除') : '删除'}
         </button>
-        <button className={`${btnPrimary} btn-xs`} disabled={busyId === env.id} onClick={(e) => onNew(env, e.currentTarget)}>
-          {busyId === env.id ? '…' : '+ New'}
+        <button className={`${btnPrimary} btn-xs`} disabled={envBusy} onClick={(e) => onNew(env, e.currentTarget)}>
+          {envBusy ? '…' : '+ New'}
         </button>
       </div>
       {rows.list.length > 0 && (
@@ -400,7 +434,7 @@ function PopEnv({ g, instances, loaded, busyId, onRelease, onNew, onDelete, act 
               ins={r.item}
               name={r.leaving ? `Chrome #${idx + 1}` : displayName(instances, r.key)}
               envId={env.id}
-              busy={busyId === r.key}
+              busy={busy.has(r.key)}
               g={r}
               onRelease={rows.release}
               act={act}

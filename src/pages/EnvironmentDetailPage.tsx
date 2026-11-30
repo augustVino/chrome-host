@@ -39,12 +39,24 @@ function HostsMappingCard({ env, hostsCount, onSaved }: { env: Environment; host
   const [text, setText] = useState(env.hostsLocalText ?? '');
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const dirty = text !== (env.hostsLocalText ?? '');
+  /** 上次与服务端对齐的基线：dirty 判定基于它而非 env.hostsLocalText（否则外部改动会被误判为本地脏数据） */
+  const lastSynced = useRef(env.hostsLocalText ?? '');
+  const dirty = text !== lastSynced.current;
+  // 外部入口（CLI / Agent API）改了 hosts：用户未编辑（text 仍是上次基线）时跟随服务端；正在编辑则不覆盖
+  useEffect(() => {
+    const server = env.hostsLocalText ?? '';
+    if (server !== lastSynced.current && text === lastSynced.current) {
+      lastSynced.current = server;
+      setText(server);
+    }
+  }, [env.hostsLocalText, text]);
 
   const save = async () => {
     setSaving(true);
     try {
       await api.updateEnvironment(env.id, { hostsLocalText: text || null });
+      // 基线推进到已保存值：否则轮询回写新值后 text !== 旧基线，保存按钮永久可点
+      lastSynced.current = text;
       showToast('ok', 'hosts 文本已保存');
       onSaved();
     } catch (e) {
@@ -400,14 +412,17 @@ export default function EnvironmentDetailPage() {
         <button
           className={btnQuietDanger}
           onClick={async () => {
-            const running = instances.filter((i) => i.status === 'running').length;
-            if (!(await confirmDeleteEnv(env.name, running))) return;
+            // 含 starting：与后端 DELETE 预检口径一致（启动中的实例也要先停止）
+            const alive = instances.filter((i) => i.status === 'running' || i.status === 'starting').length;
+            if (!(await confirmDeleteEnv(env.name, alive))) return;
             try {
-              await deleteEnv(env.id, running);
+              await deleteEnv(env.id);
               showToast('ok', '环境已删除');
               navigate('/');
             } catch (e) {
               showToast('err', errorText(e));
+              // 环境可能已被其它入口删除：同时重拉环境列表，避免页面继续显示旧 env
+              fetchEnvs();
               fetchInstances(id);
             }
           }}

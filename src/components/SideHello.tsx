@@ -2,7 +2,7 @@ import { useRef } from 'react';
 import { NavLink } from 'react-router-dom';
 import { useStore } from '../store';
 import { AMB, qMode } from '../motion/quality';
-import { gsap, useGSAP } from '../motion/gsap';
+import { useGSAP } from '../motion/gsap';
 
 /**
  * 侧栏下方的欢迎卡：轻量插图 + 欢迎语 + 状态摘要 + 引导入口（纯展示，数据只读自 store）。
@@ -18,7 +18,7 @@ export function SideHello() {
       AMB.to('.sh-win', { y: -5, duration: 3.2, ease: 'sine.inOut', yoyo: true, repeat: -1 }, 0);
       AMB.to('.sh-o1', { y: 6, x: -2, duration: 2.6, ease: 'sine.inOut', yoyo: true, repeat: -1 }, 0.4);
       AMB.to('.sh-o2', { y: -6, x: 2, duration: 3.6, ease: 'sine.inOut', yoyo: true, repeat: -1 }, 0.9);
-      gsap.to('.sh-ring', { rotation: 360, svgOrigin: '80 62', duration: 14, ease: 'none', repeat: -1 });
+      AMB.to('.sh-ring', { rotation: 360, svgOrigin: '80 62', duration: 14, ease: 'none', repeat: -1 }, 0);
     },
     { scope: root },
   );

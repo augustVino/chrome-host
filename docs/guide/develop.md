@@ -39,6 +39,10 @@ docs/                 本文档站（VitePress）
 
 分层纪律：路由为薄壳、业务在服务层、技术设施在 infrastructure——详见仓库内 `architecture.svg` 与 `DESIGN.md`（UI 设计 token 与规范）。
 
+## 前端请求超时
+
+GUI 所有经 `src/api/client.ts#request()` 发出的请求默认 **15s 超时**（`AbortController`）：对账型 GET 在 CDP 探活卡住时不会无限挂起，超时后按钮 busy 态自动恢复并 toast「请求超时，请重试」。长操作（创建 / 启动 / 重启 / 停止实例、stop-all、删除实例 / 环境——可能等登录态固化或首次拉起 Chrome）在 `api` 调用处显式传 `timeoutMs: 120_000`。超时是**前端**行为，后端继续执行该操作；CLI 与 Agent API 调用方不受此限制，自行设置作业级超时。Agent API Explorer 不走默认超时（`page/wait`、`download-wait` 等合法长请求）。
+
 ## 文档站开发
 
 ```bash

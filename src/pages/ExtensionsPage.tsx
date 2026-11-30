@@ -30,22 +30,28 @@ function ConfigEditor({ ext, onClose }: { ext: Extension; onClose: () => void })
   const { envs, showToast } = useStore();
   const [scope, setScope] = useState<string>('');
   const [text, setText] = useState('');
+  const [saving, setSaving] = useState(false);
 
+  /** 只负责取数，不直接 setText：是否应用结果由 effect 的 alive 守卫决定（快速切作用域时旧请求晚到会覆盖新 scope 的配置） */
   const load = useCallback(
-    async (envId: string) => {
-      try {
-        const view = await api.getExtensionConfig(ext.id, envId || undefined);
-        setText(view.config === null ? '' : JSON.stringify(view.config, null, 2));
-      } catch (e) {
-        showToast('err', errorText(e));
-      }
-    },
-    [ext.id, showToast],
+    (envId: string) => api.getExtensionConfig(ext.id, envId || undefined),
+    [ext.id],
   );
 
   useEffect(() => {
-    load(scope);
-  }, [scope, load]);
+    let alive = true;
+    load(scope)
+      .then((view) => {
+        if (!alive) return;
+        setText(view.config === null ? '' : JSON.stringify(view.config, null, 2));
+      })
+      .catch((e) => {
+        if (alive) showToast('err', errorText(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [scope, load, showToast]);
 
   const save = useCallback(async () => {
     let config: unknown = {};
@@ -57,12 +63,15 @@ function ConfigEditor({ ext, onClose }: { ext: Extension; onClose: () => void })
         return;
       }
     }
+    setSaving(true);
     try {
       await api.setExtensionConfig(ext.id, config, scope || undefined);
       showToast('ok', `配置已保存（对新启动的实例生效）`);
       onClose();
     } catch (e) {
       showToast('err', errorText(e));
+    } finally {
+      setSaving(false);
     }
   }, [text, scope, ext.id, showToast, onClose]);
 
@@ -108,8 +117,8 @@ function ConfigEditor({ ext, onClose }: { ext: Extension; onClose: () => void })
         <button className={btnGhostSm} onClick={onClose}>
           取消
         </button>
-        <button className={btnPrimary} onClick={save}>
-          保存
+        <button className={btnPrimary} disabled={saving} onClick={save}>
+          {saving ? '保存中…' : '保存'}
         </button>
       </div>
     </div>

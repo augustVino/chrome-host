@@ -68,13 +68,14 @@ export default function LoginProfilesPage() {
 
   return (
     <div ref={root} className="mx-auto max-w-4xl">
-      <PageHeader title="Login Profiles" sub="登录浏览器登录 → 捕获快照 → 之后创建的实例自动免登录" />
+      <PageHeader title="Login Profiles" sub="在实例里登录 → 关闭即保存 → 之后创建的实例自动免登录" />
 
       {rows === null ? (
         <p className="text-xs text-ink-3">加载中…</p>
       ) : rows.length === 0 ? (
         <p className="py-16 text-center text-xs text-ink-3">
-          暂无登录快照。先在环境中点击「打开并登录」，再捕获快照。
+          暂无登录态。在任一实例中登录后关闭它，登录态会自动保存；或用 CLI{' '}
+          <code className="font-mono">login-profile capture --from</code> 从指定实例显式固化。
         </p>
       ) : (
         <ul className="space-y-3">
