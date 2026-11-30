@@ -43,7 +43,7 @@ chrome-host env activity <id> [--limit N]   事件审计流（排查启动失败
 chrome-host instance list [--env <envId>]   列表
 chrome-host instance get <id>               详情（status/pid/cdpPort/profileDir）
 chrome-host instance status <id>            轻量状态（轮询用）
-chrome-host instance create <envId> [--name NAME]  创建即启动（同步阻塞；长操作无总超时）。--name 可选（1-64 字符、同环境唯一，重名 409 INSTANCE_NAME_CONFLICT）；多任务并行建议命名，后续命令按名引用（同名跨环境 → exit 2 列候选，改用 id）
+chrome-host instance create <envId> [--name NAME]  创建即启动（同步阻塞；无 30s 限制，客户端兜底 10 分钟——更长等待用作业级超时）。--name 可选（1-64 字符、同环境唯一，重名 409 INSTANCE_NAME_CONFLICT）；多任务并行建议命名，后续命令按名引用（同名跨环境 → exit 2 列候选，改用 id）
 chrome-host instance start|stop|restart <id>   生命周期（restart 重拉 hosts）
 chrome-host instance open <id> <url>        新开标签页并导航（http/https 本地校验）
 chrome-host instance tabs <id>              标签页列表（仅 page 类型；id 即 page 命令的 tab 参数）
@@ -81,7 +81,7 @@ page pdf     <id> [--out f] [--landscape] [--no-print-background] [--paper-width
 page diff    <id> [t] [-s sel] [-c] [-d n] [--baseline-file f]  快照文本 diff：当前 snap ↔ 上次基线（滚动更新；@eN 记号不剥，漂移即变化）；--baseline-file 只比较不更新；响应 {changed, added, removed, counts, diff}；快照超 2MiB 不入基线标 baselineCleared；quiet=changed
 page diff-shot <id> --baseline-file <png> [--full] [--tab t] [--out f]  像素 diff：基线 png（必填）↔ 当前截图（--full 全页）；{differing, ratio, image?, dimensionMismatch?}；--out 落差异图（红标+灰阶）
 page profiler-start <id> [t] [--categories "a,b"]  启动性能采样（Chrome tracing ReportEvents+采样；不占串行锁；与录屏互斥；缺省全家桶分类；重复 → 409 PAGE_PROFILER_ALREADY_ACTIVE）
-page profiler-stop  <id> [--out f.json]  停止采样并落盘 traceEvents JSON（按 start 锚点路由无需 tab；收集至多 30s；缺省 <id>-trace.json，相对路径按 CLI 当前目录解析；无运行中 → 409 PAGE_PROFILER_NOT_RUNNING；输出带 warning/lagged 行 = trace 残缺；quiet=落盘路径）
+page profiler-stop  <id> [--out f.json]  停止采样并落盘 traceEvents JSON（按 start 锚点路由无需 tab；收集至多 30s；缺省 <id>-trace.json，相对路径（含显式 --out）按 CLI 当前目录解析为绝对路径，建议直接传绝对路径；无运行中 → 409 PAGE_PROFILER_NOT_RUNNING；输出带 warning/lagged 行 = trace 残缺；quiet=落盘路径）
 page record-start <id> <FILE> [--fps N] [--cursor] [--tab T]  启动录屏：screencast→ffmpeg；FILE 扩展名定容器（.webm/.mp4/.mov），相对路径按 CLI 当前目录解析；fps 1-60 缺省 30；--cursor 合成光标（大视口/高 DPR 下 CPU 不足会报 encoder lag 失败）；与 profiler 互斥；缺 ffmpeg → 422 PAGE_RECORD_NO_FFMPEG（message 附已搜索路径）；重复 → 409 PAGE_RECORD_ALREADY_ACTIVE
 page record-stop <id> [--status]  停止录屏落盘（编码收尾数秒；响应 path/frames/capturedFrames/fps；无运行中 → 409 PAGE_RECORD_NOT_RUNNING；quiet=产物路径）
 page intercept-set <id> --rules '<json>'|--rules @rules.json [--tab t]  拦截规则整表下发（mock/setHeaders/block；wire 形态每条带 id、urlPattern 在 match 嵌套下；'[]' = 清空；非法 JSON → exit 2；连接重建即失效；quiet=规则数）
@@ -249,3 +249,4 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 - **扩展只引用已注册资源**：`extension add` 需显式注册（服务端校验 manifest），没有"按任意路径加载扩展"的入口——这是有意设计的安全边界（任意路径 = 任意代码执行），不要尝试绕过。
 - hosts 注入走实例本地代理（`--proxy-server`，仅绑回环），永不修改系统 hosts；`env hosts refresh` 热更新运行中实例。
 - API 仅绑定 127.0.0.1；不要把端口暴露到网络。
+- **远程访问令牌只经 `settings get --json` 取**（agent 配 SSH 隧道时的合法路径）；table 模式 `remoteAccessToken` 已脱敏为 `***`。取到后直接写入隧道配置，不要回显到对话/日志/共享终端。

@@ -49,6 +49,36 @@ pub struct TableRow {
     pub json: serde_json::Value,
 }
 
+/// 「响应原样」型命令的三态分流产物（page 组全部命令 + instance 组的
+/// console/network）：命令 shell 只调 [`print_out`] 打印，不自行决策——
+/// 分流收敛为纯函数后单测可断言 json 分支确为服务端完整响应（F-J-01 根因即
+/// shell 漏判 --json 把 entries 拆行后只输出数组，顶层 meta/cursor/capacity 丢失）。
+#[derive(Debug)]
+pub enum PageOut {
+    /// quiet 单行（snap = targetId；click/fill/press/wait = result 行）
+    Quiet(String),
+    /// json：服务端响应原样（pretty 落地归 OutputCtx::render_kv，同 instance
+    /// screenshot/har 的 json 分支先例）
+    Json(serde_json::Value),
+    /// table：自由文本（snap = 元信息 + 树；其余 = result + 可选附注）
+    Text(String),
+}
+
+/// [`PageOut`] 三态分流薄壳：按模式落 stdout（println 仍收敛在本文件）。
+/// Quiet 空串静默（同 render_list 的 quiet 空列表规则）：列表型命令空结果
+/// 不得落一个空行到管道。
+pub fn print_out(out: &OutputCtx, rendered: PageOut) {
+    match rendered {
+        PageOut::Quiet(line) => {
+            if !line.is_empty() {
+                out.print_id(&line);
+            }
+        }
+        PageOut::Json(resp) => out.render_kv(&[], resp),
+        PageOut::Text(text) => out.render_text(text),
+    }
+}
+
 /// table 模式空列表的明确占位：不输出空表格框架（表头/边框会误导为「有零列结构」）。
 const EMPTY_PLACEHOLDER: &str = "(empty)";
 
@@ -127,9 +157,32 @@ pub(crate) fn list_table_string(headers: &[&str], rows: &[TableRow]) -> String {
     let mut table = Table::new();
     table.set_header(headers);
     for row in rows {
-        table.add_row(row.cells.iter().map(String::as_str));
+        table.add_row(row.cells.iter().map(|c| sanitize_cell(c)));
     }
     table.to_string()
+}
+
+/// 表格单元格/键值清洗（F-J-08）：数据源多为不可信网页文本（页面标题、console
+/// 文本、表格单元格），原样落终端会被 ESC 序列注入（`\x1b]0;x\x07` 改终端标题、
+/// `\x1b[2J` 清屏、`\x1b]52;c;...\x07` OSC 52 写剪贴板、`\r` 覆盖同行前文），
+/// 且 unicode-width 对 ESC/`\t` 计 0 导致列宽错位。规则：
+/// - C0 控制字符（`\n` 保留——comfy-table 按它拆多行单元格，extract 的 textContent
+///   内部换行合法）→ 剥除；`\t` → 空格；
+/// - C1 控制字符（U+0080..=U+009F，`\u{9b}` 等价 CSI，xterm/kitty 按 8-bit
+///   控制码解释）→ 剥除；
+/// - ESC（U+001B）→ 剥除，后续 CSI/OSC 序列随之失效（参数/字母字节保留为可见
+///   文本，不尝试解析序列长度——解析器本身易被绕过）。
+/// `--json`/`--quiet` 不经本函数（serde_json 已把控制字符转义为 `\u001b`）。
+pub(crate) fn sanitize_cell(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            c if (c as u32) < 0x20 => None,
+            c if (0x7f..=0x9f).contains(&(c as u32)) => None,
+            _ => Some(c),
+        })
+        .collect()
 }
 
 /// quiet 模式：每行一个 id。空列表返回空串（薄壳据此什么都不打印）。
@@ -148,10 +201,12 @@ pub(crate) fn list_json_string(rows: &[TableRow]) -> String {
 }
 
 /// 单对象 table 模式：`key: value` 逐行。空键值对返回空串（薄壳据此不打印）。
+/// 键与值均过 [`sanitize_cell`]（F-J-08：值来自服务端/网页；键当前全是 CLI 字面量，
+/// 统一处理防未来从服务端取键名）。
 pub(crate) fn kv_table_string(pairs: &[(String, String)]) -> String {
     pairs
         .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
+        .map(|(k, v)| format!("{}: {}", sanitize_cell(k), sanitize_cell(v)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -267,6 +322,38 @@ mod tests {
         ];
         assert_eq!(kv_table_string(&pairs), "name: 测试\nkeepAlive: true");
         assert_eq!(kv_table_string(&[]), "");
+    }
+
+    /// F-J-08：sanitize_cell 剥 C0（除 \n）/C1/ESC，\t → 空格；CJK 与 \n 多行单元格不受影响。
+    #[test]
+    fn sanitize_cell_strips_terminal_control_sequences() {
+        assert_eq!(sanitize_cell("\u{1b}[31mred\u{1b}[0m"), "[31mred[0m", "CSI 色彩序列失效");
+        assert_eq!(sanitize_cell("a\tb"), "a b", "tab → 空格（unicode-width 对 tab 计 0）");
+        assert_eq!(sanitize_cell("\u{1b}]0;pwned\u{07}"), "]0;pwned", "OSC 改标题失效");
+        assert_eq!(sanitize_cell("ok\r\u{1b}[2Jhidden"), "ok[2Jhidden", "CR 覆盖与清屏失效");
+        assert_eq!(sanitize_cell("\u{9b}31m"), "31m", "C1 CSI（8-bit 控制码）剥除");
+        assert_eq!(sanitize_cell("\u{85}"), "", "C1 NEL 剥除");
+        assert_eq!(sanitize_cell("\u{7f}"), "", "DEL 剥除");
+        assert_eq!(sanitize_cell("中文 plain"), "中文 plain", "合法内容不动");
+        assert_eq!(sanitize_cell("l1\nl2"), "l1\nl2", "\\n 保留（多行单元格语义）");
+        assert_eq!(sanitize_cell(""), "");
+    }
+
+    /// F-J-08：表格与 kv 渲染均不得把 ESC 带进输出；\n 多行仍由 comfy-table 对齐。
+    #[test]
+    fn table_and_kv_render_never_emit_escape() {
+        let rows = vec![TableRow {
+            id: "x".into(),
+            cells: vec!["\u{1b}]0;pwned\u{07}".into(), "a\tb".into()],
+            json: json!({}),
+        }];
+        let s = list_table_string(&["TITLE", "U"], &rows);
+        assert!(!s.contains('\u{1b}'), "表格输出含 ESC: {s:?}");
+        assert!(s.contains("]0;pwned"), "剥 ESC 后其余字节保留为可见文本: {s:?}");
+        assert!(s.contains("a b"), "{s:?}");
+        let kv = kv_table_string(&[("title".into(), "\u{1b}[2Jx".into())]);
+        assert!(!kv.contains('\u{1b}'), "{kv:?}");
+        assert_eq!(kv, "title: [2Jx");
     }
 
     #[test]

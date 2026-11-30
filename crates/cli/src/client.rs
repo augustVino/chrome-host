@@ -176,6 +176,10 @@ impl AgentClient {
 
         // 本机 HTTP 传输层只有「连不上」一种合理归类，统一按不可达处理（exit 8）。
         // verbose 行在错误解包**之前**打印：传输失败恰恰是 verbose 最该诊断的时刻。
+        // F-J-10：reqwest::Error 的 Display 含完整 URL，`--api-url` 若带 userinfo
+        //（`http://user:pass@proxy`）密码会随文案进 stderr/stdout（--json）/Activity；
+        // `without_url()` 去掉 URL 后仍保留 kind 前缀与 source 链（connection refused /
+        // operation timed out），exit 8 文案可读性不变。
         let start = std::time::Instant::now();
         let response = request.send();
         if self.verbose {
@@ -185,7 +189,7 @@ impl AgentClient {
             let elapsed = start.elapsed();
             eprintln!("{}", verbose_line(&method_str, path, elapsed));
         }
-        let response = response.map_err(|e| CliError::Unreachable(e.to_string()))?;
+        let response = response.map_err(|e| CliError::Unreachable(transport_error_message(e)))?;
         let status = response.status().as_u16();
 
         let text = response
@@ -230,10 +234,16 @@ impl AgentClient {
     }
 }
 
+/// 传输层错误 → `Unreachable` 文案（F-J-10）：去掉 reqwest Display 尾部的
+/// ` for url (…)`（`--api-url` 可带 userinfo 密码），其余 kind 前缀与 source 链原样
+///（`error sending request` / `connection refused` / `operation timed out`）。
+fn transport_error_message(e: reqwest::Error) -> String {
+    e.without_url().to_string()
+}
+
 /// extension config 端点路径：可选 environmentId query（env id 为 `env_` 前缀安全字符集，
 /// 无需 URL 编码；同 activity 的 limit 直拼先例）
-fn config_path(id: &str, env: Option<&str>) -> String {
-    match env {
+fn config_path(id: &str, env: Option<&str>) -> String {    match env {
         Some(e) => format!("/api/v1/extensions/{id}/config?environmentId={e}"),
         None => format!("/api/v1/extensions/{id}/config"),
     }
@@ -324,6 +334,33 @@ mod tests {
         assert_eq!(q("错"), "%E9%94%99");
         assert_eq!(q(""), "");
     }
+
+    /// F-J-10：传输层失败的 Unreachable 文案不得含 URL（`--api-url` 可带 userinfo 密码）。
+    /// 经真实连接拒绝路径取 reqwest::Error（随机已释放端口），断言文案既无 `http://`
+    /// 也无密码片段，且仍保留 kind/source 可读信息。
+    #[test]
+    fn unreachable_message_drops_url_and_credentials() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("探针端口绑定失败")
+            .local_addr()
+            .expect("探针 local_addr 失败")
+            .port();
+        let client = AgentClient::new(&format!("http://user:s3cret-pass@127.0.0.1:{port}"))
+            .expect("构造应成功");
+        let err = client.env_list().unwrap_err();
+        match &err {
+            CliError::Unreachable(msg) => {
+                assert!(!msg.contains("http://"), "文案不得含 URL: {msg}");
+                assert!(!msg.contains("s3cret-pass"), "文案不得含密码: {msg}");
+                assert!(!msg.contains("127.0.0.1"), "文案不得含 host:port: {msg}");
+                assert!(
+                    msg.contains("error sending request"),
+                    "仍保留 reqwest kind 前缀（exit 8 文案可读性）: {msg}"
+                );
+            }
+            other => panic!("连接拒绝应得 Unreachable，实际 {other:?}"),
+        }
+    }
 }
 
 impl AgentClient {
@@ -363,13 +400,15 @@ impl AgentClient {
     }
 
     /// POST /api/v1/environments/{id}/hosts/refresh —— 响应 `{environmentId, rules, updatedInstances}`。
-    /// remote 源现拉一次，服务端最多 10s 连接 + 30s 总超时，走默认客户端。
+    /// remote 源现拉一次，服务端最多 10s 连接 + 30s 总超时。**long = true**（F-J-05）：
+    /// 服务端 fetch 自身 30s 总超时与 30s 默认客户端恰好相等，CLI 时钟先启动必先
+    /// 超时（边界下误报 exit 8）；热更新本身是 O(1) 指针交换，改 long 只消除该竞速。
     pub fn env_hosts_refresh(&self, id: &str) -> Result<HostsRefreshResult, CliError> {
         Self::decode(self.send(
             Method::POST,
             &format!("/api/v1/environments/{id}/hosts/refresh"),
             None,
-            false,
+            true,
         ))
     }
 
