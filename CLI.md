@@ -128,7 +128,7 @@ env_d4285b49-...
 | 4 | 资源已存在 | 预留（服务端当前无此码，映射规则先行） |
 | 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_NAV_FAILED`；`PROXY_PORT_UNAVAILABLE` 的两种形态——500 bind 失败 / 409 与上游代理端口冲突——**均 exit 5**） |
 | 6 | 权限拒绝 | `EXTENSION_SYSTEM_LOCKED`（内置扩展锁定） |
-| 7 | 请求校验失败 | 400 族（`INVALID_REQUEST`、`HOSTS_SOURCE_INVALID`、`CHROME_PATH_INVALID`、`UPSTREAM_PROXY_INVALID` 等）与 422 族（page 族 `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_TARGET_NOT_FILLABLE`） |
+| 7 | 请求校验失败 | 400 族（`INVALID_REQUEST`、`HOSTS_SOURCE_INVALID`、`CHROME_PATH_INVALID`、`UPSTREAM_PROXY_INVALID` 等；含 page 族非法 CSS 选择器——click/fill/hover/tap/wait 等的 `Invalid selector`，是语法错误不是元素不存在）与 422 族（page 族 `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_ELEMENT_DISABLED` / `PAGE_TARGET_NOT_FILLABLE` / `PAGE_SELECT_NO_OPTION`） |
 | 8 | 服务不可达 | Agent API 连接拒绝 / 连接超时（桌面应用未运行） |
 | 9 | CLI 侧等待超时 | 预留契约值（0.8.0 起无命令使用；原 `runtime install --timeout` 已随内核下载体系移除） |
 | 10 | 未授权（401 `UNAUTHORIZED`） | 远程访问令牌缺失/错误。**隧道与桌面应用均在线**（仅凭证问题）——与 exit 8（不可达）构成三态诊断；0–9 冻结契约的追加项 |
@@ -227,17 +227,17 @@ accept，命令期间新弹的对话框在结果行后附 `dialogs_seen` 提示�
 
 | 命令 | 说明 |
 |---|---|
-| `page snap <ID\|NAME> [TAB_ID] [-c] [-i] [-d N] [-u] [-s SEL]` | AX 树文本快照（上游风格行：`- button "Buy" @e1`，可交互节点内联 @e1..@eN 引用）+ 元信息行（targetId/refs/generation；引用有消失时附 `removed: @e2, @e5` 行）；行尾 `[hover]` = hover 触发器 / `[hover-reveal]` = hover 后才变化（meta `hoverScan`：ok/truncated/skipped/error，预算 32 表/2MiB/256 规则）；跨域 iframe 内容内嵌在 Iframe 节点行下（缩进子树，@eN 跨 frame 连续编号；click/fill/press 对帧内 @eN 直接可用，CSS 选择器仍只查主 frame）。flags（v0.7+，全缺省 = 完整树）：`-c/--compact` 压缩输出、`-i/--interactive` 只保留可交互节点、`-d/--depth N` 渲染深度上限、`-u/--urls` link 附 url、`-s/--selector SEL` 只快照该选择器命中子树；`--quiet` 输出 targetId |
+| `page snap <ID\|NAME> [TAB_ID] [-c] [-i] [-d N] [-u] [-s SEL]` | AX 树文本快照（上游风格行：`- button "Buy" @e1`，可交互节点内联 @e1..@eN 引用）+ 元信息行（targetId/refs/generation；cursor 扫描被跳过时附 `cursorScan: skipped`；引用有消失时附 `removed: @e2, @e5` 行）；行尾 `[hover]` = hover 触发器 / `[hover-reveal]` = hover 后才变化（meta `hoverScan`：ok/truncated/skipped/error，预算 32 表/2MiB/256 规则）；跨域 iframe 内容内嵌在 Iframe 节点行下（缩进子树，@eN 跨 frame 连续编号；click/fill/press 对帧内 @eN 直接可用，CSS 选择器仍只查主 frame）。flags（v0.7+，全缺省 = 完整树）：`-c/--compact` 压缩输出、`-i/--interactive` 只保留可交互节点、`-d/--depth N` 渲染深度上限、`-u/--urls` link 附 url（`url="…"`）、`-s/--selector SEL` 只渲染该选择器命中子树——**只裁剪渲染输出，@eN 表仍为全树，子树外引用保持可用**。`-d/-i/-c/-s` 只影响输出、不降低采集成本；元素 >20000 时 cursor 扫描自动跳过（连带不提升隐藏 input 的 label 为 radio/checkbox 行）；`--quiet` 输出 targetId |
 | `page click <ID> <sel\|@eN> [--double] [--right] [--tab T]` | 原生输入点击（v0.7+ kit 内核：settle + 可见/启用/遮挡校验 + 对话框竞速）；--double 双击 / --right 右键 |
 | `page fill <ID> <sel\|@eN> <value> [--tab T]` | 聚焦→清空→输入→回读校验（v0.7+ kit fill 主链 + 我方回读契约）；空 value = 仅清空；不可编辑 → 422 exit 7 |
-| `page press <ID> <key> [--target <sel\|@eN>] [--tab T]` | 键盘事件（keyDown+keyUp，v0.7+）；key 支持 Enter/Tab/单字符/组合键（`Control+A`）；`--target` 先聚焦 |
-| `page hover <ID> <sel\|@eN> [--tab T]` | 悬停（mouseMoved）：菜单类页面展开 hover 菜单，展开后重 snap 拿新引用（v0.7+ 新增） |
+| `page press <ID> <key> [--target <sel\|@eN>] [--tab T]` | 键盘事件（keyDown+keyUp，v0.7+）；key 支持 Enter/Tab/F1-F12（带正确 keyCode，刷新=F5 / 全屏=F11 可用）/单字符（含多字节如 `你`）/组合键（`Control+A`）；`--target` 先聚焦 |
+| `page hover <ID> <sel\|@eN> [--tab T]` | 悬停（mouseMoved）：菜单类页面展开 hover 菜单，展开后重 snap 拿新引用；目标不可见 → 422 exit 7（v0.7+ 新增） |
 | `page scroll <ID> [sel\|@eN] <dx> <dy> [--tab T]` | 滚动：有目标滚元素、无目标滚页面；dx/dy 单位 CSS 像素可负（v0.7+ 新增） |
 | `page drag <ID> <from> <to> [--tab T]` | 拖拽（滑块/排序/拖放；人类化弧线轨迹）；两端点须同帧，跨帧 → 422（v0.7+ 新增） |
 | `page select <ID> <sel\|@eN> <value> [--tab T]` | 下拉选择：value 按 option 的 value 或可见文本匹配（原生 select 与 combobox 组件）；未命中 → 422 且 message 列可用项（v0.7+ 新增） |
-| `page check <ID> <sel\|@eN> [--uncheck] [--tab T]` | 勾选/取消勾选复选框、单选钮；已处于目标态 no-op 成功（结果串明示 already）（v0.7+ 新增） |
-| `page tap <ID> <sel\|@eN> [--tab T]` | 触摸轻点（touchStart/touchEnd）：移动端仿真页只响应 touch 事件的控件用它替代 click（v0.7+ 新增） |
-| `page wait <ID> <selector> [--state V] [--timeout 10s] [--tab T]` | 轮询等待（250ms 间隔）；state = visible（缺省）/hidden/attached/detached；超时 → 409 exit 5 |
+| `page check <ID> <sel\|@eN> [--uncheck] [--tab T]` | 勾选/取消勾选复选框、单选钮；已处于目标态 no-op 成功（结果串明示 already）；目标不可指针点击（如 display:none 的原生 input）时走 DOM click 回退（结果串明示 `via DOM click`）；disabled 目标 → exit 7 `[PAGE_ELEMENT_DISABLED]`（此前假报成功）（v0.7+ 新增） |
+| `page tap <ID> <sel\|@eN> [--tab T]` | 触摸轻点（touchStart/touchEnd）：移动端仿真页只响应 touch 事件的控件用它替代 click；目标不可见 → 422 exit 7（v0.7+ 新增） |
+| `page wait <ID> <selector> [--state V] [--timeout 10s] [--tab T]` | 轮询等待（250ms 间隔）；state = visible（缺省）/hidden/attached/detached；选择器语法非法 → 立即 400 exit 7（不轮询到超时）；超时 → 409 exit 5 |
 | `page dialogs <ID> [--tab T] [--since N]` | 已自动应答的对话框日志（SEQ/TYPE/MESSAGE 表 + cursor 行；`--since` 增量拉取） |
 | `page eval <ID> <expr> [--tab T]` | 任意 JS 求值（⚠ 高权限：优先 snap/click 等专用原语，仅在不够用时用）；对象结果 = pretty JSON |
 | `page raw <ID> <method> [json] [--tab T] [--browser]` | 任意 CDP 命令透传（⚠ 最高权限逃生舱）；--browser 发 browser 级（Target 域等），缺省发 tab 的 page session；params 非法 JSON 本地 exit 2 |

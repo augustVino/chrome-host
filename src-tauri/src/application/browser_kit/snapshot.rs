@@ -6,6 +6,14 @@
 //    CdpClient::connect → CdpClient::connect_test（本项目适配器的测试构造器）。
 // 后续适配改动须在本文件继续登记。
 // - 运行时字符串治理：cursor-interactive 清理告警日志前缀 [agent-browser] → [chrome-host]。
+// CHROME-HOST ADAPTATIONS (review E, F-E-05): render_tree 的 value（`: …`）与 url（`url=…`）
+//   改为与 name 同一转义路径（normalize_snapshot_name + serde_json::to_string，带引号）——
+//   textbox 的 AX value 即 input.value、-u 的 this.href 均为页面可控内容，原样输出
+//   可把终端控制序列落进 CLI/agent 上下文（name 已转义而 value/url 未转义的不对称）。
+// CHROME-HOST ADAPTATIONS (review E, F-E-11): take_snapshot 返回 (String, SnapshotMeta)；
+//   cursor-interactive 扫描在元素数 > CURSOR_SCAN_MAX_ELEMENTS 时整段跳过（meta
+//   cursorScan=skipped，连带不提升隐藏 input 的 label）；hint 求值节点上限 HINT_NODES_MAX
+//   （超出截断，meta hintsTruncated）。-d/-i/-c 仍只影响输出，不改语义。
 
 use std::collections::HashMap;
 
@@ -195,6 +203,41 @@ pub struct SnapshotOptions {
     pub urls: bool,
 }
 
+/// chrome-host 适配（review E, F-E-11）：cursor-interactive 扫描的元素数上限。
+/// 超过即整段跳过（响应 meta `cursorScan: skipped` 披露）；-d/-i/-c 只影响
+/// 输出、不降低采集成本，超大页面的成本上界只能靠这个上限兑底。
+pub const CURSOR_SCAN_MAX_ELEMENTS: usize = 20000;
+/// chrome-host 适配（review E, F-E-11）：hint 求值节点上限（每节点一次
+/// `innerText` 强制布局），超出截断并在 meta `hintsTruncated` 披露。
+pub const HINT_NODES_MAX: usize = 200;
+
+/// cursor-interactive 扫描是否真的跑了（跳过 ≠ 扫了没命中）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorScan {
+    Ok,
+    Skipped,
+}
+
+/// 单次 take_snapshot 的采集侧元数据（顶层调用 = 主树 + 递归子帧聚合）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotMeta {
+    pub cursor_scan: CursorScan,
+    /// hint 求值节点数超过 [`HINT_NODES_MAX`] 被截断
+    pub hints_truncated: bool,
+}
+
+impl SnapshotMeta {
+    fn aggregate(self, other: Self) -> Self {
+        Self {
+            cursor_scan: match (self.cursor_scan, other.cursor_scan) {
+                (CursorScan::Skipped, _) | (_, CursorScan::Skipped) => CursorScan::Skipped,
+                _ => CursorScan::Ok,
+            },
+            hints_truncated: self.hints_truncated || other.hints_truncated,
+        }
+    }
+}
+
 struct TreeNode {
     role: String,
     name: String,
@@ -349,7 +392,11 @@ pub async fn take_snapshot(
     ref_map: &mut RefMap,
     frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
-) -> Result<String, String> {
+) -> Result<(String, SnapshotMeta), String> {
+    let mut meta = SnapshotMeta {
+        cursor_scan: CursorScan::Ok,
+        hints_truncated: false,
+    };
     client
         .send_command_no_params("DOM.enable", Some(session_id))
         .await?;
@@ -507,10 +554,11 @@ pub async fn take_snapshot(
     let mut nodes_with_refs: Vec<(usize, usize)> = Vec::new();
 
     // Pre-collect cursor-interactive elements so we can mark them with refs during tree building
-    let cursor_elements: HashMap<i64, CursorElementInfo> =
+    let (cursor_elements, cursor_scan) =
         find_cursor_interactive_elements(client, session_id)
             .await
-            .unwrap_or_default();
+            .unwrap_or((HashMap::new(), CursorScan::Ok));
+    meta.cursor_scan = cursor_scan;
 
     promote_hidden_inputs(&mut tree_nodes, &cursor_elements);
 
@@ -622,6 +670,10 @@ pub async fn take_snapshot(
                 .map(|bid| (idx, bid))
         })
         .collect();
+    // chrome-host: hint 上限（每节点一次 innerText 强制布局；超出截断并披露）
+    let hints_truncated = hint_nodes.len() > HINT_NODES_MAX;
+    meta.hints_truncated = hints_truncated;
+    let hint_nodes: Vec<(usize, i64)> = hint_nodes.into_iter().take(HINT_NODES_MAX).collect();
     for (idx, hint) in call_on_nodes(client, effective_session_id, &hint_nodes, HINT_FUNCTION).await
     {
         tree_nodes[idx].hint = Some(hint);
@@ -662,7 +714,7 @@ pub async fn take_snapshot(
             if let Ok(child_fid) = resolve_iframe_frame_id(client, session_id, bid).await {
                 // Snapshot the child frame; errors are silently ignored
                 // (e.g. cross-origin iframes)
-                if let Ok(child_text) = Box::pin(take_snapshot(
+                if let Ok((child_text, child_meta)) = Box::pin(take_snapshot(
                     client,
                     session_id,
                     options,
@@ -672,6 +724,7 @@ pub async fn take_snapshot(
                 ))
                 .await
                 {
+                    meta = meta.aggregate(child_meta);
                     if !child_text.is_empty()
                         && child_text != "(empty page)"
                         && child_text != "(no interactive elements)"
@@ -722,12 +775,12 @@ pub async fn take_snapshot(
 
     if trimmed.is_empty() {
         if options.interactive {
-            return Ok("(no interactive elements)".to_string());
+            return Ok(("(no interactive elements)".to_string(), meta));
         }
-        return Ok("(empty page)".to_string());
+        return Ok(("(empty page)".to_string(), meta));
     }
 
-    Ok(trimmed)
+    Ok((trimmed, meta))
 }
 
 /// Describes a control from its icon, image file, stable attribute, and nearest row.
@@ -835,7 +888,7 @@ async fn resolve_iframe_frame_id(
 async fn find_cursor_interactive_elements(
     client: &CdpClient,
     session_id: &str,
-) -> Result<HashMap<i64, CursorElementInfo>, String> {
+) -> Result<(HashMap<i64, CursorElementInfo>, CursorScan), String> {
     // Single JS evaluation that matches the v0.19.0 Node.js findCursorInteractiveElements():
     // - Uses querySelectorAll('*') to walk all elements
     // - Checks getComputedStyle(el).cursor === 'pointer'
@@ -850,6 +903,12 @@ async fn find_cursor_interactive_elements(
     var results = [];
     if (!document.body) return results;
 
+    var allElements = document.body.querySelectorAll('*');
+    // chrome-host: 超大页面直接跳过（逐元素 getComputedStyle 是 O(n) 样式递归，
+    // 万级节点会占满 renderer 主线程与实例串行锁）。返回哨兵对象，Rust 侧
+    // 识别后以 cursorScan=skipped 披露。
+    if (allElements.length > __CURSOR_SCAN_MAX_ELEMENTS__) return { __cursorScanSkipped: true, count: allElements.length };
+
     var interactiveRoles = {
         'button':1, 'link':1, 'textbox':1, 'checkbox':1, 'radio':1, 'combobox':1, 'listbox':1,
         'menuitem':1, 'menuitemcheckbox':1, 'menuitemradio':1, 'option':1, 'searchbox':1,
@@ -859,7 +918,6 @@ async fn find_cursor_interactive_elements(
         'a':1, 'button':1, 'input':1, 'select':1, 'textarea':1, 'details':1, 'summary':1
     };
 
-    var allElements = document.body.querySelectorAll('*');
     for (var i = 0; i < allElements.length; i++) {
         var el = allElements[i];
 
@@ -929,13 +987,37 @@ async fn find_cursor_interactive_elements(
         .send_command_typed(
             "Runtime.evaluate",
             &EvaluateParams {
-                expression: js.to_string(),
+                expression: js
+                    .replace("__CURSOR_SCAN_MAX_ELEMENTS__", &CURSOR_SCAN_MAX_ELEMENTS.to_string())
+                    .to_string(),
                 return_by_value: Some(true),
                 await_promise: Some(false),
             },
             Some(session_id),
         )
         .await?;
+
+    // 哨兵：元素总数超上限，整个扫描跳过（非「扫了没命中」）
+    if result
+        .result
+        .value
+        .as_ref()
+        .and_then(|v| v.get("__cursorScanSkipped"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let count = result
+            .result
+            .value
+            .as_ref()
+            .and_then(|v| v.get("count"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        tracing::warn!(
+            "[chrome-host] snap: cursor-interactive 扫描跳过（元素数 {count} > {CURSOR_SCAN_MAX_ELEMENTS}）；隐藏 input 的 label 不提升"
+        );
+        return Ok((HashMap::new(), CursorScan::Skipped));
+    }
 
     let elements: Vec<Value> = result
         .result
@@ -944,7 +1026,7 @@ async fn find_cursor_interactive_elements(
         .unwrap_or_default();
 
     if elements.is_empty() {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), CursorScan::Ok));
     }
 
     // Batch-resolve backendNodeIds: use DOM.getDocument to get the root nodeId,
@@ -1114,7 +1196,7 @@ async fn find_cursor_interactive_elements(
         }
     }
 
-    Ok(map)
+    Ok((map, CursorScan::Ok))
 }
 
 /// Promote LabelText/generic nodes that wrap a hidden radio/checkbox input.
@@ -1379,7 +1461,9 @@ fn render_tree(
     }
 
     if let Some(ref url) = node.url {
-        attrs.push(format!("url={}", url));
+        // chrome-host: 与 name 同一转义路径（带引号）——原样拼 url= 会把页面可控
+        // 的控制字符/引号落进终端与 agent 上下文
+        attrs.push(format!("url={}", quoted_attr_value(url)));
     }
 
     if !attrs.is_empty() {
@@ -1402,7 +1486,9 @@ fn render_tree(
     // Value
     if let Some(ref val) = node.value_text {
         if !val.is_empty() && val != &node.name {
-            line.push_str(&format!(": {}", val));
+            // chrome-host: 与 name 同一转义路径——textbox 的 AX value 即 input.value，
+            // 页面可控（可含终端控制序列），此前原样落输出而 name 已转义（不对称）
+            line.push_str(&format!(": {}", quoted_attr_value(val)));
         }
     }
 
@@ -1412,6 +1498,13 @@ fn render_tree(
     for &child in &node.children {
         render_tree(nodes, child, indent + 1, output, options);
     }
+}
+
+/// 快照行里页面可控文本（name/url/value）的输出形态：先按 name 的规则
+/// 归一（NBSP→空格、剥零宽字符），再 JSON 字符串化（控制字符、引号、
+/// 反斜杠全部转义，带两侧引号）。chrome-host 适配（review E, F-E-05）。
+fn quoted_attr_value(s: &str) -> String {
+    serde_json::to_string(&normalize_snapshot_name(s)).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 /// Retain matching content and its direct ancestor chain, including visible text in noninteractive snapshots.
@@ -1740,6 +1833,53 @@ mod tests {
         assert_eq!(count_indent("    - text"), 2);
     }
 
+    /// F-E-05：value/url 与 name 同一转义路径——控制字符（终端注入向量）与
+    /// 引号必须被 JSON 转义，形态带两侧引号
+    #[test]
+    fn test_quoted_attr_value_escapes_control_chars_and_quotes() {
+        // serde_json 把 ESC 输出为 \u001b 转义序列——终端不再解释为控制序列
+        assert_eq!(quoted_attr_value("a\u{1b}[31mb"), "\"a\\u001b[31mb\"");
+        assert!(!quoted_attr_value("a\u{1b}[31mb").contains('\u{1b}'), "裸 ESC 不得出现");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&quoted_attr_value("a\u{1b}[31mb"))
+                .unwrap()
+                .as_str(),
+            Some("a\u{1b}[31mb"),
+            "转义后仍是合法 JSON 字符串字面量（可逆）"
+        );
+        assert_eq!(quoted_attr_value("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(quoted_attr_value("x\u{00a0}y"), "\"x y\"", "NBSP 归一同 name");
+    }
+
+    /// F-E-05 端到端（渲染层）：textbox value 含 ESC 时输出行里不得出现裸 ESC
+    #[test]
+    fn test_render_tree_quotes_page_controlled_value_and_url() {
+        let mut nodes = vec![TreeNode::empty(), TreeNode::empty()];
+        nodes[0].role = "textbox".into();
+        nodes[0].name = "q".into();
+        nodes[0].value_text = Some("\u{1b}[2Jfake".into());
+        nodes[0].has_ref = true;
+        nodes[0].ref_id = Some("e1".into());
+        nodes[1].role = "link".into();
+        nodes[1].name = "go".into();
+        nodes[1].url = Some("https://x/?a=\"b".into());
+        nodes[1].has_ref = true;
+        nodes[1].ref_id = Some("e2".into());
+        let mut out = String::new();
+        let options = SnapshotOptions { urls: true, ..Default::default() };
+        render_tree(&nodes, 0, 0, &mut out, &options);
+        render_tree(&nodes, 1, 0, &mut out, &options);
+        assert!(
+            out.contains("- textbox \"q\" [ref=e1]: \"\\u001b[2Jfake\""),
+            "{out:?}"
+        );
+        assert!(!out.contains('\u{1b}'), "输出行不得含裸 ESC: {out:?}");
+        assert!(
+            out.contains("url=\"https://x/?a=\\\"b\""),
+            "url 带引号且内嵌引号转义: {out:?}"
+        );
+    }
+
     #[test]
     fn test_role_name_tracker() {
         let mut tracker = RoleNameTracker::new();
@@ -1923,5 +2063,41 @@ mod tests {
         promote_hidden_inputs(&mut nodes, &cursor_elements);
 
         assert_eq!(nodes[0].role, "LabelText"); // unchanged
+    }
+
+    // -----------------------------------------------------------------------
+    // SnapshotMeta aggregation (F-E-11)
+    // -----------------------------------------------------------------------
+
+    /// 子帧聚合：任一层跳过 cursor 扫描 / 截断 hint，顶层 meta 必须如实反映
+    #[test]
+    fn test_snapshot_meta_aggregates_children_honestly() {
+        let ok = SnapshotMeta {
+            cursor_scan: CursorScan::Ok,
+            hints_truncated: false,
+        };
+        let skipped = SnapshotMeta {
+            cursor_scan: CursorScan::Skipped,
+            hints_truncated: false,
+        };
+        let truncated = SnapshotMeta {
+            cursor_scan: CursorScan::Ok,
+            hints_truncated: true,
+        };
+        assert_eq!(ok.aggregate(ok), ok);
+        assert_eq!(
+            ok.aggregate(skipped),
+            SnapshotMeta {
+                cursor_scan: CursorScan::Skipped,
+                hints_truncated: false
+            }
+        );
+        assert_eq!(
+            skipped.aggregate(truncated),
+            SnapshotMeta {
+                cursor_scan: CursorScan::Skipped,
+                hints_truncated: true
+            }
+        );
     }
 }

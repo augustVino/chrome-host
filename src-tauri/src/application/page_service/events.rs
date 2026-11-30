@@ -6,7 +6,7 @@ use crate::application::page_service::intercept::on_request_paused;
 use crate::application::page_service::snap::reset_sheet_registry;
 use crate::application::page_service::state::Watched;
 use crate::domain::page_control::{DialogBuffer, DialogInfo};
-use crate::infrastructure::cdp::page_cdp::SharedPageConn;
+use crate::infrastructure::cdp::page_cdp::{PageCdp, SharedPageConn};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -21,11 +21,18 @@ use tokio::sync::mpsc::UnboundedReceiver;
 /// diagnostics 同信号）。退出时清理：连接槽置 None（仅当槽里仍是自己的
 /// 连接）+ 从登记表移除（仅当仍是当前代且登记表仍指向本 Watched——双守卫
 /// 防旧代误删新代状态：同 Watched 重建靠 generation，整体替换靠 ptr_eq）。
+///
+/// `my_conn` 持 **Weak**（F-E-10/F-E-16c）：连接的强引用只在槽位与在途
+/// 命令手里。槽位被置 None（停滞自愈 / forget）后最后一个 Arc drop →
+/// `CdpConnection::drop` abort reader → `tx` drop → `rx.recv()` None →
+/// 本 loop 自然退场；若 loop 自己持 Arc，连接永远不会死、loop 永远不退。
+/// 槽位身份核对改为 upgrade 后 ptr_eq（upgrade 失败 = 自己的连接已死，
+/// 槽里必然不是自己，不清）。
 pub(crate) async fn watch_loop(
     ins_id: String,
     registry: Arc<Mutex<HashMap<String, Arc<Watched>>>>,
     watched: Arc<Watched>,
-    my_conn: SharedPageConn,
+    my_conn: std::sync::Weak<dyn PageCdp>,
     mut rx: UnboundedReceiver<Value>,
     gen: u64,
 ) {
@@ -42,8 +49,11 @@ pub(crate) async fn watch_loop(
             let _ = watched.event_bus.send(ev);
         }
     }
+    // 核对与置空必须在同一锁窗口内：分两次加锁的话，中间若 establish 装入了
+    // 新连接，会被本 loop 误清
+    let mine = my_conn.upgrade();
     let mut slot = watched.conn.lock().unwrap();
-    if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &my_conn)) {
+    if mine.is_some_and(|m| slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &m))) {
         *slot = None;
     }
     drop(slot);
@@ -63,7 +73,12 @@ pub(crate) async fn handle_event(watched: &Watched, event: &Value) {
     let Some(method) = event.get("method").and_then(Value::as_str) else {
         return;
     };
-    let params = event.get("params").cloned().unwrap_or(Value::Null);
+    // 借用而非 clone：录制期 screencast 帧（~30fps × 数百 KB）等本层不处理
+    // 的事件占绝大多数，match 前无条件 clone 是纯浪费；各分支只读，需要
+    // owned 时在分支内局部 clone（F-E-13）。广播侧 cdp_event_from_frame 仍
+    // 做一次 clone。
+    const NULL: Value = Value::Null;
+    let params = event.get("params").unwrap_or(&NULL);
     match method {
         // attach 映射 + OOPIF 帧登记
         "Target.attachedToTarget" => on_attached(watched, &params).await,
@@ -501,6 +516,10 @@ pub(crate) fn drop_tab(watched: &Watched, tid: &str) {
     watched.sheets.lock().unwrap().remove(tid);
     watched.css_since.lock().unwrap().remove(tid);
     watched.frames.lock().unwrap().remove(tid);
+    // Fetch 拦截运行态随 tab 摘除（F-E-16a）：on_request_paused /
+    // intercept_get 均按 tid 查表，tab 已死时本就落空，残留只会占内存
+    // （≤32 规则 + 200 条 journal）
+    watched.intercept.lock().unwrap().remove(tid);
     // diff 滚动基线随 tab 摘除；profiler 锚点匹配时废弃（session 死后
     // 事件流无处可收，trace 不可回收——stop 将报 NOT_RUNNING 并在 message
     // 披露废弃原因，不装作可继续）

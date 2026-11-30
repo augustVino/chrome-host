@@ -54,7 +54,7 @@ pub(crate) async fn snap_tool(
     };
     // frame_id 恒 None（主文档）：OOPIF 由 kit 经
     // iframe_sessions 自递归，同源 iframe 由 kit 内部 frameId 参数处理
-    let mut text = take_snapshot(
+    let (mut text, kit_meta) = take_snapshot(
         &client,
         sid,
         &kit_opts,
@@ -73,9 +73,18 @@ pub(crate) async fn snap_tool(
         .filter_map(|(_, e)| e.backend_node_id)
         .collect();
     let hover = hover_scan(watched, &conn, tid, sid, &main_bnis).await;
-    // 文本后处理（纯函数）：[ref=eN] → @eN + hover 标记追加行尾
+    // DOM 追踪释放（F-E-15）：本 snap 期间 getDocument / querySelectorAll /
+    // pushNodesByBackendIdsToFrontend 推到 frontend 的节点会被 Chrome 持续追踪
+    // 并推送 DOM 变更事件，动态页上事件量随 snap 次数累积。DOM.disable 清空
+    // 追踪；放在 hover_scan 返回之后（所有路径——hover_scan 有多处提前 return，
+    // cursor 扫描也在 take_snapshot 内推了大量节点）。本层不消费任何 DOM.*
+    // 事件，attach 时的 DOM.enable 仅保留给 kit 的请求/响应式命令（不需要
+    // enable），下次 snap 的 DOM 命令照常可用。best-effort。
+    let _ = cdp_send(&conn, "DOM.disable", json!({}), Some(sid)).await;
+    // 文本后处理（纯函数）：[ref=eN] → @eN + hover 标记追加行尾；随后整段
+    // 清洗控制字符（F-E-05 保全层：kit 已对 value/url 转义，这里不依赖 kit）
     let marked = marked_ref_ids(&ref_map, &hover.marks);
-    text = postprocess_snapshot_text(&text, &marked);
+    text = sanitize_control_chars(&postprocess_snapshot_text(&text, &marked));
     // 整表写回 + snap 计数 +1（锁窗口内，无 await）
     let refs_count = {
         let mut tabs = watched.refs.lock().unwrap();
@@ -110,7 +119,16 @@ pub(crate) async fn snap_tool(
         "refs_count": refs_count,
         "generation": generation,
         "hoverScan": hover.status,
+        // F-E-11：cursor 扫描是否真的跑了（skipped = 元素数超上限整段跳过，
+        // 隐藏 input 的 label 不提升）；hint 节点截断披露
+        "cursorScan": match kit_meta.cursor_scan {
+            crate::application::browser_kit::snapshot::CursorScan::Ok => "ok",
+            crate::application::browser_kit::snapshot::CursorScan::Skipped => "skipped",
+        },
     });
+    if kit_meta.hints_truncated {
+        resp["hintsTruncated"] = json!(true);
+    }
     if !removed.is_empty() {
         resp["removedRefs"] = json!(removed);
     }
@@ -138,9 +156,11 @@ fn marked_ref_ids(ref_map: &RefMap, marks: &HoverMarks) -> HashMap<String, &'sta
 
 /// 快照文本行内替换：`ref=eN` 记号 → `@eN`（含组合属性形态
 /// `[checked=false, ref=e2]` → `[checked=false, @e2]`）。记号边界严格判定
-///（前导 '['/空格/逗号 + 尾随 ']'/逗号/空格/行尾），防止 name/url 属性里
-/// 恰含 `ref=eN` 字面量被误改。hover 标记（" [hover]" / " [hover-reveal]"）
-/// 追加行尾。纯函数，单测覆盖。
+///（前导 '['/空格/逗号 + 尾随 ']'/逗号/空格/行尾），且**跳过 `"…"` 引号内
+/// 区间**（name/url/value 都是 JSON 引号包裹的页面可控文本，其中恰含
+/// `[ref=e1]` 字面量不得改写），防止 name/url 属性里恰含 `ref=eN` 字面量
+/// 被误改。hover 标记（" [hover]" / " [hover-reveal]"）追加行尾。纯函数，
+/// 单测覆盖。
 pub(crate) fn postprocess_snapshot_text(
     text: &str,
     marked: &HashMap<String, &'static str>,
@@ -159,8 +179,9 @@ pub(crate) fn postprocess_snapshot_text(
 
 /// 单行后处理：`[ref=eN]`（唯一属性）→ `@eN`（去括号）；组合属性形态
 /// `[checked=false, ref=e2]` → `[checked=false, @e2]`（保留括号）。记号边界
-/// 严格判定（前导 '['/空格/逗号 + 尾随 ']'/逗号/空格/行尾），防止
-/// name/url 属性里恰含 `ref=eN` 字面量被误改。返回命中的 ref id（“eN”）。
+/// 严格判定（前导 '['/空格/逗号 + 尾随 ']'/逗号/空格/行尾），并跳过
+/// `"…"` 引号内区间（含 `\"` 转义；name/url/value 均为 JSON 引号包裹的页面
+/// 可控文本）。返回命中的 ref id（“eN”）。
 fn rewrite_ref_tokens(line: &str) -> (String, Vec<String>) {
     let mut out = String::with_capacity(line.len());
     let mut refs = Vec::new();
@@ -175,8 +196,23 @@ fn rewrite_ref_tokens(line: &str) -> (String, Vec<String>) {
         }
     };
     let mut i = 0usize;
+    // 引号状态机：in_quotes = 当前处于 "…" 内；JSON 转义（\" 与 \\）跳过下一字符
+    let mut in_quotes = false;
     'outer: while i < chars.len() {
-        if chars[i] == 'r'
+        if chars[i] == '\\' && in_quotes && i + 1 < chars.len() {
+            out.push(chars[i]);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if chars[i] == '"' {
+            in_quotes = !in_quotes;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_quotes
+            && chars[i] == 'r'
             && i + 4 < chars.len()
             && chars[i + 1] == 'e'
             && chars[i + 2] == 'f'
@@ -213,6 +249,37 @@ fn rewrite_ref_tokens(line: &str) -> (String, Vec<String>) {
         i += 1;
     }
     (out, refs)
+}
+
+/// F-E-05 保全层：快照文本里的控制字符替换为 U+FFFD（`\n` 保留——它是行
+/// 分隔）。清洗集 = `char::is_control()`（Cc：U+0000–001F / 007F–009F）∪
+/// bidi 控制符（U+202A–202E / U+2066–2069，RTL 覆盖是已知文本欺骗向量）∪
+/// U+200E/U+200F（LRM/RLM）。kit 已对 name/value/url 做 JSON 转义，本函数
+/// 不依赖 kit——任何路径漏出的控制字符都在这里兜底（终端注入 / agent
+/// 上下文污染的最后一道闸）。纯函数。
+pub(crate) fn sanitize_control_chars(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch == '\n' {
+                ch
+            } else if ch.is_control() || is_bidi_control(ch) {
+                '\u{FFFD}'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// Cf 类双向控制符（`is_control()` 只覆盖 Cc，不含 Cf）
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// 帧树主动同步（幂等，每次 snap 前跑）：事件路径
@@ -611,6 +678,62 @@ mod tests {
             rewrite_ref_tokens("- button \"购买\" [ref=e5]"),
             ("- button \"购买\" @e5".to_string(), vec!["e5".to_string()])
         );
+    }
+
+    /// F-E-12：name / url / value 是 JSON 引号包裹的页面可控文本，其中恰含
+    /// `[ref=e1]` / `ref=e3` 字面量不得改写（引号内区间整体跳过，含 `\"` 转义）
+    #[test]
+    fn rewrite_ref_tokens_skips_quoted_page_text() {
+        // name 向量：前导空格、尾随 `]` + `"` —— 此前边界判定成立被误改写
+        let (out, refs) = rewrite_ref_tokens("- button \"用法：[ref=e1] 示例\" [ref=e2]");
+        assert_eq!(
+            out,
+            "- button \"用法：[ref=e1] 示例\" @e2",
+            "name 内字面量不动，真 ref 改写"
+        );
+        assert_eq!(refs, vec!["e2".to_string()], "只有真 ref 进 hover 标记候选");
+        // url 向量：查询串含 [ref=e3]，外层属性括号的 [ ] 不受影响
+        let (out, refs) =
+            rewrite_ref_tokens("- link \"go\" [url=\"https://x/?a=[ref=e3]\"]");
+        assert_eq!(out, "- link \"go\" [url=\"https://x/?a=[ref=e3]\"]");
+        assert!(refs.is_empty());
+        // 转义引号：`\"` 不得翻转引号状态——name 内含转义引号，闭合引号前的
+        // `[ref=e4]` 仍在引号内（不改写）；闭合后的真属性照常改写
+        let (out, refs) = rewrite_ref_tokens(
+            "- button \"say \\\"hi [ref=e4]\" [ref=e5]",
+        );
+        assert_eq!(out, "- button \"say \\\"hi [ref=e4]\" @e5");
+        assert_eq!(refs, vec!["e5".to_string()]);
+        // 对照：状态机误把 `\"` 当闭合引号时，`[ref=e4]` 会被改写——此处必须原样
+        let (out, refs) = rewrite_ref_tokens("- button \"a \\\"b [ref=e4]\"");
+        assert_eq!(out, "- button \"a \\\"b [ref=e4]\"");
+        assert!(refs.is_empty());
+        // 引号外、无引号参与的原形态照常改写（状态机不破坏既有行为）
+        let (out, refs) = rewrite_ref_tokens("- checkbox \"I agree\" [checked=false, ref=e6]");
+        assert_eq!(
+            out,
+            "- checkbox \"I agree\" [checked=false, @e6]"
+        );
+        assert_eq!(refs, vec!["e6".to_string()]);
+    }
+
+    /// F-E-05 保全层：除 `\n` 外的控制字符（Cc）与 bidi 控制符（Cf）一律
+    /// 替换为 U+FFFD；正常文本与可打印 Unicode 原样
+    #[test]
+    fn sanitize_control_chars_replaces_terminal_and_bidi_controls() {
+        assert_eq!(
+            sanitize_control_chars("a\u{1b}[31mb\nc\u{7f}d"),
+            "a\u{fffd}[31mb\nc\u{fffd}d"
+        );
+        assert_eq!(
+            sanitize_control_chars("x\u{202E}y\u{2066}z\u{200F}w"),
+            "x\u{fffd}y\u{fffd}z\u{fffd}w"
+        );
+        // \t 也属 Cc（输出缩进用空格，替换可接受）；\n 保留（行分隔）
+        assert_eq!(sanitize_control_chars("a\tb\nc"), "a\u{fffd}b\nc");
+        // 常规文本（含 CJK、引号、@eN）不动
+        let clean = "- button \"购买 \"x\" @e1 [hover]\n  - link \"go\" @e2";
+        assert_eq!(sanitize_control_chars(clean), clean);
     }
 
     /// hover 标记：命中行尾追加、未命中行原样；帧内行（标记表不含其 ref）不动

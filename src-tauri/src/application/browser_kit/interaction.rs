@@ -4,6 +4,19 @@
 // CHROME-HOST ADAPTATIONS (M0 机械 vendor): import 路径改写到 browser_kit 模块布局，其余未改。
 // 后续适配改动须在本文件继续登记。
 
+// - 运行时字符串治理：CDP objectGroup 名 "agent-browser" → "chrome-host"（RemoteObject 组标签，无行为影响）。
+// CHROME-HOST ADAPTATIONS (review E, F-E-01): named_key_info 补 F1–F12（上游缺失，vk=0 导致
+//   Chrome 快捷键不匹配）；named_key_info/key_text 的单字符判定由 UTF-8 字节数（len()==1）
+//   改为 Unicode 标量数（chars().count()==1）——多字节单字符（press 你）此前落 vk=0 且
+//   key_text 为 None（不产生任何字符）。
+// CHROME-HOST ADAPTATIONS (review E, F-E-07): select_option 原生 <select> 路径首轮回配多候选
+//   时报 "Multiple options matched"（上游仅 whitespace 回退分支检查；value 与另一选项可见
+//   文本重合时此前静默多选/错选）。
+// CHROME-HOST ADAPTATIONS (review E, F-E-08): hover/tap_touch/check/uncheck 的元素解析改为
+//   require_actionable=true——隐藏元素（display:none 等）此前解析到点击点 (0,0) 并派发真实
+//   鼠标/触摸事件；改后 422 PAGE_ELEMENT_NOT_VISIBLE。check/uncheck 对 "is not visible" 回退
+//   js_click_checkbox（DOM click），返回值增 js_fallback 标记。
+
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -113,7 +126,7 @@ pub async fn hover(
         ref_map,
         selector_or_ref,
         iframe_sessions,
-        false,
+        true,
     )
     .await?;
     let offset =
@@ -581,6 +594,12 @@ pub async fn select_option(
                     const available = options.map(o => o.value + ' ("' + normalize(o.label) + '")').join(', ');
                     return { error: 'No option matched ' + JSON.stringify(vals) + '. Available options: ' + available };
                 }
+                // chrome-host: value 命中与可见文本命中落在不同 option 上时必须报歧义
+                // （如 <option value="1">一</option><option value="a">1</option>），
+                // 否则单选 select 被后者静默覆盖、多选 select 两个都被选。
+                if (matches.length > 1) {
+                    return { error: 'Multiple options matched ' + JSON.stringify(value) };
+                }
                 for (const opt of matches) wanted.add(opt);
             }
             if (wanted.size === 0) {
@@ -639,8 +658,9 @@ pub async fn check(
     ref_map: &RefMap,
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
-) -> Result<Option<(f64, f64)>, String> {
+) -> Result<(Option<(f64, f64)>, bool), String> {
     let mut position = None;
+    let mut js_fallback = false;
     let is_checked = super::element::is_element_checked(
         client,
         session_id,
@@ -650,17 +670,26 @@ pub async fn check(
     )
     .await?;
     if !is_checked {
-        let result = click_element(
+        match click_element(
             client,
             session_id,
             ref_map,
             selector_or_ref,
             ClickSpec::default(),
             iframe_sessions,
-            false,
+            true,
         )
-        .await?;
-        position = Some(result.position);
+        .await
+        {
+            Ok(result) => position = Some(result.position),
+            // chrome-host: 目标不可指针点击（自定义复选框常把原生 input
+            // display:none，坐标点击会落到 (0,0)）→ 走 DOM click 回退；
+            // 其它错误（遮挡/disabled/不在视口）原样传播。
+            Err(e) if e.ends_with("is not visible, so the click would not reach it") => {
+                js_fallback = true;
+            }
+            Err(e) => return Err(e),
+        }
 
         // Verify the click changed the state (Playwright parity: _setChecked re-checks).
         // If the coordinate-based click missed (e.g. hidden input, overlay), retry
@@ -682,9 +711,10 @@ pub async fn check(
                 iframe_sessions,
             )
             .await?;
+            js_fallback = true;
         }
     }
-    Ok(position)
+    Ok((position, js_fallback))
 }
 
 pub async fn uncheck(
@@ -693,8 +723,9 @@ pub async fn uncheck(
     ref_map: &RefMap,
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
-) -> Result<Option<(f64, f64)>, String> {
+) -> Result<(Option<(f64, f64)>, bool), String> {
     let mut position = None;
+    let mut js_fallback = false;
     let is_checked = super::element::is_element_checked(
         client,
         session_id,
@@ -704,17 +735,23 @@ pub async fn uncheck(
     )
     .await?;
     if is_checked {
-        let result = click_element(
+        match click_element(
             client,
             session_id,
             ref_map,
             selector_or_ref,
             ClickSpec::default(),
             iframe_sessions,
-            false,
+            true,
         )
-        .await?;
-        position = Some(result.position);
+        .await
+        {
+            Ok(result) => position = Some(result.position),
+            Err(e) if e.ends_with("is not visible, so the click would not reach it") => {
+                js_fallback = true;
+            }
+            Err(e) => return Err(e),
+        }
 
         // Same verify-and-retry as check().
         if super::element::is_element_checked(
@@ -734,9 +771,10 @@ pub async fn uncheck(
                 iframe_sessions,
             )
             .await?;
+            js_fallback = true;
         }
     }
-    Ok(position)
+    Ok((position, js_fallback))
 }
 
 /// Fallback for when the coordinate-based CDP click did not toggle the
@@ -1057,7 +1095,7 @@ pub async fn tap_touch(
         ref_map,
         selector_or_ref,
         iframe_sessions,
-        false,
+        true,
     )
     .await?;
 
@@ -1348,8 +1386,9 @@ fn key_text(key_name: &str) -> Option<String> {
         "Tab" => Some("\t".to_string()),
         " " => Some(" ".to_string()),
         _ => {
-            // Single printable characters carry themselves as text.
-            if key_name.len() == 1 {
+            // Single printable characters carry themselves as text（按 Unicode
+            // 标量计：多字节单字符同样是单字符，与 named_key_info 对称）。
+            if key_name.chars().count() == 1 {
                 Some(key_name.to_string())
             } else {
                 None
@@ -1374,8 +1413,20 @@ fn named_key_info(key: &str) -> (String, String, i32) {
         "pageup" => ("PageUp".to_string(), "PageUp".to_string(), 33),
         "pagedown" => ("PageDown".to_string(), "PageDown".to_string(), 34),
         "space" | " " => (" ".to_string(), "Space".to_string(), 32),
+        "f1" => ("F1".to_string(), "F1".to_string(), 112),
+        "f2" => ("F2".to_string(), "F2".to_string(), 113),
+        "f3" => ("F3".to_string(), "F3".to_string(), 114),
+        "f4" => ("F4".to_string(), "F4".to_string(), 115),
+        "f5" => ("F5".to_string(), "F5".to_string(), 116),
+        "f6" => ("F6".to_string(), "F6".to_string(), 117),
+        "f7" => ("F7".to_string(), "F7".to_string(), 118),
+        "f8" => ("F8".to_string(), "F8".to_string(), 119),
+        "f9" => ("F9".to_string(), "F9".to_string(), 120),
+        "f10" => ("F10".to_string(), "F10".to_string(), 121),
+        "f11" => ("F11".to_string(), "F11".to_string(), 122),
+        "f12" => ("F12".to_string(), "F12".to_string(), 123),
         _ => {
-            if key.len() == 1 {
+            if key.chars().count() == 1 {
                 let ch = key.chars().next().unwrap();
                 char_to_key_info(ch)
             } else {
@@ -1531,5 +1582,30 @@ mod tests {
         assert_eq!(key_text("ArrowUp"), None);
         assert_eq!(key_text("Backspace"), None);
         assert_eq!(key_text("Delete"), None);
+    }
+
+    /// F 键（上游缺失）：vk = 112..=123，code 与 key 同为 "F<n>"；不带 text。
+    #[test]
+    fn test_named_key_info_function_keys_carry_windows_vk() {
+        for (i, n) in (1..=12).enumerate() {
+            let (key, code, vk) = named_key_info(&format!("f{n}"));
+            assert_eq!(key, format!("F{n}"));
+            assert_eq!(code, format!("F{n}"));
+            assert_eq!(vk, 112 + i as i32);
+        }
+        assert_eq!(named_key_info("F5").2, 116, "大小写不敏感");
+        assert_eq!(key_text("F5"), None, "功能键不带 text");
+    }
+
+    /// 多字节单字符（press 你）：按 Unicode 标量计为单字符，key_text 必须给出
+    /// 该字符（此前 UTF-8 字节数判定 → None → 不产生任何字符）。
+    #[test]
+    fn test_multibyte_single_char_is_a_single_key_with_text() {
+        let (key, code, vk) = named_key_info("你");
+        assert_eq!((key.as_str(), code.as_str(), vk), ("你", "", 0));
+        assert_eq!(key_text("你"), Some("你".to_string()));
+        assert_eq!(key_text("é"), Some("é".to_string()));
+        // 多字符仍不是单键
+        assert_eq!(key_text("ab"), None);
     }
 }

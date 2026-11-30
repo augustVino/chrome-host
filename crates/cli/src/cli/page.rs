@@ -1799,7 +1799,9 @@ fn html_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
 }
 
 /// snap 的 table 模式输出：元信息行 + 文本树。树是主产物（@eN 引用内联），
-/// 元信息行放前面供脚本 grep（targetId / refs_count / generation）。
+/// 元信息行放前面供脚本 grep（targetId / refs_count / generation / cursorScan）。
+/// cursorScan 非 ok 时（超大页面跳过了 cursor 扫描，隐藏 input 的 label 不提升）
+/// 追加到 meta 行——agent 不看 --json 也能知道快照为何少了这些控件。
 fn snap_text(resp: &serde_json::Value) -> String {
     let str_or = |key: &str| {
         resp.get(key)
@@ -1816,11 +1818,23 @@ fn snap_text(resp: &serde_json::Value) -> String {
                 .join(", ")
         })
         .unwrap_or_default();
+    // cursorScan：仅非 ok 时披露（默认 ok 是常态，不占用 meta 行）
+    let cursor_scan_note = match resp.get("cursorScan").and_then(|v| v.as_str()) {
+        Some("ok") | None => String::new(),
+        Some(other) => format!(" · cursorScan: {other}"),
+    };
+    let hints_note = if resp.get("hintsTruncated").and_then(|v| v.as_bool()) == Some(true) {
+        " · hints: truncated".to_string()
+    } else {
+        String::new()
+    };
     let meta = format!(
-        "targetId: {} · refs: {} · generation: {}",
+        "targetId: {} · refs: {} · generation: {}{}{}",
         str_or("targetId"),
         str_or("refs_count"),
-        str_or("generation")
+        str_or("generation"),
+        cursor_scan_note,
+        hints_note
     );
     let tree = resp.get("text").and_then(|v| v.as_str()).unwrap_or("");
     if removed.is_empty() {
@@ -2184,6 +2198,39 @@ mod tests {
         assert_eq!(lines[0], "targetId: \"TAB9F\" · refs: 1 · generation: 2");
         assert_eq!(lines[1], "removed: @e2, @e5");
         assert_eq!(lines[2], "- button \"OK\" @e1");
+    }
+
+    /// F-E-11：cursorScan 非 ok / hints 截断必须进 meta 行（agent 非 --json 也能看到
+    /// 「隐藏 input 的 label 未提升」的原因）；ok 时 meta 行形态不变（既有 grep 不受影响）
+    #[test]
+    fn snap_text_discloses_cursor_scan_state_only_when_not_ok() {
+        let base = json!({
+            "instanceId": "ins_1",
+            "targetId": "TAB9F",
+            "text": "- button \"OK\" @e1",
+            "refs_count": 1,
+            "generation": 1,
+            "cursorScan": "ok"
+        });
+        assert_eq!(
+            snap_text(&base).lines().next().unwrap(),
+            "targetId: \"TAB9F\" · refs: 1 · generation: 1",
+            "ok 不占 meta 行"
+        );
+        let mut skipped = base.clone();
+        skipped["cursorScan"] = json!("skipped");
+        skipped["hintsTruncated"] = json!(true);
+        assert_eq!(
+            snap_text(&skipped).lines().next().unwrap(),
+            "targetId: \"TAB9F\" · refs: 1 · generation: 1 · cursorScan: skipped · hints: truncated"
+        );
+        // 老服务端无 cursorScan 字段 → 不炸、不输出
+        let mut legacy = base.clone();
+        legacy.as_object_mut().unwrap().remove("cursorScan");
+        assert_eq!(
+            snap_text(&legacy).lines().next().unwrap(),
+            "targetId: \"TAB9F\" · refs: 1 · generation: 1"
+        );
     }
 
     /// F3（真机冒烟修复）：snap 三态分流——json 模式必须是响应原样 JSON

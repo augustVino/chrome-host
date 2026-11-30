@@ -21,7 +21,8 @@
 //!   不依赖可见性）。
 //! - **wait**：我方 eval 轮询实现（kit 无 wait_for_selector——该
 //!   原语在未 vendor 的上游 actions.rs 层，为我方永久自有原语）。
-//!   四态映射与 PAGE_WAIT_TIMEOUT（附最后观察态 + 轮询数）契约不变。
+//!   四态映射与 PAGE_WAIT_TIMEOUT（附最后观察态 + 轮询数）契约不变；
+//!   选择器非法（脚本内 try/catch 成 `{ error }`）→ 首轮即 400，不轮询。
 //! - **clickxy**：我方三段派发（上游无坐标点击原语；`dispatch_click`
 //!   仅此一处调用方）。loadall 循环层走 kit click（selector 路径）。
 
@@ -338,8 +339,11 @@ async fn fill_pipeline(
     )
     .await
     .map_err(|e| map_kit_error(&e, "fill"))?;
-    // ④ 回读校验追加（契约：fill_value_mismatch / gone / fill_focus_lost）
-    let single_line = multi_line.replace('\n', " ");
+    // ④ 回读校验追加（契约：fill_value_mismatch / gone / fill_focus_lost）。
+    // 单行 input 的期望值：HTML 规范对 <input> 的 value 清洗是**剥离**换行
+    // （U+000A/U+000D 被删除，不是替换为空格）——期望必须与之一致，否则
+    // 多行值填进 <input> 必误报 409（"a\nb" 期望 "a b"、实际 "ab"）。
+    let single_line = multi_line.replace(['\n', '\r'], "");
     let verify = call_fn(
         conn,
         esid,
@@ -511,14 +515,24 @@ pub(crate) async fn wait_tool(
         polls += 1;
         // eval 失败（导航中）= detached 继续轮询；返回垃圾 = unknown（永不
         // 满足除 attached 外的任何状态）
-        last = match eval_json(&conn, sid, &expr, "wait").await {
-            Ok(v) => v
-                .get("observed")
-                .and_then(Value::as_str)
-                .map(ObservedState::parse)
-                .unwrap_or(ObservedState::Unknown),
+        let observed = match eval_json(&conn, sid, &expr, "wait").await {
+            Ok(v) => {
+                // 选择器非法（querySelector 抛 SyntaxError，脚本已 try/catch
+                // 成 { error }）：语法错误不是「元素还没渲染」，直接 400——
+                // 否则轮询到超时报 detached，agent 会误以为元素还没出现
+                if let Some(err) = v.get("error").and_then(Value::as_str) {
+                    return Err(AppError::invalid_request(format!(
+                        "selector 非法: {selector} ({err})"
+                    )));
+                }
+                v.get("observed")
+                    .and_then(Value::as_str)
+                    .map(ObservedState::parse)
+                    .unwrap_or(ObservedState::Unknown)
+            }
             Err(_) => ObservedState::Detached,
         };
+        last = observed;
         if observed_matches_state(last, state) {
             return Ok(json!({
                 "result": format!(
@@ -852,10 +866,11 @@ pub(crate) async fn select_tool(
 }
 
 /// `page check <ID> <sel|@eN> [--uncheck]`：kit check/uncheck（已处于目标
-/// 态 = no-op 成功，position None 时文案明示 already）。已知边界：kit
-/// check/uncheck 内部的 click 若被对话框打断，其 pending_release 不外露
-///（kit 返回值丢弃了 ClickResult），无法补发补偿——对话框仍会被自动
-/// accept 且 dialogs_seen 可见，按钮逻辑态可能滞留至下一次点击。
+/// 态 = no-op 成功；目标不可指针点击时走 kit 的 DOM click 回退，文案明示
+/// via DOM click）。已知边界：kit check/uncheck 内部的 click 若被对话框
+/// 打断，其 pending_release 不外露（kit 返回值丢弃了 ClickResult），无法
+/// 补发补偿——对话框仍会被自动 accept 且 dialogs_seen 可见，按钮逻辑态
+/// 可能滞留至下一次点击。
 pub(crate) async fn check_tool(
     watched: &Watched,
     tid: &str,
@@ -871,15 +886,19 @@ pub(crate) async fn check_tool(
     let subject = target_subject(watched, tid, target)?;
     let client = kit_client(watched)?;
     let (ref_map, iframe_sessions) = ref_maps(watched, tid);
-    let position = if uncheck {
+    let (position, js_fallback) = if uncheck {
         interaction::uncheck(&client, sid, &ref_map, target, &iframe_sessions).await
     } else {
         interaction::check(&client, sid, &ref_map, target, &iframe_sessions).await
     }
     .map_err(|e| map_kit_error(&e, "check"))?;
     let verb = if uncheck { "Unchecked" } else { "Checked" };
+    // 三态文案：真实坐标点击 / 已处于目标态（no-op）/ DOM click 回退
+    // （目标不可指针点击——如 display:none 的原生 input；此前会点在 (0,0)）
     let note = if position.is_some() {
         String::new()
+    } else if js_fallback {
+        " (via DOM click — element not pointer-visible)".to_string()
     } else {
         format!(
             " (already {})",

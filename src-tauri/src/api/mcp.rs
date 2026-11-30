@@ -290,9 +290,9 @@ struct PageSnapArgs {
     tab: Option<String>,
     #[schemars(description = "压缩输出（kit compact_tree：去掉空行/冗余层级），默认 false")]
     compact: Option<bool>,
-    #[schemars(description = "只保留可交互节点（带 @eN 引用的行），默认 false")]
+    #[schemars(description = "只保留可交互节点（带 @eN 引用的行），默认 false。只影响输出，不降低采集成本")]
     interactive: Option<bool>,
-    #[schemars(description = "渲染深度上限（缩进层级），默认不限")]
+    #[schemars(description = "渲染深度上限（缩进层级），默认不限。只影响输出，不降低采集成本")]
     depth: Option<usize>,
     #[schemars(description = "link 节点附 url= 属性，默认 false")]
     urls: Option<bool>,
@@ -622,11 +622,11 @@ struct PageDiffArgs {
     instance_id: String,
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
-    #[schemars(description = "只快照该 CSS 选择器命中子树（与 page_snap 的 selector 同源）")]
+    #[schemars(description = "只快照该 CSS 选择器命中子树（与 page_snap 的 selector 同源）。只裁剪渲染输出：@eN 表仍为全树，子树外的引用保持可用")]
     selector: Option<String>,
     #[schemars(description = "压缩快照输出（与 page_snap 的 compact 同源），默认 false")]
     compact: Option<bool>,
-    #[schemars(description = "渲染深度上限（缩进层级），默认不限")]
+    #[schemars(description = "渲染深度上限（缩进层级），默认不限。只影响输出，不降低采集成本")]
     depth: Option<usize>,
     #[schemars(
         description = "显式基线快照文本：给定则只比较不更新服务端滚动基线；省略 = 与该 tab 上次 diff 的快照（滚动基线）比较并更新之。首次无基线 → 与空比较（全部计为 added）"
@@ -1265,7 +1265,7 @@ impl ChromeHostMcp {
     // ── 页面控制 ─────────────────────────────────────────────
 
     #[tool(
-        description = "可访问性树快照（上游风格文本树：- role \"name\" @eN，可交互节点带 @e1..@eN 引用）+ refs_count + generation + hoverScan + removedRefs（本次快照消失的旧引用）。引用是 durable 的：SPA 同文档更新后旧 @eN 仍可用（同 backendNodeId 或按 role/name 唯一匹配恢复）；导航/文档替换后旧引用报 409 PAGE_REF_STALE 时重 snap。跨域 iframe 内容内嵌在 Iframe 节点行下（kit 帧递归，@eN 跨帧连续）；CSS 选择器仍只查主 frame。操作循环：snap → 用 @eN 引用 click/fill/press → 页面变化后重 snap（或旧引用报 STALE 时再 snap）"
+        description = "可访问性树快照（上游风格文本树：- role \"name\" @eN，可交互节点带 @e1..@eN 引用）+ refs_count + generation + hoverScan + cursorScan + removedRefs（本次快照消失的旧引用）。引用是 durable 的：SPA 同文档更新后旧 @eN 仍可用（同 backendNodeId 或按 role/name 唯一匹配恢复）；导航/文档替换后旧引用报 409 PAGE_REF_STALE 时重 snap。跨域 iframe 内容内嵌在 Iframe 节点行下（kit 帧递归，@eN 跨帧连续）；CSS 选择器仍只查主 frame。-d/-i/-c/selector 只影响输出，不降低采集成本；元素 >20000 时 cursor 扫描自动跳过（cursorScan: skipped，连带不提升隐藏 input 的 label）。操作循环：snap → 用 @eN 引用 click/fill/press → 页面变化后重 snap（或旧引用报 STALE 时再 snap）"
     )]
     async fn page_snap(
         &self,
@@ -1324,7 +1324,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "按键（kit keyDown+keyUp 两段，IME 安全）：key 支持 Enter/Tab/Escape/Backspace/Delete/Home/End/PageUp/PageDown/ArrowUp…/Space/F1-F12、单字符、组合键（Control+A / Meta+V / Shift+ArrowDown）；未知键名 → 400 PAGE_KEY_UNKNOWN。可选 target 先聚焦（@eN 引用或 CSS 选择器，统一 kit 解析链）再按键"
+        description = "按键（kit keyDown+keyUp 两段，可打印键 keyDown 带 text）：key 支持 Enter/Tab/Escape/Backspace/Delete/Home/End/PageUp/PageDown/ArrowUp…/Space/F1-F12、单字符、组合键（Control+A / Meta+V / Shift+ArrowDown）；未知键名 → 400 PAGE_KEY_UNKNOWN。可选 target 先聚焦（@eN 引用或 CSS 选择器，统一 kit 解析链）再按键"
     )]
     async fn page_press(
         &self,
@@ -1412,7 +1412,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "勾选复选框/单选钮：uncheck=true 取消勾选。已处于目标态时 no-op 成功（结果串明示 already）。目标支持 input 本体、关联 label 或内嵌 input 的容器（@eN 引用或 CSS 选择器）"
+        description = "勾选复选框/单选钮：uncheck=true 取消勾选。已处于目标态时 no-op 成功（结果串明示 already）。目标支持 input 本体、关联 label 或内嵌 input 的容器（@eN 引用或 CSS 选择器）。目标不可指针点击（如 display:none 的原生 input）时走 DOM click 回退（结果串明示 via DOM click）；disabled 目标 → 422 PAGE_ELEMENT_DISABLED"
     )]
     async fn page_check(
         &self,
