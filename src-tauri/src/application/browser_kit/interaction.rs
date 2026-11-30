@@ -14,8 +14,12 @@
 //   文本重合时此前静默多选/错选）。
 // CHROME-HOST ADAPTATIONS (review E, F-E-08): hover/tap_touch/check/uncheck 的元素解析改为
 //   require_actionable=true——隐藏元素（display:none 等）此前解析到点击点 (0,0) 并派发真实
-//   鼠标/触摸事件；改后 422 PAGE_ELEMENT_NOT_VISIBLE。check/uncheck 对 "is not visible" 回退
-//   js_click_checkbox（DOM click），返回值增 js_fallback 标记。
+//   鼠标/触摸事件；改后 422 PAGE_ELEMENT_NOT_VISIBLE。check/uncheck 对 "is not visible" /
+//   "outside the viewport" 回退 js_click_checkbox（DOM click），返回值增 js_fallback 标记。
+// CHROME-HOST ADAPTATIONS (review E 遗留 N-01): check/uncheck 的 DOM click 回退判据扩为
+//   "is not visible" **或** "outside the viewport"（CLICK_POINT_JS 两次 scrollIntoView 后仍
+//   滚不进视口的目标——overflow:hidden 裁剪区等——此前被 422 拦截，而 DOM click 对视口外
+//   元素本就有效）；disabled（DOM click 同样无效）仍 422 原样传播。
 
 use std::collections::HashMap;
 
@@ -683,9 +687,10 @@ pub async fn check(
         {
             Ok(result) => position = Some(result.position),
             // chrome-host: 目标不可指针点击（自定义复选框常把原生 input
-            // display:none，坐标点击会落到 (0,0)）→ 走 DOM click 回退；
-            // 其它错误（遮挡/disabled/不在视口）原样传播。
-            Err(e) if e.ends_with("is not visible, so the click would not reach it") => {
+            // display:none，坐标点击会落到 (0,0)）→ 走 DOM click 回退；视口外
+            // （滚不进视口）同理——DOM click 对视口外元素有效。其它错误（遮挡/
+            // disabled）DOM click 同样无效，原样传播。
+            Err(e) if checkbox_click_falls_back_to_dom(&e) => {
                 js_fallback = true;
             }
             Err(e) => return Err(e),
@@ -747,7 +752,7 @@ pub async fn uncheck(
         .await
         {
             Ok(result) => position = Some(result.position),
-            Err(e) if e.ends_with("is not visible, so the click would not reach it") => {
+            Err(e) if checkbox_click_falls_back_to_dom(&e) => {
                 js_fallback = true;
             }
             Err(e) => return Err(e),
@@ -775,6 +780,16 @@ pub async fn uncheck(
         }
     }
     Ok((position, js_fallback))
+}
+
+/// check/uncheck 的 DOM click 回退判据（chrome-host）：kit `not_actionable_error`
+/// 的文案 `Element 'x' is <reason>, so the click would not reach it`，reason 取
+/// not visible / disabled / outside the viewport 三者之一。只认前两者中 DOM click
+/// 能生效的——not visible 与 outside the viewport；disabled 走 DOM click 同样无效，
+/// 必须原样上抛（422 PAGE_ELEMENT_DISABLED），不得吞掉。
+fn checkbox_click_falls_back_to_dom(err: &str) -> bool {
+    err.ends_with("is not visible, so the click would not reach it")
+        || err.ends_with("is outside the viewport, so the click would not reach it")
 }
 
 /// Fallback for when the coordinate-based CDP click did not toggle the
@@ -1316,6 +1331,9 @@ pub async fn dispatch_pending_release(
     Ok(())
 }
 
+/// 单字符 → (key, code, windowsVirtualKeyCode)。非 ASCII 且不在 US 布局标点表内的
+/// 字符（如 `你`）code 为**空串**、vk 为 0，text 仍为该字符（见 key_text）：页面 JS 按
+/// `event.key` 判键正常，按 `event.code` 判键会落空（`KeyboardEvent.code === ""`）。
 fn char_to_key_info(ch: char) -> (String, String, i32) {
     match ch {
         '\n' | '\r' => ("Enter".to_string(), "Enter".to_string(), 13),
@@ -1607,5 +1625,35 @@ mod tests {
         assert_eq!(key_text("é"), Some("é".to_string()));
         // 多字符仍不是单键
         assert_eq!(key_text("ab"), None);
+    }
+
+    /// N-01：check/uncheck 的 DOM click 回退判据——not visible 与 outside the viewport
+    /// （kit `not_actionable_error` 文案）均回退；disabled 与遮挡文案不得被吞。
+    #[test]
+    fn checkbox_dom_click_fallback_covers_not_visible_and_outside_viewport_only() {
+        let fallback = |reason: &str| {
+            checkbox_click_falls_back_to_dom(&format!(
+                "Element '#cb' is {reason}, so the click would not reach it"
+            ))
+        };
+        assert!(fallback("not visible"), "display:none 的原生 input 走 DOM click");
+        assert!(
+            fallback("outside the viewport"),
+            "滚不进视口的目标走 DOM click（此前被 422 拦截，N-01）"
+        );
+        assert!(
+            !fallback("disabled"),
+            "disabled 的 DOM click 同样无效，必须 422 原样传播"
+        );
+        assert!(
+            !checkbox_click_falls_back_to_dom(
+                "Element '#cb' is covered by <div> at its click point, so the input would land on that element instead."
+            ),
+            "遮挡文案不回退（409 语义不变）"
+        );
+        assert!(
+            !checkbox_click_falls_back_to_dom("Element not found: #cb"),
+            "not found 文案不回退"
+        );
     }
 }
