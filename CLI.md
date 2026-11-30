@@ -14,15 +14,15 @@
 - [Exit Code 契约](#exit-code-契约)
 - [错误格式](#错误格式)
 - [命令参考](#命令参考)
-  - [env — 环境管理](#env--环境管理)
-  - [instance — 实例管理](#instance--实例管理)
-  - [page — 页面控制](#page--页面控制)
-  - [extension — 扩展管理](#extension--扩展管理)
-  - [login-profile — 登录态生命周期](#login-profile--登录态生命周期)
-  - [settings — 全局设置](#settings--全局设置)
-  - [runtime — 内核定位](#runtime--内核定位)
-  - [status / doctor — 诊断](#status--doctor--诊断)
-- [AI Agent / CI 接入](#ai-agent--ci-接入)
+  - [env 环境管理](#env-环境管理)
+  - [instance 实例管理](#instance-实例管理)
+  - [page 页面控制](#page-页面控制)
+  - [extension 扩展管理](#extension-扩展管理)
+  - [login-profile 登录态生命周期](#login-profile-登录态生命周期)
+  - [settings 全局设置](#settings-全局设置)
+  - [runtime 内核定位](#runtime-内核定位)
+  - [status / doctor 诊断](#status-doctor-诊断)
+- [AI Agent / CI 接入](#ai-agent-ci-接入)
 - [安全边界](#安全边界)
 - [故障排查](#故障排查)
 - [兼容性承诺](#兼容性承诺)
@@ -124,7 +124,7 @@ env_d4285b49-...
 | 0 | 成功 | — |
 | 1 | 一般错误 | 响应协议破坏、未知 5xx、doctor 存在失败检查项 |
 | 2 | 参数错误 | clap 解析失败、`--json --quiet` 互斥、非 TTY 危险操作缺 `--yes`、本地校验失败（如 `instance open` 的 URL 缺协议） |
-| 3 | 资源不存在 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` 等 404 族（含 page 族 `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND`） |
+| 3 | 资源不存在 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` 等 404 族（含 page 族 `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND`；`PAGE_REF_NOT_FOUND`：先 `page snap`） |
 | 4 | 资源已存在 | `EXTENSION_ALREADY_EXISTS`（`extension add` 对同目录重复注册；也覆盖未来 `*_ALREADY_EXISTS` 后缀的新码——后缀规则优先于 status 分支） |
 | 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`SESSION_CAPTURE_FAILED`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` / `PAGE_PROFILER_ALREADY_ACTIVE` / `PAGE_RECORD_ALREADY_ACTIVE` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PROFILE_SNAPSHOT_FAILED`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_PROFILER_INCOMPLETE`、`PAGE_NAV_FAILED`、`PAGE_DOWNLOAD_FAILED`、`PAGE_RAW_FAILED`；`PROXY_PORT_UNAVAILABLE` 的两种形态——500 bind 失败 / 409 与上游代理端口冲突——**均 exit 5**） |
 | 6 | 权限拒绝 | `EXTENSION_SYSTEM_LOCKED`（内置扩展锁定） |
@@ -155,7 +155,7 @@ Error: [EXTENSION_SYSTEM_LOCKED] 系统扩展不可禁用（HTTP 403）
 
 ## 命令参考
 
-### env — 环境管理
+### env 环境管理
 
 环境是核心资源：hosts 配置源 + 实例容器。删除环境会级联删除其全部实例数据。
 
@@ -181,7 +181,7 @@ chrome-host env delete <id> --yes
 
 > hosts 源两种：**remote**（`--hosts-url`，返回 hosts 格式纯文本的 http(s) 地址，实例每次启动现拉，失败即失败）/ **local**（`--hosts-text`/`--hosts-file`，hosts 格式文本）。改 hosts 字段会同步校验并**热更新**带代理的运行中实例（刷新页面即生效；启动时环境无 hosts 的实例没有代理，需 `instance restart`）。`env hosts refresh <ENV_ID>` 可对 remote 源手动重拉。`keep-alive` 开启后实例意外退出会自动重启（60s 窗口 3 次熔断）。
 
-### instance — 实例管理
+### instance 实例管理
 
 实例 = 独立 profile + 独立 CDP 端口 + 独立本地代理端口（始终分配；仅环境有 hosts 时监听）的系统 Google Chrome 进程。**`create` 是「创建即启动」的复合语义**（无独立的"创建不启动"模式），首次调用需拉起本机 Google Chrome，稍慢属正常（无下载）。
 
@@ -211,14 +211,14 @@ chrome-host env delete <id> --yes
 
 实例状态机：`starting → running → stopped`，异常路径 `error`（`crashed` 为保留值，当前不写入）。读路径全部经过对账（以真实进程为准，不轻信数据库）。
 
-### page — 页面控制
+### page 页面控制
 
 页面操作面（仅运行中实例，否则 409 exit 5）。**page 族 `<ID>` 仅接受实例 id**（`ins_` 前缀；name 引用仅 instance 族支持，传 name → 404 exit 3）。操作循环：`page snap` 拿
 @eN 引用 → `page click/fill/press --target` 用引用操作 → 页面变化后重新 `snap`。
 引用是 **durable** 的（v0.7+）：SPA 同文档更新（局部刷新/pushState）后旧
 @eN 仍可用（同节点直接命中，节点失联时按 role/name 唯一匹配恢复）；只有解析
 报 `PAGE_REF_STALE`（节点已随导航/替换死亡且恢复无果）时才**重 snap，不要对
-旧引用重试**；`PAGE_REF_NOT_FOUND` = 从未 snap / 引用拼错。对话框（alert/confirm/prompt/beforeunload）会被自动
+旧引用重试**；`PAGE_REF_NOT_FOUND`（404 exit 3）= 从未 snap / 引用拼错 → 先 `page snap`。对话框（alert/confirm/prompt/beforeunload）会被自动
 accept，命令期间新弹的对话框在结果行后附 `dialogs_seen` 提示行，历史用
 `page dialogs` 查。导航四件套（navigate/back/forward/reload）在同一标签内
 导航并**保留历史**（`instance navigate` 的 new+close 组合近似会丢历史，保留
@@ -252,7 +252,7 @@ accept，命令期间新弹的对话框在结果行后附 `dialogs_seen` 提示�
 | `page profiler-start <ID> [TAB] [--categories "a,b"]` | 启动性能采样（Chrome tracing ReportEvents + 采样；常驻不占实例串行锁；**与录屏互斥**——录制进行中 → 409 `PAGE_RECORD_ALREADY_ACTIVE`；categories 缺省 = 全家桶；重复 start → 409 `PAGE_PROFILER_ALREADY_ACTIVE`） |
 | `page profiler-stop <ID> [--out F]` | 停止采样并落盘 traceEvents JSON（按 start 锚点路由无需 tab；事件收集至多 30s；--out 缺省 `<id>-trace.json`，**相对路径（含显式 --out）按 CLI 当前目录解析为绝对路径后上行**——建议直接传绝对路径，远程接入请给 app 主机绝对路径；无运行中 → 409 `PAGE_PROFILER_NOT_RUNNING`；响应 `warning?`（超 50 万事件丢弃）/`lagged?`（事件总线溢出跳过条数）= trace 残缺，table 模式打印；事件流溢出吞掉完成信号 → 504 `PAGE_PROFILER_INCOMPLETE` exit 5（本地状态已终结，重新 start 即可）；quiet = 落盘路径） |
 | `page record-start <ID> <FILE> [--fps N] [--cursor] [--tab T]` | 启动页录屏（screencast 帧流 → ffmpeg 编码；常驻不占实例串行锁，录制期间其他 page 命令正常；**与 profiler 互斥**——采样进行中 → 409 `PAGE_PROFILER_ALREADY_ACTIVE`）。FILE 必填（app 主机路径，**相对路径按 CLI 当前目录解析为绝对路径后上行**——远程接入请直接给 app 主机绝对路径；扩展名定容器 .webm/.mp4/.mov…，无扩展名 → 400）；fps 1-60 缺省 30；--cursor 合成光标（页内覆盖层 + click/drag/clickxy 输入采样插值；大视口/高 DPR 下 CPU 不足会报 encoder lag 失败——降 fps / 缩视口 / 关 --cursor）；重复 start → 409 `PAGE_RECORD_ALREADY_ACTIVE`（启动中调 stop 同码「录制正在启动」）；无 ffmpeg → 422 `PAGE_RECORD_NO_FFMPEG`（带安装提示与已搜索路径：PATH、/opt/homebrew/bin、/usr/local/bin、/opt/local/bin、/snap/bin、~/.linuxbrew/bin、~/.local/bin、~/bin——GUI 启动的 app 不继承终端 PATH） |
-| `page record-stop <ID> [--status]` | 停止录屏并结算产物（按 start 锚点路由无需 tab；编码收尾可能数秒——screencast teardown/ffmpeg flush）。响应 `{result, path, frames, capturedFrames, fps}`；--status 附完整终态（capture 模式/设备缩放）；无运行中 → 409 `PAGE_RECORD_NOT_RUNNING`；quiet = 产物路径（响应缺 path → exit 1 PROTOCOL_ERROR） |
+| `page record-stop <ID> [--status]` | 停止录屏并结算产物（按 start 锚点路由无需 tab；编码收尾可能数秒——screencast teardown/ffmpeg flush）。响应 `{result, path, frames, capturedFrames, fps}`；--status 附完整终态（capture 模式/设备缩放）；无运行中 → 409 `PAGE_RECORD_NOT_RUNNING`（exit 5）；quiet = 产物路径（成功响应缺 `path` 字段 → exit 1 `PROTOCOL_ERROR`，属 CLI 与应用版本不匹配） |
 | `page intercept-set <ID> --rules <JSON\|@FILE> [--tab T]` | Fetch 会话层拦截规则集整表下发（mock / setHeaders / block；wire 形态：每条带 `id`，`urlPattern` 在 `match` 嵌套下，详见 AGENT-API.md「Fetch 会话层拦截」）；`--rules '[]'` = 清空；`@file` 读文件（规则多/带转义时推荐）；非法 JSON / 非数组 → exit 2 不建连；连接重建即失效。响应 `{result, rules, patterns, mockUpstream}`；quiet = 规则数 |
 | `page intercept-get <ID> [--tab T]` | 拦截状态：规则表 ID/URL_PATTERN/ACTION/HITS/REMAINING/ACTIVE（remaining `-` = 不限）+ 干预记录 journal 表（TIME/OUTCOME/RULE/URL/DETAIL，60 字符截断，全量走 --json）；无活跃拦截打印 note 行；quiet 每行 `id\thits\tremaining` |
 | `page emulate <ID> --preset P \| --viewport WxH [--user-agent UA] [--mobile] [--touch] \| --off [--tab T]` | 设备仿真（仅作用该 tab；重复 = 覆盖，--off 恢复；预设：iphone-14/iphone-se/pixel-7/galaxy-s23/ipad-air/desktop-1080p） |
@@ -313,7 +313,7 @@ chrome-host page extract ins_xxx '#orders' --json | jq '.rows'
 chrome-host page extract ins_xxx @e3 --out orders.json   # 全量 payload 落文件
 ```
 
-### extension — 扩展管理
+### extension 扩展管理
 
 扩展是全局资源（不属于任何环境/实例），**配置变更只影响之后启动的实例**，不热加载到运行中实例。两类：
 
@@ -338,7 +338,7 @@ chrome-host extension disable <ext_id>     # 只影响之后启动的实例
 # 端点为未来内置可配置扩展预留，对现有任何扩展调用均 400 EXTENSION_CONFIG_INVALID（exit 7）
 ```
 
-### login-profile — 登录态生命周期
+### login-profile 登录态生命周期
 
 环境级登录态快照。**主路径 = 实例即登录源**：实例里人工登录 → 关闭实例 → 自动保存 → 该环境 `instance create` 自动克隆。`capture` 用于显式固化（`--from` 从指定已停止实例；0.3.0 起母本 `launch` 登录浏览器子系统已移除，breaking）。**无 `--from` 的传统 `capture` 是母本自我固化（不产生新登录态，兼容保留，不推荐）**：母本为空 / 从未保存过时返回 409 `SESSION_CAPTURE_FAILED`，不改任何状态——不会把空母本标成 ready。`capture` 仅在**覆盖已有快照**（snapshotVersion > 0）时要求确认，`reset` 总是确认（非 TTY 缺 `--yes` → exit 2）；快照操作进行中或遗留登录浏览器运行中返回 409 `PROFILE_IN_USE`（exit 5）。`capture --from` / `reset` 含 profile 文件复制与母本固化，可能耗时数十秒。
 
@@ -349,7 +349,7 @@ chrome-host extension disable <ext_id>     # 只影响之后启动的实例
 | `login-profile capture <ENV_ID> [--from <INS_ID>] [--yes]` | 捕获登录态快照。`--from` 从指定**已停止实例**捕获（实例即登录源，推荐路径；复制实例 profile，大 IndexedDB 可达数十秒）。无 `--from` 为传统母本捕获：**母本自我固化，不产生新登录态**（兼容保留；母本为空 → 409 `SESSION_CAPTURE_FAILED`，exit 5），仅 snapshotVersion > 0 时确认 |
 | `login-profile reset <ENV_ID> [--yes]` | 清空登录态快照（总是确认） |
 
-### settings — 全局设置
+### settings 全局设置
 
 全局应用设置为单例资源（无 id 路由）。CLI 对取值**只透传不校验**：服务端是唯一校验源（position/color 白名单、start URL 须 http(s)），非法值 → 400 → exit 7。
 
@@ -358,7 +358,7 @@ chrome-host extension disable <ext_id>     # 只影响之后启动的实例
 | `settings get` | 查看全局设置（developerMode / envLabelPosition / envLabelColor / defaultStartUrl / remoteAccessEnabled / remoteAccessSshTarget / remoteAccessToken / chromePath / upstreamProxy）。table 模式 `remoteAccessToken` 脱敏为 `***（已配置…）`；**`--json` 含令牌明文**（agent 配 SSH 隧道取值用） |
 | `settings update [--developer-mode <BOOL>] [--env-label-position <POSITION>] [--env-label-color <COLOR>] [--start-url <URL>] [--chrome-path <PATH>] [--upstream-proxy <URL>]` | 部分更新：只更新传入的 flag（至少传一个）。`--upstream-proxy`：实例内未命中 hosts 的流量与 hosts 源拉取经该上游（`http://host[:port]` / `socks5://host[:port]`），命中 hosts 的永远直连映射 IP；空串 = 直连；保存即生效（非法 → 400 `UPSTREAM_PROXY_INVALID` exit 7） |
 
-### runtime — 内核定位
+### runtime 内核定位
 
 内核 = 本机已安装的 **Google Chrome**（自动探测默认安装路径 + `which`；Settings `chromePath` 可指定）。`runtime install` 已移除（无需下载）。
 
@@ -369,7 +369,7 @@ chrome-host extension disable <ext_id>     # 只影响之后启动的实例
 
 未找到 Chrome 时 `instance create` 返回 `KERNEL_NOT_READY`（exit 5），`doctor` 的 kernel 项附排查建议。
 
-### status / doctor — 诊断
+### status / doctor 诊断
 
 | 命令 | 说明 | 退出码 |
 |---|---|---|

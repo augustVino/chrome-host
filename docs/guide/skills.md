@@ -11,21 +11,23 @@
 | 编排层 | 健康自检、环境模型、CLI 全流程、危险操作闸门、错误码决策表 | SKILL.md + `references/cli.md` |
 | 操控层 | 页面操控命令族：snap @eN 引用、原生点击、表单填写、按键、元素等待、弹窗自动接管 | `chrome-host page` 命令（应用内置，本地/远程同用） |
 
-两层的衔接：编排层把隔离实例「起好、开好页、登好录」，操控层直接对实例页面操作（`page snap → @eN 操作 → 变化后重 snap` 循环；跨域 iframe 内容在 snap 的 `[frame]` 段内，帧内 @eN 可直接 click/fill/press）。**agent 全程不接触 CDP 端口或代理凭证**——连接由应用内部管理。SKILL.md 只保留每次都要用的决策主干，完整命令速查（含 page 命令族与 PAGE_* 错误码表）/ 退出码契约等查表型内容在 `references/cli.md` 按需加载。
+两层的衔接：编排层把隔离实例「起好、开好页、登好录」，操控层直接对实例页面操作（`page snap → @eN 操作 → 变化后重 snap` 循环；跨域 iframe 内容内嵌在 snap 的 Iframe 节点行下的缩进子树内，帧内 @eN 可直接 click/fill/press）。**agent 全程不接触 CDP 端口或代理凭证**——连接由应用内部管理。SKILL.md 只保留每次都要用的决策主干，完整命令速查（含 page 命令族与 PAGE_* 错误码表）/ 退出码契约等查表型内容在 `references/cli.md` 按需加载。
 
 ## 如何启用
 
 把本仓库 clone 到 agent 可访问的环境，并将 skill 目录加入其技能加载路径：
 
-- **pi**：项目级 `.pi/agents/` 或全局技能目录中挂载 / 链接；
+- **pi**：项目级 `.pi/skills/` 或全局 `~/.pi/agent/skills/` 中挂载 / 链接；
 - **Claude Code**：按其 skills 机制注册仓库内 skill；
 - 其他 agent：`SKILL.md` 本身就是完整的操作手册（含触发条件、流程、命令速查、错误决策表），直接作为上下文喂给 agent 亦可。
 
-若 agent 环境支持 MCP，更简单的路径是直接接 MCP 服务（见 [MCP 手册](/reference/mcp)），57 个工具覆盖编排与操控（含 `page_*` 命令族）；skills 的价值在于更细的排障决策知识与工作流经验。
+安装版 / 挂载的 skill 是仓库内 `skills/chrome-host` 的一份拷贝，**需与本仓库 tag 同步**（命令、flag 与错误语义随版本演进）：升级本仓库后执行 `rsync -a --delete skills/chrome-host/ <技能目录>/chrome-host/`，否则 agent 会按旧契约操作（撞未知 flag、发错规则形态）。
+
+若 agent 环境支持 MCP，更简单的路径是直接接 MCP 服务（见 [MCP 手册](/reference/mcp)），70 个工具覆盖编排与操控（含 `page_*` 命令族）；skills 的价值在于更细的排障决策知识与工作流经验。
 
 ## page 命令族：人类也能直接用
 
-`chrome-host page` 是内置的页面操控命令族（无需 agent、无需任何脚本依赖），完整命令见 [CLI 手册 · 页面操控](/reference/cli#页面操控page-命令族)：
+`chrome-host page` 是内置的页面操控命令族（无需 agent、无需任何脚本依赖），完整命令见 [CLI 手册 · 页面操控](/reference/cli#page-页面控制)：
 
 ```bash
 chrome-host page snap    <insId> [tab]        # 可访问性树 + @eN 引用
@@ -49,9 +51,9 @@ chrome-host page upload <insId> <sel|@eN> /private/tmp/f.png  # 文件设入 inp
 ## 使用要点（SKILL.md 中的经验浓缩）
 
 - `<tab>` 用 `instance tabs` 输出的 **targetId 唯一前缀**，单标签实例可省略；
-- **元素定位优先 @eN 引用**（snap 产出），比 CSS 选择器稳；导航后引用整表失效，重新 snap；
+- **元素定位优先 @eN 引用**（snap 产出），比 CSS 选择器稳；引用是 durable 的：SPA 同文档局部刷新后旧 @eN 仍可用，只有报 `PAGE_REF_STALE` 时重 snap；
 - **错误看 `[PAGE_*]` 前缀**分支处置（完整表见 `references/cli.md`），不解析文案；
-- **跨域 iframe（OOPIF）**：snap 以 `[frame]` 段内嵌帧内容，@eN 跨帧连续编号，帧内引用直接 click/fill/press（点击走坐标投影、输入走帧会话）；CSS 选择器仍只查主 frame，帧内定位一律用 @eN；`clickxy` 点入 + `type` 输入仍是坐标级兜底；
+- **跨域 iframe（OOPIF）**：snap 把帧内容内嵌在 Iframe 节点行下的缩进子树，@eN 跨帧连续编号，帧内引用直接 click/fill/press（点击走坐标投影、输入走帧会话）；CSS 选择器仍只查主 frame，帧内定位一律用 @eN；`clickxy` 点入 + `type` 输入仍是坐标级兜底；
 - **表格/查询结果导出**用 `page extract`（不要 eval 手拼 innerText）：合并单元格被覆盖位是 `null`（空串才是真实空单元格）；`coverage.datasetComplete` 只有 unknown/incomplete——看到 incomplete 与 reasons 先处理归因（虚拟化未加载完就先 `page wait` 行出现），绝不当作取全。
 
 ## v0.7 新增能力速览（skill 同步可用）
@@ -66,10 +68,10 @@ chrome-host page upload <insId> <sel|@eN> /private/tmp/f.png  # 文件设入 inp
 
 `page snap` 会静态扫描页面 CSS 的 `:hover` 规则，在节点行内打两类标记：
 
-- `@e1 [button] [hover] 菜单` —— **悬停它会有反应**（下拉/悬浮菜单的触发器）；
-- `@e2 [link] [hover-reveal] 子项` —— 它**藏在某个 hover 展开区内**，触发器悬停前不可见/不可点，直接操作会报 `PAGE_ELEMENT_NOT_VISIBLE`。
+- `- button "菜单" @e1 [hover]` —— **悬停它会有反应**（下拉/悬浮菜单的触发器，行尾 `[hover]`）；
+- `- link "子项" @e2 [hover-reveal]` —— 它**藏在某个 hover 展开区内**（行尾 `[hover-reveal]`），触发器悬停前不可见/不可点，直接操作会报 `PAGE_ELEMENT_NOT_VISIBLE`。
 
-操作节奏：**悬停触发器 → 重新 snap → 用展开项的新 @eN 操作**。悬停没有专用命令：点击触发器（多数 hover 菜单点击即展开）即可，需要纯悬停时用 `page raw` 发 `Input.dispatchMouseEvent`（`mouseMoved`）。
+操作节奏：**`page hover @e1` 悬停触发器 → 重新 snap → 用展开项的新 @eN 操作**（无需 `page raw`）。
 
 诚实边界：标记来自静态扫描，**没有标记 ≠ 确认无 hover**。`--json` 输出的 `hoverScan` 字段披露扫描完整性（四态）：
 

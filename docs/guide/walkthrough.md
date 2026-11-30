@@ -72,7 +72,7 @@ chrome-host page download-wait "$INS_ID"               # 挂住等下一次下�
 chrome-host page upload "$INS_ID" 'input[type=file]' /private/tmp/a.png  # 文件设入上传框（物理绝对路径）
 ```
 
-完整命令与 PAGE_* 错误码见 [CLI 手册 · 页面操控](/reference/cli#页面操控page-命令族)；操作循环经验见 [AI Agent Skills](./skills)。
+完整命令与 PAGE_* 错误码见 [CLI 手册 · 页面操控](/reference/cli#page-页面控制)；操作循环经验见 [AI Agent Skills](./skills)。
 
 **方式 B：外部 CDP 客户端直连**（Playwright / Puppeteer / DevTools）：
 
@@ -87,18 +87,18 @@ playwright --browser "cdp://$WS" ...
 
 ## 6. 场景：跨域 iframe（OOPIF）内的表单
 
-第三方登录框、嵌入的支付/验证码组件常是跨域 iframe。`page snap` 会把帧内容以 `[frame]` 段内嵌输出，@eN **跨帧连续编号**：
+第三方登录框、嵌入的支付/验证码组件常是跨域 iframe。`page snap` 会把帧内容内嵌在 **Iframe 节点行下的缩进子树**，@eN **跨帧连续编号**：
 
 ```text
-@e3 [textbox] 邮箱
-[frame] https://accounts.foo.com/embed
-  @e7 [textbox] 手机号
-  @e8 [button] 获取验证码
+- button "登录" @e1
+- Iframe "跨域表单" @e2
+  - textbox "手机号" @e3
+  - button "获取验证码" @e4
 ```
 
-帧内元素与主文档同套操作：`page fill "$INS_ID" @e7 "13800138000"`、`page click "$INS_ID" @e8` 直接可用（点击自动做帧内坐标投影，输入走帧会话）——**不再需要 clickxy 点入 + type 的坐标兜底**（兜底路径仍可用）。CSS 选择器仍只查主 frame，帧内定位一律用 @eN。
+帧内元素与主文档同套操作：`page fill "$INS_ID" @e3 "13800138000"`、`page click "$INS_ID" @e4` 直接可用（点击自动做帧内坐标投影，输入走帧会话）——**不再需要 clickxy 点入 + type 的坐标兜底**（兜底路径仍可用）。CSS 选择器仍只查主 frame，帧内定位一律用 @eN。
 
-循环节奏：帧内导航/单帧重载只失效**该帧**的引用（报 `PAGE_REF_STALE`）——重新 snap 后继续，主文档引用照常可用；帧整体移除则该段消失，按新快照重定锚。
+循环节奏：帧内导航/单帧重载只失效**该帧**的引用（报 `PAGE_REF_STALE`）——重新 snap 后继续，主文档引用照常可用；帧整体移除则该子树消失，按新快照重定锚。
 
 ## 7. 场景：表格数据提取（订单列表 → JSON）
 

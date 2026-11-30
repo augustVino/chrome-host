@@ -7,14 +7,14 @@
 ## 目录
 
 - [通用约定](#通用约定)
-- [Environments — 环境](#environments--环境)
-- [Login Profile — 登录态快照](#login-profile--登录态快照)
-- [Instances — 实例](#instances--实例)
-- [Extensions — 扩展](#extensions--扩展)
-- [Settings — 应用设置](#settings--应用设置)
-- [Kernel — 内核](#kernel--内核)
-- [Events — 事件流（SSE）](#events--事件流sse)
-- [Health — 健康检查](#health--健康检查)
+- [Environments 环境](#environments-环境)
+- [Login Profile 登录态快照](#login-profile-登录态快照)
+- [Instances 实例](#instances-实例)
+- [Extensions 扩展](#extensions-扩展)
+- [Settings 应用设置](#settings-应用设置)
+- [内核（系统 Google Chrome）](#内核-系统-google-chrome)
+- [Events 事件流（SSE）](#events-事件流-sse)
+- [Health 健康检查](#health-健康检查)
 - [错误码总表](#错误码总表)
 - [接入注意事项](#接入注意事项)
 
@@ -24,7 +24,7 @@
 
 | 项 | 值 |
 |---|---|
-| Base URL | 本地 `http://127.0.0.1:17890`；远程接入另设隧道落地监听器 `127.0.0.1:17891`（同路由集 + Bearer 鉴权，见 [远程接入](#远程接入--remote-access)）。**均仅回环绑定**，无任何改绑公网的配置项 |
+| Base URL | 本地 `http://127.0.0.1:17890`；远程接入另设隧道落地监听器 `127.0.0.1:17891`（同路由集 + Bearer 鉴权，见 [远程接入](#远程接入-remote-access)）。**均仅回环绑定**，无任何改绑公网的配置项 |
 | 编码 | 请求/响应均为 `application/json`；字段 camelCase |
 | 时间戳 | 均为 Unix epoch **毫秒**（`i64`） |
 | 鉴权 | 17890 无鉴权（本机回环即信任边界）；17891 全路由要求 `Authorization: Bearer <token>`（`/cdp/` 会话路径除外——会话 key 即凭证） |
@@ -58,7 +58,7 @@
 
 状态码语义：`400` 请求体校验失败 · `403` 权限（内置扩展锁定）· `404` 资源不存在 · `409` 运行时状态冲突 · `422` 请求语义校验失败（page 族可见性/可编辑性）· `500` 运行时错误 · `504` 工具预算超时（page 族）。完整错误码见[错误码总表](#错误码总表)。
 
-## Environments — 环境
+## Environments 环境
 
 环境是核心资源：hosts 配置源 + 实例容器。删除环境会级联删除其全部实例记录与 profile 目录。
 
@@ -154,7 +154,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 { "environmentId": "env_...", "stopped": ["ins_a", "ins_b"] }
 ```
 
-## Login Profile — 登录态快照
+## Login Profile 登录态快照
 
 每个环境至多一个登录态母本（快照本体目录）。**主路径 = 实例即登录源**（0.2.3 起）：实例里人工登录 → 关闭实例 → SessionService 自动保存；`capture` 用于显式固化（可选 `fromInstanceId`）。母本 `launch` 登录浏览器子系统已于 0.3.0 **移除**（breaking）。**状态机**：`not_configured → ready → capturing`，失败 `error`。
 
@@ -174,7 +174,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
   "instancesUsing": 2, "lastCapturedAt": 1789298923396 }
 ```
 
-## Instances — 实例
+## Instances 实例
 
 实例 = 独立 profile + 独立 CDP 端口 + 独立本地代理端口的系统 Google Chrome 进程（`proxyPort` 仅在有 hosts 规则时使用）。状态机：`starting → running → stopped`，异常 `error`（`crashed` 为保留值，当前不写入；keepAlive 捕获的崩溃以 `stopped` + 事件 `instance-crashed` 表达）。**所有读端点经过对账**（探活真实进程后回写，不轻信数据库）。
 
@@ -223,8 +223,8 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 | 端点 | 说明 |
 |---|---|
 | `GET /api/v1/instances/{id}/cdp` | CDP 端点。CDP 仅绑定 `127.0.0.1` |
-| `GET /api/v1/instances/{id}/console?level=&limit=&tab=` | 常驻订阅 console 环（500 条）：console API + 未捕获异常/unhandledrejection（`source: "exception"`）+ 页面日志。level 精确匹配，limit 缺省 100。响应 meta 恒带证据边界（见[证据边界契约](#证据边界契约evidence-bounds)）；`tab` 只匹配该 target 自身，OOPIF 子 target 需不带 tab 全量查 |
-| `GET /api/v1/instances/{id}/network?failedOnly=&limit=&tab=` | 常驻订阅请求环（1000 条，请求完成/失败时入环，进行中不可见——meta `scope:"completed"` 声明）。failedOnly = 失败或 HTTP≥400；条目携带 `bodyState`/`bodyReason`（见[证据边界契约](#证据边界契约evidence-bounds)） |
+| `GET /api/v1/instances/{id}/console?level=&limit=&tab=` | 常驻订阅 console 环（500 条）：console API + 未捕获异常/unhandledrejection（`source: "exception"`）+ 页面日志。level 精确匹配，limit 缺省 100。响应 meta 恒带证据边界（见[证据边界契约](#证据边界契约-evidence-bounds)）；`tab` 只匹配该 target 自身，OOPIF 子 target 需不带 tab 全量查 |
+| `GET /api/v1/instances/{id}/network?failedOnly=&limit=&tab=` | 常驻订阅请求环（1000 条，请求完成/失败时入环，进行中不可见——meta `scope:"completed"` 声明）。failedOnly = 失败或 HTTP≥400；条目携带 `bodyState`/`bodyReason`（见[证据边界契约](#证据边界契约-evidence-bounds)） |
 | `GET /api/v1/instances/{id}/network/{requestId}/body?offset=&limit=` | **分页读响应体**（脱敏后；UTF-16 code unit 计量）。仅 `bodyState` available/partial 可读；404 `NETWORK_BODY_NOT_FOUND` = requestId 不在环；409 `NETWORK_BODY_UNAVAILABLE` = 状态不可读（message 携带归因） |
 | `GET /api/v1/instances/{id}/metrics?tab=` | **绘制/导航里程碑水位**（`FirstContentfulPaint` / `LargestContentfulPaint` / `DomContentLoadedEventEnd` / `LoadEventEnd`，整数 ms，相对导航起点），按标签页分组 `tabs[]`（每项 `targetId/targetUrl/metrics`，attach 序，仅 page 目标）；多页面全部返回，`?tab=` 只看指定页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；已停止/错误 → 409 |
 | `GET /api/v1/instances/{id}/screenshot` | 当前页面 png 截图（base64，复用常驻连接）。已停止/错误/连接未就绪/无 http 页/超时（5s，页面可能处于后台未渲染）→ 409 |
@@ -557,7 +557,7 @@ agent 任务内动态规则（0.8.0 起唯一的网络改写面——原 net-rul
 默认文本，beforeunload = 放行离开）；应答成功才入档，缓冲按 tab 隔离、上限 32 条
 FIFO。响应为服务层原样（与 console/network 等端点一致，无额外包裹层）。
 
-## Extensions — 扩展
+## Extensions 扩展
 
 **加载方式（0.8.0）**：正式版 Chrome 已移除 `--load-extension`。实例带 `--enable-unsafe-extension-debugging` 启动，CDP 就绪后经 `Extensions.loadUnpacked` 逐个加载已启用扩展，再经 `Target.createTarget` 打开启动页（content script 对首屏生效）。单扩展失败仅 Activity `extension-load-failed` 告警，不阻断启动。**冲突告警**：扩展 manifest 声明了 `proxy` 权限（ZeroOmega / SwitchyOmega 等）时记 Activity `warn` 级 `extension-proxy-conflict`——这类扩展经 `chrome.proxy.settings` 接管实例代理，优先级高于 `--proxy-server`，实例的 hosts 注入对它失效、流量按扩展自己的代理设置走（旧 profile 还会保留 0.7.x 时期在实例内配好的代理模式）；只告警不拦。内置扩展现仅 `environment-label`（页面角标 + 标签页标题前缀 `[环境名 #N] `，窗口级直接看到环境名；`net-rules` / `page-diagnostics` 已退役；需要跨任务持久的 block/redirect/headers 可经 `startupArgs` 自行加载扩展）。
 
@@ -585,7 +585,7 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 
 配置形状由扩展自身定义（声明 `configFile` 的物化型扩展把 body 原样写入其 config 文件）；非法 JSON / 非对象 / >64KB → `400 EXTENSION_CONFIG_INVALID`。
 
-## Settings — 应用设置
+## Settings 应用设置
 
 | 端点 | 说明 |
 |---|---|
@@ -618,7 +618,7 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 
 `source`：`settings`（chromePath 指定）/ `detected`（默认路径或 which 探测到）；未找到 → `{ "found": false, "path": null, "version": null, "source": null }`，此时创建实例返回 `500 KERNEL_NOT_READY`（message 含排查提示）。`version` 由 `<binary> --version` 解析，执行失败为 `null`（不阻断）。
 
-## Events — 事件流（SSE）
+## Events 事件流（SSE）
 
 `GET /api/v1/events`（`text/event-stream`）：服务端推送业务事件——与 `GET /environments/{id}/activity`
 同源（`Activity::record` 落库行），但为**订阅**形态：事件发生即推送，无需轮询。
@@ -661,7 +661,7 @@ curl -N http://127.0.0.1:17890/api/v1/events      # 挂住订阅（-N 禁用缓�
   （需要历史走 activity 查询）。
 - **鉴权**：17890 免鉴权；17891 与其余 API 相同的 Bearer token 中间件覆盖。
 
-## Health — 健康检查
+## Health 健康检查
 
 `GET /api/v1/health`（v0.1.5+）：探活 + 诊断数据源。
 
@@ -743,7 +743,7 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 404 | `SESSION_NOT_FOUND` | CDP 会话不存在或已过期（30 分钟），或实例与会话不匹配 |
 | 403 | `EXTENSION_SYSTEM_LOCKED` | 内置扩展不可启停/移除 |
 | 409 | `EXTENSION_ALREADY_EXISTS` | 扩展目录已注册（`POST /extensions` 对同目录重复注册；含已禁用行。CLI `extension add` → exit 4） |
-| 404 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` / `LOGIN_PROFILE_NOT_FOUND` | 资源不存在 |
+| 404 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` | 资源不存在 |
 | 409 | `ENVIRONMENT_HAS_RUNNING_INSTANCES` | 删环境前须 stop-all |
 | 409 | `INSTANCE_NAME_CONFLICT` | 创建实例时 `name` 与同环境既有实例重名（NULL 不参与唯一约束） |
 | 409 | `INSTANCE_ALREADY_RUNNING` | 重复 start；删除运行中实例 |

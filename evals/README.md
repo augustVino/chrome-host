@@ -11,7 +11,7 @@
 
 ```bash
 # 前置 1：chrome-host 应用已运行（默认 http://127.0.0.1:17890）
-# 前置 2：CLI 可发现——三选一：设 CARGO_TARGET_DIR / chrome-host 在 PATH / 传 --cli
+# 前置 2：CLI 可发现——先 `cargo build -p chrome-host-cli`（产物 target/debug/chrome-host 自动探测），或 chrome-host 在 PATH / 传 --cli
 
 node evals/cli.mjs list                     # 有哪些 case
 node evals/cli.mjs run                      # 跑全部（真机：会建 env/实例并自动清理）
@@ -102,7 +102,7 @@ case 总状态优先级：`failed > passed-with-unverified > passed`；smoke 步
 | 现象 | 处置 |
 |---|---|
 | exit 3「应用未运行」 | 先起 app（`cargo build` 后 `chrome-host-app --hidden`）；非默认端口用 `--api-url` |
-| exit 3「找不到 CLI」 | 设 `CARGO_TARGET_DIR`，或 `--cli <路径>`，或 PATH 放入 |
+| exit 3「找不到 CLI」 | 先 `cargo build -p chrome-host-cli`（`target/debug/chrome-host` 自动探测），或 `--cli <path>`，或 PATH 放入。不建议为此 `export CARGO_TARGET_DIR`——它是 cargo 自己的环境变量，会让之后所有 `cargo build` / `pnpm tauri dev` 的产物迁到该目录（仅当你本来就用它时才会被探测） |
 | 全部 site unverified | fixture 页没加载/上报被拦：先看 run 输出里 fixture URL，浏览器手动开一次 |
 | cleanup: failed | 残留环境按结果里的 env id 手动 `chrome-host env delete <id> --yes` |
 

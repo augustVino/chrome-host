@@ -7,6 +7,8 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
+      # 内部交接文档已被 srcExclude 排除出站点，改动它不应触发部署
+      - '!docs/v0.8.0-system-chrome-handoff.md'
       - 'scripts/sync-docs.mjs'
       - '.github/workflows/docs.yml'
       - 'package.json'

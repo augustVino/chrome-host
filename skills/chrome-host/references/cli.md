@@ -107,7 +107,6 @@ page upload <id> <sel|@eN> <abs> [--tab t]  主机文件设入 input[type=file]�
 |---|---|
 | PAGE_TAB_NOT_FOUND / PAGE_TAB_AMBIGUOUS | 前者：连接刚建立时重试同一命令；后者：带 tab 列表，显式选一个 |
 | PAGE_REF_STALE | 节点已死（导航/替换/恢复无果）：重新 snap 取新引用 |
-| PAGE_REF_NOT_FOUND | 未 snap 过或引用拼错：先 snap / 核对引用号 |
 | PAGE_ELEMENT_NOT_FOUND / PAGE_ELEMENT_NOT_VISIBLE | 核对选择器；不可见先处理可见性 |
 | PAGE_ELEMENT_BLOCKED | 点击点被浮层遮挡（信息含遮挡元素）——先关浮层或改点遮挡层自身 |
 | PAGE_TARGET_NOT_FILLABLE | 目标不是可输入元素（input/textarea/contenteditable 编辑根） |
@@ -164,8 +163,8 @@ chrome-host runtime list                    同上列表渲染
 | 0 | 成功 | 继续 |
 | 1 | 一般错误（协议破坏、未知 5xx、doctor 有失败项） | 转述错误行给用户，勿盲目重试 |
 | 2 | 参数错误 / 危险操作缺 `--yes` / 本地校验失败 | 核对命令；若是确认闸门，先取得用户同意 |
-| 3 | 资源不存在（`*_NOT_FOUND` 族） | 重新 `list` 核对 id，勿盲目重试 |
-| 4 | 资源已存在（预留） | — |
+| 3 | 资源不存在（`*_NOT_FOUND` 族；含 page 族 `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND`） | 重新 `list` 核对 id，勿盲目重试；`PAGE_REF_NOT_FOUND`（从未 snap / 引用拼错）先 `page snap`；`PAGE_ELEMENT_NOT_FOUND` 核对选择器 |
+| 4 | 资源已存在（`EXTENSION_ALREADY_EXISTS`：`extension add` 对同目录重复注册，message 含既有 id） | 改用既有 id，或先 `extension remove` 再注册 |
 | 5 | 运行时冲突 / 运行时错误（409 族、内核/启动/CDP 500 族） | 按下方 code 细分处置 |
 | 6 | 权限拒绝（`EXTENSION_SYSTEM_LOCKED`） | 无解，告知用户 |
 | 7 | 请求校验失败（400 族） | 修正参数后重试 |
@@ -189,7 +188,7 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 | `UPSTREAM_PROXY_INVALID` | 上游代理值非法（400）：非 http/socks5、缺主机、端口 0、带路径或账号密码，或回环上游指向了运行中实例的代理端口 | 按提示修正 `--upstream-proxy`（`instance get` 的 proxyPort 不能当上游端口） |
 | `PROXY_PORT_UNAVAILABLE` | 实例本地代理端口 bind 失败（500）/ 与上游代理端口冲突（409），均 exit 5 | `instance status` 看状态，重试 start（预检被占时已自动换端口；与上游冲突时改上游端口） |
 | `CHROME_PATH_INVALID` | 保存设置时 `chromePath` 指向的路径不存在或是目录（400） | macOS 填 `.app` 包内的 `Contents/MacOS/Google Chrome`，不是 .app 目录本身 |
-| `CDP_CONNECTION_FAILED` / `CDP_NOT_READY` | 实例 CDP 不可达（可能刚崩溃） | `instance status` 查看，必要时 `restart` |
+| `CDP_CONNECTION_FAILED` | 实例 CDP 不可达（可能刚崩溃） | `instance status` 查看，必要时 `restart` |
 | `KERNEL_NOT_READY` | 未找到 Google Chrome（或 chromePath 指向的文件不存在/是目录） | `runtime version` 看定位结果；安装 Chrome 或在设置页指定 chromePath（需重启应用） |
 
 补充：应用启动时若 17890 被占，Agent API 降级禁用——表现为健康检查持续 exit 8，提示用户重启应用。错误为「响应格式异常」时，典型原因是**运行中的应用是旧版本**（缺 CLI 依赖的新端点），业务命令通常仍正常，请用户更新应用即可，勿误判为 API 故障。
@@ -205,7 +204,7 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 
 变体与工具：
 
-- **显式固化某实例**：`login-profile capture <envId> --from <insId> --yes`（实例须已停止；覆盖已有快照需确认）
+- **显式固化某实例**：`login-profile capture <envId> --from <insId> --yes`（实例须已停止；`--yes` 仅在覆盖已有快照（snapshotVersion > 0）时必需，带上无害）
 - **每次实例退出都保存**：`env update <envId> --session-capture always`；关闭保存用 `--session-capture off`
 - **回滚登录态**：`env session-restore <envId> <gen>`（gen 来自 env session；仅回滚 Cookie 层，文件快照保留当前）
 - `login-profile launch`（独立登录浏览器母本）已于 0.3.0 移除（breaking）——登录一律走实例即登录源
@@ -242,7 +241,7 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 
 ## MCP 入口
 
-应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，70 个 tools，能力为 CLI 子集——无 settings）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
+应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，70 个 tools，能力为 CLI 子集——无 settings、无 intercept）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
 
 ## 安全与边界
 
