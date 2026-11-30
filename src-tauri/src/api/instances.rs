@@ -161,7 +161,9 @@ pub struct ConsoleQuery {
     pub level: Option<String>,
     /// 缺省 100，上限 1000
     pub limit: Option<usize>,
-    /// 按 tab 过滤（targetId，由 GET tabs 获得）；环中存在无归属条目时降级全量
+    /// 按 tab 过滤（targetId，由 GET tabs 获得）；环中存在无归属条目时降级全量。
+    /// 只匹配该 target 自身：跨域 iframe（OOPIF）是独立子 target，其 console/network
+    /// 需不带 tab 全量查
     pub tab: Option<String>,
 }
 
@@ -183,7 +185,9 @@ pub struct NetworkQuery {
     #[serde(rename = "failedOnly", default)]
     pub failed_only: bool,
     pub limit: Option<usize>,
-    /// 按 tab 过滤（targetId，由 GET tabs 获得）；环中存在无归属条目时降级全量
+    /// 按 tab 过滤（targetId，由 GET tabs 获得）；环中存在无归属条目时降级全量。
+    /// 只匹配该 target 自身：跨域 iframe（OOPIF）是独立子 target，其 console/network
+    /// 需不带 tab 全量查
     pub tab: Option<String>,
 }
 

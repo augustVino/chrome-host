@@ -240,8 +240,9 @@ fn config_path(id: &str, env: Option<&str>) -> String {
 }
 
 /// 可选 query 参数拼接：任一 Some → `?a=x&b=y`，全 None → 空串。
-/// 参数值为非敏感标识（level/tab/limit，同 activity 的直拼先例，无需 URL 编码）；
-/// verbose 请求行的 query 剥离纪律由 [`verbose_line`] 统一守护。
+/// 参数值需先经 [`q`] 编码（诊断命令的 level/tab/requestId 为用户输入）；数字类
+/// （limit/offset/since）为 usize/u64 格式化，天然安全。verbose 请求行的 query 剥离
+/// 纪律由 [`verbose_line`] 统一守护。
 fn join_query(parts: [Option<String>; 3]) -> String {
     let joined: Vec<String> = parts.into_iter().flatten().collect();
     if joined.is_empty() {
@@ -249,6 +250,22 @@ fn join_query(parts: [Option<String>; 3]) -> String {
     } else {
         format!("?{}", joined.join("&"))
     }
+}
+
+/// query / path 段的 percent-encode（RFC 3986 unreserved：alphanumeric / `-._~` 原样，
+/// 其余按 UTF-8 字节 `%XX`）。用户输入的 `--level "error&limit=1"` 直拼会被服务端
+/// 拆成两个参数；requestId 在 path 段，若含 `/` 会路由到别的端点
+fn q(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// verbose 请求行的纯格式化：`→ {method} {path} ({ms}ms)`。
@@ -292,6 +309,20 @@ mod tests {
             Duration::from_millis(12),
         );
         assert_eq!(line, "→ GET /api/v1/environments/env_1/activity (12ms)");
+    }
+
+    #[test]
+    fn q_percent_encodes_reserved_and_non_ascii() {
+        // unreserved 原样（targetId hex / requestId 数字.数字 / level 枚举不受影响）
+        assert_eq!(q("error"), "error");
+        assert_eq!(q("ABCDEF1234.-_~"), "ABCDEF1234.-_~");
+        // 分隔符/保留字：`&`/`=` 不再能拆解 query，`/` 不再能穿越 path 段
+        assert_eq!(q("error&limit=1"), "error%26limit%3D1");
+        assert_eq!(q("a/b?c#d"), "a%2Fb%3Fc%23d");
+        assert_eq!(q("a b"), "a%20b");
+        // 非 ASCII 按 UTF-8 字节编码
+        assert_eq!(q("错"), "%E9%94%99");
+        assert_eq!(q(""), "");
     }
 }
 
@@ -596,8 +627,8 @@ impl AgentClient {
     }
 
     /// GET /api/v1/instances/{id}/console —— 常驻订阅 console 环。
-    /// query：可选 level（精确匹配）、tab（targetId 归属过滤）、limit；均为非敏感
-    /// 标识，同 activity 的直拼先例。
+    /// query：可选 level（精确匹配）、tab（targetId 归属过滤）、limit；level/tab 为
+    /// 用户输入经 [`q`] 编码
     pub fn instance_console(
         &self,
         id: &str,
@@ -606,8 +637,8 @@ impl AgentClient {
         limit: Option<usize>,
     ) -> Result<serde_json::Value, CliError> {
         let query = join_query([
-            level.map(|l| format!("level={l}")),
-            tab.map(|t| format!("tab={t}")),
+            level.map(|l| format!("level={}", q(l))),
+            tab.map(|t| format!("tab={}", q(t))),
             limit.map(|n| format!("limit={n}")),
         ]);
         Self::decode(self.send(
@@ -619,7 +650,7 @@ impl AgentClient {
     }
 
     /// GET /api/v1/instances/{id}/network —— 常驻订阅请求环
-    /// （failedOnly / tab / limit 可选 query，同上非敏感）
+    /// （failedOnly / tab / limit 可选 query；tab 经 [`q`] 编码）
     pub fn instance_network(
         &self,
         id: &str,
@@ -629,7 +660,7 @@ impl AgentClient {
     ) -> Result<serde_json::Value, CliError> {
         let query = join_query([
             (failed_only).then(|| "failedOnly=true".to_string()),
-            tab.map(|t| format!("tab={t}")),
+            tab.map(|t| format!("tab={}", q(t))),
             limit.map(|n| format!("limit={n}")),
         ]);
         Self::decode(self.send(
@@ -657,7 +688,7 @@ impl AgentClient {
         ]);
         Self::decode(self.send(
             Method::GET,
-            &format!("/api/v1/instances/{id}/network/{request_id}/body{query}"),
+            &format!("/api/v1/instances/{id}/network/{}/body{query}", q(request_id)),
             None,
             false,
         ))
@@ -684,13 +715,13 @@ impl AgentClient {
     }
 
     /// GET /api/v1/instances/{id}/metrics —— Performance 指标水位（自由形状 JSON：
-    /// 白名单键 → 整数 ms，不建 DTO，同 diagnostics 先例）；tab 可选 query。
+    /// 白名单键 → 整数 ms，不建 DTO，同 diagnostics 先例）；tab 可选 query（经 [`q`] 编码）。
     pub fn instance_metrics(
         &self,
         id: &str,
         tab: Option<&str>,
     ) -> Result<serde_json::Value, CliError> {
-        let query = join_query([tab.map(|t| format!("tab={t}")), None, None]);
+        let query = join_query([tab.map(|t| format!("tab={}", q(t))), None, None]);
         Self::decode(self.send(
             Method::GET,
             &format!("/api/v1/instances/{id}/metrics{query}"),

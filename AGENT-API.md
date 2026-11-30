@@ -45,7 +45,7 @@
 | `meta.live` | boolean | 同上 | true=常驻采集进行中；false=watcher 未挂载（entries 是空投影，≠ 无日志） |
 | `meta.scope` | string 常量 | network 查询、HAR `_meta` | 恒 `"completed"`：完成/失败才入环，进行中请求不可见 |
 | `_meta.uncollected` | string[] | 仅 HAR | -1/空集占位语义简述（headersSize/bodySize=-1、timings 分阶段=-1 仅 receive=总时长、空数组=未采集非确认为空） |
-| `meta.filteredByTab` / `meta.tabFilterUnavailable` / `meta.before` / `meta.after` | — | console / network（仅请求 tab 过滤时） | tab 过滤执行情况；`tabFilterUnavailable: true` = 存在无归属条目，已降级为全量 |
+| `meta.filteredByTab` / `meta.tabFilterUnavailable` / `meta.before` / `meta.after` | — | console / network（仅请求 tab 过滤时） | tab 过滤执行情况；`tabFilterUnavailable: true` = 存在无归属条目，已降级为全量。**`--tab` 只匹配该 target 自身**：跨域 iframe（OOPIF）是独立子 target（targetId ≠ 父页面），其 console/network 事件需不带 tab 全量查 |
 | `meta.dropped` / `meta.capacity`（dialogs） | number | page/dialogs | 对话框 FIFO 逐出累计 / 容量（32）；幸存首条 sequence > since+1 ⇒ 中间有逐出 |
 | 幂等性 | `POST .../instances` 与 `POST .../open` **非幂等**——每次调用新增一个实例 |
 | 版本要求 | `GET /api/v1/instances` 与 `GET /api/v1/health` 为 v0.1.5+ 新增；其余端点历史版本可用 |
@@ -223,11 +223,11 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 | 端点 | 说明 |
 |---|---|
 | `GET /api/v1/instances/{id}/cdp` | CDP 端点。CDP 仅绑定 `127.0.0.1` |
-| `GET /api/v1/instances/{id}/console?level=&limit=` | 常驻订阅 console 环（500 条）：console API + 页面日志。level 精确匹配，limit 缺省 100。响应 meta 恒带证据边界（见[证据边界契约](#证据边界契约evidence-bounds)） |
+| `GET /api/v1/instances/{id}/console?level=&limit=&tab=` | 常驻订阅 console 环（500 条）：console API + 未捕获异常/unhandledrejection（`source: "exception"`）+ 页面日志。level 精确匹配，limit 缺省 100。响应 meta 恒带证据边界（见[证据边界契约](#证据边界契约evidence-bounds)）；`tab` 只匹配该 target 自身，OOPIF 子 target 需不带 tab 全量查 |
 | `GET /api/v1/instances/{id}/network?failedOnly=&limit=&tab=` | 常驻订阅请求环（1000 条，请求完成/失败时入环，进行中不可见——meta `scope:"completed"` 声明）。failedOnly = 失败或 HTTP≥400；条目携带 `bodyState`/`bodyReason`（见[证据边界契约](#证据边界契约evidence-bounds)） |
 | `GET /api/v1/instances/{id}/network/{requestId}/body?offset=&limit=` | **分页读响应体**（脱敏后；UTF-16 code unit 计量）。仅 `bodyState` available/partial 可读；404 `NETWORK_BODY_NOT_FOUND` = requestId 不在环；409 `NETWORK_BODY_UNAVAILABLE` = 状态不可读（message 携带归因） |
-| `GET /api/v1/instances/{id}/metrics?tab=` | **绘制/导航里程碑水位**（`FirstContentfulPaint` / `LargestContentfulPaint` / `DomContentLoadedEventEnd` / `LoadEventEnd`，整数 ms，相对导航起点），按标签页分组 `tabs[]`（每项 `targetId/targetUrl/metrics`，attach 序，仅 page 目标）；多页面全部返回，`?tab=` 只看指定页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；未运行 → 409 |
-| `GET /api/v1/instances/{id}/screenshot` | 当前页面 png 截图（base64，复用常驻连接）。未运行/连接未就绪/无 http 页 → 409 |
+| `GET /api/v1/instances/{id}/metrics?tab=` | **绘制/导航里程碑水位**（`FirstContentfulPaint` / `LargestContentfulPaint` / `DomContentLoadedEventEnd` / `LoadEventEnd`，整数 ms，相对导航起点），按标签页分组 `tabs[]`（每项 `targetId/targetUrl/metrics`，attach 序，仅 page 目标）；多页面全部返回，`?tab=` 只看指定页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；已停止/错误 → 409 |
+| `GET /api/v1/instances/{id}/screenshot` | 当前页面 png 截图（base64，复用常驻连接）。已停止/错误/连接未就绪/无 http 页/超时（5s，页面可能处于后台未渲染）→ 409 |
 | `GET /api/v1/instances/{id}/har` | 请求环生成 HAR 1.2 文档（未采集字段按规范 -1/空集占位，语义见顶层 `_meta.uncollected`；`_targetUrl` 标注归属页面；body 可用条目的 `response.content.text` 嵫脱敏后内容，含非 ASCII 时 base64+encoding） |
 | `GET /api/v1/instances/{id}/tabs` | 页面标签列表（仅 `type: "page"`） |
 | `POST /api/v1/instances/{id}/tabs` | 新开标签页并导航。请求体 `{ "url": "https://…" }`（须含协议） |
@@ -735,7 +735,7 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 409 | `INSTANCE_NAME_CONFLICT` | 创建实例时 `name` 与同环境既有实例重名（NULL 不参与唯一约束） |
 | 409 | `INSTANCE_ALREADY_RUNNING` | 重复 start；删除运行中实例 |
 | 409 | `INSTANCE_NOT_RUNNING` | 对停止实例 open/stop/焦点操作 |
-| 409 | `DIAGNOSTICS_UNAVAILABLE` | 诊断查询（console/network/network-body/screenshot/har/metrics）：实例未运行、常驻连接未就绪，或无 http(s) 页面目标 |
+| 409 | `DIAGNOSTICS_UNAVAILABLE` | 诊断查询（console/network/network-body/screenshot/har/metrics）：实例已停止/错误（启动中返回空投影且 `live: false`）、常驻连接未就绪、截图超时（页面可能处于后台未渲染），或无 http(s) 页面目标 |
 | 404 | `NETWORK_BODY_NOT_FOUND` | body 分页读：requestId 不在诊断环内（可能被环容量挤出，或实例/应用重启；环为进程内态） |
 | 409 | `NETWORK_BODY_UNAVAILABLE` | body 分页读：条目在环内但 bodyState 不可读（mime/timeout/no-data/not-text/not-finished/redact-failed/evicted） |
 | 409 | `PROFILE_IN_USE` | 快照操作进行中，或遗留登录浏览器（旧版本 launch 遗留）运行中 |

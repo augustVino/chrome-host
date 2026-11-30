@@ -115,10 +115,10 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `delete_instance` | `instanceId` | 删除实例（运行中 → 409，须先停止） |
 | `create_cdp_session` | `instanceId` | 发放 CDP 会话（远程/代理访问用，30 分钟有效）→ `{ sessionId, baseUrl, expiresAt }`。远程客户端以 baseUrl 代理访问 CDP（`/json/version` 与 `/devtools/*` WS，webSocketDebuggerUrl 已改写）；本地直连场景优先 `get_cdp` |
 | `get_cdp` | `instanceId` | CDP endpoint（含 WebSocket URL，可直接连 Chrome DevTools Protocol 做页面自动化） |
-| `get_console` | `instanceId`；可选 `level`、`limit` | 常驻 console 环（500 条，进程内态重启即清）：console API + 页面日志。响应 meta 带证据边界（dropped/capacity/since/live） |
-| `get_network` | `instanceId`；可选 `failedOnly`、`limit` | 常驻请求环（1000 条，完成/失败时入环，进行中不可见——meta `scope:"completed"`）。完整时序用 `get_har` |
+| `get_console` | `instanceId`；可选 `level`、`tab`、`limit` | 常驻 console 环（500 条，进程内态重启即清）：console API + 未捕获异常/unhandledrejection（`source: "exception"`）+ 页面日志。`tab` 只匹配该 target 自身（跨域 iframe/OOPIF 是独立子 target，需不带 tab 全量查）；响应 meta 带证据边界（dropped/capacity/since/live） |
+| `get_network` | `instanceId`；可选 `failedOnly`、`tab`、`limit` | 常驻请求环（1000 条，完成/失败时入环，进行中不可见——meta `scope:"completed"`；`tab` 边界同 get_console）。完整时序用 `get_har` |
 | `get_network_body` | `instanceId`, `requestId`；可选 `offset`、`limit` | 分页读响应体（脱敏后；UTF-16 单位计量不劈代理对，limit 缺省 8192/上限 65536，truncated=true 时 offset+=returned 续读）。仅 bodyState available/partial 可读：404 = requestId 不在环（进程内态重启即清）；409 = 状态不可读（message 携带 bodyState/bodyReason，如 mime/timeout/no-data/not-text/not-finished/redact-failed/evicted） |
-| `get_screenshot` | `instanceId` | 当前页面 png 截图（base64，复用常驻连接；未运行/未就绪/无 http 页 → 409） |
+| `get_screenshot` | `instanceId` | 当前页面 png 截图（base64，复用常驻连接；已停止/错误/未就绪/无 http 页/后台页 5s 未渲染超时 → 409） |
 | `get_har` | `instanceId` | 请求环生成 HAR 1.2 文档（`_targetUrl` 标注归属页面；未采集字段按规范占位，语义见顶层 `_meta.uncollected`） |
 | `get_metrics` | `instanceId`；可选 `tab`（targetId） | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，相对导航起点，未发生的键不出现；查询时经页内 Performance API 现查），按标签页分组返回 `tabs[]`（每项 `targetId/targetUrl/metrics`）；多页面全部返回，不臆造当前页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；未运行 → 409 `DIAGNOSTICS_UNAVAILABLE` |
 
