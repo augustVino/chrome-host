@@ -4,16 +4,19 @@
 //! - 实例停止路径挂钩：terminate 前经 CDP 导出实例私有 Cookie（尽力而为，不阻塞停止）；
 //! - `session_capture` 三档策略（off / first-login / always）决定何时把实例升级为环境身份；
 //! - 显式从实例捕获（REST/CLI/MCP 入口）；
-//! - 保险库状态查询与回滚。
+//! - 保险库状态查询与回滚；
+//! - 在途 promote 登记（[`PromoteInflight`]）：停止路径与 start/create/delete 之间「等待而非竞争」。
 //!
 //! 分层：文件层快照固化复用 ProfileService（gate 串行 + capturing→ready 状态迁移）；
 //! Cookie 层（保险库）由本服务持有。两层互补：文件层覆盖磁盘态（IndexedDB 等），
 //! Cookie 层覆盖运行时 Cookie（含 Chrome 从不落盘的 session cookie）。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::json;
+use tokio::sync::watch;
 
 use crate::domain::environment::SessionCapture;
 use crate::domain::instance::Instance;
@@ -49,6 +52,104 @@ pub struct SessionGenerationView {
     pub cookie_count: usize,
 }
 
+/// 登录态提升（promote）在途登记（P1 竞态修复，方案 D）。
+///
+/// 问题：正常 `stop` 路径里退出 watcher 几乎总是赢得 CAS，promote 被 spawn 异步执行；
+/// `restart` / `start` / `delete` 紧随其后时，母本从**正在启动的 Chrome profile** 撕裂复制、
+/// `delete` 抢先删源目录把 profile 置 error、新实例在保险库写入前注入旧代。
+///
+/// 修法：「terminate 之前预登记 + 计数 + watch 通道」——登记早于「进程可能退出」、
+/// 注销晚于「promote 完成」，等待方（start/create/delete/inject）先等在途清空再动手：
+/// - 登记时机：`stop` / `stop_all_for_env` / `reconciler::check_tabs_closed` 在 `terminate` **之前**
+///   `begin`（用 Drop guard 保证 `?` 早退也 end）；watcher 赢得 CAS 后再 `begin` 一次（计数 +1），
+///   spawn 的 promote 任务结束注销。**watcher CAS 输时不注销**——预登记属于 stop，由 stop 自己
+///   注销；若 watcher 代为注销，会在 stop 内联 promote 尚未拿锁时打开窗口；
+/// - 计数而非集合：并发两次 stop 同一实例（stop + stop-all）各登记一次，CAS 赢家的 promote 尚未
+///   结束时输者注销不能把 id 整个删掉，第三个等待者（launch_and_wait）会看到空集误过；
+/// - CAS 输者顺序：**先注销自己的预登记再 `wait_idle`**——反了会等自己，永久挂起；
+/// - watch 而非 Notify：`changed()` 以 subscribe 时刻为基线，登记变更落在「检查为空」与
+///   「开始等待」之间也不会丢唤醒（Notify 需 enable() 模式才正确，易写错）。
+///
+/// `wait_idle` 还要「拿-放」保险库锁：同步生产者（显式 capture / restore / reset 的 promote）
+/// 不登记、只持 vault_lock，必须经锁才能看见它们在途。拿-放不与其它锁嵌套持有，
+/// 全库锁序仍是 vault → gate（ProfileService），不成环。
+#[derive(Default)]
+pub struct PromoteInflight {
+    /// 按 ins_id 的在途计数（begin +1 / end −1，减到 0 删除）
+    inflight: Mutex<HashMap<String, usize>>,
+    /// 每次登记变更 +1，唤醒等待者
+    idle_tx: watch::Sender<u64>,
+}
+
+/// 预登记的 Drop guard：创建即 `begin`，drop 即 `end`（`?` 早退 / 分支返回都不会泄漏计数）
+#[must_use]
+pub struct InflightGuard {
+    tracker: Arc<PromoteInflight>,
+    ins_id: String,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.tracker.end(&self.ins_id);
+    }
+}
+
+impl PromoteInflight {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 登记一次在途（同步、短临界区；可在 reaper 线程调用）。返回 guard，drop 即注销。
+    pub fn begin(self: &Arc<Self>, ins_id: &str) -> InflightGuard {
+        {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            *map.entry(ins_id.to_string()).or_insert(0) += 1;
+        }
+        self.idle_tx.send_modify(|v| *v += 1);
+        InflightGuard { tracker: self.clone(), ins_id: ins_id.to_string() }
+    }
+
+    /// 注销一次在途（guard drop 调用；spawn 的 promote 任务末尾经 guard drop 执行）
+    fn end(&self, ins_id: &str) {
+        {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = map.get_mut(ins_id) {
+                if *n <= 1 {
+                    map.remove(ins_id);
+                } else {
+                    *n -= 1;
+                }
+            }
+        }
+        self.idle_tx.send_modify(|v| *v += 1);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// 等待全部在途 promote 完成。
+    /// 循环：先 subscribe（基线），再查空；为空时拿-放 `vault_lock`（覆盖不登记的同步生产者）
+    /// 后再查一次仍空才返回；否则 `changed().await` 直到下一次登记变更。
+    /// subscribe 先于检查：若变更落在检查与等待之间，`changed()` 立刻就绪，不会睡死。
+    pub async fn wait_idle(&self, vault_lock: &tokio::sync::Mutex<()>) {
+        loop {
+            let mut rx = self.idle_tx.subscribe();
+            if self.is_empty() {
+                drop(vault_lock.lock().await);
+                if self.is_empty() {
+                    return;
+                }
+            }
+            // 发送端由本结构体持有、随服务常驻，changed 只会在发送端 drop 时出错；
+            // 真到那一步也只剩退出循环，不能空转
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 pub struct SessionService {
     envs: Arc<EnvironmentRepository>,
     instances: Arc<InstanceRepository>,
@@ -59,6 +160,9 @@ pub struct SessionService {
     /// 并发触发 promote 时串行化 read_current→write_new 全程，保证代际单调不互覆。
     /// 进程内锁足够：单实例应用，vault 文件无跨进程写者
     vault_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 在途 promote 登记（见 [`PromoteInflight`]）：start/create/delete/inject 前 `wait_idle`，
+    /// 不再与异步 promote 竞争母本目录与保险库
+    inflight: Arc<PromoteInflight>,
 }
 
 impl SessionService {
@@ -76,7 +180,20 @@ impl SessionService {
             paths,
             activity,
             vault_lock: Arc::new(tokio::sync::Mutex::new(())),
+            inflight: Arc::new(PromoteInflight::new()),
         }
+    }
+
+    /// 预登记一次「即将 terminate，watcher 可能 promote」（方案 D：登记必须早于进程可能退出）。
+    /// 调用方持有返回的 guard 直到本路径的 promote 结束 / 确定由 watcher 持有后再注销。
+    pub fn begin_promote(&self, ins_id: &str) -> InflightGuard {
+        self.inflight.begin(ins_id)
+    }
+
+    /// 等待全部在途 promote（异步 watcher 路径 + 不登记的同步路径）完成。
+    /// 调用点：stop CAS 输给 watcher 后、launch_and_wait 开头、inject 读保险库前。
+    pub async fn wait_idle(&self) {
+        self.inflight.wait_idle(&self.vault_lock).await;
     }
 
     /// 停止路径挂钩 A：terminate 之前调用（此时 CDP 仍可达），导出实例私有 Cookie。
@@ -310,6 +427,9 @@ impl SessionService {
 
     /// 清空身份层两层：Cookie 保险库（含历史）+ 文件快照母本（回到 not_configured）。
     /// 登录浏览器运行中 → 409，不代杀（由 ProfileService.reset 保证）。
+    /// 顺序：先文件层（可重建）再保险库（不可逆）——反过来的话 profiles.reset 的 IO 失败
+    /// 会留下「响应 500 但保险库已清」的部分成功态，且落在不可恢复的一侧；
+    /// 文件层先清时失败只是「文件已清、保险库还在」，重试 reset 即收敛。
     pub async fn reset(&self, env_id: &str) -> Result<serde_json::Value, AppError> {
         // 前置可失败检查：vault clear 不可逆，404/409 必须发生在任何
         // 变更之前——否则「报错但保险库已清」的部分成功态会让用户误以为未重置，
@@ -323,8 +443,9 @@ impl SessionService {
         }
         let env_dir = self.paths.environment_dir(env_id);
         // 持锁：clear 与并发 promote 的 write_new 互斥，防清空后被迟到的
-        // promote 回写旧身份
+        // promote 回写旧身份。锁序 vault → gate 与 promote/reset 既有顺序一致
         let _vault_guard = self.vault_lock.lock().await;
+        let view = self.profiles.reset(env_id).await?;
         session_vault::clear(&env_dir)?;
         self.activity.record(
             "warn",
@@ -333,7 +454,7 @@ impl SessionService {
             None,
             "身份层已清空（文件快照 + Cookie 保险库）",
         );
-        Ok(json!(self.profiles.reset(env_id).await?))
+        Ok(json!(view))
     }
 
     async fn export_instance_cookies(
@@ -348,5 +469,124 @@ impl SessionService {
         let path = self.paths.instance_cookies(env_id, ins_id);
         session_vault::write_instance_export(&path, ins_id, &cookies)?;
         Ok(cookies.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 空 → 立刻返回（基线：无在途、锁空闲）
+    #[tokio::test]
+    async fn wait_idle_returns_immediately_when_nothing_inflight() {
+        let tracker = Arc::new(PromoteInflight::new());
+        let vault = Arc::new(tokio::sync::Mutex::new(()));
+        tokio::time::timeout(std::time::Duration::from_secs(1), tracker.wait_idle(&vault))
+            .await
+            .expect("无在途应立即返回");
+    }
+
+    /// 核心：在途登记期间 wait_idle 阻塞；guard drop 后被唤醒并返回。
+    /// 同时覆盖「watcher 赢 CAS → begin → 异步任务末 end」与「stop 输 CAS → 先注销再等」
+    /// 两个生产者/消费者的协作语义。
+    #[tokio::test]
+    async fn wait_idle_blocks_until_inflight_end() {
+        let tracker = Arc::new(PromoteInflight::new());
+        let vault = Arc::new(tokio::sync::Mutex::new(()));
+
+        // watcher 侧：登记 + 模拟异步 promote（持锁一段时间后结束）
+        let watcher_guard = tracker.begin("ins_a");
+        let tracker2 = tracker.clone();
+        let vault2 = vault.clone();
+        let promote = tokio::spawn(async move {
+            let _g = watcher_guard;
+            let _vl = vault2.lock().await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        });
+
+        // 等待方：此刻必须阻塞（在途计数 1）
+        let tracker3 = tracker.clone();
+        let vault3 = vault.clone();
+        let waiter = tokio::spawn(async move {
+            tracker3.wait_idle(&vault3).await;
+            tokio::time::Instant::now()
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "在途期间 wait_idle 不得返回");
+
+        // promote 结束（guard drop → end → watch 通知）；等待方应随之返回
+        tokio::time::timeout(std::time::Duration::from_secs(2), promote)
+            .await
+            .expect("模拟 promote 应自行结束")
+            .unwrap();
+        let finished_at = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("end 后 wait_idle 应被唤醒返回")
+            .unwrap();
+        assert!(tracker.is_empty());
+        assert!(finished_at.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    /// 计数语义（非集合）：同一实例两次登记，一次注销后仍在途；再次注销才清空——
+    /// 并发 stop + stop-all 时输者的注销不能让第三方等待者误以为已空闲
+    #[tokio::test]
+    async fn begin_is_counted_not_set_semantics() {
+        let tracker = Arc::new(PromoteInflight::new());
+        let vault = Arc::new(tokio::sync::Mutex::new(()));
+        let g1 = tracker.begin("ins_a");
+        let g2 = tracker.begin("ins_a");
+        drop(g1); // stop 输 CAS，注销自己的预登记
+        let tracker2 = tracker.clone();
+        let vault2 = vault.clone();
+        let waiter = tokio::spawn(async move { tracker2.wait_idle(&vault2).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "CAS 赢家的 promote 仍在途，等待方不得通过");
+        drop(g2); // watcher 的 promote 结束
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("计数归零后返回")
+            .unwrap();
+        assert!(tracker.is_empty());
+    }
+
+    /// 同步生产者（不登记、只持 vault_lock）也必须被看见：持锁期间 wait_idle 阻塞
+    #[tokio::test]
+    async fn wait_idle_sees_sync_producer_holding_vault_lock() {
+        let tracker = Arc::new(PromoteInflight::new());
+        let vault = Arc::new(tokio::sync::Mutex::new(()));
+        let held = vault.clone();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _g = held.lock().await;
+            let _ = release_rx.await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let tracker2 = tracker.clone();
+        let vault2 = vault.clone();
+        let waiter = tokio::spawn(async move { tracker2.wait_idle(&vault2).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "同步生产者持 vault_lock 期间应等待");
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("锁释放后返回")
+            .unwrap();
+    }
+
+    /// 丢唤醒防线：登记 → 等待方 subscribe 前注销 → 等待方不得睡死
+    /// （模拟「变更落在检查与等待之间」：begin/end 紧挨着在 waiter 启动前完成）
+    #[tokio::test]
+    async fn no_lost_wakeup_when_change_lands_before_wait() {
+        let tracker = Arc::new(PromoteInflight::new());
+        let vault = Arc::new(tokio::sync::Mutex::new(()));
+        let g = tracker.begin("ins_x");
+        drop(g);
+        let tracker2 = tracker.clone();
+        let waiter = tokio::spawn(async move { tracker2.wait_idle(&vault).await });
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("无在途应立即返回，不因已发生的变更睡死")
+            .unwrap();
     }
 }

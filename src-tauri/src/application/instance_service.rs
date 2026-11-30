@@ -36,6 +36,10 @@ use super::settings_service::SettingsService;
 
 const CDP_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// create 路径等待母本在途固化的上限：超过则不再等、按 clone_for_instance 的 try_lock 降级，
+/// 并记 Activity warn `login-clone-degraded`（gate 卡死时「实例永远能创建」的承诺仍成立）
+const LOGIN_CLONE_WAIT: Duration = Duration::from_secs(60);
+
 /// CDP endpoint 视图
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,6 +155,19 @@ impl InstanceService {
 
         // 2. 实例独立 profile 目录+ 登录态克隆（端口分配后、hosts 解析前）。
         //    未配置/未就绪/降级 → None，实例照常创建。
+        //    克隆前等母本上的在途固化（capture/reset/promote 的文件复制）完成，而不是 try_lock
+        //    立即降级成空登录态；带 60s 上限兜底（gate 卡死时不能让「实例永远能创建」失效），
+        //    超时则走 clone_for_instance 原有 try_lock 降级并留痕
+        if tokio::time::timeout(LOGIN_CLONE_WAIT, self.profiles.wait_idle()).await.is_err() {
+            tracing::warn!("[clone] 母本固化长时间未结束，实例 {id} 不再等待（克隆按 try_lock 降级）");
+            self.activity.record(
+                "warn",
+                "login-clone-degraded",
+                Some(env_id),
+                Some(&id),
+                "等待母本在途固化超时（60s），登录态克隆可能降级为空登录态",
+            );
+        }
         let login_profile_id = self.profiles.clone_for_instance(env_id, &id)?;
         let profile_dir = self.paths.instance_profile(env_id, &id);
         std::fs::create_dir_all(&profile_dir)?;
@@ -188,6 +205,9 @@ impl InstanceService {
             // 兑底：并发创建同名实例漏过预检窗口时由 DB 唯一索引拦下，
             // 统一映射 409（实例表仅 PK 与 env+name 两个唯一约束，PK 为 uuid
             // 生成不可能碰撞，可安全归类）
+            // 行未插入：与上方 ensure_port_ready 失败分支对齐回滚步骤 2 已落盘的 profile 克隆，
+            // 否则含登录态（Cookie / localStorage token）的目录永久残留且用户不可见
+            let _ = std::fs::remove_dir_all(&profile_dir);
             return Err(map_insert_unique_violation(e, &draft.name));
         }
         self.emit("instance-created", &id);
@@ -368,6 +388,12 @@ impl InstanceService {
         env: &Environment,
         ins: &Instance,
     ) -> Result<Instance, AppError> {
+        // 等在途登录态保存完成（P1 竞态修复，方案 D）：stop 返回后 watcher 的 promote 可能仍在
+        // 异步复制本实例 profile → 母本，此时 spawn 同一 profile_dir 的新 Chrome 会撕裂母本；
+        // 放在内核定位 / hosts 解析之前——那两步最长可达 30s，白等期间 promote 早已完成
+        self.sessions.wait_idle().await;
+        self.profiles.wait_idle().await;
+
         // 0. 内核定位最先做：Chrome 未安装 / 路径无效时不必先等 hosts 拉取（最长 30s）
         let executable = match self.chrome.locate() {
             Ok(path) => path,
@@ -707,9 +733,15 @@ impl InstanceService {
         // 停代理（停 accept；已建立连接不动，Chrome 退出自然断）。在 terminate 之前：
         // stop 语义已定，无需再为将退出的 Chrome 接受新连接
         self.proxies.shutdown(id).await;
-        if let Some(pid) = ins.pid {
+        if ins.pid.is_some() {
             // 身份层挂钩 A：terminate 前经 CDP 导出实例 Cookie（尽力而为，不阻塞停止）
             self.sessions.on_instance_stopping(&ins).await;
+        }
+        // 预登记（方案 D）：有 pid 才会有退出 watcher 竞争；terminate 之后进程随时可能退出，
+        // watcher 赢得 CAS 后 spawn 异步 promote。登记必须早于「进程可能退出」，guard 保证
+        // terminate 的 `?` 早退也注销
+        let inflight = ins.pid.map(|_| self.sessions.begin_promote(id));
+        if let Some(pid) = ins.pid {
             self.process.terminate(pid)?;
         }
         // CAS 停止置位：退出 watcher 可能已抢先（terminate 后 reaper 回调先到），
@@ -724,6 +756,13 @@ impl InstanceService {
             self.sessions
                 .on_instance_stopped(&ins.environment_id, id)
                 .await;
+        } else if let Some(g) = inflight {
+            // CAS 输给退出 watcher：promote 在其 spawn 的任务里异步进行。**先注销自己的
+            // 预登记再等待**——顺序反了会等到自己的登记，永久挂起；等完再返回，
+            // 调用方（restart / start / delete / CLI 脚本）不会撞上仍在复制的母本
+            drop(g);
+            self.sessions.wait_idle().await;
+            self.profiles.wait_idle().await;
         }
         Ok(self.instances.get(id)?)
     }
@@ -740,8 +779,10 @@ impl InstanceService {
             self.keep_alive.cancel(&ins.id);
             self.proxies.shutdown(&ins.id).await;
             // 身份层挂钩（同 stop：导出 → 停止 → 策略升级）；CAS 置位防与
-            // 退出 watcher 双 promote（见 stop 的注释）
+            // 退出 watcher 双 promote（见 stop 的注释）。预登记 + CAS 输则等待的顺序
+            // 与 stop 完全同构（方案 D）
             self.sessions.on_instance_stopping(&ins).await;
+            let inflight = ins.pid.map(|_| self.sessions.begin_promote(&ins.id));
             if let Some(pid) = ins.pid {
                 self.process.terminate(pid)?;
             }
@@ -753,6 +794,11 @@ impl InstanceService {
                 self.sessions
                     .on_instance_stopped(&ins.environment_id, &ins.id)
                     .await;
+            } else if let Some(g) = inflight {
+                // 先注销自己的预登记再等待（顺序反了会等自己）
+                drop(g);
+                self.sessions.wait_idle().await;
+                self.profiles.wait_idle().await;
             }
             stopped.push(ins.id);
         }
@@ -772,6 +818,9 @@ impl InstanceService {
         let Some(port) = ins.cdp_port else {
             return Ok(());
         };
+        // 读保险库前等在途 promote 落库：否则本实例会注入旧代（launch 开头已等过一次，
+        // 这里是 CDP 就绪后的第二次——期间不应再有 promote，保留作为读前刷新，无害）
+        self.sessions.wait_idle().await;
         let env_dir = self.paths.environment_dir(&ins.environment_id);
         let Some(vault) = session_vault::read_current(&env_dir) else {
             return Ok(()); // 从未捕获：空身份，正常路径
@@ -926,6 +975,10 @@ impl InstanceService {
         self.keep_alive.cancel(id);
         // 代理随实例删除（停实例时已 shutdown；此处兼底 error/stopped 残留）
         self.proxies.shutdown(id).await;
+        // 删 profile 之前等在途登录态保存完成（P1 竞态修复，方案 D）：promote 正从本目录
+        // 同步复制到母本，抢先 remove_dir_all 会让 copier 中途 NotFound → 固化早退 → profile 置 error
+        self.sessions.wait_idle().await;
+        self.profiles.wait_idle().await;
 
         let dir = std::path::Path::new(&ins.profile_dir);
         if let Err(e) = std::fs::remove_dir_all(dir) {
@@ -1206,6 +1259,8 @@ impl InstanceService {
                         return;
                     };
                     if !won {
+                        // CAS 输：不碰计数——预登记属于 stop 主路径，由它自己注销并等待；
+                        // 若这里代为注销，会在 stop 内联 promote 尚未拿锁时打开窗口
                         return;
                     }
                     // 事件统一走 Activity.record（SSE/落库/Tauri 三路同点；
@@ -1222,10 +1277,14 @@ impl InstanceService {
                     // 进程已死无法导出；旧 export 已在实例启动时清除（见 launch_and_wait），
                     // 此处读到文件必为本轮 stop 主路径刚写的（正常停止），promote 照常；
                     // 崩溃场景无 export 自然跳过。reaper 同步回调经 async_runtime 调度。
-                    let sessions = sessions.clone();
+                    // 登记必须在 spawn 之前同步完成（方案 D）：spawn 只入队、worker 何时取走
+                    // 不定，若在任务体内才 begin，stop 注销自己的预登记到任务被调度之间
+                    // 计数为空，等待方会直接通过——窗口重现。guard 随任务 move、任务末 drop 注销
+                    let inflight = sessions.begin_promote(&id);
                     let env_id2 = row.environment_id.clone();
                     let id2 = id.clone();
                     tauri::async_runtime::spawn(async move {
+                        let _inflight = inflight;
                         sessions.on_instance_stopped(&env_id2, &id2).await;
                     });
                 }
@@ -1350,6 +1409,58 @@ mod tests {
         }
         assert!(body.contains("from_snapshot_json"), "重挂必须只用 DB 快照");
         assert!(body.contains("spawn"), "刷新必须在后台任务里");
+    }
+
+    /// 架构守卫（方案 D 的死锁关键顺序）：stop / stop_all_for_env / 退出 watcher 回调里
+    /// 「预登记」必须早于「进程可能退出」（terminate / spawn 之后由 watcher 登记），
+    /// CAS 输者必须「先注销（drop guard）再 wait_idle」——反了会等自己永久挂起；
+    /// watcher 回调里 begin_promote 必须在 spawn 之前（spawn 只入队，任务体内才登记会开窗口）。
+    /// 这些顺序靠 review 记性很容易在后续改动中被破坏，用源码文本锁住
+    #[test]
+    fn stop_paths_register_before_terminate_and_unregister_before_wait() {
+        let src = include_str!("instance_service.rs");
+        let body = |start: &str, end: &str| {
+            let s = src.find(start).unwrap_or_else(|| panic!("{start} 存在"));
+            let body = &src[s..];
+            let e = body.find(end).expect("函数边界存在");
+            &body[..e]
+        };
+        for (name, start, end) in [
+            ("stop", "pub async fn stop(", "pub async fn stop_all_for_env("),
+            ("stop_all_for_env", "pub async fn stop_all_for_env(", "pub async fn restart("),
+        ] {
+            let f = body(start, end);
+            let begin = f.find("begin_promote").expect("terminate 前预登记");
+            let terminate = f.find("terminate(pid)").expect("terminate");
+            assert!(begin < terminate, "{name}: 预登记必须早于 terminate");
+            let cas = f.find("mark_stopped_if_alive").unwrap();
+            let drop_guard = f.find("drop(").unwrap();
+            let wait = f.find("wait_idle()").unwrap();
+            assert!(cas < drop_guard, "{name}: 先 CAS 判定输赢");
+            assert!(drop_guard < wait, "{name}: CAS 输者必须先注销自己的预登记再 wait_idle（反了会等自己）");
+            assert!(f.matches("wait_idle()").count() >= 2, "{name}: sessions 与 profiles 两个 wait_idle 都要等");
+        }
+        // 退出 watcher 回调：begin_promote 在 spawn 之前；CAS 输的分支直接 return、不碰登记
+        let watcher = body("fn attach_exit_watcher(", "fn mark_error(");
+        let cas_lost_return = watcher.find("if !won").unwrap();
+        let begin = watcher.find("begin_promote").unwrap();
+        let spawn = watcher.find("tauri::async_runtime::spawn").unwrap();
+        assert!(cas_lost_return < begin, "watcher: CAS 输的分支在登记之前 return（不注销 stop 的预登记）");
+        assert!(begin < spawn, "watcher: 登记必须同步早于 spawn");
+        // reconciler：预登记早于 terminate，且只注销不等待
+        let reconciler = include_str!("reconciler.rs");
+        let s = reconciler.find("async fn check_tabs_closed(").unwrap();
+        let f = &reconciler[s..];
+        let e = f[1..].find("fn mark_dead(").map(|i| i + 1).unwrap();
+        let f = &f[..e];
+        assert!(f.find("begin_promote").unwrap() < f.find("terminate(pid)").unwrap(), "reconciler: 预登记早于 terminate");
+        assert!(!f.contains("wait_idle()"), "reconciler 在 GET 读路径里只注销、不等待");
+        assert!(f.contains("drop(inflight)"), "reconciler: 结束前注销预登记");
+        // launch_and_wait / delete：wait_idle 在内核定位 / remove_dir_all 之前
+        let launch = body("async fn launch_and_wait(", "pub async fn get(");
+        assert!(launch.find("wait_idle()").unwrap() < launch.find("chrome.locate()").unwrap(), "launch_and_wait: 等待在内核定位之前");
+        let delete = body("pub async fn delete(", "pub fn prune_orphan_generated_extensions(");
+        assert!(delete.find("wait_idle()").unwrap() < delete.find("remove_dir_all(dir)").unwrap(), "delete: 等待在删目录之前");
     }
     use crate::infrastructure::db::client::{init_pool, DbPool};
     use crate::infrastructure::db::schema::init_schema;

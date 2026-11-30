@@ -200,13 +200,13 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 
 ### `login_profile`
 
-输入：`environmentId` + `action`（四选一）。环境登录态生命周期管理：
+输入：`environmentId` + `action`（三选一）。环境登录态生命周期管理：
 
 | action | 行为 | 前置/错误 |
 |---|---|---|
 | `get` | 查状态/快照版本/实例引用数 | — |
-| `capture` | 显式固化快照（主路径「实例里登录→关闭→自动保存」无需 capture；可选 `fromInstanceId` 从已停止实例捕获） | 快照操作进行中或遗留浏览器运行中 → 409 PROFILE_IN_USE |
-| `reset` | 清空快照回到 not_configured | — |
+| `capture` | 显式固化快照（主路径「实例里登录→关闭→自动保存」无需 capture；可选 `fromInstanceId` 从已停止实例捕获）。**缺省（无 `fromInstanceId`）= 传统母本自我固化，不产生新登录态**（兼容保留，不推荐） | 快照操作进行中或遗留浏览器运行中 → 409 PROFILE_IN_USE；无 `fromInstanceId` 且母本为空 / 从未保存过 → 409 SESSION_CAPTURE_FAILED（不改任何状态）；带 `fromInstanceId` 时实例无导出 / 导出为空 → 409 SESSION_CAPTURE_FAILED |
+| `reset` | 清空快照回到 not_configured（先清文件层再清保险库；失败时报错且保险库不会被半清） | 快照操作进行中或遗留浏览器运行中 → 409 PROFILE_IN_USE |
 
 > 母本 `launch` 登录浏览器 action 已于 0.3.0 移除（breaking；登录主路径 = 实例即登录源）。
 

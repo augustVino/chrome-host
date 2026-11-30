@@ -178,7 +178,8 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 |------|------|------|
 | `INSTANCE_ALREADY_RUNNING` | 重复 start | 直接复用现有实例 |
 | `INSTANCE_NOT_RUNNING` | 操作需要运行中实例 | 先 `instance start` 再重试 |
-| `PROFILE_IN_USE` | 捕获时登录浏览器未关（或捕获进行中） | 请用户关闭登录浏览器后重试 |
+| `PROFILE_IN_USE` | 捕获时快照操作进行中，或旧版本遗留的登录浏览器仍在运行（0.3.0 前升级场景） | 稍后重试；遗留浏览器请用户关闭 |
+| `SESSION_CAPTURE_FAILED` | 传统 `capture`（无 `--from`）的母本为空；或 `capture --from` 的实例没有已导出的 Cookie / Cookie 为空 | 母本为空：在实例里登录后停止实例（自动保存）或改用 `capture --from <insId>`；实例侧：先正常停止实例（崩溃退出无导出） |
 | `CDP_PORT_UNAVAILABLE` | 实例启动时（start）或创建时（create，落库前预检）CDP 端口被外部进程占用 | 直接重试（会重新分配端口；create 被拒不留下实例行） |
 | `INSTANCE_START_FAILED` | Chrome 启动失败或 CDP 超时（进程已回收） | `env activity <id>` 看原因，重试一次；连续失败告知用户 |
 | `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY` | hosts 源拉取失败/内容为空，实例拒绝启动（创建/更新时也会校验） | 检查 `--hosts-url` 可达性或本地文本有有效行，`env update` 修正后重试；报错提到「域名解析失败」且本机用代理工具/VPN 出网时，`settings update --upstream-proxy http://127.0.0.1:<端口>` 让 hosts 拉取走该上游（`env activity` 的 `instance-error` 带原因） |
@@ -208,9 +209,9 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 
 已知边界，引导用户时提前说明：
 
-- **session cookie（关浏览器即失效那类）不落盘**——Chrome 标准语义。此类系统免登录 = 复用 running 实例。
+- **session cookie 由保险库保存、每次实例启动时注入**（`start` / `create` 都注入）——不是「关浏览器即失效」。`off` 策略不保存；注入失败（CDP 不可达）降级为空登录态。
 - **单 session 互踢**：单 session 策略的内部系统，多实例共用同一快照会互相踢下线。此类环境一次只跑一个实例。
-- 快照过期（后端 session 过期）→ 实例里重新登录并关闭（自动保存新代），或 `reset --yes` 后重来。
+- 快照过期（后端 session 过期）→ `always` 策略自动保存新代（实例里重新登录并关闭即可）；`first-login` 策略**不会**自动覆盖，需 `login-profile capture <envId> --from <insId> --yes` 显式固化（实例须已停止），或 `reset --yes` 后重来。传统 `capture`（无 `--from`）只是母本自我固化、不产生新登录态（兼容保留；母本为空 → 409 `SESSION_CAPTURE_FAILED`）。
 
 ## 远程接入（云桌面 / 远程机器）
 

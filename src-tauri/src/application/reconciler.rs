@@ -183,6 +183,10 @@ impl Reconciler {
         tracing::info!("[reconcile] 实例 {} 的全部窗口已关闭（连续确认），优雅终止进程", ins.id);
         // 身份层挂钩：导出 Cookie 后再终止（进程活着 CDP 才可达）
         self.sessions.on_instance_stopping(ins).await;
+        // 预登记（与 stop 同构，方案 D）：terminate 之前登记，guard 在本函数末尾注销；
+        // CAS 输给退出 watcher 时**只注销、不等待**——本函数在 GET 读路径（对账）里执行，
+        // 等待会让读请求阻塞数秒到十数秒；等待由后续的 start/create/delete 自己做
+        let inflight = ins.pid.map(|_| self.sessions.begin_promote(&ins.id));
         if let Some(pid) = ins.pid {
             let _ = self.process.terminate(pid);
         }
@@ -195,6 +199,7 @@ impl Reconciler {
             self.emit("instance-stopped", &ins.id);
             self.sessions.on_instance_stopped(&ins.environment_id, &ins.id).await;
         }
+        drop(inflight);
     }
 
     /// 确认死亡：running → stopped；带 started_at 的按用户关闭语义记 stopped_at

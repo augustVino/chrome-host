@@ -23,14 +23,24 @@
 
 ## 登录态快照（Login Profile）
 
-针对「每个实例都要重新登录」的痛点：
+针对「每个实例都要重新登录」的痛点，**实例即登录源**（0.2.3 起；独立「母本登录浏览器」已于 0.3.0 移除）：
 
-1. 环境开启登录态后，**母本登录浏览器**中完成登录；
-2. **捕获快照**（登录态落盘）；
-3. 之后在该环境创建的每个实例**自动克隆**该快照，启动即免登录；
-4. 快照可刷新（重新捕获）与重置。
+1. 在该环境的**实例里完成登录**；
+2. **停止实例**（`instance stop` 或直接关窗口）；
+3. 登录态**自动保存**：实例 profile 里的文件层（Cookie 库 / Login Data / localStorage / IndexedDB）固化为环境母本，运行时 Cookie（含 Chrome 从不落盘的 **session cookie**）写入环境 Cookie 保险库；
+4. 之后在该环境创建的每个实例启动时**自动克隆文件层 + 注入保险库 Cookie**，启动即免登录。
 
-边界：**session cookie 登录态重启即失效**（Chrome 标准语义，session cookie 不落盘）。此类系统的免登录路径 = 每次在实例里登录（复用 running 实例可避免重复登录）。
+两层都可回滚：`env session-restore <envId> <gen>` 回滚 **Cookie 保险库**到历史代（仅保留最近 5 代；**只回滚 Cookie 层，文件层保留当前**）；整体清空用 `login-profile reset`。
+
+回写策略 `sessionCapture`（`env create/update --session-capture`）：
+
+- `first-login`（默认）：仅环境**首次**有登录数据时自动保存一次；之后的实例退出不再覆盖母本（防登出测试 / 并行实例污染）。要更新基准用 `login-profile capture <envId> --from <insId>` 显式固化某个已停止实例；
+- `always`：每次实例退出都保存新代。注意两点：开启了 keepAlive 的环境，用户关窗 → 自动重启也会升一代（历史仅保留 5 代，易被无意义代际冲掉）；`always` 下一个**已登出**的实例退出会用登出态覆盖母本——只能 `session-restore` 回滚 Cookie 层，文件层不回滚；
+- `off`：不保存。
+
+**session cookie 由保险库保存、每次实例启动时注入**（`start` / `create` 都注入），不是「重启即失效」；只有 `off` 策略不保存，或注入失败（CDP 不可达）时降级为空登录态（实例照常启动，仅丢失免登录）。
+
+相关：快照过期或被登出污染时，`first-login` 环境**不会**自动保存新代——需 `login-profile capture --from <insId>` 显式固化，或 `login-profile reset --yes` 后重来；`always` 环境重新登录并关闭实例即保存新代。
 
 ## hosts 注入
 

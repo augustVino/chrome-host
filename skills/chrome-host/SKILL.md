@@ -94,7 +94,7 @@ URL 必须 http:// 或 https:// 开头（本地校验，非法 exit 2 且请求�
 - 查看保存状态与历史代：`chrome-host env session <envId>`（当前代 / Cookie 数 / 来源实例 / 历史代）。
 - 回滚登录态到上一代：`chrome-host env session-restore <envId> <gen>`（gen 来自 env session 输出；仅回滚 Cookie 层）。
 - 需要**显式固化某个实例**的登录态（如 always 策略下反复保存、或想把当前实例状态存为基准）：`chrome-host login-profile capture <envId> --from <insId> --yes`（实例须已停止）。
-- 免登录判定链：新实例启动时注入保险库 Cookie（失败降级为空登录态，实例照常可用）；session cookie（关浏览器即失效那类）不在注入范围——此类系统免登录 = 复用 running 实例。
+- 免登录判定链：新实例启动时注入保险库 Cookie（`start` / `create` 都注入；失败降级为空登录态，实例照常可用）；session cookie 由保险库保存并在每次实例启动时注入（不是「关浏览器即失效」），`off` 策略不保存；只有注入失败（CDP 不可达）时才降级为空登录态。
 - 环境级策略可调：`env create/update --session-capture <off|first-login|always>`（默认 first-login：仅首个实例退出时保存）。
 
 ### 5. 页面操控（chrome-host page 命令族）

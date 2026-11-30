@@ -33,7 +33,7 @@ chrome-host instance stop "$INS_ID"
 chrome-host env session "$ENV_ID"              # 当前代 / Cookie 数 / 历史代
 ```
 
-之后该环境**每次 `instance create` 的实例自动克隆登录态**（first-login 默认策略，首个实例退出时自动保存）。快照过期：实例里重新登录并关闭即保存新代；回滚历史代用 `env session-restore`。
+之后该环境**每次 `instance create` 的实例自动克隆登录态**（first-login 默认策略，首个实例退出时自动保存；`instance stop` 返回即代表登录态已按策略处理完毕）。快照过期或被登出污染：`first-login` 环境**不会**自动保存新代——实例里重新登录后用 `login-profile capture "$ENV_ID" --from "$INS_ID" --yes` 显式固化（实例须已停止），或 `login-profile reset --yes` 后重来；`always` 策略的环境重新登录并关闭实例即保存新代。回滚历史代用 `env session-restore`（仅 Cookie 层，文件快照保留当前）。
 
 > GUI 等价：环境详情 → 新建实例 → 登录 → 关闭；登录态卡片自动回正。显式固化某实例用 `login-profile capture --from`（0.3.0 起母本 launch 登录浏览器已移除）。
 
@@ -133,6 +133,6 @@ chrome-host env delete "$ENV_ID" --yes         # 环境仍有运行实例时会�
 | `exit 8` | 应用未运行，先启动 chrome-host |
 | `exit 5` + `INSTANCE_ALREADY_RUNNING` 等 409 族 | 状态冲突不是错误：按状态机处理（先 stop 或直接复用运行中实例），不要盲目重试 |
 | `instance create` 卡住 | 首次拉起 Chrome 较慢属正常；CI 里为 create/start/restart 设置作业级超时 |
-| 快照登录态失效 | session cookie 类站点重启即失效（Chrome 标准语义），实例里重新登录并关闭即保存新代 |
+| 快照登录态失效 / 被登出污染 | `first-login` 策略不会自动覆盖：实例里重新登录 → 停止实例 → `login-profile capture <envId> --from <insId> --yes` 显式固化，或 `login-profile reset --yes` 后重来；`always` 策略的环境重新登录并关闭实例即保存新代。session cookie 类站点不受「重启即失效」影响（保险库保存 + 启动注入） |
 
 同一闭环在云桌面 / CI 上远程驱动本地浏览器的方式，见[远程接入](./remote-access)。
