@@ -209,7 +209,7 @@ chrome-host env delete <id> --yes
 | `instance cdp-session <ID\|NAME>` | 发放 CDP 会话（远程/代理访问用，30 分钟有效）。`--quiet` 输出**完整代理 URL**（新契约，供 `CDP_BASE=$(...)` 直接捕获）；`--json` 含 sessionId/baseUrl/expiresAt/fullUrl。远程调用需 `CHROME_HOST_TOKEN` |
 | `instance delete <ID\|NAME> [--yes]` | 删除实例（含 profile 数据）。运行中实例：`--yes` 自动 stop → delete；stop 失败则原样报错 |
 
-实例状态机：`starting → running → stopped`，异常路径 `error / crashed`。读路径全部经过对账（以真实进程为准，不轻信数据库）。
+实例状态机：`starting → running → stopped`，异常路径 `error`（`crashed` 为保留值，当前不写入）。读路径全部经过对账（以真实进程为准，不轻信数据库）。
 
 ### page — 页面控制
 

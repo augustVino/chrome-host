@@ -174,7 +174,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 
 ## Instances — 实例
 
-实例 = 独立 profile + 独立 CDP 端口 + 独立本地代理端口的系统 Google Chrome 进程（`proxyPort` 仅在有 hosts 规则时使用）。状态机：`starting → running → stopped`，异常 `error / crashed`。**所有读端点经过对账**（探活真实进程后回写，不轻信数据库）。
+实例 = 独立 profile + 独立 CDP 端口 + 独立本地代理端口的系统 Google Chrome 进程（`proxyPort` 仅在有 hosts 规则时使用）。状态机：`starting → running → stopped`，异常 `error`（`crashed` 为保留值，当前不写入；keepAlive 捕获的崩溃以 `stopped` + 事件 `instance-crashed` 表达）。**所有读端点经过对账**（探活真实进程后回写，不轻信数据库）。
 
 ### 创建与生命周期
 
@@ -753,7 +753,8 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 409 | `CDP_PORT_UNAVAILABLE` | 实例 start 时 CDP 端口被外部进程占用 |
 | 500 | `CDP_PORT_UNAVAILABLE` | 创建实例时端口窗口耗尽（9222–9421 全部不可用） |
 | 500 | `KERNEL_NOT_READY` | 未找到系统 Google Chrome（默认路径与 `which` 均未命中），或 `chromePath` 指向的路径不存在/是目录 |
-| 500 | `INSTANCE_START_FAILED` / `CDP_CONNECTION_FAILED` / `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY` | 启动/CDP/hosts 拉取失败 / hosts 源为空（Activity `instance-error` 为 error 级，message 含 `CODE: 原因`） |
+| 500 | `INSTANCE_START_FAILED` | 启动失败且进程已回收：CDP 端口未在超时内就绪 / 启动页打开失败 / 置 running 落库失败（Activity `instance-error` 为 error 级，message 含 `CODE: 原因`） |
+| 500 | `CDP_CONNECTION_FAILED` / `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY` | CDP 连接失败 / hosts 拉取失败 / hosts 源为空（同上留痕） |
 | 500 | `INTERNAL_ERROR` | 未分类（附 message） |
 
 ## 接入注意事项

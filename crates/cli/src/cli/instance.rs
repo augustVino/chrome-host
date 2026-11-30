@@ -131,8 +131,8 @@ pub enum InstanceCommands {
         limit: Option<usize>,
     },
 
-    /// 创建实例（创建即启动；首次运行可能阻塞于内核下载）
-    #[command(about = "创建实例（创建即启动；首次运行可能阻塞于内核下载）")]
+    /// 创建实例（创建即启动；需拉起本机 Google Chrome，稍慢属正常，无下载）
+    #[command(about = "创建实例（创建即启动；需拉起本机 Google Chrome，稍慢属正常，无下载）")]
     Create {
         /// 环境 id
         env_id: String,

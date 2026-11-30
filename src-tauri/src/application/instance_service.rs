@@ -184,10 +184,17 @@ impl InstanceService {
 
         // 4. 公共启动流程（内核 → hosts → spawn → CDP）
         let running = self.launch_and_wait(&env, &draft).await?;
-        if env.keep_alive {
+        if self.keep_alive_enabled(&running.environment_id) {
             self.keep_alive.register(&running.id);
         }
         Ok(running)
+    }
+
+    /// 启动完成后决定是否注册 keepAlive 监控：重读环境当前值而不是启动开始时的快照——
+    /// launch 可能耗时数十秒，期间用户可能已关闭开关（关闭会对全部实例 cancel，此时本实例
+    /// 尚未注册、cancel 为 no-op，若仍按快照注册就会出现「开关已关却被拉起」）
+    fn keep_alive_enabled(&self, env_id: &str) -> bool {
+        self.envs.get(env_id).map(|e| e.keep_alive).unwrap_or(false)
     }
 
     /// start 前的端口预检：被占时先尝试清理本实例残留进程/代理并等待释放（Chrome 退出、
@@ -247,7 +254,7 @@ impl InstanceService {
                 // 永久 409（proxy_port 对用户不可见，没有"必须保留"的理由）
                 let reason = if reserved == Some(proxy_port) { "与上游代理端口冲突" } else { "被占用" };
                 let mut used = self.instances.used_proxy_ports()?;
-                used.insert(port); // 占用者未必登记在表里（外部进程），显式排除
+                used.insert(proxy_port); // 占用者未必登记在表里（外部进程），显式排除
                 used.extend(reserved);
                 let fresh = port_allocator::allocate(port_allocator::PROXY_START_PORT, &used).await?;
                 tracing::info!(
@@ -313,10 +320,28 @@ impl InstanceService {
         }
 
         let env = self.envs.get(&ins.environment_id)?;
-        // 清残留 pid + 标 starting（pid 必须显式置 NULL，见 mark_starting 注释）
-        self.instances.mark_starting(id)?;
+        // 清残留 pid + 标 starting（pid 必须显式置 NULL，见 mark_starting 注释）。
+        // CAS：只有非存活态能进入 starting——用户 start 与 keepAlive 自动恢复同时通过上方
+        // 门卫时，只有一方拿到启动权（另一方 409），防双 spawn 同一 profile
+        if !self.instances.mark_starting(id)? {
+            let fresh = self.instances.get(id)?;
+            return Err(AppError::conflict(
+                "INSTANCE_ALREADY_RUNNING",
+                if fresh.status == InstanceStatus::Starting {
+                    format!("实例 {id} 启动流程进行中，稍后重试")
+                } else {
+                    format!("实例 {id} 已在运行")
+                },
+            ));
+        }
 
-        self.launch_and_wait(&env, &ins).await
+        let running = self.launch_and_wait(&env, &ins).await?;
+        if self.keep_alive_enabled(&running.environment_id) {
+            // start 路径统一注册监控（restart / 手动 start / 熔断后再 start）；keepAlive monitor
+            // 内部重启时 register 命中已存在 entry 为 no-op，熔断计数得以保留
+            self.keep_alive.register(&running.id);
+        }
+        Ok(running)
     }
 
     /// 公共启动流程：内核定位 → hosts 解析注入 → spawn → 等 CDP。
@@ -345,13 +370,17 @@ impl InstanceService {
             }
         };
         if let Some(rules) = &rules {
-            self.instances.update_runtime(
+            if let Err(e) = self.instances.update_runtime(
                 &ins.id,
                 RuntimeUpdate {
                     host_rules: Some(rules.to_snapshot_json()),
                     ..Default::default()
                 },
-            )?;
+            ) {
+                // 代理尚未启动、进程尚未 spawn：只需置 error 留痕，无资源可回收
+                self.mark_error(&ins.id, &e);
+                return Err(e);
+            }
             self.emit_with(
                 "hosts-resolved",
                 &ins.id,
@@ -448,6 +477,19 @@ impl InstanceService {
             extra_args,
         };
 
+        // 清上轮导出残留（P0-3）：export 文件生命周期 = 本轮实例——崩溃场景（无新导出）
+        // 不会把上轮 Cookie 当本轮新代提升。放在 spawn 之前：Starting 阶段进程死亡时退出
+        // watcher 也会走 promote 判定，此时上轮 stop 留下的 export 必须已不存在
+        let stale = self.paths.instance_cookies(&ins.environment_id, &ins.id);
+        match std::fs::remove_file(&stale) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                "[session] 清理上轮导出残留失败（忽略）: {} - {e}",
+                stale.display()
+            ),
+        }
+
         // 4. spawn（detached，pid 落库）+ 挂退出监听（事件驱动的退出检测）
         let pid = match self.process.launch(&spec) {
             Ok(pid) => pid,
@@ -457,6 +499,23 @@ impl InstanceService {
             }
         };
         self.attach_exit_watcher(&ins.id, pid);
+        // spawn 后复查：用户在 spawn 之前（starting 且无 pid 的窗口）调用了 stop——
+        // 不再推进，否则会把用户刚停掉的实例复活成 running。回收刚起的进程（watcher 已挂，
+        // 可回收），不置 error（用户意图是 stopped）
+        match self.instances.get(&ins.id) {
+            Ok(row) if row.status == InstanceStatus::Starting => {}
+            Ok(_) => {
+                let _ = self.process.terminate(pid);
+                return Err(AppError::conflict(
+                    "INSTANCE_NOT_RUNNING",
+                    format!("实例 {} 在启动过程中已被停止", ins.id),
+                ));
+            }
+            Err(e) => {
+                let _ = self.process.terminate(pid);
+                return Err(e);
+            }
+        }
         if let Err(e) = self
             .instances
             .update_runtime(
@@ -552,7 +611,9 @@ impl InstanceService {
             return Err(err);
         }
 
-        self.instances.update_runtime(
+        // 置 running 是启动流程最后一步，但同样可能失败（DB 写失败）：此时 Chrome 已起、
+        // 代理在跑、watcher 已挂，不能带着活进程返回 Err 留下无主实例——与 CDP 超时分支同款回收
+        let marked = self.instances.update_runtime(
             &ins.id,
             RuntimeUpdate {
                 status: Some(InstanceStatus::Running),
@@ -560,19 +621,13 @@ impl InstanceService {
                 browser_version: Some(version.browser),
                 ..Default::default()
             },
-        )?;
-        self.emit("instance-started", &ins.id);
-        // 清上轮导出残留（P0-3）：export 文件生命周期 = 本轮实例——
-        // 崩溃场景（无新导出）不会把上轮 Cookie 当本轮新代提升
-        let stale = self.paths.instance_cookies(&ins.environment_id, &ins.id);
-        match std::fs::remove_file(&stale) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(
-                "[session] 清理上轮导出残留失败（忽略）: {} - {e}",
-                stale.display()
-            ),
+        );
+        if let Err(e) = marked {
+            let _ = self.process.terminate(pid);
+            self.cleanup_failed_launch(&ins.id, &e).await;
+            return Err(e);
         }
+        self.emit("instance-started", &ins.id);
         // 常驻诊断 watcher：置 running 后 spawn，不阻塞启动返回路径；
         // 只订阅不操作，与外部 agent 的 CDP 会话共存
         self.diagnostics.spawn(&ins.id, cdp_port);
@@ -630,6 +685,9 @@ impl InstanceService {
             }
         }
 
+        // 用户显式 stop：先取消 keepAlive 监控（与 stop_all_for_env 同位置）——monitor 新语义下
+        // 「未被 cancel 却不在 running」即视为崩溃拉起，cancel 必须先于 terminate 触发的退出 watcher
+        self.keep_alive.cancel(id);
         // 停代理（停 accept；已建立连接不动，Chrome 退出自然断）。在 terminate 之前：
         // stop 语义已定，无需再为将退出的 Chrome 接受新连接
         self.proxies.shutdown(id).await;
@@ -1112,7 +1170,9 @@ impl InstanceService {
             pid,
             Box::new(move |_code| {
                 let Ok(row) = instances.get(&id) else { return };
-                if row.pid == Some(pid) && row.status == InstanceStatus::Running {
+                // Starting 阶段同样生效：spawn 到置 running 之间（CDP 等待 / 注入 / 扩展加载 /
+                // 启动页）进程死掉也要立即收尾（关代理 + 置 stopped），否则要等满 CDP 超时
+                if row.pid == Some(pid) && row.status.is_alive_status() {
                     // 实例已死：停本实例代理（停 accept），否则 listener 残留到应用退出
                     // （Chrome 已不在，无人再连）。keepAlive 重启路径会在同端口重新 bind
                     let proxies = proxies.clone();
@@ -1160,16 +1220,18 @@ impl InstanceService {
     }
 
     /// 启动失败落库 + 日志 + Activity（error 级，`CODE: message`）。原因必须带上：
-    /// CLI/API 只拿到本次调用的错误，Activity/日志是事后排查「实例为什么起不来」的唯一线索
+    /// CLI/API 只拿到本次调用的错误，Activity/日志是事后排查「实例为什么起不来」的唯一线索。
+    /// 落库为 CAS（仅 starting → error）：用户在启动过程中 stop 抢先置的 stopped 不被覆盖
     fn mark_error(&self, id: &str, reason: &AppError) {
-        let _ = self.instances.update_runtime(
-            id,
-            RuntimeUpdate {
-                status: Some(InstanceStatus::Error),
-                ..Default::default()
-            },
-        );
+        let marked = self
+            .instances
+            .mark_error_if_starting(id)
+            .unwrap_or(false);
         tracing::warn!("[instance] 启动失败 {id}: {} {}", reason.code(), reason);
+        if !marked {
+            // 实例已被用户停止/其它路径处置：失败原因只留日志，不记 error 级事件误导排查
+            return;
+        }
         self.activity.record(
             "error",
             "instance-error",

@@ -134,13 +134,27 @@ impl InstanceRepository {
     /// 专用方法的原因：update_runtime 的 RuntimeUpdate.Option 语义是"None = 不更新"，
     /// 无法表达"pid 置空"；而 start 必须清掉旧 pid，否则对账会看到
     /// "starting + 旧 pid 已死"误判为启动失败（状态闪"异常"的根因）。
-    pub fn mark_starting(&self, id: &str) -> Result<(), AppError> {
+    /// CAS：仅非存活态（非 starting/running）可进入 starting，返回是否抢到启动权——
+    /// 用户 start 与 keepAlive 自动恢复并发时只有一方能 spawn
+    pub fn mark_starting(&self, id: &str) -> Result<bool, AppError> {
         let conn = self.pool.get()?;
-        conn.execute(
-            "UPDATE instances SET pid = NULL, status = 'starting', updated_at = ?1 WHERE id = ?2",
+        let n = conn.execute(
+            "UPDATE instances SET pid = NULL, status = 'starting', updated_at = ?1 \
+             WHERE id = ?2 AND status NOT IN ('starting', 'running')",
             params![chrono::Utc::now().timestamp_millis(), id],
         )?;
-        Ok(())
+        Ok(n > 0)
+    }
+
+    /// 启动失败置 error 的 CAS：仅 starting → error。启动流程的失败收尾与用户 stop /
+    /// 退出 watcher 并发时，不覆盖它们抢先置的 stopped（用户显式停掉的实例不应显示异常）
+    pub fn mark_error_if_starting(&self, id: &str) -> Result<bool, AppError> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE instances SET status = 'error', updated_at = ?1 WHERE id = ?2 AND status = 'starting'",
+            params![chrono::Utc::now().timestamp_millis(), id],
+        )?;
+        Ok(n > 0)
     }
 
     /// 停止置位 CAS（P1）：仅当行仍处存活态时置 stopped，返回是否本调用方

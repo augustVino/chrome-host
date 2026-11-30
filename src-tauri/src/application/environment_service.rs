@@ -91,20 +91,17 @@ impl EnvironmentService {
 
         self.envs.update(&env)?;
 
-        // keepAlive 开关联动：开 → 为运行中实例注册监控；关 → 全部取消
-        let running: Vec<String> = self
-            .instances
-            .list_by_env(id)?
-            .into_iter()
-            .filter(|i| i.status.is_alive_status())
-            .map(|i| i.id)
-            .collect();
+        // keepAlive 开关联动：开 → 为运行中实例注册监控（register 幂等）；关 → 取消该环境
+        // **全部**实例的监控（不只存活实例：自动重启失败退避中的实例此刻是 error 态，
+        // monitor 仍在，不 cancel 会在退避结束后把它拉起）
+        let instances = self.instances.list_by_env(id)?;
         if env.keep_alive {
-            for ins_id in &running {
-                self.keep_alive.register(ins_id);
+            for ins in instances.iter().filter(|i| i.status.is_alive_status()) {
+                self.keep_alive.register(&ins.id);
             }
         } else {
-            self.keep_alive.cancel_all(&running);
+            let all_ids: Vec<String> = instances.into_iter().map(|i| i.id).collect();
+            self.keep_alive.cancel_all(&all_ids);
         }
 
         self.emit("environment-updated", id);
@@ -168,6 +165,10 @@ impl EnvironmentService {
     }
 
     /// 删除：有运行中实例 → 409；否则级联删除实例记录与 profile 目录。
+    ///
+    /// 顺序纪律：「全部预检 → 删文件 → 删行」。删文件不可逆而删行可重试，所以所有可能 409
+    /// 的条件（存活实例、遗留登录浏览器）必须在动任何文件之前全部通过；否则并发 create
+    /// 撞上时会留下「目录已删、行仍在」的实例，用户 start 它会在空目录上重建 profile（登录态丢失）
     pub fn delete(&self, id: &str) -> Result<(), AppError> {
         self.envs.get(id)?;
 
@@ -177,14 +178,18 @@ impl EnvironmentService {
                 "环境仍有运行中的实例，请先停止",
             ));
         }
-
-        // 级联清理：先删 profile 目录（best effort），再删记录
-        for ins in self.instances.list_by_env(id)? {
-            // 竞争复查：上方 count 检查与目录删除之间可能插入并发
-            // create（starting 也计入存活）——逐例行级复查，出现存活实例即中止。
-            // 已删目录不恢复（停止实例的目录可由 Chrome 重建，数据一致性以 DB
-            // 为准），用户停止实例后重试删除即收敛；并发 create 落在循环之后的
-            // 残余窗口由 FK 拦住 envs.delete（删除响亮失败而非静默孤儿）
+        // 预检 1：遗留登录浏览器（profiles.delete_for_env 的 409 条件）提前
+        if self.profiles.has_orphan_login_browser(id)? {
+            return Err(AppError::conflict(
+                "PROFILE_IN_USE",
+                "遗留登录浏览器运行中（旧版本 launch 遗留），请先关闭该浏览器窗口",
+            ));
+        }
+        // 预检 2：逐行复查存活。上方 count 检查与目录删除之间可能插入并发
+        // create（starting 也计入存活）——出现存活实例即中止，此时尚未动任何文件。
+        // 并发 create 落在循环之后的残余窗口由 FK 拦住 envs.delete（删除响亮失败而非静默孤儿）
+        let list = self.instances.list_by_env(id)?;
+        for ins in &list {
             let fresh = match self.instances.get(&ins.id) {
                 Ok(fresh) => fresh,
                 Err(e) if e.code() == "INSTANCE_NOT_FOUND" => continue, // 行已被并发路径清理
@@ -196,6 +201,9 @@ impl EnvironmentService {
                     "环境仍有运行中的实例，请先停止",
                 ));
             }
+        }
+        // 删文件（best effort）：profile 目录 + 物化扩展目录
+        for ins in &list {
             let dir = std::path::Path::new(&ins.profile_dir);
             if let Err(e) = std::fs::remove_dir_all(dir) {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -204,8 +212,9 @@ impl EnvironmentService {
             }
             self.paths.remove_instance_generated_extensions(&ins.id);
         }
+        // 删行（文件已清，行删除失败只是残留空记录，重试删除即收敛）
         self.instances.delete_by_env(id)?;
-        // 级联清理登录 profile（浏览器运行中 → 409；否则清目录 + 删行）
+        // 级联清理登录 profile（清目录 + 删行；409 条件已在预检 1 排除，仅剩 gate 瞬时占用）
         self.profiles.delete_for_env(id)?;
         // 级联清理扩展 per-env 配置行（全局默认行不受影响）
         self.extension_configs.delete_for_env(id)?;
