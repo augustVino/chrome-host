@@ -221,4 +221,4 @@ agent 的 shell 是非交互环境（非 TTY），缺 `--yes` 时这些命令直
 
 ## 评估与回归（evals/）
 
-项目内置浏览器能力评估框架（顶级 `evals/` 目录，node 零依赖）：`CARGO_TARGET_DIR=<target> node evals/cli.mjs run` 跑三类证据源（页面事件/CLI 输出标记/外部事实）× 三态判定（证据缺失 ≠ 通过）。修 page 命令族 bug 时应同步补 regression case——详见 evals/README.md。
+项目内置浏览器能力评估框架（顶级 `evals/` 目录，node 零依赖）：`cargo build -p chrome-host-cli && node evals/cli.mjs run`（CLI 自动探测 `target/debug/chrome-host`，或 `--cli <path>` 指定）跑三类证据源（页面事件/CLI 输出标记/外部事实）× 三态判定（证据缺失 ≠ 通过）。修 page 命令族 bug 时应同步补 regression case——详见 evals/README.md。

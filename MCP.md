@@ -8,7 +8,7 @@
 
 - [连接配置](#连接配置)
 - [通用行为约定](#通用行为约定)
-- [工具总览（70 个）](#工具总览70-个)
+- [工具总览（70 个）](#工具总览-70-个)
 - [内核](#内核)
 - [环境](#环境)
 - [实例](#实例)
@@ -65,9 +65,9 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 3. **时间戳**为 Unix epoch 毫秒。
 4. **内核 = 本机 Google Chrome**（自动探测或 Settings `chromePath` 指定）——找不到时 `create_instance` 返回 `KERNEL_NOT_READY`，复杂任务可先调 `kernel_status` 预判。
 5. 扩展启停只影响**之后启动的实例**；实例创建非幂等（每次新增一个）。可选 `name` 在同环境内唯一——重名创建会得到 409，可先 `list_instances` 查名再建。
-6. **MCP 不暴露 Settings**（`upstreamProxy` / `chromePath` 等）：改上游代理请走 REST `PUT /api/v1/settings`、CLI `settings update` 或 GUI。hosts 文本的修改也只有 REST `PATCH /environments/{id}` / CLI `env update`（`refresh_hosts` 只重拉不改文本）。
+6. **MCP 不暴露 Settings**（`upstreamProxy` / `chromePath` 等）：改上游代理请走 REST `PUT /api/v1/settings`、CLI `settings update` 或 GUI。hosts 文本的修改也只有 REST `PATCH /environments/{id}` / CLI `env update`（`refresh_hosts` 只重拉不改文本）。MCP 亦不暴露会话级 Fetch 拦截（REST `page/intercept` / CLI `page intercept-set/get`）：需要 mock / block / setHeaders 走 REST 或 CLI。
 
-- [工具总览（70 个）](#工具总览70-个)
+## 工具总览（70 个）
 
 | 分组 | 工具 |
 |---|---|
@@ -76,7 +76,6 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | 实例（9） | `create_instance` · `list_instances` · `get_instance` · `start_instance` · `stop_instance` · `restart_instance` · `delete_instance` · `get_cdp` · `create_cdp_session` |
 | 常驻诊断（6） | `get_console` · `get_network` · `get_network_body` · `get_metrics` · `get_screenshot` · `get_har` |
 | 标签页（3） | `list_tabs` · `open_tab` · `navigate` |
-- [工具总览（70 个）](#工具总览70-个)
 | 页面控制（35） | `page_snap` · `page_click` · `page_fill` · `page_press` · `page_hover` · `page_scroll` · `page_drag` · `page_select` · `page_check` · `page_tap` · `page_wait` · `page_dialogs` · `page_eval` · `page_raw` · `page_html` · `page_clickxy` · `page_loadall` · `page_type` · `page_navigate` · `page_back` · `page_forward` · `page_reload` · `page_screenshot` · `page_pdf` · `page_diff` · `page_diff_shot` · `page_profiler_start` · `page_profiler_stop` · `page_record_start` · `page_record_stop` · `page_emulate` · `page_extract` · `page_download_wait` · `page_downloads` · `page_upload` |
 | 登录态（2） | `login_profile`（action: get / capture / reset） · `session_status` |
 | 扩展（7） | `list_extensions` · `get_extension` · `register_extension` · `set_extension_enabled` · `delete_extension` · `get_extension_config` · `set_extension_config` |
@@ -177,7 +176,6 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 | `page_clickxy` | `instanceId`, `x`, `y`；可选 `tab` | 视口坐标点击（CSS 像素；无定位/遮挡校验，坐标即意图）；跨域 iframe 元素兜底 |
 | `page_loadall` | `instanceId`, `selector`；可选 `interval`, `maxClicks`, `tab` | 循环点击直到消失（interval 缺省 `"1500ms"`，maxClicks 缺省 200）；达上限仍未消失时结果明示 still present |
 | `page_type` | `instanceId`, `text`；可选 `tab` | 向当前焦点元素直接输入（整段一次 insertText，不逐字符往返；`\n`/`\r`/`\t` 走真按键事件 Enter/Tab；无定位无校验）；跨域 iframe 内坐标级兜底（@eN 已支持帧直达，selector 不可达帧内时先 `page_clickxy` 点入）；空文本 → 400 |
-- [工具总览（70 个）](#工具总览70-个)
 | `page_download_wait` | `instanceId`；可选 `timeoutMs`（缺省 30000）、`tab` | 等待**下一次**下载完成（命令式：先调本工具再另行 `page_click` 触发；等待期不阻塞其他命令；只接收归属该 tab 的下载终态——按 frameId 归属，归属未知时不过滤）。返回 filePath/fileName/bytes（落盘在实例 profile 的 downloads/；filePath 优先取 Chrome 真实落盘路径，重名时含 ` (1)`）；失败/取消 → 500 PAGE_DOWNLOAD_FAILED；超时 → 409 PAGE_DOWNLOAD_TIMEOUT |
 | `page_downloads` | `instanceId`；可选 `tab` | 下载终态记录环（最近 20 条，含已消费——matched 区分；按 tab 归属过滤，只列归属该 tab 或归属未知的条目；并发下载未被等待者拿走的在此可查） |
 | `page_upload` | `instanceId`, `target`, `filePath`；可选 `tab` | 主机文件设入 input[type=file]（触发原生 change；React 受控表单同常收到）。filePath 绝对路径且拒符号链接（422，macOS /tmp 类软链拒绝）、不存在 → 404、超 100MB → 422；非 file input → 422 PAGE_TARGET_NOT_FILE_INPUT |

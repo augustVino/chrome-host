@@ -60,7 +60,7 @@ function judgeAdapterAssertion(a, store) {
     return unverified(a, `evidence "${a.evidenceKey}" 缺失（保存它的步骤未执行或未存值）`);
   }
   const actual = store.get(a.evidenceKey);
-  if (a.op === 'exists') return passed(a, `${a.evidenceKey} 存在`);
+  if (a.exists === true) return passed(a, `${a.evidenceKey} 存在`);
   if ('equals' in a) {
     return sameValue(actual, a.equals)
       ? passed(a, `${a.evidenceKey} == ${JSON.stringify(a.equals)}`)

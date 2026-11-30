@@ -62,6 +62,15 @@ function validate(def, seenIds) {
   }
 
   // —— 断言 ——
+  // 非空校验放在形状校验分支之外：assertions 字段缺失 / 三数组全空时同样要报错——
+  // 零断言 case 会被 judgeCase 判 passed（没有可失败的断言），没有评估意义
+  if (
+    !((def.assertions?.site ?? []).length ||
+      (def.assertions?.response ?? []).length ||
+      (def.assertions?.adapter ?? []).length)
+  ) {
+    push('至少需要一条断言（site/response/adapter 任一非空；零断言 case 恒判 passed，无评估意义）');
+  }
   if (def.assertions !== undefined && (t(def.assertions) !== 'object' || Array.isArray(def.assertions))) {
     push('assertions 必须是对象 {site?, response?, adapter?}');
   } else if (def.assertions) {

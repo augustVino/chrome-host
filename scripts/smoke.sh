@@ -167,14 +167,16 @@ check "$ST,$V" "not_configured,0" "reset 归零回 not_configured"
 # 母本 launch 登录浏览器子系统已于 0.3.0 移除（AGENT-API「登录态」章，breaking）——
 # 现行契约：实例即登录源（实例登录→关闭→自动保存→create 克隆），capture/reset 见上
 
-echo "[10/10] start（已停止实例重启）+ 快照克隆 + 删除"
+echo "[10/10] start（已停止实例重启）+ 克隆判定（not_configured → 不克隆）+ 删除"
 STATUS=$(curl -s --max-time 120 -X POST "$BASE/instances/$INS_ID/start" | jqpy "d['status']")
 check "$STATUS" "running" "start 重启成功"
 curl -s -X POST "$BASE/instances/$INS_ID/stop" > /dev/null
 INS2=$(curl -s --max-time 120 -X POST "$BASE/environments/$ENV_ID/instances")
 INS2_ID=$(echo "$INS2" | jqpy "d.get('id','')")
 LPID=$(echo "$INS2" | jqpy "d.get('loginProfileId','')")
-[ -n "$LPID" ] && ok "快照 ready 后新建实例克隆登录态（loginProfileId=${LPID}）" || bad "新实例未克隆快照"
+# 第 9 段已 reset 回 not_configured：clone_for_instance 对非 Ready 母本返回 None（不克隆），
+# 新实例 loginProfileId 必为 null（「ready 后克隆」的正向断言需真实 Cookie 母本，交给 evals 真机 case）
+[ "$LPID" = "None" ] && ok "reset 后新建实例不克隆登录态（loginProfileId=null，与 not_configured 一致）" || bad "not_configured 环境的新实例不应带 loginProfileId，实际=${LPID}"
 curl -s -X POST "$BASE/instances/$INS2_ID/stop" > /dev/null
 curl -s -X DELETE "$BASE/instances/$INS2_ID" > /dev/null
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/instances/$INS_ID")
