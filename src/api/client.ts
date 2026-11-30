@@ -43,10 +43,36 @@ export function errorText(e: unknown): string {
 /** 默认请求超时 15s：对账型 GET 在 CDP 探活卡住时不无限挂起（否则 busy 态永久锁死）；长操作调用处显式传 timeoutMs */
 const DEFAULT_TIMEOUT_MS = 15_000;
 
+/** 后端就绪门控：安装版 webview 加载本地文件极快，而 API server 在启动对账完成后才 spawn——
+ * 首批请求会在启动窗口内连接失败（0.9.1 首启 toast 报错的根因）。这里以轻量探针等待就绪：
+ * 就绪前所有业务请求挂起（Promise 缓存，只探测一轮），就绪后直通；探针超时上限 60s——后端
+ * 真起不来（如端口被占降级禁用）时放行请求，让错误如实 toast 而非无限 loading。
+ * 探活/调试页的裸 fetch（SettingsPage.checkApi / AgentApiPage）不走本门控——它们自身就是探测语义 */
+let readyPromise: Promise<void> | null = null;
+function waitForBackend(): Promise<void> {
+  readyPromise ??= (async () => {
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      try {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 800);
+        const resp = await fetch(`${BASE}/kernel/status`, { signal: ctl.signal });
+        clearTimeout(timer);
+        if (resp.ok) return;
+      } catch {
+        /* 启动期后端未就绪：静默重试 */
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  })();
+  return readyPromise;
+}
+
 /** request 的扩展参数：timeoutMs 覆盖默认超时；signal 为外部取消信号（与内部超时信号链接：任一 abort 即中止，外部取消透传 AbortError、不误报超时） */
 type RequestOptions = RequestInit & { timeoutMs?: number };
 
 async function request<T>(path: string, { timeoutMs = DEFAULT_TIMEOUT_MS, ...init }: RequestOptions = {}): Promise<T> {
+  await waitForBackend();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   const external = init.signal;
