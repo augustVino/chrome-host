@@ -104,14 +104,16 @@ chrome-host instance network-body <insId> "$RID" --offset 8192   # truncated=tru
 - body 中敏感 query/字段值已替换为 `[redacted]`——这是**落环前脱敏的安全特性，不是数据损坏**；
 - `--quiet` 只输出 body 原文（可管道），`--json` 含 bodyState/totalLength/truncated 完整元信息。
 
-## 会话级拦截：Fetch 层动态规则（REST）
+## 会话级拦截：Fetch 层动态规则（REST / CLI）
 
-`POST /api/v1/instances/{id}/page/intercept` 在任务内**即时**改写当前实例的网络：规则集**整表替换**（不是追加）、本地决策不逐请求往返、连接重建自动失效、未命中/规则失败一律放行（不会挂起页面）。三种 action：
+`POST /api/v1/instances/{id}/page/intercept`（CLI：`page intercept-set`）在任务内**即时**改写当前实例的网络：规则集**整表替换**（不是追加）、本地决策不逐请求往返、连接重建自动失效、未命中/规则失败一律放行（不会挂起页面）。三种 action：
 
 ```bash
 API=http://127.0.0.1:17890/api/v1
 
 # mock：订单接口换成假响应（status 须 2xx 或 4xx-599；delayMs 0-10000）
+# 等价 CLI：chrome-host page intercept-set <insId> --rules '[{"id":"r1","match":{"urlPattern":"*://api.foo.com/v1/orders*"},"action":{"type":"mock","status":200,"body":"{\"ok\":true}"},"times":0}]'
+#（规则多/带转义时写文件用 --rules @rules.json；`--rules '[]'` = 清空；`page intercept-get <insId>` 查命中计数与干预记录）
 curl -s "$API/instances/$INS/page/intercept" -H 'content-type: application/json' -d '{
   "rules": [{ "id": "r1", "match": { "urlPattern": "*://api.foo.com/v1/orders*" },
     "action": { "type": "mock", "status": 200, "body": "{\"ok\":true}" }, "times": 0 }]}'
@@ -136,7 +138,7 @@ curl -s "$API/instances/$INS/page/intercept" -H 'content-type: application/json'
 | 生效时机 | 即时（当前运行实例） |
 | 生命周期 | 任务内；连接重建自动失效 |
 | 能力 | mock（改响应）/ setHeaders / block（Fetch 域） |
-| 配置入口 | REST `POST /instances/{id}/page/intercept` |
+| 配置入口 | REST `POST /instances/{id}/page/intercept` / CLI `page intercept-set <id> --rules <json\|@file>`（`'[]'` = 清空；规则多/带转义时 `@file` 读文件）、`page intercept-get <id>`（规则命中/剩余/活跃表 + 干预记录 journal） |
 | 典型场景 | 测一次异常分支、注入调试头、临时屏蔽 |
 
 需要跨任务持久的域名映射用环境 hosts（实例本地代理，支持热更新）；mock（响应体改写）只有会话层能做。

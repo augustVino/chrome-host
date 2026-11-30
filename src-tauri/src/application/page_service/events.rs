@@ -589,9 +589,12 @@ pub(crate) fn drop_tab(watched: &Watched, tid: &str) {
 /// 废弃 profiler 运行态并 best-effort 停掉 Chrome 侧 tracing（锚点 tab
 /// 关闭 / 实例删除共用）。Tracing 是 **browser 级**资源：tab 关闭不会自动
 /// 停，不发 Tracing.end 会让高频类别（cpu_profiler.hires 等）一直跑到实例
-/// 退出。take 后 spawn 一个 best-effort 任务：经 start 锚点 session 发
-/// Tracing.end（连接已死则发不出，忽略结果）；trace 本就不可回收，不等
-/// 事件收集。`pred` 按锚点匹配（drop_tab 传 `|p| p.tid == tid`，forget 传 `|_| true`）。
+/// 退出。take 后 spawn 一个 best-effort 任务：**browser 级直发** Tracing.end
+///（session=None——start 经锚点 page session 发只是路由，Tracing.end 不依赖
+/// 该 session；drop_tab 的调用时机是 target 已销毁、flattened session 已不
+/// 存在，带该 session 发会被 CDP 路由拒绝、修复形同虚设，review F-G-04
+/// 二轮；连接已死则发不出，忽略结果）；trace 本就不可回收，不等事件收集。
+/// `pred` 按锚点匹配（drop_tab 传 `|p| p.tid == tid`，forget 传 `|_| true`）。
 /// 锁内不 await（模块纪律）。
 pub(crate) fn discard_profiler(watched: &Watched, pred: impl Fn(&ProfilerState) -> bool) {
     let taken = watched
@@ -599,14 +602,14 @@ pub(crate) fn discard_profiler(watched: &Watched, pred: impl Fn(&ProfilerState) 
         .lock()
         .unwrap()
         .take_if(|p| pred(p));
-    let Some(state) = taken else {
+    if taken.is_none() {
         return;
-    };
+    }
     let Ok(conn) = super::require_conn(watched) else {
         return;
     };
     tauri::async_runtime::spawn(async move {
-        let _ = super::cdp_send(&conn, "Tracing.end", json!({}), Some(&state.sid)).await;
+        let _ = super::cdp_send(&conn, "Tracing.end", json!({}), None).await;
     });
 }
 
