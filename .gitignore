@@ -47,3 +47,5 @@ TASK_*.md
 
 # AGENTS.md 含公司域名 denylist 清单，仅本地保留、永不入库
 AGENTS.md
+
+evals
