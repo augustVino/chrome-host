@@ -449,6 +449,7 @@ chrome-host instance delete "$INS_ID" --yes || true
 | `端口 xxx 已被占用，无法启动实例` | 5 | 该实例 CDP 端口被外部进程占用；释放端口或重启应用后重试 |
 | `响应不是合法 JSON` / 响应格式异常 | 1 | 应用版本与 CLI 版本差异过大（如对旧版应用用 `status`）；升级应用后重试 |
 | doctor 报内核未找到 Chrome（`KERNEL_NOT_READY`） | 1 | 安装 Google Chrome；非默认安装位置在 GUI 设置页 `chromePath` 填可执行文件路径（macOS 为 `.app` 内 `Contents/MacOS/Google Chrome`，不是 .app 目录本身），改后重启应用 |
+| 页面点 `window.open` 入口后新标签页地址栏空白、原页弹「此网页无响应」、刷新极慢 | — | v0.9.1 及更早的已知问题：常驻 CDP 连接 autoAttach 触发 Chrome 158 对弹窗的启动暂停（机制见 AGENT-API.md「新 target 握手」）。升级到 v0.9.2+；临时绕过：`chrome-host page raw <ins> "Runtime.runIfWaitingForDebugger" '{}' --tab <新标签页 id>`，原页立即恢复 |
 
 ## 兼容性承诺
 

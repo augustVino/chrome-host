@@ -256,10 +256,28 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 metrics 在**查询时**经常驻连接对各 page session `Runtime.evaluate` 页内 Performance API 现查（paint entries 取 FCP、`PerformanceObserver` buffered 取 LCP、Navigation Timing 取 DCL/Load）；尚未发生的里程碑不出键（不脑补 0）。`tabs: []` + `live: false` = 常驻诊断未就绪，`tabs: []` + `live: true` = 尚无 page 会话。某个会话读取失败（已 detach / 页面无响应）不计入 tabs，数量以 `meta.unreadable` 标注。
 
 **常驻诊断（console/network/screenshot/har/metrics）**：实例启动后 chrome-host 保持一条 browser 级
-CDP 连接（`Target.setAutoAttach` flatten），**只订阅不操作**，与外部 agent 自建的 CDP 会话
+CDP 连接（`Target.setAutoAttach` flatten），**只订阅不操作**（唯一例外见下节「新 target 握手」），与外部 agent 自建的 CDP 会话
 互不干扰；console 环 500 条 / 请求环 1000 条，均为**进程内态，chrome-host 重启或实例重启
 即清空**；请求在完成/失败时入环（in-flight 不可见）。截图取第一个 http(s) 页面 session
 （隐藏页面可能拍到空白帧，与浏览器行为一致）。
+
+### 新 target 握手与 Chrome 启动暂停（v0.9.2 起）
+
+Chrome 158（真机实测 158.0.8127.38）的机制：只要**任一** CDP 客户端在 browser 级开了
+`Target.setAutoAttach`（**与 `waitForDebuggerOnStart` 取值无关**），页面经 `window.open()`
+新建且**保留 opener 关系**的 target 就以「等待调试器」态创建——初始导航不启动（地址栏空白），
+且 opener 的 `window.open`（渲染进程内同步调用）**不返回** → 原页主线程卡死，Chrome 弹
+「此网页无响应」，此时刷新也提交不进去（表现为「刷新极慢」）。不受影响：`<a target="_blank">`
+（隐式 noopener）、`window.open(...,'noopener')`、`Target.createTarget` / Ctrl+T、跨域 iframe、
+Worker、Service Worker。
+
+chrome-host 的两条常驻连接（诊断 + page 命令族）都开了 browser 级 autoAttach，因此对**每个新
+attach 的 session**，第一条命令固定是 `Runtime.runIfWaitingForDebugger`（`infrastructure/cdp/session.rs`）
+——非挂起 target 上是浏览器侧毫秒级 no-op，对所有 Chrome 版本安全。这是「只订阅不操作」的唯一
+例外：不发则宿主自身会把用户页面卡死。**对外部 agent 的含义**：经 `get_cdp` / 裸端口接入的
+Playwright / Puppeteer 无需再自己放行 popup；若你**故意**用 `waitForDebuggerOnStart:true` 把 popup
+停在启动前（如先注册 `addInitScript` 再放行），会被 chrome-host 抢先放行——这是 Chrome 行为逼出的
+取舍（不 release 则所有 popup 对所有人不可用）；确有「停在启动前」的需求时再评估显式让路机制。
 
 ### 证据边界契约（常驻诊断）
 

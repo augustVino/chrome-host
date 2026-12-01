@@ -2,6 +2,7 @@ use super::*;
 use crate::domain::instance::Instance;
 use crate::domain::page_control::DialogInfo;
 use crate::infrastructure::cdp::page_cdp::{PageCdp, PageCdpFuture};
+use crate::infrastructure::cdp::session::RELEASE_PARKED_METHOD;
 use crate::infrastructure::db::client::init_pool;
 use crate::infrastructure::db::schema::init_schema;
 use futures_util::FutureExt;
@@ -549,6 +550,79 @@ async fn attached_registers_page_tab_and_enables_domains() {
     // worker 等其余 target 零参与
     assert!(!page_enables.contains(&"SES_W"));
     assert_eq!(calls_of(&calls, "Page.enable").len(), 2);
+}
+
+/// 新 session 握手顺序（Chrome 158 启动暂停，见 infrastructure/cdp/session.rs）：
+/// page attach 后**第一条** session 级命令必须是 Runtime.runIfWaitingForDebugger，
+/// 先于对话框盲探测与 Page/DOM/CSS.enable/getFrameTree——挂起的 popup 上这些命令
+/// 会逐个挂到 15s 超时，release 晚于它们就失去了意义。
+#[tokio::test]
+async fn attached_page_session_releases_park_before_enabling() {
+    let (svc, calls, _script, tap) = fake_service();
+    let (watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("TAB_P", "SES_P", "page")).unwrap();
+    eventually("TAB_P 入表", || tab_session(&watched, "TAB_P").is_some()).await;
+    // 等整条 enable 链走完（根帧补登记是链尾）再比顺序
+    eventually("根帧补登记已发出", || {
+        calls_of(&calls, "Page.getFrameTree")
+            .iter()
+            .any(|r| r.session.as_deref() == Some("SES_P"))
+    })
+    .await;
+
+    let idx = |method: &str| {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .position(|r| r.method == method && r.session.as_deref() == Some("SES_P"))
+    };
+    let release = idx(RELEASE_PARKED_METHOD).expect("page session 须发 runIfWaitingForDebugger");
+    for later in [
+        "Page.handleJavaScriptDialog",
+        "Page.enable",
+        "DOM.enable",
+        "CSS.enable",
+        "Target.setAutoAttach",
+        "Page.getFrameTree",
+    ] {
+        let i = idx(later).unwrap_or_else(|| panic!("{later} 应已发出"));
+        assert!(release < i, "runIfWaitingForDebugger 必须先于 {later}");
+    }
+}
+
+/// iframe 会话走同一条链：release 同样首条（对 frame 是 no-op，但顺序不变——
+/// 一条链路一种顺序，不按 target 类型分叉）。
+#[tokio::test]
+async fn attached_iframe_session_releases_park_before_enabling() {
+    let (svc, calls, _script, tap) = fake_service();
+    let (_watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("FRM_F", "SES_F", "iframe")).unwrap();
+    eventually("iframe enable 链走完", || {
+        calls_of(&calls, "Target.setAutoAttach")
+            .iter()
+            .any(|r| r.session.as_deref() == Some("SES_F"))
+    })
+    .await;
+
+    let seq: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.session.as_deref() == Some("SES_F"))
+        .map(|r| r.method.clone())
+        .collect();
+    assert_eq!(
+        seq.first().map(String::as_str),
+        Some(RELEASE_PARKED_METHOD),
+        "iframe 会话首条须为 runIfWaitingForDebugger: {seq:?}"
+    );
 }
 
 /// attach 握手窗口：首条 attachedToTarget 延迟 100ms 到达（真机形态：事件

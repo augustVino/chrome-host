@@ -7,6 +7,7 @@ use crate::application::page_service::snap::reset_sheet_registry;
 use crate::application::page_service::state::{ProfilerState, Watched};
 use crate::domain::page_control::{DialogBuffer, DialogInfo};
 use crate::infrastructure::cdp::page_cdp::{PageCdp, SharedPageConn};
+use crate::infrastructure::cdp::session::release_parked;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -334,7 +335,7 @@ async fn on_attached(watched: &Watched, params: &Value) {
 }
 
 /// per-session 域启用（page 与 iframe attach 共用）：
-/// 对话框盲探测先行（悬挂对话框时唯一不被阻塞的命令）→ Page/DOM/CSS
+/// 启动挂起释放先行 → 对话框盲探测（悬挂对话框时唯一不被阻塞的命令）→ Page/DOM/CSS
 /// enable → session 级 setAutoAttach。`is_page`：仅 page target 记 css_since
 /// （hover 结算窗口起点）并补登记根帧（下载归属）——frame target 不记
 /// （hover 扫描不进 frame，其样式表事件无 tab 可归属）。
@@ -345,6 +346,13 @@ pub(crate) async fn enable_session_domains(
     sid: &str,
     is_page: bool,
 ) {
+    // 握手第一步：解除启动挂起（infrastructure/cdp/session.rs）。必须先于盲探测
+    // 与 Page/DOM/CSS.enable：popup 被挂起时这些命令逐个挂到 15s 超时，串行事件
+    // 泵被拖住分钟级——正是 on_attached「已知边界」描述的病灶之一。frame 会话
+    // 同样下发（no-op，一条链路一种顺序）。
+    if let Err(e) = release_parked(conn.as_ref(), sid).await {
+        tracing::debug!("[page] session {sid} runIfWaitingForDebugger 未生效（忽略）: {e}");
+    }
     // 盲探测必须**先于** enable 发出——对话框悬挂时唯一不被 renderer
     // 阻塞的命令就是 handleJavaScriptDialog（Page/Runtime.enable 等都会挂起
     // 至超时）；若 alert 挂着，先探测 accept 再 enable 才能全部成功。探测
@@ -374,6 +382,8 @@ pub(crate) async fn enable_session_domains(
     // 的 autoAttach 产生（flatten：事件发到父 session，params.sessionId =
     // 新帧会话——on_attached 按 params 处理，天然兼容）。帧会话同样下发，
     // 支持嵌套 iframe。best-effort：失败只缺帧能力，不影响主路径。
+    // （真机矩阵：session 级 autoAttach 本身不触发 Chrome 158 的启动暂停；
+    // 暂停的解除统一由本函数首条的 release 保证。）
     if let Err(e) = cdp_send(
         conn,
         "Target.setAutoAttach",

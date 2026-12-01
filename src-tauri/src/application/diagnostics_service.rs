@@ -25,6 +25,7 @@ use crate::domain::diagnostics::{
 };
 use crate::domain::instance::InstanceStatus;
 use crate::error::AppError;
+use crate::infrastructure::cdp::session::release_parked;
 use crate::infrastructure::cdp::ws::CdpConnection;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
 
@@ -719,7 +720,10 @@ async fn start_session(
     let shared = Arc::new(conn);
     *watched.conn.lock().unwrap() = Some(Arc::clone(&shared));
     // waitForDebuggerOnStart 在 CfT 131 为必填参数（缺省即 -32602 Invalid parameters，
-    // 实测确认）；false = attach 不暂停目标页，符合「只订阅不操作」纪律
+    // 实测确认）。注意 false **并不能**阻止 Chrome 158 对 window.open 弹窗的启动
+    // 暂停（与取值无关，见 infrastructure/cdp/session.rs）——暂停由 enable_session
+    // 首条的 release 解除；本连接仍是「只订阅不操作」，release 是恢复浏览器默认
+    // 行为的例外
     let _: Value = shared
         .send(
             "Target.setAutoAttach",
@@ -739,6 +743,14 @@ async fn enable_session(watched: &Watched, session_id: &str) {
     let Some(shared) = watched.conn.lock().unwrap().clone() else {
         return;
     };
+    // 握手第一步：解除启动挂起（infrastructure/cdp/session.rs）。对 window.open
+    // 弹出的 page 这是「opener 的 window.open 能否返回」的开关；其余 target 为
+    // no-op。「只订阅不操作」的例外：不发则宿主自身把用户页面卡死。
+    if let Err(e) = release_parked(shared.as_ref(), session_id).await {
+        tracing::debug!(
+            "[diagnostics] session {session_id} runIfWaitingForDebugger 未生效（忽略）: {e}"
+        );
+    }
     for method in ["Runtime.enable", "Network.enable", "Log.enable"] {
         if let Err(e) = shared.send::<Value>(method, (), Some(session_id)).await {
             let msg = e.to_string();
@@ -775,6 +787,7 @@ fn is_teardown_error(e: &str) -> bool {
 mod tests {
     use super::*;
     use crate::domain::instance::Instance;
+    use crate::infrastructure::cdp::session::RELEASE_PARKED_METHOD;
     use crate::infrastructure::db::client::init_pool;
     use crate::infrastructure::db::schema::init_schema;
 
@@ -1566,6 +1579,82 @@ mod tests {
                 "setAutoAttach 失败后的退避窗口不得报活采集（conn 须清）"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Chrome 158 启动暂停（infrastructure/cdp/session.rs）：常驻连接 autoAttach 后
+    /// 对每个新 session 必须**先**发 Runtime.runIfWaitingForDebugger 再 enable 各域
+    /// ——否则 window.open 弹出的 page 停在 url=""，opener 的 window.open 永不返回
+    /// （机制见 AGENT-API.md「新 target 握手与 Chrome 启动暂停」）。mock 在 setAutoAttach 成功后推一帧
+    /// attachedToTarget（真机形态：既有/新建 target 逐个 attach），断言 mock 收到的
+    /// (method, sessionId) 序列里 release 带同一 sessionId 且位于三个 enable 之前。
+    #[tokio::test]
+    async fn attached_session_releases_park_before_enabling_domains() {
+        use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+        use axum::routing::get;
+        use axum::Router;
+
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_ws = Arc::clone(&seen);
+        async fn mock_socket(mut socket: WebSocket, seen: Arc<Mutex<Vec<(String, String)>>>) {
+            while let Some(Ok(msg)) = socket.recv().await {
+                let Message::Text(text) = msg else { continue };
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let Some(id) = v.get("id").and_then(|x| x.as_u64()) else { continue };
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+                let sid = v.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+                seen.lock().unwrap().push((method.clone(), sid));
+                let reply = json!({ "id": id, "result": {} });
+                let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                if method == "Target.setAutoAttach" {
+                    let ev = json!({ "method": "Target.attachedToTarget", "params": {
+                        "sessionId": "SES_P",
+                        "targetInfo": { "targetId": "TID_P", "type": "page", "url": "" }
+                    } });
+                    let _ = socket.send(Message::Text(ev.to_string().into())).await;
+                }
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new()
+            .route(
+                "/json/version",
+                get(move || async move {
+                    axum::Json(json!({
+                        "Browser": "Chrome/158.0.0.0",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/ws")
+                    }))
+                }),
+            )
+            .route(
+                "/ws",
+                get(move |ws: WebSocketUpgrade| {
+                    let seen = Arc::clone(&seen_ws);
+                    async move { ws.on_upgrade(move |s| mock_socket(s, seen)) }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (repo, ins) = setup();
+        let svc = DiagnosticsService::new(repo.clone(), "0.9.2".into());
+        svc.spawn(&ins.id, port);
+        // watcher 在 tauri runtime：轮询等 enable 链走完（Log.enable 是链尾）
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if seen.lock().unwrap().iter().any(|(m, s)| m == "Log.enable" && s == "SES_P")
+                || std::time::Instant::now() > deadline
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seq: Vec<(String, String)> = seen.lock().unwrap().clone();
+        let pos = |m: &str| seq.iter().position(|(mm, s)| mm == m && s == "SES_P");
+        let release = pos(RELEASE_PARKED_METHOD).expect("新 session 须发 runIfWaitingForDebugger");
+        for later in ["Runtime.enable", "Network.enable", "Log.enable"] {
+            let i = pos(later).unwrap_or_else(|| panic!("{later} 应已发出: {seq:?}"));
+            assert!(release < i, "runIfWaitingForDebugger 必须先于 {later}: {seq:?}");
         }
     }
 }

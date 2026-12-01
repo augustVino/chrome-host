@@ -333,7 +333,9 @@ impl PageService {
         let (tx, rx) = mpsc::unbounded_channel();
         let conn = (self.connector)(port, tx).await?;
         // waitForDebuggerOnStart 在 CfT 131 为必填（缺省 -32602，真机实测）；
-        // false = attach 不暂停目标页（与 diagnostics 同款 autoAttach 形态）
+        // 注意 false **并不能**阻止 Chrome 158 对 window.open 弹窗的启动暂停（与取值
+        // 无关，见 infrastructure/cdp/session.rs）——暂停由 on_attached →
+        // enable_session_domains 首条的 release 解除
         cdp_send(
             &conn,
             "Target.setAutoAttach",
