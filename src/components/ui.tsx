@@ -235,7 +235,10 @@ export function Seg<T extends string>({
     });
     first.current = false;
   }, []);
-  useLayoutEffect(move, [value, move, options]);
+  // options 通常是 JSX 内联字面量（每次渲染新引用）：压成原始值签名再进依赖。
+  // 否则 effect 每次渲染都触发 → 每次都新建 tween；窗口隐藏（rAF 暂停）时 tween 只积压不消化
+  const optSig = options.map(([v, label]) => `${v}\u0000${label}`).join('\u0001');
+  useLayoutEffect(move, [value, move, optSig]);
   useEffect(() => {
     // 字体加载完成后宽度会变化，重新对齐
     document.fonts?.ready.then(() => {
