@@ -481,15 +481,25 @@ async fn supervise(shared: Arc<Shared>, notify: Arc<Notify>, on_event: EventSink
                         child = None;
                         kill_tracked(&shared); // 清 pgid/pipe 登记
                         let tail = take_stderr_tail(&shared);
-                        let err = if tail.is_empty() {
+                        let stale = tail.contains(STALE_SIGNATURE);
+                        let mut err = if tail.is_empty() {
                             format!("ssh 进程退出（目标 {}）", desired.target)
                         } else {
-                            tail.clone()
+                            tail
                         };
-                        set_state(&shared, &on_event, "reconnecting", None, Some(err), true);
-                        if tail.contains(STALE_SIGNATURE) {
-                            remote_stale_cleanup(&desired.target);
+                        if stale {
+                            match stale_self_heal(&desired.target) {
+                                StaleHeal::MuxCancelled => {
+                                    // 本机复用主连接已受理撤销：端口应已释放，退避清零尽快重连
+                                    err = format!("{err}；已请本机复用主连接撤销残留转发");
+                                    backoff_idx = 0;
+                                }
+                                StaleHeal::Remote(out) => {
+                                    err = format!("{err}；端口占用自愈：{out}");
+                                }
+                            }
                         }
+                        set_state(&shared, &on_event, "reconnecting", None, Some(err), true);
                         backoff_sleep(&notify, BACKOFF_SECS[backoff_idx]).await;
                         backoff_idx = (backoff_idx + 1).min(BACKOFF_SECS.len() - 1);
                         last_gen = 0; // 退避后强制重生
@@ -726,14 +736,71 @@ fn alive(pid: u32) -> bool {
     }
 }
 
-/// stale listener 自愈（仅 bind 失败特征触发）：
+/// 端口占用自愈结果（bind 失败时）
+enum StaleHeal {
+    /// 本机复用主连接已受理撤销请求：端口应已释放，可尽快重连
+    MuxCancelled,
+    /// 已走远端兜底，结果见文案；端口未必释放，按退避重试
+    Remote(String),
+}
+
+/// 端口占用自愈，按侵入性从低到高：
+/// ① 本机复用主连接撤销残留转发——最常见的占用来源就在本机：≤0.9.2 的隧道经用户
+///    ControlMaster 申请转发，升级为独占连接后该监听仍挂在主连接上（主连接不退出就不释放）。
+///    `ssh -O cancel` 让主连接自己撤掉它，不影响任何会话（真机验证：执行后 30s 内 connected）。
+/// ② 远端杀 stale sshd（兜底）：客户端非正常死亡后远端残留的监听。注意非 root 下
+///    `ss -tlnp` 看不到 sshd 的 pid（/proc/<pid>/fd 对同用户亦 DENIED，真机验证），此路通常
+///    定位不到；残留监听会随 TCP keepalive 在约 2h 内自行释放。
+fn stale_self_heal(target: &str) -> StaleHeal {
+    tracing::warn!("[tunnel] 检测到远端端口占用（bind 失败），尝试自愈: {target}");
+    let out = std::process::Command::new("ssh")
+        .args(mux_cancel_args(target))
+        .output();
+    if let Ok(o) = out {
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        if mux_cancel_accepted(o.status.success(), &stderr) {
+            tracing::info!("[tunnel] 本机复用主连接已受理撤销 {FORWARD_SPEC} 的请求");
+            return StaleHeal::MuxCancelled;
+        }
+        tracing::info!(
+            "[tunnel] 本机复用主连接无该转发或撤销未受理: {}",
+            stderr.trim()
+        );
+    }
+    StaleHeal::Remote(remote_stale_cleanup(target))
+}
+
+/// `ssh -O cancel` 是否被复用主连接受理。退出码不可信：主连接未持有该转发时 ssh 仍以 0 退出，
+/// 只在 stderr 打 "forwarding request failed: port not forwarded"（真机验证）——必须看 stderr。
+/// 只看退出码会把「没撤成」误判成功：不再走远端兜底，且 health 谎报已撤销。
+fn mux_cancel_accepted(success: bool, stderr: &str) -> bool {
+    success && !stderr.contains("request failed")
+}
+
+/// `ssh -O cancel` 参数。不带 -F：必须走用户默认配置才能连上其 ControlPath 的复用主连接
+/// （净化配置只用于隧道自身的独占连接）
+fn mux_cancel_args(target: &str) -> Vec<String> {
+    vec![
+        "-O".into(),
+        "cancel".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=10".into(),
+        "-R".into(),
+        FORWARD_SPEC.into(),
+        target.into(),
+    ]
+}
+
+/// 兜底路径（仅 bind 失败特征触发）：
 /// 经一次性 ssh 会话在远端定位占用 17890 的进程，**确证为 sshd 才杀**，
 /// 否则不乱动（占用者可能是目标机上的真实服务）。不引入常驻远端组件。
-fn remote_stale_cleanup(target: &str) {
+/// 返回结果文案（供 health 展示）
+fn remote_stale_cleanup(target: &str) -> String {
     let script = "pid=$(ss -tlnp 2>/dev/null | grep ':17890 ' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2); \
                   if [ -n \"$pid\" ] && [ \"$(ps -p \"$pid\" -o comm= 2>/dev/null)\" = \"sshd\" ]; then \
                   kill \"$pid\" && echo KILLED $pid; else echo NOOP; fi";
-    tracing::warn!("[tunnel] 检测到远端端口占用（bind 失败），尝试自愈清理 stale sshd: {target}");
     let out = std::process::Command::new("ssh")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
         .arg(target)
@@ -741,18 +808,24 @@ fn remote_stale_cleanup(target: &str) {
         .output();
     match out {
         Ok(o) if o.status.success() => {
-            tracing::info!(
-                "[tunnel] 远端自愈结果: {}",
-                String::from_utf8_lossy(&o.stdout).trim()
-            );
+            let res = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            tracing::info!("[tunnel] 远端自愈结果: {res}");
+            if res.starts_with("KILLED") {
+                format!("远端已清理残留 sshd（{res}）")
+            } else {
+                "远端未定位到占用进程（非 root 看不到 sshd 的 pid；残留监听通常 ≤2h 自行释放）"
+                    .into()
+            }
         }
         Ok(o) => {
-            tracing::warn!(
-                "[tunnel] 远端自愈失败: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
+            let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            tracing::warn!("[tunnel] 远端自愈失败: {e}");
+            format!("远端会话失败：{e}")
         }
-        Err(e) => tracing::warn!("[tunnel] 远端自愈会话建立失败: {e}"),
+        Err(e) => {
+            tracing::warn!("[tunnel] 远端自愈会话建立失败: {e}");
+            format!("远端会话建立失败：{e}")
+        }
     }
 }
 
@@ -807,6 +880,49 @@ fn set_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 真机观察（OpenSSH_10.0 客户端）：主连接未持有该转发 → exit 0 + "port not forwarded"；
+    /// 本机无复用主连接 → exit 255。只看退出码会把「没撤成」误判成功。
+    #[test]
+    fn mux_cancel_acceptance_reads_stderr_not_exit_code() {
+        assert!(mux_cancel_accepted(true, ""), "exit 0 且无报错 = 已受理");
+        assert!(
+            !mux_cancel_accepted(
+                true,
+                "mux_client_forward: forwarding request failed: port not forwarded\nmuxclient: master cancel forward request failed"
+            ),
+            "主连接未持有该转发：exit 0 但未受理"
+        );
+        assert!(
+            !mux_cancel_accepted(
+                false,
+                "Control socket connect(/nonexistent/cm-x): No such file or directory"
+            ),
+            "本机无复用主连接：exit 255"
+        );
+    }
+
+    #[test]
+    fn mux_cancel_args_shape() {
+        let args = mux_cancel_args("user@example.com");
+        assert_eq!(args[0], "-O");
+        assert_eq!(args[1], "cancel", "必须是控制命令，不得开新会话");
+        let r = args.iter().position(|a| a == "-R").unwrap();
+        assert_eq!(
+            args[r + 1],
+            FORWARD_SPEC,
+            "撤销的必须是隧道自己的转发规格（防漂移）"
+        );
+        assert_eq!(args.last().unwrap(), "user@example.com", "target 恒为末位");
+        // 与隧道独占连接相反：撤销命令必须走用户默认配置去连其 ControlPath 的复用主连接
+        assert!(!args.iter().any(|a| a == "-F"), "撤销命令不得使用净化配置");
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("ControlMaster") || a.contains("ControlPath")),
+            "撤销命令不得关闭连接复用"
+        );
+    }
 
     #[test]
     fn ssh_args_shape() {
