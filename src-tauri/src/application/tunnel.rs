@@ -37,10 +37,20 @@ pub const FORWARD_SPEC: &str = "17890:127.0.0.1:17891";
 /// ② 别名/HostName/IdentityFile/ProxyJump 解析完整保留，目标仍可写 "user@example.com"。
 /// 注意不能用 ClearAllForwardings：它连命令行 -R 一并清除（真机实测），
 /// 隧道会零转发却零报错地"假活"。
+///
+/// `-o ControlMaster=no -o ControlPath=none`：隧道独占一条连接。用户 ~/.ssh/config 常配
+/// `ControlMaster auto`（净化配置原样保留）：本机已有到目标的复用主连接时，本进程退化为
+/// mux client——`ssh -N -R` 经主连接申请完转发后立即 exit 0 且无任何 stderr，与下方
+/// 「子进程存活 >20s 即 established」的判活推理冲突，监督器会每 30s 误判重连一次
+/// （真机实测 2 天 5,700+ 次）。命令行 -o 优先级高于 -F 配置，显式关闭后判活推理重新成立。
 pub const SSH_OPTIONS: &[&str] = &[
     "-N",
     "-o",
     "ExitOnForwardFailure=yes",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPath=none",
     "-o",
     "BatchMode=yes",
     "-o",
@@ -826,6 +836,16 @@ mod tests {
         ] {
             assert!(args.contains(&opt.to_string()), "缺少 -o {opt}");
         }
+        // 隧道必须独占连接：用户 config 的 ControlMaster=auto 会让本进程退化为 mux client，
+        // `ssh -N -R` 申请完转发立即 exit 0（无 stderr），监督器据「进程退出」误判失败并无限重连
+        assert!(
+            args.contains(&"ControlMaster=no".to_string()),
+            "隧道 ssh 必须关闭 ControlMaster"
+        );
+        assert!(
+            args.contains(&"ControlPath=none".to_string()),
+            "隧道 ssh 必须禁用 ControlPath"
+        );
 
         // 净化配置：-F 位于参数首部，路径原样透传
         let with_cfg = build_ssh_args("t", Some(std::path::Path::new("/tmp/ssh-tunnel-config")));
