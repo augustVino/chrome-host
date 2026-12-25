@@ -4,16 +4,18 @@
 //! - 定位顺序：Settings.chromePath 覆盖 → 平台默认安装路径 → `which` 兜底。
 //!   覆盖路径存在即为准：不做"覆盖失效则回退探测"——用户显式指定却静默换一个
 //!   二进制，会让"我明明配了 X"的排查无从下手，宁可报错并指出具体路径。
-//! - 版本探测不阻断：`--version` 执行失败只让 version 为空，定位结果照常可用
-//!   （chrome 的主二进制在部分 Linux 发行版上是转发脚本，执行环境差异大）。
+//! - 版本探测不阻断：探测失败只让 version 为空，定位结果照常可用
+//!   （非 Windows 执行 `--version`；Windows 读 exe 文件版本资源，不执行 Chrome，
+//!   兼容脚本式转发二进制的 Linux 发行版与旧版 Chrome）。
 //! - 状态与启动同源：`status()` 直接复用 `locate()`，避免"设置页显示就绪但
 //!   启动报未找到"两套判定漂移。
 //! - `locate()` 无缓存（启动路径，实时性要求高且频率低）；`status()` 有 10s TTL
-//!   缓存（设置页/AgentApiPage 5s 轮询 + health + CLI status 共用，每次 fork
-//!   `--version` 的代价被轮询放大），Chrome 被卸载/升级后 ≤10s 内反映。
+//!   缓存（设置页/AgentApiPage 5s 轮询 + health + CLI status 共用，每次版本探测的
+//!   代价被轮询放大），Chrome 被卸载/升级后 ≤10s 内反映。
 //!   override_path 启动期一次读取、改动需重启，缓存不影响其时效
 
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -113,11 +115,21 @@ pub fn default_candidates() -> Vec<PathBuf> {
     }
 }
 
+/// `which` 兜底：按序尝试命令名，全部失败即 None（不报错——探测是尽力而为）。
+/// Windows 没有 `which`，但 Git/MSYS 等可能把 `which.exe` 放进 PATH：
+/// GUI 进程执行控制台程序会新建控制台窗口，且 Chrome 也不在 PATH，直接返回 None。
+#[cfg(target_os = "windows")]
+pub fn which_lookup() -> Option<PathBuf> {
+    None
+}
+
 /// `which` 兜底：按序尝试命令名，全部失败即 None（不报错——探测是尽力而为）
+#[cfg(not(target_os = "windows"))]
 pub fn which_lookup() -> Option<PathBuf> {
     which_bin("google-chrome").or_else(|| which_bin("google-chrome-stable"))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn which_bin(name: &str) -> Option<PathBuf> {
     let output = Command::new("which").arg(name).output().ok()?;
     if !output.status.success() {
@@ -211,10 +223,26 @@ impl ChromeLocator {
     }
 }
 
-/// `<binary> --version` 首行解析四段版本号（如 "Google Chrome 142.0.7444.60" → "142.0.7444.60"）。
+/// 非 Windows：`<binary> --version` 首行解析四段版本号（如 "Google Chrome 142.0.7444.60" → "142.0.7444.60"）。
 /// 执行失败 / 输出无匹配 → None（不阻断：版本是展示信息，不是启动前提）
+#[cfg(not(target_os = "windows"))]
 pub fn read_version(binary: &Path) -> Option<String> {
     let output = Command::new(binary).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_version_line(String::from_utf8_lossy(&output.stdout).lines().next()?).map(String::from)
+}
+
+/// Windows 版 Chrome 157 之前不处理 --version，会真正启动浏览器且不退出，
+/// 因此读 exe 的版本资源，不执行它。
+#[cfg(target_os = "windows")]
+pub fn read_version(binary: &Path) -> Option<String> {
+    let script = format!(
+        "(Get-Item -LiteralPath {}).VersionInfo.ProductVersion",
+        crate::infrastructure::platform::win32::ps_quote(&binary.to_string_lossy())
+    );
+    let output = crate::infrastructure::platform::win32::powershell(&script).ok()?;
     if !output.status.success() {
         return None;
     }

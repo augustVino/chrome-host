@@ -4,6 +4,9 @@
 
 mod autostart;
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod win32;
+
 #[cfg_attr(debug_assertions, allow(unused_imports))] // 仅 release 由 main.rs 使用
 pub use autostart::heal_stale_plist;
 
@@ -44,9 +47,7 @@ end tell"#
     {
         // WScript.Shell AppActivate 按 pid 激活：系统自带组件，无需额外依赖
         let script = format!("(New-Object -ComObject WScript.Shell).AppActivate({pid})");
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .output()?;
+        let output = win32::powershell(&script)?;
         if !output.status.success() {
             return Err(AppError::internal("唤出窗口失败（AppActivate）"));
         }
@@ -110,18 +111,17 @@ pub fn scan_pid_by_profile(profile_dir: &Path) -> Option<u32> {
 /// 过滤特征与 unix 版一致（含 profile_dir + remote-debugging-port，排除 --type= 的子进程）。
 #[cfg(target_os = "windows")]
 pub fn scan_pid_by_profile(profile_dir: &Path) -> Option<u32> {
-    let needle = profile_dir.to_string_lossy().replace('\\', "\\\\");
+    let needle = win32::ps_quote(&profile_dir.to_string_lossy());
     let script = format!(
         "Get-CimInstance Win32_Process -Filter \"Name like '%Chrome%'\" | \
-         Where-Object {{ $_.CommandLine -like '*{needle}*' -and $_.CommandLine -like '*remote-debugging-port*' \
-         -and $_.CommandLine -notlike '*--type=*' }} | Select-Object -First 1 -ExpandProperty ProcessId"
+         Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains({needle}) \
+         -and $_.CommandLine.Contains('remote-debugging-port') \
+         -and -not $_.CommandLine.Contains('--type=') }} | \
+         Select-Object -First 1 -ExpandProperty ProcessId"
     );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output()
-        .ok()?;
+    let output = win32::powershell(&script).ok()?;
     if !output.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&output.stdout).trim().parse::<u32>().ok()
+    std::str::from_utf8(&output.stdout).ok()?.trim().parse().ok()
 }

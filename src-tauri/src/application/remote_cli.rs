@@ -489,6 +489,8 @@ async fn run_remote(
     let config = refresh_tunnel_config(Some(data_dir));
     let args = ssh_command_args(target, config.as_deref(), script);
     let mut cmd = tokio::process::Command::new("ssh");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(crate::infrastructure::platform::win32::CREATE_NO_WINDOW);
     cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

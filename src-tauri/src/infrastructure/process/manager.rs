@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::AppError;
+#[cfg(target_os = "windows")]
+use crate::infrastructure::platform::win32;
 
 /// 启动规格：调用方（InstanceService）组装，ProcessManager 只负责进程语义。
 #[derive(Debug, Clone)]
@@ -261,7 +263,7 @@ fn terminate_platform(pid: u32) -> Result<(), AppError> {
 
 #[cfg(target_os = "windows")]
 fn terminate_platform(pid: u32) -> Result<(), AppError> {
-    let status = std::process::Command::new("taskkill")
+    let status = win32::hidden_command("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .status()?;
     if !status.success() {
@@ -293,20 +295,13 @@ fn is_alive_platform(pid: u32, profile_dir: &Path) -> Result<bool, AppError> {
 
 #[cfg(target_os = "windows")]
 fn is_alive_platform(pid: u32, profile_dir: &Path) -> Result<bool, AppError> {
-    let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").CommandLine"
-            ),
-        ])
-        .output()?;
-    if !output.status.success() {
-        return Ok(false);
-    }
-    let command = String::from_utf8_lossy(&output.stdout);
-    Ok(command.contains(profile_dir.to_string_lossy().as_ref()))
+    let script = format!(
+        "$c = (Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine; \
+         if ($c -and $c.Contains({})) {{ 'HIT' }}",
+        win32::ps_quote(&profile_dir.to_string_lossy())
+    );
+    let output = win32::powershell(&script)?;
+    Ok(output.status.success() && output.stdout.trim_ascii() == b"HIT")
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]

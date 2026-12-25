@@ -9,8 +9,8 @@ use serde_json::json;
 use super::server::ApiState;
 
 /// GET /api/v1/kernel/status
-/// status() 含 fork（`--version`）与 fs stat，经 spawn_blocking 移出 tokio worker；
-/// locator 内部 10s TTL 缓存，轮询场景不会反复 fork
+/// status() 含外部探测（非 Windows 执行 `--version`；Windows 读 exe 文件版本资源）与 fs stat，
+/// 经 spawn_blocking 移出 tokio worker；locator 内部 10s TTL 缓存，轮询场景不会反复探测
 pub async fn status(State(state): State<ApiState>) -> Json<serde_json::Value> {
     let chrome = state.chrome.clone();
     let status = tokio::task::spawn_blocking(move || chrome.status()).await;
