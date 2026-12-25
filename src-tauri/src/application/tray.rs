@@ -10,6 +10,8 @@ use std::time::Duration;
 use tauri::menu::{MenuBuilder, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition};
+#[cfg(target_os = "windows")]
+use tauri::WebviewWindow;
 use tauri::Listener;
 
 use crate::application::environment_service::EnvironmentService;
@@ -35,6 +37,34 @@ static REBUILD_RUNNING: AtomicBool = AtomicBool::new(false);
 /// Popover 上次上报的内容高度（显示前预设窗口尺寸，减少弹出后的跳变）
 static LAST_POPOVER_HEIGHT: std::sync::Mutex<f64> = std::sync::Mutex::new(540.0);
 
+/// Windows：popover 因失焦自动隐藏的时刻。点击托盘图标收起时，按下先触发失焦隐藏、
+/// 松开才到达托盘 Click(Up)；toggle_popover 在短窗口内收到点击视为「收起」而非重新打开。
+#[cfg(target_os = "windows")]
+static POPOVER_HIDDEN_AT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+/// Windows：本次左键按下的时刻（区分「本次按下收起」与「刚隐藏又点击」）
+#[cfg(target_os = "windows")]
+static POPOVER_PRESS_AT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+#[cfg(target_os = "windows")]
+const POPOVER_TOGGLE_GRACE: Duration = Duration::from_millis(300);
+
+/// 记录 popover 因失焦自动隐藏（main.rs 失焦回调调用，仅 Windows）。
+#[cfg(target_os = "windows")]
+pub fn record_popover_hidden() {
+    if let Ok(mut at) = POPOVER_HIDDEN_AT.lock() {
+        *at = Some(std::time::Instant::now());
+    }
+}
+
+/// 记录托盘图标左键按下（仅 Windows）：长按后松开也按本次按下收起。
+#[cfg(target_os = "windows")]
+pub fn record_popover_press() {
+    if let Ok(mut at) = POPOVER_PRESS_AT.lock() {
+        *at = Some(std::time::Instant::now());
+    }
+}
+
 /// 启动时构建托盘 + 注册事件桥。幂等保护：仅允许调用一次（main.rs setup 顺序保证）。
 pub fn init(app: &AppHandle) -> Result<(), AppError> {
     // 数据就绪后首建菜单（init 在 reconcile_all 之后调用）
@@ -48,17 +78,25 @@ pub fn init(app: &AppHandle) -> Result<(), AppError> {
             let id = event.id().as_ref().to_string();
             dispatch_menu_action(app, &id);
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Down,
+                ..
+            } => {
+                #[cfg(target_os = "windows")]
+                record_popover_press();
+            }
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
+            } => {
                 if let Err(e) = toggle_popover(tray.app_handle()) {
                     tracing::warn!("托盘点击处理失败: {e}");
                 }
             }
+            _ => {}
         })
         .build(app)
         .map_err(|e| AppError::internal(format!("托盘构建失败: {e}")))?;
@@ -105,7 +143,13 @@ pub fn init(app: &AppHandle) -> Result<(), AppError> {
             return; // 高度未变，跳过重复 set_size
         }
         match pop.set_size(LogicalSize::new(380.0, clamped)) {
-            Ok(()) => tracing::info!("popover 高度自适应: {:.0} → {:.0}", current.height, clamped),
+            Ok(()) => {
+                tracing::info!("popover 高度自适应: {:.0} → {:.0}", current.height, clamped);
+                #[cfg(target_os = "windows")]
+                if pop.is_visible().unwrap_or(false) {
+                    position_popover_windows(&handle, &pop);
+                }
+            }
             Err(e) => tracing::warn!("popover 高度调整失败: {e}"),
         }
     });
@@ -181,32 +225,130 @@ fn toggle_popover(app: &AppHandle) -> Result<(), AppError> {
         let _ = pop.set_size(LogicalSize::new(380.0, last));
     }
     // 定位：水平居中于托盘图标、顶部贴图标下缘，左右 clamp 留 8px 边距
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        if let Ok(Some(rect)) = tray.rect() {
-            let size = pop.outer_size().unwrap_or(tauri::PhysicalSize::new(380, 540));
-            // tray rect 可能是 Physical 或 Logical，统一换算成物理坐标
-            let scale = pop.scale_factor().unwrap_or(1.0) as f64;
-            let (rx, ry, rw, rh) = match (rect.position, rect.size) {
-                (tauri::Position::Physical(p), tauri::Size::Physical(s)) => {
-                    (p.x as f64, p.y as f64, s.width as f64, s.height as f64)
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(tray) = app.tray_by_id(TRAY_ID) {
+            if let Ok(Some(rect)) = tray.rect() {
+                let size = pop.outer_size().unwrap_or(tauri::PhysicalSize::new(380, 540));
+                // tray rect 可能是 Physical 或 Logical，统一换算成物理坐标
+                let scale = pop.scale_factor().unwrap_or(1.0) as f64;
+                let (rx, ry, rw, rh) = match (rect.position, rect.size) {
+                    (tauri::Position::Physical(p), tauri::Size::Physical(s)) => {
+                        (p.x as f64, p.y as f64, s.width as f64, s.height as f64)
+                    }
+                    (tauri::Position::Logical(p), tauri::Size::Logical(s)) => {
+                        (p.x * scale, p.y * scale, s.width * scale, s.height * scale)
+                    }
+                    _ => return Ok(()), // 混合坐标系不出现在实际平台，保守不定位
+                };
+                let mut x = rx + (rw - size.width as f64) / 2.0;
+                let y = ry + rh + 6.0;
+                if let Ok(Some(monitor)) = pop.current_monitor() {
+                    let mw = monitor.size().width as f64;
+                    x = x.clamp(8.0, (mw - size.width as f64 - 8.0).max(8.0));
                 }
-                (tauri::Position::Logical(p), tauri::Size::Logical(s)) => {
-                    (p.x * scale, p.y * scale, s.width * scale, s.height * scale)
-                }
-                _ => return Ok(()), // 混合坐标系不出现在实际平台，保守不定位
-            };
-            let mut x = rx + (rw - size.width as f64) / 2.0;
-            let y = ry + rh + 6.0;
-            if let Ok(Some(monitor)) = pop.current_monitor() {
-                let mw = monitor.size().width as f64;
-                x = x.clamp(8.0, (mw - size.width as f64 - 8.0).max(8.0));
+                let _ = pop.set_position(PhysicalPosition::new(x as i32, y as i32));
             }
-            let _ = pop.set_position(PhysicalPosition::new(x as i32, y as i32));
         }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // 失焦刚隐藏又收到点击（按下先失焦、松开才 Click(Up)）：视为收起，不再打开。
+        // 用按下时刻判断：无论按住多久，只要隐藏发生在本次按下附近，都算本次点击收起
+        if let Ok(mut at) = POPOVER_HIDDEN_AT.lock() {
+            let hidden = at.take();
+            let press = POPOVER_PRESS_AT.lock().ok().and_then(|mut p| p.take());
+            if let Some(t) = hidden {
+                let pressed_during = press
+                    .is_some_and(|p| t + Duration::from_millis(100) >= p);
+                if pressed_during || t.elapsed() < POPOVER_TOGGLE_GRACE {
+                    return Ok(());
+                }
+            }
+        }
+        position_popover_windows(app, &pop);
     }
     let _ = pop.show();
     let _ = pop.set_focus();
     Ok(())
+}
+
+/// Popover 物理坐标计算（纯函数，便于跨平台单测）：
+/// 图标在工作区下半部则向上弹，否则向下弹，最后夹到工作区内。
+/// 参数均为物理像素：tray / work = (x, y, w, h)，size = (w, h)。
+#[cfg(any(target_os = "windows", test))]
+fn popover_origin(
+    tray: (f64, f64, f64, f64),
+    size: (f64, f64),
+    work: (f64, f64, f64, f64),
+) -> (f64, f64) {
+    const GAP: f64 = 6.0;
+    const MARGIN: f64 = 8.0;
+    let (tx, ty, tw, th) = tray;
+    let (w, h) = size;
+    let (wx, wy, ww, wh) = work;
+    let x = tx + (tw - w) / 2.0;
+    let y = if ty + th / 2.0 > wy + wh / 2.0 {
+        ty - h - GAP
+    } else {
+        ty + th + GAP
+    };
+    let fit = |v: f64, lo: f64, len: f64, s: f64| v.min(lo + len - s - MARGIN).max(lo + MARGIN);
+    (fit(x, wx, ww, w), fit(y, wy, wh, h))
+}
+
+/// Windows popover 定位：按托盘所在显示器工作区弹在图标上方/下方并夹在工作区内。
+/// Windows 托盘 rect 来自 tray-icon，为物理像素（Logical 仅作兜底）。
+#[cfg(target_os = "windows")]
+fn position_popover_windows(app: &AppHandle, pop: &WebviewWindow) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let Ok(Some(rect)) = tray.rect() else {
+        return;
+    };
+    let fallback_scale = pop.scale_factor().unwrap_or(1.0) as f64;
+    let (tx, ty, tw, th) = match (rect.position, rect.size) {
+        (tauri::Position::Physical(p), tauri::Size::Physical(s)) => {
+            (p.x as f64, p.y as f64, s.width as f64, s.height as f64)
+        }
+        (tauri::Position::Logical(p), tauri::Size::Logical(s)) => (
+            p.x * fallback_scale,
+            p.y * fallback_scale,
+            s.width * fallback_scale,
+            s.height * fallback_scale,
+        ),
+        _ => return,
+    };
+    let cx = tx + tw / 2.0;
+    let cy = ty + th / 2.0;
+    let monitor = app
+        .monitor_from_point(cx, cy)
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let area = monitor.work_area();
+    let work = (
+        area.position.x as f64,
+        area.position.y as f64,
+        area.size.width as f64,
+        area.size.height as f64,
+    );
+    // 窗口当前物理尺寸是在原屏幕缩放下得到的；移到目标屏后系统会按目标屏缩放调整物理尺寸，
+    // 先换回逻辑尺寸再乘目标屏 scale_factor，否则跨不同 DPI 屏会按错误高度夹紧而越界
+    let target_scale = monitor.scale_factor();
+    let target_scale = if target_scale > 0.0 { target_scale } else { fallback_scale };
+    let base_scale = if fallback_scale > 0.0 { fallback_scale } else { 1.0 };
+    let (lw, lh) = pop
+        .outer_size()
+        .map(|s| (s.width as f64 / base_scale, s.height as f64 / base_scale))
+        .unwrap_or((380.0, 540.0));
+    let size = (lw * target_scale, lh * target_scale);
+    let (x, y) = popover_origin((tx, ty, tw, th), size, work);
+    let _ = pop.set_position(PhysicalPosition::new(x as i32, y as i32));
 }
 
 /// 防抖调度：事件只递增代数；worker 起来后固定等 500ms 再重建一次（固定延迟，非 trailing-edge），
@@ -298,4 +440,57 @@ pub async fn rebuild_menu(app: &AppHandle) -> Result<(), AppError> {
             .map_err(|e| AppError::internal(format!("托盘菜单替换失败: {e}")))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::popover_origin;
+
+    const WORK: (f64, f64, f64, f64) = (0.0, 0.0, 1920.0, 1040.0);
+
+    #[test]
+    fn pops_up_when_tray_at_bottom() {
+        // 底部任务栏图标（位于工作区下方）：向上弹；结果需夹在工作区内（不再越界）
+        let (_, y) = popover_origin((900.0, 1050.0, 24.0, 24.0), (380.0, 540.0), WORK);
+        assert_eq!(y, 1040.0 - 540.0 - 8.0);
+    }
+
+    #[test]
+    fn pops_up_above_tray_within_work_area() {
+        // 工作区足够高时，直接贴在图标上方（间隔 6）
+        let work = (0.0, 0.0, 1920.0, 1080.0);
+        let (_, y) = popover_origin((900.0, 1050.0, 24.0, 24.0), (380.0, 540.0), work);
+        assert_eq!(y, 1050.0 - 540.0 - 6.0);
+    }
+
+    #[test]
+    fn pops_down_when_tray_at_top() {
+        let (_, y) = popover_origin((900.0, 4.0, 24.0, 24.0), (380.0, 540.0), WORK);
+        assert_eq!(y, 4.0 + 24.0 + 6.0);
+    }
+
+    #[test]
+    fn clamps_inside_work_area_with_margin() {
+        // 贴左边缘 → x 夹到边距 8；贴右边缘 → 右边留 8
+        let (x, _) = popover_origin((0.0, 1050.0, 24.0, 24.0), (380.0, 540.0), WORK);
+        assert_eq!(x, 8.0);
+        let (x, _) = popover_origin((1900.0, 1050.0, 24.0, 24.0), (380.0, 540.0), WORK);
+        assert_eq!(x, 1920.0 - 380.0 - 8.0);
+    }
+
+    #[test]
+    fn respects_negative_monitor_origin() {
+        // 左侧副屏原点为负：工作区内夹紧不能回到主屏坐标
+        let work = (-1920.0, 0.0, 1920.0, 1040.0);
+        let (x, _) = popover_origin((-1930.0, 1050.0, 24.0, 24.0), (380.0, 540.0), work);
+        assert_eq!(x, -1920.0 + 8.0);
+    }
+
+    #[test]
+    fn oversized_popover_clamps_to_work_area_margin() {
+        // 窗口比工作区高：结果仍落在工作区左上边距（不出现负值溢出）
+        let work = (0.0, 0.0, 1920.0, 300.0);
+        let (_, y) = popover_origin((0.0, 1050.0, 24.0, 24.0), (380.0, 540.0), work);
+        assert_eq!(y, 8.0);
+    }
 }

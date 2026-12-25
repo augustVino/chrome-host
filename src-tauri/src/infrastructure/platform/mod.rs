@@ -4,7 +4,7 @@
 
 mod autostart;
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(crate) mod win32;
 
 #[cfg_attr(debug_assertions, allow(unused_imports))] // 仅 release 由 main.rs 使用
@@ -48,7 +48,11 @@ end tell"#
         // WScript.Shell AppActivate 按 pid 激活：系统自带组件，无需额外依赖
         let script = format!("(New-Object -ComObject WScript.Shell).AppActivate({pid})");
         let output = win32::powershell(&script)?;
-        if !output.status.success() {
+        if !output.status.success()
+            || !String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .eq_ignore_ascii_case("true")
+        {
             return Err(AppError::internal("唤出窗口失败（AppActivate）"));
         }
         Ok(())
@@ -107,21 +111,25 @@ pub fn scan_pid_by_profile(profile_dir: &Path) -> Option<u32> {
     None
 }
 
-/// Windows 同语义实现：PowerShell CIM 查询命令行，
+/// Windows 同语义实现：Toolhelp 进程快照 + 原生命令行查询，
 /// 过滤特征与 unix 版一致（含 profile_dir + remote-debugging-port，排除 --type= 的子进程）。
 #[cfg(target_os = "windows")]
 pub fn scan_pid_by_profile(profile_dir: &Path) -> Option<u32> {
-    let needle = win32::ps_quote(&profile_dir.to_string_lossy());
-    let script = format!(
-        "Get-CimInstance Win32_Process -Filter \"Name like '%Chrome%'\" | \
-         Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains({needle}) \
-         -and $_.CommandLine.Contains('remote-debugging-port') \
-         -and -not $_.CommandLine.Contains('--type=') }} | \
-         Select-Object -First 1 -ExpandProperty ProcessId"
-    );
-    let output = win32::powershell(&script).ok()?;
-    if !output.status.success() {
-        return None;
+    let needle = profile_dir.to_string_lossy();
+    let procs = win32::processes().ok()?;
+    for p in procs {
+        if !p.name.eq_ignore_ascii_case("chrome.exe") {
+            continue;
+        }
+        let Ok(Some(command)) = win32::command_line(p.pid) else {
+            continue; // 已退出 / 无权限的进程跳过，不视为命中
+        };
+        if command.contains(needle.as_ref())
+            && command.contains("remote-debugging-port")
+            && !command.contains("--type=")
+        {
+            return Some(p.pid);
+        }
     }
-    std::str::from_utf8(&output.stdout).ok()?.trim().parse().ok()
+    None
 }

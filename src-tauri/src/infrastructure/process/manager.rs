@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::AppError;
 #[cfg(target_os = "windows")]
+use std::time::Duration;
+#[cfg(target_os = "windows")]
 use crate::infrastructure::platform::win32;
 
 /// 启动规格：调用方（InstanceService）组装，ProcessManager 只负责进程语义。
@@ -263,13 +265,34 @@ fn terminate_platform(pid: u32) -> Result<(), AppError> {
 
 #[cfg(target_os = "windows")]
 fn terminate_platform(pid: u32) -> Result<(), AppError> {
-    let status = win32::hidden_command("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .status()?;
-    if !status.success() {
-        tracing::warn!("[process] taskkill 非零退出（进程可能已退出）: pid={pid}");
+    // 先持有句柄再发关闭请求：避免 pid 复用，也能等到子进程释放 profile 文件
+    let tree = win32::ChromeTree::open(pid)
+        .map_err(|e| AppError::internal(format!("打开进程句柄失败: pid={pid}: {e}")))?;
+    let Some(tree) = tree else {
+        return Ok(()); // 已退出
+    };
+    // 不带 /F：向窗口发送 WM_CLOSE，对应 unix 的 SIGTERM
+    match win32::hidden_command("taskkill")
+        .args(["/PID", &pid.to_string()])
+        .output()
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => tracing::debug!(
+            "[process] taskkill 优雅关闭未成功（无窗口/拒绝/已退出），等待后兜底强杀: pid={pid} exit={:?} stderr={}",
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => tracing::warn!("[process] taskkill 启动失败: pid={pid}: {e}"),
     }
-    Ok(())
+    if tree.wait(Duration::from_secs(3)) {
+        return Ok(());
+    }
+    tracing::warn!("[process] 3s 未退出，强制终止: pid={pid}");
+    tree.kill();
+    if tree.wait(Duration::from_secs(2)) {
+        return Ok(());
+    }
+    Err(AppError::internal(format!("进程未能终止: pid={pid}")))
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]
@@ -295,13 +318,11 @@ fn is_alive_platform(pid: u32, profile_dir: &Path) -> Result<bool, AppError> {
 
 #[cfg(target_os = "windows")]
 fn is_alive_platform(pid: u32, profile_dir: &Path) -> Result<bool, AppError> {
-    let script = format!(
-        "$c = (Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine; \
-         if ($c -and $c.Contains({})) {{ 'HIT' }}",
-        win32::ps_quote(&profile_dir.to_string_lossy())
-    );
-    let output = win32::powershell(&script)?;
-    Ok(output.status.success() && output.stdout.trim_ascii() == b"HIT")
+    match win32::command_line(pid) {
+        Ok(Some(command)) => Ok(command.contains(profile_dir.to_string_lossy().as_ref())),
+        Ok(None) => Ok(false),
+        Err(e) => Err(AppError::internal(format!("进程探活失败: pid={pid}: {e}"))),
+    }
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]

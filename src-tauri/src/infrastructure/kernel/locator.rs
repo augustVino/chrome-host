@@ -235,18 +235,11 @@ pub fn read_version(binary: &Path) -> Option<String> {
 }
 
 /// Windows 版 Chrome 157 之前不处理 --version，会真正启动浏览器且不退出，
-/// 因此读 exe 的版本资源，不执行它。
+/// 因此读 exe 的版本资源（原生 API），不执行它。
 #[cfg(target_os = "windows")]
 pub fn read_version(binary: &Path) -> Option<String> {
-    let script = format!(
-        "(Get-Item -LiteralPath {}).VersionInfo.ProductVersion",
-        crate::infrastructure::platform::win32::ps_quote(&binary.to_string_lossy())
-    );
-    let output = crate::infrastructure::platform::win32::powershell(&script).ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_version_line(String::from_utf8_lossy(&output.stdout).lines().next()?).map(String::from)
+    let raw = crate::infrastructure::platform::win32::file_version(binary)?;
+    parse_version_line(&raw).map(String::from)
 }
 
 /// 从一行文本里取第一个 `\d+\.\d+\.\d+\.\d+`。手写扫描而非 regex：

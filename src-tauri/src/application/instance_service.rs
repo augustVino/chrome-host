@@ -1326,6 +1326,15 @@ impl InstanceService {
                     // 不定，若在任务体内才 begin，stop 注销自己的预登记到任务被调度之间
                     // 计数为空，等待方会直接通过——窗口重现。guard 随任务 move、任务末 drop 注销
                     let inflight = sessions.begin_promote(&id);
+                    // 状态已置 stopped、登记已生效，此时再等 Windows 上 chrome.exe 子进程释放 profile 文件。
+                    // 不放在 reaper 的 on_exit 之前：那会拉长「主进程已退、DB 仍为 running」的窗口，
+                    // 界面轮询对账可能抢先 mark_dead 置 stopped，使退出监听跳过 promote 而静默丢掉登录态保存。
+                    // 回调在独立 reaper 线程上可阻塞；此时主进程句柄尚未释放，pid 不会被复用。
+                    #[cfg(target_os = "windows")]
+                    crate::infrastructure::platform::win32::wait_chrome_children_exit(
+                        pid,
+                        std::time::Duration::from_secs(3),
+                    );
                     let env_id2 = row.environment_id.clone();
                     let id2 = id.clone();
                     tauri::async_runtime::spawn(async move {

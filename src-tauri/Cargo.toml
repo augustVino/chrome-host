@@ -71,3 +71,11 @@ tempfile = "3"
 # 平台限定：进程组/探活（unix）
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# 平台限定：进程查询/等待、版本资源、独占端口（windows）
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security",
+  "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading", "Wdk_System_Threading",
+] }

@@ -45,6 +45,12 @@ pub async fn allocate(start: u16, used: &BTreeSet<u16>) -> Result<u16, AppError>
             continue;
         }
         if is_free(port).await {
+            // Windows：SO_REUSEADDR 探针会漏判通配监听/带 reuseaddr 的占用，
+            // 新端口追加独占绑定复核（只 bind 0.0.0.0，不 listen）
+            #[cfg(target_os = "windows")]
+            if !crate::infrastructure::platform::win32::port_unclaimed(port) {
+                continue;
+            }
             return Ok(port);
         }
     }

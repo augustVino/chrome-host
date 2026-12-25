@@ -339,6 +339,8 @@ fn main() {
                 let pop = popover.clone();
                 popover.on_window_event(move |event| {
                     if let tauri::WindowEvent::Focused(false) = event {
+                        #[cfg(target_os = "windows")]
+                        tray::record_popover_hidden();
                         let _ = pop.hide(); // 失焦自动隐藏
                     }
                 });
