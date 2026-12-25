@@ -1028,6 +1028,7 @@ mod tests {
     }
 
     /// 对账安全边界：特征串命中但进程名非 ssh → 不杀（防 cmdline 撞车误杀）。
+    #[cfg(unix)]
     #[test]
     fn reconcile_skips_non_ssh_process() {
         use std::os::unix::process::CommandExt;

@@ -15,6 +15,16 @@ impl AppPaths {
         self.root.join("manager.db")
     }
 
+    /// 日志目录：`<root>/logs`（Windows release 写文件日志用）
+    pub fn log_dir(&self) -> std::path::PathBuf {
+        self.root.join("logs")
+    }
+
+    /// 日志文件：`<root>/logs/chrome-host.log`（轮转旧文件为 `.log.old`）
+    pub fn log_file(&self) -> std::path::PathBuf {
+        self.log_dir().join("chrome-host.log")
+    }
+
     pub fn environments_root(&self) -> std::path::PathBuf {
         self.root.join("environments")
     }

@@ -440,6 +440,7 @@ mod tests {
         assert_eq!(err.code(), "SESSION_GENERATION_NOT_FOUND");
     }
 
+    #[cfg(unix)]
     #[test]
     fn credential_files_get_0600_mode() {
         use std::os::unix::fs::PermissionsExt;

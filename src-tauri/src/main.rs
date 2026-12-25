@@ -51,7 +51,109 @@ fn startup_self_heal(app: &tauri::AppHandle) {
 #[cfg(debug_assertions)]
 fn startup_self_heal(_app: &tauri::AppHandle) {}
 
+/// Windows release 日志写入器：setup 拿到 app_data_dir 后切到日志文件；
+/// 切文件前（启动最早期）写 stdout。启动时按大小轮转，保留一份 `.log.old`。
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+mod file_log {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Write};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+    #[derive(Clone)]
+    pub struct SharedLog(Arc<Mutex<Sink>>);
+
+    enum Sink {
+        Stdout,
+        File(File),
+    }
+
+    impl SharedLog {
+        pub fn new() -> Self {
+            SharedLog(Arc::new(Mutex::new(Sink::Stdout)))
+        }
+
+        pub fn switch_to_file(&self, path: &Path) -> io::Result<()> {
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            // 轮转失败（文件被占用/权限）不阻断：继续向原文件追加，避免整次运行无日志
+            let _ = rotate_if_needed(path);
+            let file = OpenOptions::new().create(true).append(true).open(path)?;
+            let mut sink = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            *sink = Sink::File(file);
+            Ok(())
+        }
+    }
+
+    fn rotate_if_needed(path: &Path) -> io::Result<()> {
+        let meta = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if meta.len() < MAX_LOG_BYTES {
+            return Ok(());
+        }
+        let old = path.with_extension("log.old");
+        let _ = fs::remove_file(&old);
+        fs::rename(path, &old)
+    }
+
+    impl Write for SharedLog {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut sink = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *sink {
+                Sink::Stdout => io::stdout().write(buf),
+                Sink::File(f) => f.write(buf),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let mut sink = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *sink {
+                Sink::Stdout => io::stdout().flush(),
+                Sink::File(f) => f.flush(),
+            }
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLog {
+        type Writer = SharedLog;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+}
+
 fn main() {
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    let log_writer = {
+        let writer = file_log::SharedLog::new();
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "info".into()),
+            )
+            .with_writer(writer.clone())
+            // 文件日志不写 ANSI 颜色控制码（记事本/编辑器直接可读）
+            .with_ansi(false)
+            .init();
+        writer
+    };
+    // Windows release：setup 早期失败（DB 初始化等）会 panic，stderr 无控制台不可见；写入日志文件
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            tracing::error!("panic: {info}");
+            default_hook(info);
+        }));
+    }
+    #[cfg(not(all(target_os = "windows", not(debug_assertions))))]
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -94,6 +196,12 @@ fn main() {
             // 路径 + 数据库
             let root = handle.path().app_data_dir()?;
             let paths = AppPaths::new(root);
+            // Windows release：日志落盘（启动时轮转，保留一份旧文件）
+            #[cfg(all(target_os = "windows", not(debug_assertions)))]
+            match log_writer.switch_to_file(&paths.log_file()) {
+                Ok(()) => tracing::info!("日志写入 {}", paths.log_file().display()),
+                Err(e) => tracing::warn!("日志文件初始化失败（继续输出到 stdout）: {e}"),
+            }
             let pool: DbPool = infrastructure::db::client::init_pool(&paths.db_file())?;
             infrastructure::db::schema::init_schema(&pool)?;
             // 主机标识（CLI 同机判定依据）：须早于 API 起来落盘，保证 API 能返回 hostId 时文件必已存在。

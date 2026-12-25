@@ -68,8 +68,9 @@ pub fn describe_invalid_path(path: &Path) -> String {
     format!("chromePath 指向的文件不存在：{}", path.display())
 }
 
-/// 平台默认安装路径（不含用户级安装与 snap/flatpak 沙箱路径，
-/// 这类环境由 chromePath 覆盖或 which 兜底承接）。
+/// 平台默认安装路径（不含 snap/flatpak 沙箱路径；
+/// 这类环境由 chromePath 覆盖或 `which` 兜底承接）。
+/// Windows 还读 `%ProgramFiles%`/`%ProgramFiles(x86)%`/`%LOCALAPPDATA%` 与注册表 App Paths。
 /// linux 只认 google-chrome*：chromium 不是 Chrome（扩展/品牌行为有差异），
 /// /snap/bin/chromium 刻意不在列。
 pub fn default_candidates() -> Vec<PathBuf> {
@@ -86,20 +87,26 @@ pub fn default_candidates() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::path::Path;
-        vec![
-            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe").to_path_buf(),
-            Path::new(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe")
-                .to_path_buf(),
-            // Windows 上 which 等价的 where 走 PATH，用户级安装目录通常不在 PATH，
-            // 故补 LOCALAPPDATA 默认位置
-            std::env::var("LOCALAPPDATA")
-                .map(|d| Path::new(&d).join(r"Google\Chrome\Application\chrome.exe"))
-                .unwrap_or_default(),
-        ]
-        .into_iter()
-        .filter(|p| !p.as_os_str().is_empty())
-        .collect()
+        let mut v: Vec<PathBuf> = Vec::new();
+        // Program Files 位置不一定是 C 盘、也可能被改到自定义目录，取环境变量
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(dir) = std::env::var_os(env_key) {
+                v.push(
+                    PathBuf::from(dir)
+                        .join(r"Google\Chrome\Application\chrome.exe"),
+                );
+            }
+        }
+        // 注册表 App Paths：自定义安装位置（先 HKCU 后 HKLM）。
+        // Chromium 的 exe 也叫 chrome.exe 且写同一个键，路径含 chromium 的过滤掉
+        v.extend(
+            crate::infrastructure::platform::win32::registered_chrome_paths()
+                .into_iter()
+                .filter(|p| !p.to_string_lossy().to_lowercase().contains("chromium")),
+        );
+        let mut seen = std::collections::HashSet::new();
+        v.retain(|p| !p.as_os_str().is_empty() && seen.insert(p.clone()));
+        v
     }
     #[cfg(target_os = "linux")]
     {

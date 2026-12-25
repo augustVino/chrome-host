@@ -7451,14 +7451,17 @@ fn validate_upload_file_enforces_host_side_rules() {
     let err = validate_upload_file(&dir.display().to_string()).unwrap_err();
     assert_eq!(err.code(), "PAGE_UPLOAD_PATH_INVALID");
     // 符号链接 → 422（逐组件检查：链接本身存在且指向真实文件，仍拒绝）
-    let real = temp_upload_file("real.txt", b"x");
-    let link = real.parent().unwrap().join("link.txt");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
-    let err = validate_upload_file(&link.display().to_string()).unwrap_err();
-    assert_eq!(
-        (err.code(), err.status()),
-        ("PAGE_UPLOAD_PATH_INVALID", 422)
-    );
+    #[cfg(unix)]
+    {
+        let real = temp_upload_file("real.txt", b"x");
+        let link = real.parent().unwrap().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = validate_upload_file(&link.display().to_string()).unwrap_err();
+        assert_eq!(
+            (err.code(), err.status()),
+            ("PAGE_UPLOAD_PATH_INVALID", 422)
+        );
+    }
     // 超 100MB → 422（稀疏文件，不真写 100MB）
     let big = temp_upload_file("big.bin", b"");
     std::fs::File::options()

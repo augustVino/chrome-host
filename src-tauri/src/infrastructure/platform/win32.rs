@@ -10,7 +10,7 @@ use std::{
     os::windows::ffi::OsStrExt,
     os::windows::io::AsRawSocket,
     os::windows::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
     ptr::null_mut,
     slice,
@@ -22,9 +22,9 @@ use windows_sys::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation},
     Win32::{
         Foundation::{
-            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE,
-            INVALID_HANDLE_VALUE, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
-            UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
+            ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, STATUS_BUFFER_TOO_SMALL,
+            STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Networking::WinSock::{setsockopt, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, SOCKET},
         Storage::FileSystem::{
@@ -34,6 +34,10 @@ use windows_sys::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
                 TH32CS_SNAPPROCESS,
+            },
+            Registry::{
+                RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+                RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY,
             },
             Threading::{
                 OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -393,6 +397,70 @@ pub fn file_version(path: &Path) -> Option<String> {
     }
 }
 
+/// App Paths\chrome.exe 注册表默认值读取（HKCU 优先，其次 HKLM；每处先 64 位视图后 32 位）。
+/// 返回注册表登记的 chrome.exe 路径（可能不存在，交由候选过滤）。
+#[cfg(target_os = "windows")]
+pub fn registered_chrome_paths() -> Vec<PathBuf> {
+    const APP_PATHS: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe";
+    let mut out = Vec::new();
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        if let Some(value) = registry_default_string(hive, APP_PATHS) {
+            let path = PathBuf::from(value);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn registry_default_string(hive: HKEY, subkey: &str) -> Option<String> {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    for wow in [RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY] {
+        // RRF_RT_REG_EXPAND_SZ 不带 RRF_NOEXPAND 不合规（Wine/Win8 实测报错）；
+        // RRF_RT_REG_SZ 已覆盖并自动展开 REG_EXPAND_SZ
+        let flags = RRF_RT_REG_SZ | wow;
+        let mut size: u32 = 0;
+        let rc = unsafe {
+            RegGetValueW(
+                hive,
+                subkey_w.as_ptr(),
+                std::ptr::null(),
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if (rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA) || size == 0 {
+            continue;
+        }
+        let mut buf: Vec<u16> = vec![0; (size as usize).div_ceil(2)];
+        let rc = unsafe {
+            RegGetValueW(
+                hive,
+                subkey_w.as_ptr(),
+                std::ptr::null(),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut size,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            continue;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let value = String::from_utf16_lossy(&buf[..n]);
+        let value = value.trim().trim_matches('"').trim().to_string();
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
+}
+
 /// 端口是否未被任何进程占用：`SO_EXCLUSIVEADDRUSE` 独占绑定 `0.0.0.0:port`。
 /// 只 bind 不 listen（避免触发 Windows 防火墙提示）。
 #[cfg(target_os = "windows")]
@@ -441,5 +509,19 @@ mod tests {
     fn port_zero_is_unclaimed() {
         // 0 号端口由系统分配临时端口，独占绑定必成功
         assert!(port_unclaimed(0));
+    }
+
+    /// 实机有默认安装的 Chrome 时，App Paths 应能读到；未安装则跳过
+    #[test]
+    fn registered_chrome_path_is_readable_when_installed() {
+        let default = Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+        if !default.is_file() {
+            eprintln!("skip: 未安装 Chrome");
+            return;
+        }
+        assert!(
+            !registered_chrome_paths().is_empty(),
+            "已安装 Chrome 时应能读到 App Paths"
+        );
     }
 }
