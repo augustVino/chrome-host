@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "chrome-host"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "chrome-host-cli"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
