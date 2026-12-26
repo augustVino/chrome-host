@@ -10,10 +10,10 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
-rust-version = "1.77.2"
+edition = "2024"
+rust-version = "1.90"
 name = "tauri-build"
-version = "2.6.3"
+version = "2.7.6"
 authors = ["Tauri Programme within The Commons Conservancy"]
 build = false
 exclude = [
@@ -68,10 +68,10 @@ path = "src/lib.rs"
 version = "1"
 
 [dependencies.cargo_toml]
-version = "0.22"
+version = "1.0"
 
 [dependencies.dirs]
-version = "6"
+version = "7"
 
 [dependencies.glob]
 version = "0.3"
@@ -80,14 +80,14 @@ version = "0.3"
 version = "0.5"
 
 [dependencies.json-patch]
-version = "3"
+version = "4"
 
 [dependencies.quote]
 version = "1"
 optional = true
 
 [dependencies.schemars]
-version = "0.8.21"
+version = "0.8.22"
 features = ["preserve_order"]
 
 [dependencies.semver]
@@ -99,12 +99,18 @@ version = "1"
 [dependencies.serde_json]
 version = "1"
 
+[dependencies.static_vcruntime]
+version = "3.0"
+
+[dependencies.strsim]
+version = "0.11"
+
 [dependencies.tauri-codegen]
-version = "2.6.3"
+version = "~2.7.6"
 optional = true
 
 [dependencies.tauri-utils]
-version = "2.9.3"
+version = "~2.10.4"
 features = [
     "build-2",
     "resources",
@@ -115,3 +121,15 @@ version = "0.3"
 
 [dependencies.walkdir]
 version = "2"
+
+[dev-dependencies.serial_test]
+version = "3.5"
+
+[lints.cargo]
+unused_dependencies = "deny"
+
+[lints.clippy]
+assigning_clones = "warn"
+collapsible_if = "allow"
+or_fun_call = "warn"
+redundant_clone = "warn"
