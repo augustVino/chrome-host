@@ -137,43 +137,12 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
             librsvg2-dev patchelf libgtk-3-dev
 
-      # tag 是版本源，仓库内版本号必须与之对齐（chore(release) commit 五处对齐，见 AGENTS.md）。
-      # 此前这里按 tag 改写 tauri.conf.json / package.json / Cargo.toml，但 Cargo.lock 不会同步更新，
-      # 产物自报版本与 lock 脱节；且与「发版不再手动 bump」的注释并存两套模式。改为只校验不改写，
-      # 不一致直接失败——避免 release 产物的版本依赖 CI 时静默改写。
+      # 版本号唯一来源是 chore(release) commit（AGENTS.md 五处对齐），CI 只校验不改写：
+      # 此前按 tag 改写 Cargo.toml 但 Cargo.lock 不会同步，产物自报版本与 lock 脱节。
+      # 校验逻辑见 scripts/verify-version.mjs（本地与 CI 同源，行尾无关，避免 shell 转义差异）。
       - name: Verify version matches tag
         shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          echo "Verifying repo version == $VERSION"
-          node -e "
-            const fs = require('fs');
-            const want = '$VERSION';
-            const files = {
-              'package.json': (s) => JSON.parse(s).version,
-              'src-tauri/tauri.conf.json': (s) => JSON.parse(s).version,
-              'src-tauri/Cargo.toml': (s) => /^version = \"(.*)\"/m.exec(s)?.[1],
-              'crates/cli/Cargo.toml': (s) => /^version = \"(.*)\"/m.exec(s)?.[1],
-            };
-            const bad = Object.entries(files)
-              .map(([f, get]) => [f, get(fs.readFileSync(f, 'utf8'))])
-              .filter(([, v]) => v !== want);
-            if (bad.length) {
-              for (const [f, v] of bad) console.error('::error::' + f + ' version=' + v + ' ≠ tag ' + want);
-              process.exit(1);
-            }
-          "
-          # Cargo.lock 中两个 workspace 包的版本（cargo 默认会静默改写 lock，这里显式兜住）
-          node -e "
-            const lock = require('fs').readFileSync('Cargo.lock', 'utf8');
-            const want = '$VERSION';
-            const re = /\\[\\[package\\]\\]\nname = \"(chrome-host(?:-cli)?)\"\\nversion = \"([^\"]+)\"/g;
-            const seen = new Set();
-            let m, bad = 0;
-            while ((m = re.exec(lock))) { seen.add(m[1]); if (m[2] !== want) { console.error('::error::Cargo.lock ' + m[1] + ' version=' + m[2] + ' ≠ tag ' + want); bad++; } }
-            for (const p of ['chrome-host', 'chrome-host-cli']) if (!seen.has(p)) { console.error('::error::Cargo.lock 缺少 ' + p); bad++; }
-            process.exit(bad ? 1 : 0);
-          "
+        run: node scripts/verify-version.mjs "${GITHUB_REF_NAME#v}"
 
       - name: Install frontend dependencies
         # --frozen-lockfile：release 产物必须可重现，lock 与 package.json 不同步时直接失败而非静默解析新版本
@@ -287,20 +256,12 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      # 版本号由 chore(release) commit 对齐仓库五处（含本文件），tag 仅校验不改写——
-      # CLI 的 --version 经 clap crate_version!() 编译期取自 crates/cli/Cargo.toml，v0.8.2 曾因此自报 0.8.1。
-      # 找不到 version 行则显式失败，避免产物静默带旧版本。
-      - name: Verify CLI version matches tag
+      # 版本号唯一来源是 chore(release) commit（AGENTS.md 五处对齐），CI 只校验不改写：
+      # 此前按 tag 改写 Cargo.toml 但 Cargo.lock 不会同步，产物自报版本与 lock 脱节。
+      # 校验逻辑见 scripts/verify-version.mjs（本地与 CI 同源，行尾无关，避免 shell 转义差异）。
+      - name: Verify version matches tag
         shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          node -e "
-            const fs = require('fs');
-            const f = 'crates/cli/Cargo.toml';
-            const m = /^version = \"(.*)\"/m.exec(fs.readFileSync(f, 'utf8'));
-            if (!m) { console.error('::error::' + f + ' 未找到 version 行'); process.exit(1); }
-            if (m[1] !== '$VERSION') { console.error('::error::' + f + ' version=' + m[1] + ' ≠ tag $VERSION'); process.exit(1); }
-          "
+        run: node scripts/verify-version.mjs "${GITHUB_REF_NAME#v}"
 
       - name: Build CLI
         run: cargo build --release -p chrome-host-cli --target ${{ matrix.target }}
