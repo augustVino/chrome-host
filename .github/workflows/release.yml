@@ -137,8 +137,47 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
             librsvg2-dev patchelf libgtk-3-dev
 
+      # tag 是版本源，仓库内版本号必须与之对齐（chore(release) commit 五处对齐，见 AGENTS.md）。
+      # 此前这里按 tag 改写 tauri.conf.json / package.json / Cargo.toml，但 Cargo.lock 不会同步更新，
+      # 产物自报版本与 lock 脱节；且与「发版不再手动 bump」的注释并存两套模式。改为只校验不改写，
+      # 不一致直接失败——避免 release 产物的版本依赖 CI 时静默改写。
+      - name: Verify version matches tag
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "Verifying repo version == $VERSION"
+          node -e "
+            const fs = require('fs');
+            const want = '$VERSION';
+            const files = {
+              'package.json': (s) => JSON.parse(s).version,
+              'src-tauri/tauri.conf.json': (s) => JSON.parse(s).version,
+              'src-tauri/Cargo.toml': (s) => /^version = \"(.*)\"/m.exec(s)?.[1],
+              'crates/cli/Cargo.toml': (s) => /^version = \"(.*)\"/m.exec(s)?.[1],
+            };
+            const bad = Object.entries(files)
+              .map(([f, get]) => [f, get(fs.readFileSync(f, 'utf8'))])
+              .filter(([, v]) => v !== want);
+            if (bad.length) {
+              for (const [f, v] of bad) console.error('::error::' + f + ' version=' + v + ' ≠ tag ' + want);
+              process.exit(1);
+            }
+          "
+          # Cargo.lock 中两个 workspace 包的版本（cargo 默认会静默改写 lock，这里显式兜住）
+          node -e "
+            const lock = require('fs').readFileSync('Cargo.lock', 'utf8');
+            const want = '$VERSION';
+            const re = /\\[\\[package\\]\\]\nname = \"(chrome-host(?:-cli)?)\"\\nversion = \"([^\"]+)\"/g;
+            const seen = new Set();
+            let m, bad = 0;
+            while ((m = re.exec(lock))) { seen.add(m[1]); if (m[2] !== want) { console.error('::error::Cargo.lock ' + m[1] + ' version=' + m[2] + ' ≠ tag ' + want); bad++; } }
+            for (const p of ['chrome-host', 'chrome-host-cli']) if (!seen.has(p)) { console.error('::error::Cargo.lock 缺少 ' + p); bad++; }
+            process.exit(bad ? 1 : 0);
+          "
+
       - name: Install frontend dependencies
-        run: pnpm install
+        # --frozen-lockfile：release 产物必须可重现，lock 与 package.json 不同步时直接失败而非静默解析新版本
+        run: pnpm install --frozen-lockfile
 
       # sidecar 旧产物防御性清理 + 诊断（若仍存在则暴露文件 flags/xattr 供排查）
       - name: Purge stale sidecar artifacts from restored cache
@@ -148,24 +187,6 @@ jobs:
           find target -type d -name 'chrome-host-cli*' -print -exec rm -rf {} + 2>/dev/null || true
           echo "--- 残留检查（应为空）："
           find target -name 'chrome-host-cli*' -exec ls -laO {} \; 2>/dev/null || echo "（无残留）"
-
-      # 版本号从 tag 同步三处（node 跨平台，规避 GNU/BSD sed 差异）
-      - name: Update version from tag
-        shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          echo "Updating version to $VERSION"
-          node -e "
-            const fs = require('fs');
-            for (const f of ['src-tauri/tauri.conf.json', 'package.json']) {
-              const j = JSON.parse(fs.readFileSync(f, 'utf8'));
-              j.version = '$VERSION';
-              fs.writeFileSync(f, JSON.stringify(j, null, 2) + '\n');
-            }
-            let toml = fs.readFileSync('src-tauri/Cargo.toml', 'utf8');
-            toml = toml.replace(/^version = \".*\"/m, 'version = \"$VERSION\"');
-            fs.writeFileSync('src-tauri/Cargo.toml', toml);
-          "
 
       # 签名私钥多格式兼容解析（原文两行 / base64 包裹 / 单行 key body），随后导出给 tauri-action
       - name: Prepare Tauri signing key
@@ -266,20 +287,19 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Update CLI version from tag
+      # 版本号由 chore(release) commit 对齐仓库五处（含本文件），tag 仅校验不改写——
+      # CLI 的 --version 经 clap crate_version!() 编译期取自 crates/cli/Cargo.toml，v0.8.2 曾因此自报 0.8.1。
+      # 找不到 version 行则显式失败，避免产物静默带旧版本。
+      - name: Verify CLI version matches tag
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          echo "Updating CLI version to $VERSION"
-          # CLI 的 --version 经 clap crate_version!() 编译期取自 crates/cli/Cargo.toml，build job 的
-          # 三处同步不覆盖此文件（v0.8.2 的 CLI 产物因此自报 0.8.1）。tag 是唯一版本源，仓库内
-          # 版本号仅为开发占位，发版不再手动 bump。找不到 version 行则显式失败，避免产物静默带旧版本。
           node -e "
             const fs = require('fs');
             const f = 'crates/cli/Cargo.toml';
-            let toml = fs.readFileSync(f, 'utf8');
-            if (!/^version = \".*\"/m.test(toml)) { console.error('::error::' + f + ' 未找到 version 行'); process.exit(1); }
-            fs.writeFileSync(f, toml.replace(/^version = \".*\"/m, 'version = \"$VERSION\"'));
+            const m = /^version = \"(.*)\"/m.exec(fs.readFileSync(f, 'utf8'));
+            if (!m) { console.error('::error::' + f + ' 未找到 version 行'); process.exit(1); }
+            if (m[1] !== '$VERSION') { console.error('::error::' + f + ' version=' + m[1] + ' ≠ tag $VERSION'); process.exit(1); }
           "
 
       - name: Build CLI
