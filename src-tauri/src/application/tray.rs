@@ -4,7 +4,7 @@
 //! 菜单刷新由服务层事件驱动（instance-*/environment-*/login-profile-changed），500ms 防抖整体重建。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tauri::menu::{MenuBuilder, SubmenuBuilder};
@@ -13,9 +13,11 @@ use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition};
 #[cfg(target_os = "windows")]
 use tauri::WebviewWindow;
 use tauri::Listener;
+use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::application::environment_service::EnvironmentService;
 use crate::application::instance_service::InstanceService;
+use crate::domain::instance::{Instance, InstanceStatus};
 use crate::error::AppError;
 
 pub const TRAY_ID: &str = "main";
@@ -35,7 +37,40 @@ static REBUILD_REVISION: AtomicU64 = AtomicU64::new(0);
 static REBUILD_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Popover 上次上报的内容高度（显示前预设窗口尺寸，减少弹出后的跳变）
-static LAST_POPOVER_HEIGHT: std::sync::Mutex<f64> = std::sync::Mutex::new(540.0);
+static LAST_POPOVER_HEIGHT: Mutex<f64> = Mutex::new(540.0);
+
+/// 实例二级菜单动作表（纯映射，顺序即展示顺序）：
+/// running → 聚焦/重启/复制 CDP/停止；starting → 停止；
+/// stopped/error/crashed/created → 启动；stopping → 无可执行动作（调用方放灰置占位项）。
+/// 删除含二次确认且属低频高危，不进托盘菜单，仍走主窗口的显式确认流程。
+fn instance_actions(status: InstanceStatus) -> Vec<(&'static str, &'static str)> {
+    match status {
+        InstanceStatus::Running => vec![
+            ("focus", "聚焦"),
+            ("restart", "重启"),
+            ("cdp", "复制 CDP"),
+            ("stop", "停止"),
+        ],
+        InstanceStatus::Starting => vec![("stop", "停止")],
+        InstanceStatus::Stopping => Vec::new(),
+        InstanceStatus::Stopped
+        | InstanceStatus::Error
+        | InstanceStatus::Crashed
+        | InstanceStatus::Created => vec![("start", "启动")],
+    }
+}
+
+/// 实例菜单标题：有自定义名时显示「名称 · #序号」，无则显示「Chrome #序号」；
+/// 序号与主窗口/Popover 的 Chrome #N 一一对应，可互相索引。前置存活标记 ●/○。
+fn instance_label(ins: &Instance, index: usize) -> String {
+    let seq = index + 1;
+    let base = match ins.name.as_deref() {
+        Some(n) if !n.is_empty() => format!("{n} · #{seq}"),
+        _ => format!("Chrome #{seq}"),
+    };
+    let dot = if ins.status.is_alive_status() { '●' } else { '○' };
+    format!("{dot} {base}")
+}
 
 /// Windows：popover 因失焦自动隐藏的时刻。点击托盘图标收起时，按下先触发失焦隐藏、
 /// 松开才到达托盘 Click(Up)；toggle_popover 在短窗口内收到点击视为「收起」而非重新打开。
@@ -110,6 +145,8 @@ pub fn init(app: &AppHandle) -> Result<(), AppError> {
     app.listen_any("instance-stopped", move |_| schedule_rebuild(&handle));
     let handle = app.clone();
     app.listen_any("instance-error", move |_| schedule_rebuild(&handle));
+    let handle = app.clone();
+    app.listen_any("instance-crashed", move |_| schedule_rebuild(&handle));
     let handle = app.clone();
     app.listen_any("instance-deleted", move |_| schedule_rebuild(&handle));
     let handle = app.clone();
@@ -189,6 +226,40 @@ fn dispatch_menu_action(app: &AppHandle, id: &str) {
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = svc.stop(&ins_id).await {
                     tracing::warn!("托盘停止实例失败: {e}");
+                }
+            });
+        }
+        "start" => {
+            let svc = st.instance_service.clone();
+            let ins_id = target.to_string();
+            tauri::async_runtime::spawn(async move {
+                match svc.start(&ins_id).await {
+                    Ok(_) => tracing::info!("托盘启动实例成功: {ins_id}"),
+                    Err(e) => tracing::warn!("托盘启动实例失败: {e}"),
+                }
+            });
+        }
+        "restart" => {
+            let svc = st.instance_service.clone();
+            let ins_id = target.to_string();
+            tauri::async_runtime::spawn(async move {
+                match svc.restart(&ins_id).await {
+                    Ok(_) => tracing::info!("托盘重启实例成功: {ins_id}"),
+                    Err(e) => tracing::warn!("托盘重启实例失败: {e}"),
+                }
+            });
+        }
+        "cdp" => {
+            let svc = st.instance_service.clone();
+            let ins_id = target.to_string();
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                match svc.get_cdp(&ins_id).await {
+                    Ok(cdp) => match handle.clipboard().write_text(cdp.http_url.clone()) {
+                        Ok(()) => tracing::info!("托盘复制 CDP 成功: {}", cdp.http_url),
+                        Err(e) => tracing::warn!("托盘复制 CDP 失败: {e}"),
+                    },
+                    Err(e) => tracing::warn!("托盘获取 CDP 失败: {e}"),
                 }
             });
         }
@@ -389,40 +460,40 @@ pub async fn rebuild_menu(app: &AppHandle) -> Result<(), AppError> {
     let mut menu = MenuBuilder::new(app);
     for env in &envs {
         let instances = st.instance_service.list_by_env(&env.environment.id).await?;
-        let submenu = SubmenuBuilder::new(app, &env.environment.name)
-            .text(format!("new:{}", env.environment.id), "New Instance")
-            .build()
-            .map_err(|e| AppError::internal(format!("托盘子菜单构建失败: {e}")))?;
-        // 运行中实例：Focus / Stop（显示名沿用 Chrome #N 约定）
-        let running: Vec<_> = instances.iter().filter(|i| i.status.is_alive_status()).collect();
-        if !running.is_empty() {
-            let _ = submenu
-                    .append(&tauri::menu::PredefinedMenuItem::separator(app).map_err(|e| AppError::internal(e.to_string()))?);
-            for ins in running {
-                let n = instances
-                    .iter()
-                    .position(|i| i.id == ins.id)
-                    .map(|p| p + 1)
-                    .unwrap_or(0);
-                let _ = submenu.append(
-                    &tauri::menu::MenuItemBuilder::with_id(
-                        format!("focus:{}", ins.id),
-                        format!("● Chrome #{n}  ·  Focus"),
+        let mut submenu = SubmenuBuilder::new(app, &env.environment.name);
+        if instances.is_empty() {
+            // 仅空环境（与是否打开无关）提供 New Instance；已有实例（含全停止）走实例二级菜单
+            submenu = submenu.text(format!("new:{}", env.environment.id), "New Instance");
+        } else {
+            for (idx, ins) in instances.iter().enumerate() {
+                let label = instance_label(ins, idx);
+                let actions = instance_actions(ins.status);
+                let mut ins_menu = SubmenuBuilder::new(app, &label);
+                if actions.is_empty() {
+                    // stopping 等过渡态：灰置占位项，避免空子菜单无法展示
+                    let placeholder = tauri::menu::MenuItemBuilder::with_id(
+                        format!("noop:{}", ins.id),
+                        "停止中…",
                     )
+                    .enabled(false)
                     .build(app)
-                    .map_err(|e| AppError::internal(e.to_string()))?,
-                );
-                let _ = submenu.append(
-                    &tauri::menu::MenuItemBuilder::with_id(
-                        format!("stop:{}", ins.id),
-                        format!("● Chrome #{n}  ·  Stop"),
-                    )
-                    .build(app)
-                    .map_err(|e| AppError::internal(e.to_string()))?,
-                );
+                    .map_err(|e| AppError::internal(format!("托盘子菜单项构建失败: {e}")))?;
+                    ins_menu = ins_menu.item(&placeholder);
+                } else {
+                    for (action, text) in actions {
+                        ins_menu = ins_menu.text(format!("{action}:{}", ins.id), text);
+                    }
+                }
+                let ins_sub = ins_menu
+                    .build()
+                    .map_err(|e| AppError::internal(format!("托盘子菜单构建失败: {e}")))?;
+                submenu = submenu.item(&ins_sub);
             }
         }
-        menu = menu.item(&submenu);
+        let sub = submenu
+            .build()
+            .map_err(|e| AppError::internal(format!("托盘子菜单构建失败: {e}")))?;
+        menu = menu.item(&sub);
     }
     if !envs.is_empty() {
         menu = menu.item(
@@ -444,7 +515,68 @@ pub async fn rebuild_menu(app: &AppHandle) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::popover_origin;
+    use super::{instance_actions, instance_label, popover_origin};
+    use crate::domain::instance::{Instance, InstanceStatus};
+
+    fn ins(status: InstanceStatus, name: Option<&str>) -> Instance {
+        Instance {
+            id: "ins_test".into(),
+            name: name.map(|s| s.to_string()),
+            environment_id: "env_test".into(),
+            login_profile_id: None,
+            profile_dir: String::new(),
+            pid: None,
+            cdp_port: None,
+            proxy_port: None,
+            status,
+            host_rules: None,
+            browser_version: None,
+            started_at: None,
+            stopped_at: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn running_instance_actions_order() {
+        let actions = instance_actions(InstanceStatus::Running);
+        let keys: Vec<&str> = actions.iter().map(|(a, _)| *a).collect();
+        assert_eq!(keys, vec!["focus", "restart", "cdp", "stop"]);
+    }
+
+    #[test]
+    fn starting_only_offers_stop() {
+        assert_eq!(instance_actions(InstanceStatus::Starting), vec![("stop", "停止")]);
+    }
+
+    #[test]
+    fn stopping_has_no_actions() {
+        assert!(instance_actions(InstanceStatus::Stopping).is_empty());
+    }
+
+    #[test]
+    fn inactive_instances_only_offer_start() {
+        for status in [
+            InstanceStatus::Stopped,
+            InstanceStatus::Error,
+            InstanceStatus::Crashed,
+            InstanceStatus::Created,
+        ] {
+            assert_eq!(instance_actions(status), vec![("start", "启动")], "{status:?}");
+        }
+    }
+
+    #[test]
+    fn instance_label_combines_custom_name_with_sequence_and_status_dot() {
+        assert_eq!(instance_label(&ins(InstanceStatus::Running, None), 0), "● Chrome #1");
+        assert_eq!(instance_label(&ins(InstanceStatus::Stopped, None), 2), "○ Chrome #3");
+        assert_eq!(
+            instance_label(&ins(InstanceStatus::Starting, Some("工作")), 2),
+            "● 工作 · #3"
+        );
+        assert_eq!(instance_label(&ins(InstanceStatus::Error, Some("")), 1), "○ Chrome #2");
+    }
 
     const WORK: (f64, f64, f64, f64) = (0.0, 0.0, 1920.0, 1040.0);
 
