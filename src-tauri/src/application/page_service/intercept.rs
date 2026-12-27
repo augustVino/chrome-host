@@ -3,6 +3,7 @@ use crate::application::fetch_mock::{MockSpec, MockUpstream};
 use crate::application::page_service::state::Watched;
 use crate::domain::fetch_rules::{first_live_match, pass_reason, Action, InterceptRule};
 use crate::error::AppError;
+use crate::infrastructure::cdp::page_cdp::SharedPageConn;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 // ============================================================================
@@ -53,7 +54,7 @@ fn journal_entry(
         "requestId": request_id,
         "url": crate::domain::redact::redact_url(url),
         "rule": rule,
-        "outcome": outcome,   // mocked | headers-set | blocked | passed | failed-then-passed | stranded
+        "outcome": outcome,   // mocked | headers-set | blocked | passed | failed-then-passed | stranded | local-map | remote-map
         "detail": detail,
     })
 }
@@ -86,23 +87,27 @@ fn merge_request_headers(original: Option<&Value>, overrides: &[(String, String)
     }
     out
 }
+/// 干预记录入环（仅当该 tab 有 InterceptState：Fetch 已武装的 tab 在武装时保证
+/// 有状态作 journal 归宿；无状态的会话本就没有决策，记录丢弃）。
+fn journal_push(watched: &Watched, tid: Option<&str>, entry: Value) {
+    let Some(tid) = tid else { return };
+    if let Some(st) = watched.intercept.lock().unwrap().get_mut(tid) {
+        st.journal_push(entry);
+    }
+}
+
 /// requestPaused 事件流内决策（红线：不碰串行锁；任何错误必放行）。
-/// 无规则/未命中/耗尽 → continueRequest 裸放行；决策命令失败 → 裸 continue
-/// 兜底（requestPaused 不回应 = 页面挂死，真机实测）；兜底也失败（连接
-/// 已死）→ journal 记 stranded（请求随连接死亡，无从挽救）。
+/// 优先级：agent 会话级规则 > hosts > localMap（套组）> remoteMap（套组）> 裸放行。
+/// 无规则/未命中/耗尽 → 进套组分支（maps.rs；未配置套组 = 裸 continue）；决策命令
+/// 失败 → 裸 continue 兜底（requestPaused 不回应 = 页面挂死，真机实测）；兜底也
+/// 失败（连接已死）→ journal 记 stranded（请求随连接死亡，无从挽救）。
 pub(crate) async fn on_request_paused(watched: &Watched, session_id: &str, params: &Value) {
     let Some(conn) = watched.conn.lock().unwrap().clone() else {
         return; // 无连接：请求随连接死亡（与 watch_loop 同生命周期，理论不可达）
     };
-    let Some(tid) = watched
-        .tabs
-        .lock()
-        .unwrap()
-        .target_of_session(session_id)
-        .map(str::to_string)
-    else {
-        return;
-    };
+    // 套组的 Fetch 会话包含 iframe（frame session 不在 tabs 表）：不能因查不到 tab 就
+    // 不回应——那会让帧内请求永久挂死。tab 仅用于 agent 规则查表与 journal 归属
+    let tid = super::maps::journal_home_tid(watched, session_id);
     let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
         return;
     };
@@ -116,12 +121,12 @@ pub(crate) async fn on_request_paused(watched: &Watched, session_id: &str, param
         .and_then(Value::as_str)
         .unwrap_or("Other");
 
-    // 决策（短锁：匹配 + 计数 + journal；无状态/未命中/耗尽 → None = 放行）。
+    // agent 规则决策（短锁：匹配 + 计数 + journal；无状态/未命中/耗尽 → None）。
     // 未命中时同锁取 pass_reason（最接近命中的失败维度：耗尽/类型被滤
     // /url 未中）作 journal detail——诊断与决策同口径一致。
     let (decision, pass_detail): (Option<(String, Action)>, String) = {
         let mut guard = watched.intercept.lock().unwrap();
-        match guard.get_mut(&tid) {
+        match tid.as_deref().and_then(|t| guard.get_mut(t)) {
             None => (None, String::new()),
             Some(st) => match first_live_match(&st.rules, &st.used, url, resource_type) {
                 Some(rule) => {
@@ -133,33 +138,33 @@ pub(crate) async fn on_request_paused(watched: &Watched, session_id: &str, param
         }
     };
 
-    // 未命中放行（常态路径：patterns 命中但 resourceTypes/times 不满足）
     let Some((rule_id, action)) = decision else {
-        let detail = if pass_detail.is_empty() {
-            "no live rule matched".to_string()
-        } else {
-            pass_detail
+        let maps = watched.proxy_maps.lock().unwrap().clone();
+        let Some(maps) = maps else {
+            pass(&conn, watched, tid.as_deref(), session_id, &request_id, url, &pass_detail).await;
+            return;
         };
-        let entry = journal_entry(&request_id, url, "passed", None, &detail);
-        watched
-            .intercept
-            .lock()
-            .unwrap()
-            .get_mut(&tid)
-            .map(|st| st.journal_push(entry));
-        let _ = cdp_send(
-            &conn,
-            "Fetch.continueRequest",
-            json!({ "requestId": request_id }),
-            Some(session_id),
-        )
-        .await;
+        match super::maps::apply_map_decision(&conn, session_id, params, &maps).await {
+            Ok(super::maps::MapDecision::Pass(detail)) => {
+                pass(&conn, watched, tid.as_deref(), session_id, &request_id, url, &detail).await
+            }
+            Ok(super::maps::MapDecision::Handled(d)) => settle(
+                watched, tid.as_deref(), &conn, session_id, &request_id, url, d.outcome,
+                d.rule.as_deref(), d.detail, Ok(()),
+            )
+            .await,
+            Err(e) => settle(
+                watched, tid.as_deref(), &conn, session_id, &request_id, url, "",
+                None, String::new(), Err(format!("map decision failed: {e}")),
+            )
+            .await,
+        }
         return;
     };
 
     // 执行决策（锁外；命令走 conn 并发 send）
     let outcome: &str;
-    let executed: Result<Value, AppError> = match &action {
+    let executed: Result<(), AppError> = match &action {
         Action::Mock {
             status,
             headers,
@@ -209,43 +214,78 @@ pub(crate) async fn on_request_paused(watched: &Watched, session_id: &str, param
             )
             .await
         }
-    };
+    }
+    .map(|_| ());
 
+    settle(
+        watched,
+        tid.as_deref(),
+        &conn,
+        session_id,
+        &request_id,
+        url,
+        outcome,
+        Some(&rule_id),
+        String::new(),
+        executed.map_err(|e| format!("decision failed: {e}")),
+    )
+    .await;
+}
+
+/// 未命中放行（常态路径：patterns 命中但 resourceTypes/times 不满足 / 套组未命中
+/// / hosts 命中交代理层）：journal 记 passed + 裸 continue。
+async fn pass(
+    conn: &SharedPageConn,
+    watched: &Watched,
+    tid: Option<&str>,
+    session_id: &str,
+    request_id: &str,
+    url: &str,
+    detail: &str,
+) {
+    let detail = if detail.is_empty() { "no live rule matched" } else { detail };
+    journal_push(watched, tid, journal_entry(request_id, url, "passed", None, detail));
+    let _ = cdp_send(
+        conn,
+        "Fetch.continueRequest",
+        json!({ "requestId": request_id }),
+        Some(session_id),
+    )
+    .await;
+}
+
+/// 决策执行结果入档：成功 → journal 记 outcome；失败 → 红线：裸 continue 兜底
+/// （不改写任何东西），兜底成功记 failed-then-passed，兜底也失败（连接已死）记
+/// stranded（诚实披露）。`executed` 的 Err 已是完整 detail 文案。
+#[allow(clippy::too_many_arguments)]
+async fn settle(
+    watched: &Watched,
+    tid: Option<&str>,
+    conn: &SharedPageConn,
+    session_id: &str,
+    request_id: &str,
+    url: &str,
+    outcome: &str,
+    rule: Option<&str>,
+    detail: String,
+    executed: Result<(), String>,
+) {
     match executed {
-        Ok(_) => {
-            let entry = journal_entry(&request_id, url, outcome, Some(&rule_id), "");
-            watched
-                .intercept
-                .lock()
-                .unwrap()
-                .get_mut(&tid)
-                .map(|st| st.journal_push(entry));
-        }
+        Ok(()) => journal_push(watched, tid, journal_entry(request_id, url, outcome, rule, &detail)),
         Err(e) => {
-            // 红线 ②：决策失败必放行（裸 continue，不改写任何东西）；
-            // 兜底也失败 = 连接已死，journal 记 stranded（诚实披露）
             let fallback = cdp_send(
-                &conn,
+                conn,
                 "Fetch.continueRequest",
                 json!({ "requestId": request_id }),
                 Some(session_id),
             )
             .await;
             let (outcome_fb, detail) = if fallback.is_ok() {
-                ("failed-then-passed", format!("decision failed: {e}"))
+                ("failed-then-passed", e)
             } else {
-                (
-                    "stranded",
-                    format!("decision failed: {e}; fallback also failed"),
-                )
+                ("stranded", format!("{e}; fallback also failed"))
             };
-            let entry = journal_entry(&request_id, url, outcome_fb, Some(&rule_id), &detail);
-            watched
-                .intercept
-                .lock()
-                .unwrap()
-                .get_mut(&tid)
-                .map(|st| st.journal_push(entry));
+            journal_push(watched, tid, journal_entry(request_id, url, outcome_fb, rule, &detail));
         }
     }
 }

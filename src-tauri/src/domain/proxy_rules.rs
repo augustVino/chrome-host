@@ -680,6 +680,55 @@ pub fn mime_for_ext(path: &Path) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// CDP Fetch urlPattern（页面层拦截 HTTPS 用；明文代理层不需要）
+// ---------------------------------------------------------------------------
+
+/// 单条规则 → CDP Fetch urlPattern（全资源类型，由调用方补 `requestStage`）。
+///
+/// CDP 对**完整 URL（含 query）**做 `*` 通配匹配，而 [`rule_matches`] 只看 path：
+/// - 精确路径（无尾 `*`）追加 `*`：不加会漏掉 `?x=1` 形态的请求（代理层能命中、页面层
+///   却不 pause 的跨层不一致）；多拦下的（`/a/b` 也 pause 了 `/a/bc`）由本地二次匹配放行；
+/// - `caseSensitive=false`：path 大小写无关，CDP pattern 表达不了 → 放宽到 host 级
+///   `scheme://host/*`，同样交本地二次匹配裁决（宁可多 pause，不可漏）；
+/// - `protocol` 空串 → `*://`；IPv6 字面量补方括号（URL 形态）；连续 `*` 折叠复用
+///   `fetch_rules::collapse_wildcards`（CDP 对 `**` 行为未定义）。
+fn cdp_url_pattern(protocol: &str, host: &str, path: &str, case_sensitive: bool) -> String {
+    let scheme = if protocol.is_empty() { "*" } else { protocol };
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let path_part = if !case_sensitive {
+        "/*".to_string()
+    } else if path.ends_with('*') {
+        path.to_string()
+    } else {
+        format!("{path}*")
+    };
+    crate::domain::fetch_rules::collapse_wildcards(&format!("{scheme}://{host}{path_part}"))
+}
+
+/// 把 map 规则表编译成 CDP Fetch urlPattern 列表（local 先、remote 后，各按传入顺序；
+/// 去重）。规则表应已剔除 disabled（编译后的形态）；host 不支持通配是解析期保证的。
+pub fn cdp_url_patterns(local: &[LocalMapRule], remote: &[RemoteMapRule]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in local {
+        let p = cdp_url_pattern(&r.protocol, &r.host, &r.path, r.case_sensitive);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    for r in remote {
+        let p = cdp_url_pattern(&r.protocol, &r.host, &r.path, r.case_sensitive);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // 远程改写
 // ---------------------------------------------------------------------------
 
@@ -1031,6 +1080,42 @@ mod tests {
         let only_upstream = compile_set(None, None, Some(&json!({"scheme": "http", "host": "127.0.0.1", "port": 1}))).unwrap();
         assert!(!only_upstream.is_empty(), "只有上游也算非空套组");
         assert!(only_upstream.local_maps.is_empty() && only_upstream.remote_maps.is_empty());
+    }
+
+    // 13. CDP urlPattern：形态、精确路径追加 *、大小写无关放宽到 host 级、去重
+    #[test]
+    fn cdp_url_patterns_shape_and_dedup() {
+        let local = parse_local_maps(&[
+            json!({"protocol": "https", "host": "example.com", "path": "/app/*", "localDir": "/d"}),
+            json!({"protocol": "http", "host": "example.com", "path": "/exact/file.js", "localDir": "/d"}),
+            json!({"protocol": "", "host": "cdn.example.com", "path": "/lib/*", "localDir": "/d"}),
+            json!({"protocol": "https", "host": "example.com", "path": "/app/*", "localDir": "/other"}),
+            json!({"protocol": "https", "host": "mixed.example.com", "path": "/App/*", "localDir": "/d", "caseSensitive": false}),
+        ]).unwrap();
+        let remote = parse_remote_maps(&[
+            json!({"protocol": "https", "host": "api.example.com", "path": "/v1/*", "targetHost": "staging.example.com", "targetPath": "/v1/*"}),
+            json!({"protocol": "https", "host": "example.com", "path": "/app/*", "targetHost": "b.com", "targetPath": "/b/*"}),
+        ]).unwrap();
+        assert_eq!(
+            cdp_url_patterns(&local, &remote),
+            vec![
+                "https://example.com/app/*",
+                "http://example.com/exact/file.js*",
+                "*://cdn.example.com/lib/*",
+                "https://mixed.example.com/*",
+                "https://api.example.com/v1/*",
+            ],
+            "local 先 remote 后；同 pattern 跨规则/跨类去重；精确路径追加 *；空 protocol → *://；caseSensitive=false 放宽到 host 级"
+        );
+        assert!(cdp_url_patterns(&[], &[]).is_empty());
+        // 与本地二次匹配的一致性：每条 pattern 至少能 pause 其规则 path 下的带 query 请求
+        // （glob_match 是 CDP `*` 语义的本地等价）
+        use crate::domain::fetch_rules::glob_match;
+        assert!(glob_match("https://example.com/exact/file.js*", "https://example.com/exact/file.js?v=2"));
+        assert!(glob_match("https://mixed.example.com/*", "https://mixed.example.com/app/x"), "大小写无关规则靠 host 级 pattern 兜住");
+        // IPv6 host 字面量补方括号
+        let v6 = parse_local_maps(&[json!({"protocol": "http", "host": "::1", "path": "/x", "localDir": "/d"})]).unwrap();
+        assert_eq!(cdp_url_patterns(&v6, &[]), vec!["http://[::1]/x*"]);
     }
 
     #[test]

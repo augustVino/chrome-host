@@ -30,6 +30,9 @@
 //!   input[type=file] + DOM.setFileInputFiles（不拷贝文件，主机侧拒软链/
 //!   超 100MB）。download_wait **不占实例串行锁**（等待期 click 正是要并发
 //!   执行的命令）。
+//! - **代理套组的 HTTPS 通道**：代理层看不到 CONNECT 隧道内的 URL，localMap /
+//!   remoteMap 对 https 由本层 CDP Fetch 承担（maps.rs）；状态登记在服务级
+//!   （随实例存活，不随 Watched 被摘），每个 session attach 时重新下发。
 //!
 //! IO 全部经 [`PageCdp`] trait（infrastructure/cdp/page_cdp.rs 的 dyn 适配），
 //! 测试注入 fake 即可覆盖全部编排路径，不依赖真 Chrome。
@@ -91,6 +94,7 @@ mod extract;
 mod frames;
 mod input;
 mod intercept;
+mod maps;
 mod navigation;
 mod profiler;
 mod recording_tool;
@@ -107,7 +111,10 @@ use self::events::*;
 use self::extract::*;
 use self::input::*;
 use self::intercept::*;
+use self::maps::*;
 use self::navigation::*;
+/// 代理套组的页面层状态：instance_service 构造后经 [`PageService::set_proxy_maps`] 推入
+pub use self::maps::MapState;
 #[cfg(test)]
 use self::refs::*;
 use self::snap::*;
@@ -263,6 +270,10 @@ enum TabRoute {
 
 pub struct PageService {
     watched: Arc<Mutex<HashMap<String, Arc<Watched>>>>,
+    /// 实例 → 页面层代理套组状态（HTTPS localMap/remoteMap）。真源在此而不在
+    /// Watched：Watched 随断连被 watch_loop 摘除，套组状态必须跨连接代存活，
+    /// establish 时复制进新 Watched（maps.rs 模块文档）。
+    proxy_maps: Mutex<HashMap<String, Arc<MapState>>>,
     repo: Arc<InstanceRepository>,
     connector: Connector,
 }
@@ -278,6 +289,7 @@ impl PageService {
     pub fn with_connector(repo: Arc<InstanceRepository>, connector: Connector) -> Self {
         PageService {
             watched: Arc::new(Mutex::new(HashMap::new())),
+            proxy_maps: Mutex::new(HashMap::new()),
             repo,
             connector,
         }
@@ -332,6 +344,10 @@ impl PageService {
     ) -> Result<(), AppError> {
         let (tx, rx) = mpsc::unbounded_channel();
         let conn = (self.connector)(port, tx).await?;
+        // 代理套组状态先于 setAutoAttach 复制进本代 Watched：Chrome 在 setAutoAttach
+        // 后立刻回放 attachedToTarget，attach 钩子要据此对每个 session 重新下发
+        // Fetch.enable（连接重建即重下发）。服务级无状态 = None，覆盖旧代残留。
+        *watched.proxy_maps.lock().unwrap() = self.proxy_maps.lock().unwrap().get(ins_id).cloned();
         // waitForDebuggerOnStart 在 CfT 131 为必填（缺省 -32602，真机实测）；
         // 注意 false **并不能**阻止 Chrome 158 对 window.open 弹窗的启动暂停（与取值
         // 无关，见 infrastructure/cdp/session.rs）——暂停由 on_attached →
@@ -420,6 +436,7 @@ impl PageService {
     /// ensure 的 Running 检查。幂等。
     pub fn forget(&self, ins_id: &str) {
         let removed = self.watched.lock().unwrap().remove(ins_id);
+        self.proxy_maps.lock().unwrap().remove(ins_id);
         if let Some(watched) = removed {
             // profiler 运行态随实例废弃：连接尚活，best-effort 停掉 Chrome 侧
             // tracing（与 drop_tab 同款，见 events::discard_profiler）
@@ -1112,9 +1129,12 @@ impl PageService {
         .await
     }
 
-    /// POST intercept：规则集整表替换（空 rules = 清空 + Fetch.disable）。
-    /// 编译/校验在串行锁外快速失败；enable 成功才落状态（失败不动旧规则）。
+    /// POST intercept：规则集整表替换（空 rules = 清空 agent 规则）。编译/校验在
+    /// 串行锁外快速失败；enable 成功才落状态（失败不动旧规则）。
     /// wire：`{"rules": [...], "tab?": ...}`（rules 数组必填；空数组 = 清空）。
+    /// Fetch.enable 的 patterns 是 session 级整表替换：这里下发的是 agent 规则与
+    /// 该实例代理套组 patterns 的**并集**（`sync_fetch_enable`），只发 agent 的会把
+    /// 套组冲掉；空 rules 时若套组仍在，Fetch 保持武装（patterns 只剩套组的）。
     pub async fn intercept_set(
         &self,
         ins_id: &str,
@@ -1125,7 +1145,7 @@ impl PageService {
             AppError::invalid_request("body.rules 必须是数组（空数组 = 清空拦截）")
         })?;
         let rules = compile_rules(rules_json)?;
-        let patterns = cdp_patterns(&rules)?;
+        cdp_patterns(&rules)?;
         self.command(
             TOOL_TIMEOUT,
             "intercept-set",
@@ -1133,24 +1153,25 @@ impl PageService {
             tab,
             move |w, tid, sid| async move {
                 let conn = require_conn(&w)?;
+                let maps = w.proxy_maps.lock().unwrap().clone();
                 if rules.is_empty() {
-                    // 清空：先 Fetch.disable（失败也继续清状态——残留的 enable
-                    // 随连接重建自然失效，状态与查询面必须一致）
-                    let _ = cdp_send(&conn, "Fetch.disable", json!({}), Some(&sid)).await;
-                    w.intercept.lock().unwrap().remove(&tid);
+                    // 清空 agent 规则：套组仍在则 Fetch 保持武装（journal 归宿换成
+                    // 空规则状态），否则 Fetch.disable（失败也继续清状态——残留的
+                    // enable 随连接重建自然失效，状态与查询面必须一致）
+                    let armed = sync_fetch_enable(&conn, &sid, &[], maps.as_deref()).await?;
+                    let mut guard = w.intercept.lock().unwrap();
+                    if armed.is_empty() {
+                        guard.remove(&tid);
+                    } else {
+                        guard.insert(tid.clone(), InterceptState::new(Vec::new()));
+                    }
                     return Ok(json!({
                         "result": "intercept cleared",
                         "rules": 0,
                         "instanceId": "", "targetId": "",
                     }));
                 }
-                cdp_send(
-                    &conn,
-                    "Fetch.enable",
-                    json!({ "patterns": patterns }),
-                    Some(&sid),
-                )
-                .await?;
+                let armed = sync_fetch_enable(&conn, &sid, &rules, maps.as_deref()).await?;
                 let n = rules.len();
                 w.intercept
                     .lock()
@@ -1165,7 +1186,7 @@ impl PageService {
                 Ok(json!({
                     "result": "intercept active",
                     "rules": n,
-                    "patterns": patterns.len(),
+                    "patterns": armed.len(),
                     "mockUpstream": upstream,
                 }))
             },
@@ -1173,8 +1194,9 @@ impl PageService {
         .await
     }
 
-    /// GET intercept：规则状态（命中/剩余/活跃）+ 干预记录环 + liveSince。
-    /// 无状态（未下发或连接重建失效）→ 空表 + liveSince null + 提示。
+    /// GET intercept：规则状态（命中/剩余/活跃）+ 干预记录环 + liveSince + 代理套组
+    /// 披露块 `proxyMaps`（未下发 = null）。无状态（未下发或连接重建失效）→ 空表 +
+    /// liveSince null + 提示。
     pub async fn intercept_get(&self, ins_id: &str, tab: &str) -> Result<Value, AppError> {
         self.command(
             TOOL_TIMEOUT,
@@ -1182,12 +1204,27 @@ impl PageService {
             ins_id,
             tab,
             |w, tid, _sid| async move {
+                let proxy_maps: Value = w
+                    .proxy_maps
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|m| {
+                        json!({
+                            "local": m.local.len(),
+                            "remote": m.remote.len(),
+                            "hostsCount": m.hosts.len(),
+                            "liveSince": m.live_since_ms,
+                        })
+                    })
+                    .unwrap_or(Value::Null);
                 let guard = w.intercept.lock().unwrap();
                 let Some(st) = guard.get(&tid) else {
                     return Ok(json!({
                         "rules": [],
                         "journal": [],
                         "liveSince": null,
+                        "proxyMaps": proxy_maps,
                         "note": "无活跃拦截（未下发，或连接重建后自动失效——重新 POST 下发）",
                     }));
                 };
@@ -1218,10 +1255,49 @@ impl PageService {
                     "rules": rules,
                     "journal": st.journal.iter().cloned().collect::<Vec<_>>(),
                     "liveSince": st.live_since_ms,
+                    "proxyMaps": proxy_maps,
                 }))
             },
         )
         .await
+    }
+
+    /// 下发实例的页面层代理套组（HTTPS localMap / remoteMap）。调用方
+    /// （instance_service）只在实例 Running 时调用：内部经 `ensure` 建连（未运行 →
+    /// 409 PAGE_SERVICE_UNAVAILABLE），对**已 attach 的全部 page/iframe session**
+    /// 并集下发 Fetch patterns；此后新 attach 的 session 由 attach 钩子自动下发、
+    /// 连接重建后由 establish 重新复制并重下发。两类规则都空 = 等价 [`Self::clear_proxy_maps`]。
+    ///
+    /// 单个 session 下发失败不中断其余 session（已死 session 不应拖累活着的），
+    /// 全部尝试完后把首个错误返回给调用方（状态已登记：后续 attach 仍会补发）。
+    ///
+    /// 生产调用方是 instance_service 的代理策略推送（套组绑定 / 解绑 / hosts 热更新
+    /// 对存活实例重推）；调用方与 page 服务分属不同窗口改动，逐项 allow 过
+    /// dead_code（本文件纪律：不整模块豁免，防新死代码静默滑入）。
+    #[allow(dead_code)]
+    pub async fn set_proxy_maps(&self, ins_id: &str, state: MapState) -> Result<(), AppError> {
+        if state.is_empty() {
+            return self.clear_proxy_maps(ins_id).await;
+        }
+        let (watched, _serial) = self.ensure(ins_id).await?;
+        let state = Arc::new(state);
+        self.proxy_maps
+            .lock()
+            .unwrap()
+            .insert(ins_id.to_string(), Arc::clone(&state));
+        push_maps(&watched, Some(state)).await
+    }
+
+    /// 清除实例的页面层代理套组：对已 attach 的 session 以「仅 agent 规则」重下发
+    /// （agent 规则也为空 → Fetch.disable），状态清空；从未下发过则直接返回（不为
+    /// 一次空操作建连）。调用方与 allow 理由同 [`Self::set_proxy_maps`]。
+    #[allow(dead_code)]
+    pub async fn clear_proxy_maps(&self, ins_id: &str) -> Result<(), AppError> {
+        if self.proxy_maps.lock().unwrap().remove(ins_id).is_none() {
+            return Ok(());
+        }
+        let (watched, _serial) = self.ensure(ins_id).await?;
+        push_maps(&watched, None).await
     }
 
     /// emulate <tab>：设备仿真。preset / viewport / off 三形态，
@@ -1256,6 +1332,37 @@ async fn within_budget<T, F: Future<Output = Result<T, AppError>>>(
     match tokio::time::timeout(budget, f).await {
         Ok(result) => result,
         Err(_elapsed) => Err(tool_timeout(tool, budget)),
+    }
+}
+
+/// 代理套组状态落到本代 Watched（先写状态、再逐 session 下发：写状态之后 attach
+/// 的 session 由钩子覆盖，写之前已 attach 的由这里的循环覆盖，两者重叠只是同
+/// patterns 重复 enable，整表替换幂等）+ 对每个已 attach 的 page/iframe session
+/// 以「agent 规则 ∪ maps」整表重下发。maps 存在时为每个有归属 tab 的 session 保证
+/// journal 归宿（规则可空）。返回首个下发错误（见 set_proxy_maps 文档）。
+async fn push_maps(watched: &Watched, maps: Option<Arc<MapState>>) -> Result<(), AppError> {
+    *watched.proxy_maps.lock().unwrap() = maps.clone();
+    let conn = require_conn(watched)?;
+    let mut first_err: Option<AppError> = None;
+    for sid in attached_sessions(watched) {
+        let agent_rules = agent_rules_of(watched, &sid);
+        match sync_fetch_enable(&conn, &sid, &agent_rules, maps.as_deref()).await {
+            Ok(_) => {
+                if maps.is_some() {
+                    if let Some(tid) = journal_home_tid(watched, &sid) {
+                        ensure_journal_home(watched, &tid);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("[page] session {sid} 重下发 Fetch patterns 失败: {e}");
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 

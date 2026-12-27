@@ -3,6 +3,7 @@ use crate::application::browser_kit::recording;
 use crate::application::page_service::dialogs::on_dialog_opening;
 use crate::application::page_service::downloads::{on_download_begin, on_download_progress};
 use crate::application::page_service::intercept::on_request_paused;
+use crate::application::page_service::maps::{ensure_journal_home, sync_fetch_enable};
 use crate::application::page_service::snap::reset_sheet_registry;
 use crate::application::page_service::state::{ProfilerState, Watched};
 use crate::domain::page_control::{DialogBuffer, DialogInfo};
@@ -352,6 +353,23 @@ pub(crate) async fn enable_session_domains(
     // 同样下发（no-op，一条链路一种顺序）。
     if let Err(e) = release_parked(conn.as_ref(), sid).await {
         tracing::debug!("[page] session {sid} runIfWaitingForDebugger 未生效（忽略）: {e}");
+    }
+    // 代理套组的 Fetch 拦截随 session 建立武装（新 tab / 重连 / 按需 attach 的帧会话
+    // 同一入口）：放在 release 之后、其余 enable 之前——release 必须是 session 首条
+    // 命令（见上），而 Fetch.enable 是 browser 侧命令、不依赖 renderer，尽早武装
+    // 可缩小「release 后首个导航请求逃逸」的窗口。agent 规则在 establish 后恒空
+    //（连接重建即失效）、新 tab 亦无 per-tab 状态，这里只并 maps 的 patterns。
+    // 失败只 warn：该会话请求不经映射，不阻塞 attach 链。
+    // 锁内 clone 出 Arc 再放锁（锁内不 await 的模块纪律；if let 直接持临时 guard 会跨 await）
+    let maps = watched.proxy_maps.lock().unwrap().clone();
+    if let Some(maps) = maps {
+        match sync_fetch_enable(conn, sid, &[], Some(&maps)).await {
+            Ok(_) if !tid.is_empty() => ensure_journal_home(watched, tid),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                "[page] session {sid} 下发代理套组 Fetch patterns 失败（该会话请求不经映射）: {e}"
+            ),
+        }
     }
     // 盲探测必须**先于** enable 发出——对话框悬挂时唯一不被 renderer
     // 阻塞的命令就是 handleJavaScriptDialog（Page/Runtime.enable 等都会挂起

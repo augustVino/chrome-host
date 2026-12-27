@@ -8005,3 +8005,785 @@ async fn record_start_stop_roundtrip_writes_video() {
         "stop 后在途 detach 不得误删锚点 tab（豁免表竞态防御）"
     );
 }
+
+// ============================================================================
+// 代理套组（HTTPS 的 CDP Fetch 通道）：maps.rs 决策 + intercept.rs 分派 + attach 钩子
+// ============================================================================
+
+/// 由 wire 形态构造 MapState（与 instance_service 的构造方式一致：parse → 编译形态）
+fn map_state(local: Vec<Value>, remote: Vec<Value>, hosts: Option<&str>) -> MapState {
+    MapState::new(
+        crate::domain::proxy_rules::parse_local_maps(&local).unwrap(),
+        crate::domain::proxy_rules::parse_remote_maps(&remote).unwrap(),
+        hosts.map(crate::domain::hosts::HostRules::parse).unwrap_or_default(),
+    )
+}
+
+fn local_rule(path: &str, dir: &str) -> Value {
+    json!({ "protocol": "https", "host": "example.com", "path": path, "localDir": dir })
+}
+
+/// Fetch.requestPaused 事件（flatten：sessionId 在顶层）
+fn paused_event(sid: &str, url: &str, method: &str, headers: Value) -> Value {
+    json!({
+        "sessionId": sid,
+        "method": "Fetch.requestPaused",
+        "params": {
+            "requestId": "REQ1",
+            "request": { "url": url, "method": method, "headers": headers },
+            "resourceType": "Document",
+        }
+    })
+}
+
+fn no_headers() -> Value {
+    json!({})
+}
+
+/// 命中某 session 的某方法调用
+fn calls_on(calls: &Calls, method: &str, sid: &str) -> Vec<Recorded> {
+    calls_of(calls, method)
+        .into_iter()
+        .filter(|r| r.session.as_deref() == Some(sid))
+        .collect()
+}
+
+fn header<'a>(fulfill: &'a Value, name: &str) -> Option<&'a str> {
+    fulfill["responseHeaders"]
+        .as_array()
+        .and_then(|hs| {
+            hs.iter()
+                .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        })
+        .and_then(|h| h["value"].as_str())
+}
+
+fn journal_of(watched: &Watched, tid: &str) -> Vec<Value> {
+    watched
+        .intercept
+        .lock()
+        .unwrap()
+        .get(tid)
+        .map(|st| st.journal.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// armed + 代理套组状态（T1→S1 为被测 session）
+fn armed_with_maps(state: MapState) -> (PageService, Arc<Watched>, Calls, Script) {
+    let (svc, watched, calls, script) = armed();
+    *watched.proxy_maps.lock().unwrap() = Some(Arc::new(state));
+    // 不变量：Fetch 武装的 tab 有 journal 归宿（生产路径由 set_proxy_maps / attach 钩子保证）
+    ensure_journal_home(&watched, "T1");
+    (svc, watched, calls, script)
+}
+
+/// 本地映射 fixture：dist/app/index.html + dist/app/app.js + dist/v2/index.html
+fn local_fixture() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let dist = dir.path().join("dist");
+    std::fs::create_dir_all(dist.join("app")).unwrap();
+    std::fs::create_dir_all(dist.join("v2")).unwrap();
+    std::fs::write(dist.join("app/index.html"), b"<h1>LOCAL-MAP-OK</h1>").unwrap();
+    std::fs::write(dist.join("app/app.js"), b"console.log(1)").unwrap();
+    std::fs::write(dist.join("v2/index.html"), b"<h1>V2-OK</h1>").unwrap();
+    (dir, dist.to_string_lossy().to_string())
+}
+
+/// sync_fetch_enable：只有 agent → agent patterns；只有 maps → map patterns；
+/// 两者都有 → 并集去重；都空 → Fetch.disable（不发 enable）
+#[tokio::test]
+async fn sync_fetch_enable_unions_and_dedups_patterns() {
+    let (calls, script, _tap, _connector) = fake_connector();
+    let conn = fake_conn(&calls, &script, None, &Gates::default());
+    let agent = compile_rules(&[json!({
+        "id": "r1", "match": { "urlPattern": "https://example.com/app/*" }, "action": { "type": "block" }
+    })])
+    .unwrap();
+    let maps = map_state(
+        vec![local_rule("/app/*", "/d"), local_rule("/other/*", "/d")],
+        vec![],
+        None,
+    );
+    // 只有 agent
+    let armed = sync_fetch_enable(&conn, "S1", &agent, None).await.unwrap();
+    assert_eq!(armed.len(), 1);
+    assert_eq!(armed[0]["urlPattern"], json!("https://example.com/app/*"));
+    // 只有 maps
+    let armed = sync_fetch_enable(&conn, "S1", &[], Some(&maps)).await.unwrap();
+    assert_eq!(armed.len(), 2, "map patterns 2 条（/app/* 与 /other/*）");
+    // 并集去重：agent 与 map 同 pattern → 1 条；加一条只属于 agent 的 → 2 条
+    let agent2 = compile_rules(&[
+        json!({ "id": "r1", "match": { "urlPattern": "https://example.com/app/*" }, "action": { "type": "block" } }),
+        json!({ "id": "r2", "match": { "urlPattern": "https://example.com/api/*" }, "action": { "type": "block" } }),
+    ])
+    .unwrap();
+    let armed = sync_fetch_enable(&conn, "S1", &agent2, Some(&maps)).await.unwrap();
+    assert_eq!(armed.len(), 3, "agent 2 + map 2 − 重叠 1 = 3: {armed:?}");
+    let patterns: Vec<&str> = armed
+        .iter()
+        .map(|p| p["urlPattern"].as_str().unwrap())
+        .collect();
+    assert!(patterns.contains(&"https://example.com/api/*"));
+    assert!(patterns.contains(&"https://example.com/other/*"));
+    assert_eq!(
+        patterns.iter().filter(|p| **p == "https://example.com/app/*").count(),
+        1,
+        "同 pattern 跨侧只保留一条"
+    );
+    // agent 规则带 resourceType 与 map 的全类型 pattern 是不同 pattern（并存）
+    let agent_typed = compile_rules(&[json!({
+        "id": "r3", "match": { "urlPattern": "https://example.com/app/*", "resourceTypes": ["XHR"] },
+        "action": { "type": "block" }
+    })])
+    .unwrap();
+    let armed = sync_fetch_enable(&conn, "S1", &agent_typed, Some(&maps)).await.unwrap();
+    assert_eq!(armed.len(), 3, "typed agent pattern 与全类型 map pattern 不合并");
+    assert_eq!(calls_of(&calls, "Fetch.enable").len(), 4, "四次有 patterns 的下发各一次 enable");
+    assert!(calls_of(&calls, "Fetch.disable").is_empty(), "有 patterns 时绝不 disable");
+    // 都空 → disable，不发 enable
+    let before = calls_of(&calls, "Fetch.enable").len();
+    let armed = sync_fetch_enable(&conn, "S1", &[], None).await.unwrap();
+    assert!(armed.is_empty());
+    assert_eq!(calls_of(&calls, "Fetch.enable").len(), before);
+    let disable = calls_of(&calls, "Fetch.disable");
+    assert_eq!(disable.len(), 1);
+    assert_eq!(disable[0].session.as_deref(), Some("S1"));
+    // disable 失败不报错（残留 enable 随连接重建失效）
+    script.lock().unwrap().insert(
+        "Fetch.disable".into(),
+        vec![Err("boom".into())].into(),
+    );
+    assert!(sync_fetch_enable(&conn, "S1", &[], None).await.unwrap().is_empty());
+    // enable 失败上抛
+    script.lock().unwrap().insert(
+        "Fetch.enable".into(),
+        vec![Err("denied".into())].into(),
+    );
+    let e = sync_fetch_enable(&conn, "S1", &[], Some(&maps)).await.unwrap_err();
+    assert_eq!(e.code(), "CDP_COMMAND_FAILED");
+}
+
+/// localMap 命中：fulfillRequest 200 + 文件字节（base64）+ 扩展名 MIME + 披露头 +
+/// ACAO 回显 Origin；URL 保持不变（不改写、不走回环）；journal outcome=local-map
+#[tokio::test]
+async fn on_request_paused_local_map_fulfills_file_in_place() {
+    let (_dir, dist) = local_fixture();
+    let (_svc, watched, calls, _script) =
+        armed_with_maps(map_state(vec![local_rule("/*", &dist)], vec![], None));
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event(
+            "S1",
+            "https://example.com/app/index.html?v=2",
+            "GET",
+            json!({ "Origin": "https://page.example" }),
+        )["params"],
+    )
+    .await;
+    let fulfill = calls_on(&calls, "Fetch.fulfillRequest", "S1");
+    assert_eq!(fulfill.len(), 1);
+    let p = &fulfill[0].params;
+    assert_eq!(p["requestId"], json!("REQ1"));
+    assert_eq!(p["responseCode"], json!(200));
+    assert_eq!(p["body"], json!("PGgxPkxPQ0FMLU1BUC1PSzwvaDE+"), "body = base64(文件字节)");
+    assert_eq!(header(p, "Content-Type"), Some("text/html; charset=utf-8"));
+    assert_eq!(header(p, "X-Chrome-Host-Local-Map"), Some("1"));
+    assert_eq!(header(p, "Cache-Control"), Some("no-store"));
+    assert_eq!(header(p, "Access-Control-Allow-Origin"), Some("https://page.example"), "ACAO 回显 Origin");
+    assert!(p.get("url").is_none(), "fulfillRequest 不改写 URL");
+    assert!(calls_on(&calls, "Fetch.continueRequest", "S1").is_empty(), "命中即不走 continue");
+    let j = journal_of(&watched, "T1");
+    assert_eq!(j.len(), 1);
+    assert_eq!(j[0]["outcome"], json!("local-map"));
+    assert_eq!(j[0]["detail"], json!("200 app/index.html"), "detail 记相对路径（不落绝对路径）");
+    assert!(!j[0]["detail"].as_str().unwrap().contains(&dist));
+    // .js 的 MIME；无 Origin → ACAO *
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://example.com/app/app.js", "GET", no_headers())["params"],
+    )
+    .await;
+    let p = &calls_on(&calls, "Fetch.fulfillRequest", "S1")[1].params;
+    assert_eq!(header(p, "Content-Type"), Some("text/javascript; charset=utf-8"));
+    assert_eq!(header(p, "Access-Control-Allow-Origin"), Some("*"));
+    // HEAD：只发头（空 body）
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://example.com/app/app.js", "HEAD", no_headers())["params"],
+    )
+    .await;
+    let p = &calls_on(&calls, "Fetch.fulfillRequest", "S1")[2].params;
+    assert_eq!(p["responseCode"], json!(200));
+    assert_eq!(p["body"], json!(""));
+    // 未命中 maps 的 URL（不同 host）→ 裸 continue，journal passed
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://other.example.com/x", "GET", no_headers())["params"],
+    )
+    .await;
+    let cont = calls_on(&calls, "Fetch.continueRequest", "S1");
+    assert_eq!(cont.len(), 1);
+    assert_eq!(cont[0].params, json!({ "requestId": "REQ1" }), "裸 continue 不带改写");
+    assert_eq!(journal_of(&watched, "T1")[3]["outcome"], json!("passed"));
+}
+
+/// localMap 404 / 路径穿越拒绝 / 405：固定文案 + ACAO；Rejected 的 journal detail
+/// 含原因但不含绝对路径（复用 domain::resolve_local_path 的穿越防线）
+#[tokio::test]
+async fn on_request_paused_local_map_miss_rejected_and_method_not_allowed() {
+    let (_dir, dist) = local_fixture();
+    let (_svc, watched, calls, _script) =
+        armed_with_maps(map_state(vec![local_rule("/*", &dist)], vec![], None));
+    let run = |watched: Arc<Watched>, url: &'static str, method: &'static str| async move {
+        crate::application::page_service::intercept::on_request_paused(
+            &watched,
+            "S1",
+            &paused_event("S1", url, method, no_headers())["params"],
+        )
+        .await
+    };
+    run(Arc::clone(&watched), "https://example.com/missing.js", "GET").await;
+    // Chrome 与 url 解析都把 `%2e%2e` 当双点段归一掉（请求到不了本层就是 `/secret`）；
+    // 真正能穿过 URL 归一的是字面 `..` + 编码斜杠的形态，交 domain 的组件检查拒绝
+    run(Arc::clone(&watched), "https://example.com/app/..%2F..%2Fsecret", "GET").await;
+    run(Arc::clone(&watched), "https://example.com/app/index.html", "POST").await;
+    let fulfills = calls_on(&calls, "Fetch.fulfillRequest", "S1");
+    assert_eq!(fulfills.len(), 3);
+    let (miss, rejected, m405) = (&fulfills[0].params, &fulfills[1].params, &fulfills[2].params);
+    assert_eq!(miss["responseCode"], json!(404));
+    assert_eq!(miss["body"], json!("NDA0IE5vdCBGb3VuZCAoY2hyb21lLWhvc3QgbG9jYWwgbWFwKQ=="));
+    assert_eq!(header(miss, "Content-Type"), Some("text/plain; charset=utf-8"));
+    assert_eq!(header(miss, "Access-Control-Allow-Origin"), Some("*"));
+    assert_eq!(rejected["responseCode"], json!(404), "穿越路径按 404 应答，不泄漏存在性");
+    assert_eq!(rejected["body"], miss["body"]);
+    assert_eq!(m405["responseCode"], json!(405));
+    assert_eq!(header(m405, "Allow"), Some("GET, HEAD"));
+    assert_eq!(m405["body"], json!("NDA1IE1ldGhvZCBOb3QgQWxsb3dlZCAoY2hyb21lLWhvc3QgbG9jYWwgbWFwKQ=="));
+    let j = journal_of(&watched, "T1");
+    let details: Vec<String> = j.iter().map(|e| e["detail"].as_str().unwrap().to_string()).collect();
+    assert_eq!(details[0], "404 miss");
+    assert!(details[1].starts_with("404 rejected: "), "{}", details[1]);
+    assert!(!details[1].contains(&dist), "detail 不落绝对路径");
+    assert!(details[2].starts_with("405 POST"), "{}", details[2]);
+    assert!(j.iter().all(|e| e["outcome"] == json!("local-map")));
+}
+
+/// hosts 优先于 maps：host 在跳过集合 → 裸 continue（交给代理层 hosts 查表），
+/// 即使 localMap 规则也命中
+#[tokio::test]
+async fn on_request_paused_hosts_hit_passes_before_maps() {
+    let (_dir, dist) = local_fixture();
+    let (_svc, watched, calls, _script) = armed_with_maps(map_state(
+        vec![local_rule("/*", &dist)],
+        vec![json!({ "protocol": "https", "host": "api.example.com", "path": "/*", "targetHost": "b.example.com", "targetPath": "/*" })],
+        Some("192.0.2.10 example.com\n192.0.2.11 api.example.com\n"),
+    ));
+    for url in ["https://example.com/app/index.html", "https://api.example.com/v1/x?q=1"] {
+        crate::application::page_service::intercept::on_request_paused(
+            &watched,
+            "S1",
+            &paused_event("S1", url, "GET", no_headers())["params"],
+        )
+        .await;
+    }
+    assert!(calls_of(&calls, "Fetch.fulfillRequest").is_empty(), "hosts 命中不 fulfill");
+    let cont = calls_on(&calls, "Fetch.continueRequest", "S1");
+    assert_eq!(cont.len(), 2);
+    assert!(cont.iter().all(|c| c.params.get("url").is_none()), "裸 continue，不改写");
+    let j = journal_of(&watched, "T1");
+    assert_eq!(j.len(), 2);
+    assert!(j.iter().all(|e| e["outcome"] == json!("passed") && e["detail"] == json!("hosts hit (left to proxy layer)")));
+    // 大小写 / 尾点 host 归一化与代理层同口径（HostRules::lookup）
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://EXAMPLE.com/app/index.html", "GET", no_headers())["params"],
+    )
+    .await;
+    assert_eq!(calls_on(&calls, "Fetch.continueRequest", "S1").len(), 3, "host 大小写无关");
+}
+
+/// 最长前缀优先：/app/v2/* 与 /app/* 乱序给出，/app/v2/index.html 命中更具体者
+#[tokio::test]
+async fn on_request_paused_longest_prefix_wins_regardless_of_order() {
+    let (_dir, dist) = local_fixture();
+    let (_svc, watched, calls, _script) = armed_with_maps(map_state(
+        vec![local_rule("/app/v2/*", &format!("{dist}/v2")), local_rule("/*", &dist)],
+        vec![],
+        None,
+    ));
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://example.com/app/v2/index.html", "GET", no_headers())["params"],
+    )
+    .await;
+    let p = &calls_on(&calls, "Fetch.fulfillRequest", "S1")[0].params;
+    assert_eq!(p["body"], json!("PGgxPlYyLU9LPC9oMT4="), "命中 /app/v2/* → dist/v2/index.html（余量 index.html）");
+    assert_eq!(journal_of(&watched, "T1")[0]["detail"], json!("200 index.html"));
+    // /app/index.html 不落 /app/v2/ → 走 /*（余量 app/index.html → dist/app/index.html）
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://example.com/app/index.html", "GET", no_headers())["params"],
+    )
+    .await;
+    let p = &calls_on(&calls, "Fetch.fulfillRequest", "S1")[1].params;
+    assert_eq!(p["body"], json!("PGgxPkxPQ0FMLU1BUC1PSzwvaDE+"));
+    assert_eq!(journal_of(&watched, "T1")[1]["detail"], json!("200 app/index.html"));
+}
+
+/// remoteMap：continueRequest{url} 改写到目标 host，保留 query 丢 fragment；journal remote-map
+#[tokio::test]
+async fn on_request_paused_remote_map_rewrites_url_keeping_query() {
+    let (_svc, watched, calls, _script) = armed_with_maps(map_state(
+        vec![],
+        vec![json!({
+            "protocol": "https", "host": "api.example.com", "path": "/v1/*",
+            "targetProtocol": "https", "targetHost": "staging.example.com", "targetPath": "/v1/*"
+        })],
+        None,
+    ));
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://api.example.com/v1/users?q=1#frag", "GET", no_headers())["params"],
+    )
+    .await;
+    let cont = calls_on(&calls, "Fetch.continueRequest", "S1");
+    assert_eq!(cont.len(), 1);
+    assert_eq!(cont[0].params["requestId"], json!("REQ1"));
+    assert_eq!(cont[0].params["url"], json!("https://staging.example.com/v1/users?q=1"));
+    assert!(calls_of(&calls, "Fetch.fulfillRequest").is_empty());
+    let j = journal_of(&watched, "T1");
+    assert_eq!(j[0]["outcome"], json!("remote-map"));
+    assert_eq!(j[0]["detail"], json!("→ https://staging.example.com/v1/users?q=1"), "detail 记目标（经 redact_url，敏感 key 才脱敏）");
+    // 其它 host 不受影响
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://other.example.com/v1/users", "GET", no_headers())["params"],
+    )
+    .await;
+    let cont = calls_on(&calls, "Fetch.continueRequest", "S1");
+    assert_eq!(cont.len(), 2);
+    assert!(cont[1].params.get("url").is_none());
+}
+
+/// OPTIONS 预检命中 localMap / remoteMap → 直接 204 + CORS（回显 Origin / ACRH），不读文件不转发
+#[tokio::test]
+async fn on_request_paused_options_preflight_is_204_with_cors() {
+    let (_dir, dist) = local_fixture();
+    let (_svc, watched, calls, _script) = armed_with_maps(map_state(
+        vec![local_rule("/app/*", &dist)],
+        vec![json!({ "protocol": "https", "host": "api.example.com", "path": "/*", "targetHost": "staging.example.com", "targetPath": "/*" })],
+        None,
+    ));
+    let hdrs = json!({ "Origin": "https://page.example", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "x-custom" });
+    for url in ["https://example.com/app/index.html", "https://api.example.com/v1/users"] {
+        crate::application::page_service::intercept::on_request_paused(
+            &watched,
+            "S1",
+            &paused_event("S1", url, "OPTIONS", hdrs.clone())["params"],
+        )
+        .await;
+    }
+    let fulfills = calls_on(&calls, "Fetch.fulfillRequest", "S1");
+    assert_eq!(fulfills.len(), 2, "预检两条都 fulfill");
+    for f in &fulfills {
+        let p = &f.params;
+        assert_eq!(p["responseCode"], json!(204));
+        assert_eq!(p["body"], json!(""));
+        assert_eq!(header(p, "Access-Control-Allow-Origin"), Some("https://page.example"));
+        assert_eq!(header(p, "Access-Control-Allow-Headers"), Some("x-custom"));
+        assert_eq!(header(p, "Access-Control-Max-Age"), Some("600"));
+        assert!(header(p, "Content-Type").is_none());
+    }
+    assert!(calls_on(&calls, "Fetch.continueRequest", "S1").is_empty(), "预检不转发");
+    let j = journal_of(&watched, "T1");
+    assert_eq!((j[0]["outcome"].clone(), j[1]["outcome"].clone()), (json!("local-map"), json!("remote-map")));
+    assert!(j.iter().all(|e| e["detail"] == json!("204 preflight")));
+}
+
+/// 优先级：agent 规则与 maps 命中同一 URL → agent 赢（block），不发 fulfill / 改写
+#[tokio::test]
+async fn on_request_paused_agent_rule_wins_over_maps() {
+    let (_dir, dist) = local_fixture();
+    let (_svc, watched, calls, _script) = armed_with_maps(map_state(
+        vec![local_rule("/*", &dist)],
+        vec![json!({ "protocol": "https", "host": "example.com", "path": "/*", "targetHost": "b.example.com", "targetPath": "/*" })],
+        None,
+    ));
+    watched.intercept.lock().unwrap().insert(
+        "T1".into(),
+        InterceptState::new(
+            compile_rules(&[json!({
+                "id": "blk", "match": { "urlPattern": "https://example.com/*" }, "action": { "type": "block" }
+            })])
+            .unwrap(),
+        ),
+    );
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://example.com/app/index.html", "GET", no_headers())["params"],
+    )
+    .await;
+    assert_eq!(calls_on(&calls, "Fetch.failRequest", "S1").len(), 1);
+    assert!(calls_of(&calls, "Fetch.fulfillRequest").is_empty());
+    assert!(calls_of(&calls, "Fetch.continueRequest").is_empty());
+    let j = journal_of(&watched, "T1");
+    assert_eq!(j[0]["outcome"], json!("blocked"));
+    assert_eq!(j[0]["rule"], json!("blk"));
+    // agent 规则未命中（不同 host）→ 仍进 maps
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://example.com/app/app.js", "GET", no_headers())["params"],
+    )
+    .await;
+    // 同一 pattern 下 block 规则 times=1 已耗尽 → 交给 maps
+    assert_eq!(calls_on(&calls, "Fetch.fulfillRequest", "S1").len(), 1, "agent 耗尽后 maps 接管");
+    assert_eq!(journal_of(&watched, "T1")[1]["outcome"], json!("local-map"));
+}
+
+/// 兜底红线：maps 决策的 CDP 发送失败 → 裸 continue + journal failed-then-passed
+#[tokio::test]
+async fn on_request_paused_map_failure_falls_back_to_bare_continue() {
+    let (_dir, dist) = local_fixture();
+    let (svc, watched, calls, script) = armed_with_maps(map_state(vec![local_rule("/*", &dist)], vec![], None));
+    drop(svc);
+    script.lock().unwrap().insert(
+        "Fetch.fulfillRequest".into(),
+        vec![Err("session gone".into())].into(),
+    );
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://example.com/app/index.html", "GET", no_headers())["params"],
+    )
+    .await;
+    let cont = calls_on(&calls, "Fetch.continueRequest", "S1");
+    assert_eq!(cont.len(), 1, "失败后裸 continue 兜底");
+    assert_eq!(cont[0].params, json!({ "requestId": "REQ1" }));
+    let j = journal_of(&watched, "T1");
+    assert_eq!(j[0]["outcome"], json!("failed-then-passed"));
+    assert!(j[0]["detail"].as_str().unwrap().contains("map decision failed"));
+    // 兜底也失败 → stranded（fulfill 与 fallback continue 都被拒）
+    script.lock().unwrap().insert(
+        "Fetch.fulfillRequest".into(),
+        vec![Err("session gone".into())].into(),
+    );
+    script.lock().unwrap().insert(
+        "Fetch.continueRequest".into(),
+        vec![Err("dead".into())].into(),
+    );
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event("S1", "https://example.com/app/index.html", "GET", no_headers())["params"],
+    )
+    .await;
+    let j = journal_of(&watched, "T1");
+    assert_eq!(j[1]["outcome"], json!("stranded"));
+}
+
+/// iframe 会话（不在 tabs 表）的 requestPaused 也必须回应：此前查不到 tab 就 return，
+/// 会把帧内请求永久挂死；记录落到归属 tab 的 journal
+#[tokio::test]
+async fn on_request_paused_iframe_session_is_answered_and_journaled_to_owner_tab() {
+    let (_dir, dist) = local_fixture();
+    let (_svc, watched, calls, _script) = armed_with_maps(map_state(vec![local_rule("/*", &dist)], vec![], None));
+    // F1 归属 T1（frameAttached 已认领）
+    watched
+        .frames
+        .lock()
+        .unwrap()
+        .entry("T1".into())
+        .or_default()
+        .frames
+        .entry("F1".into())
+        .or_default()
+        .session_id = Some("SF1".into());
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "SF1",
+        &paused_event("SF1", "https://example.com/app/index.html", "GET", no_headers())["params"],
+    )
+    .await;
+    assert_eq!(calls_on(&calls, "Fetch.fulfillRequest", "SF1").len(), 1, "帧会话命中 localMap");
+    assert_eq!(journal_of(&watched, "T1")[0]["outcome"], json!("local-map"), "journal 落归属 tab");
+    // 未命中 → 裸 continue（不挂死）
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "SF1",
+        &paused_event("SF1", "https://other.example.com/x", "GET", no_headers())["params"],
+    )
+    .await;
+    assert_eq!(calls_on(&calls, "Fetch.continueRequest", "SF1").len(), 1);
+    assert_eq!(journal_of(&watched, "T1")[1]["outcome"], json!("passed"), "帧内放行也落归属 tab");
+    // 完全未知会话（无归属）→ 仍回应，记录丢弃
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S-UNKNOWN",
+        &paused_event("S-UNKNOWN", "https://other.example.com/x", "GET", no_headers())["params"],
+    )
+    .await;
+    assert_eq!(calls_on(&calls, "Fetch.continueRequest", "S-UNKNOWN").len(), 1);
+    assert_eq!(journal_of(&watched, "T1").len(), 2, "无归属会话不入 journal");
+}
+
+/// set_proxy_maps：对已 attach 的 page/iframe session 下发并集 patterns；之后新 attach 的
+/// page / iframe 自动下发；Fetch.enable 位于 release 之后、其余 enable 之前
+#[tokio::test]
+async fn set_proxy_maps_arms_attached_and_new_sessions() {
+    let (svc, calls, _script, tap) = fake_service();
+    let (watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("T1", "S1", "page")).unwrap();
+    eventually("T1 入表", || tab_session(&watched, "T1").is_some()).await;
+    eventually("T1 enable 链走完", || calls_of(&calls, "Page.getFrameTree").len() == 1).await;
+
+    let (_dir, dist) = local_fixture();
+    svc.set_proxy_maps(
+        INS,
+        map_state(vec![local_rule("/app/*", &dist)], vec![], Some("192.0.2.10 other.example.com\n")),
+    )
+    .await
+    .unwrap();
+    let enable = |sid: &str| -> Vec<Value> {
+        calls_on(&calls, "Fetch.enable", sid)
+            .iter()
+            .map(|r| r.params["patterns"].clone())
+            .collect()
+    };
+    assert_eq!(
+        enable("S1"),
+        vec![json!([{ "urlPattern": "https://example.com/app/*", "requestStage": "Request" }])],
+        "已 attach 的 page session 收到 map patterns（不含 hosts：hosts 只是跳过集合）"
+    );
+    assert!(
+        watched.intercept.lock().unwrap().contains_key("T1"),
+        "maps 武装的 tab 有 journal 归宿（空规则状态）"
+    );
+    assert_eq!(svc.intercept_get(INS, "T1").await.unwrap()["proxyMaps"],
+        json!({ "local": 1, "remote": 0, "hostsCount": 1, "liveSince": watched.proxy_maps.lock().unwrap().as_ref().unwrap().live_since_ms }));
+
+    // 新 page tab：attach 钩子自动下发；顺序 release < Fetch.enable < handleJavaScriptDialog < Page.enable
+    tx.send(attach_event("T2", "S2", "page")).unwrap();
+    eventually("S2 Fetch.enable", || !enable("S2").is_empty()).await;
+    eventually("S2 enable 链走完", || calls_of(&calls, "Page.getFrameTree").len() == 2).await;
+    assert_eq!(enable("S2").len(), 1);
+    let idx = |method: &str, sid: &str| {
+        calls.lock()
+            .unwrap()
+            .iter()
+            .position(|r| r.method == method && r.session.as_deref() == Some(sid))
+            .unwrap_or_else(|| panic!("{method} 应已发给 {sid}"))
+    };
+    let rel = idx(RELEASE_PARKED_METHOD, "S2");
+    let fe = idx("Fetch.enable", "S2");
+    assert!(rel < fe, "release 必须先于 Fetch.enable（挂起 target 上首条命令纪律）");
+    assert!(fe < idx("Page.handleJavaScriptDialog", "S2") && fe < idx("Page.enable", "S2"), "Fetch.enable 先于其余 enable（尽早武装）");
+    // worker 不 attach → 不下发
+    tx.send(attach_event("W1", "SW1", "worker")).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(enable("SW1").is_empty(), "worker target 零参与");
+
+    // 新 iframe（孤儿会话）也自动下发
+    tx.send(attach_event("F1", "SF1", "iframe")).unwrap();
+    eventually("SF1 Fetch.enable", || !enable("SF1").is_empty()).await;
+    assert_eq!(enable("SF1").len(), 1);
+    assert!(calls_of(&calls, "Fetch.disable").is_empty(), "set 期间不 disable");
+}
+
+/// clear：对全部已 attach session（page + 孤儿 iframe）Fetch.disable（agent 规则为空）；
+/// 状态清空、intercept_get 披露 proxyMaps=null；此后新 tab 不再下发
+#[tokio::test]
+async fn clear_proxy_maps_disables_fetch_on_all_sessions() {
+    let (svc, calls, _script, tap) = fake_service();
+    let (watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("T1", "S1", "page")).unwrap();
+    tx.send(attach_event("F1", "SF1", "iframe")).unwrap();
+    eventually("T1 入表", || tab_session(&watched, "T1").is_some()).await;
+    let (_dir, dist) = local_fixture();
+    svc.set_proxy_maps(INS, map_state(vec![local_rule("/*", &dist)], vec![], None)).await.unwrap();
+    eventually("SF1 Fetch.enable", || !calls_on(&calls, "Fetch.enable", "SF1").is_empty()).await;
+    assert!(svc.proxy_maps.lock().unwrap().contains_key(INS));
+
+    svc.clear_proxy_maps(INS).await.unwrap();
+    let disabled: Vec<String> = calls_of(&calls, "Fetch.disable")
+        .iter()
+        .filter_map(|r| r.session.clone())
+        .collect();
+    assert!(
+        disabled.iter().any(|s| s == "S1") && disabled.iter().any(|s| s == "SF1"),
+        "page 与 iframe session 都 disable: {disabled:?}"
+    );
+    assert!(!svc.proxy_maps.lock().unwrap().contains_key(INS), "服务级登记清空");
+    assert!(watched.proxy_maps.lock().unwrap().is_none(), "Watched 副本清空");
+    let r = svc.intercept_get(INS, "T1").await.unwrap();
+    assert_eq!(r["proxyMaps"], Value::Null);
+    assert_eq!(r["rules"], json!([]), "maps-only 状态规则为空");
+    // 清空后新 tab 不再下发
+    let before = calls_of(&calls, "Fetch.enable").len();
+    tx.send(attach_event("T2", "S2", "page")).unwrap();
+    eventually("T2 enable 链走完", || calls_of(&calls, "Page.getFrameTree").len() == 2).await;
+    assert_eq!(calls_of(&calls, "Fetch.enable").len(), before, "清空后新 tab 零 Fetch 命令");
+    assert!(!calls_on(&calls, "Fetch.disable", "S2").iter().any(|_| true), "清空后新 tab 也不多发 disable");
+    // 幂等：再次 clear 直接返回（无 Fetch 命令）
+    svc.clear_proxy_maps(INS).await.unwrap();
+    assert_eq!(calls_of(&calls, "Fetch.disable").len(), 2);
+}
+
+/// 从未 set 过的实例 clear → 空操作，不建连
+#[tokio::test]
+async fn clear_proxy_maps_without_prior_set_is_noop() {
+    let (svc, calls, _script, _tap) = fake_service();
+    svc.clear_proxy_maps(INS).await.unwrap();
+    assert!(svc.watched.lock().unwrap().get(INS).is_none(), "未建 Watched");
+    assert!(calls.lock().unwrap().is_empty(), "零 CDP 命令");
+    // 空规则 set 等价 clear
+    svc.set_proxy_maps(INS, map_state(vec![], vec![], None)).await.unwrap();
+    assert!(svc.watched.lock().unwrap().get(INS).is_none(), "空规则不建连");
+}
+
+/// 未运行实例：set 走 ensure 的 Running 前置 → 409 PAGE_SERVICE_UNAVAILABLE
+#[tokio::test]
+async fn set_proxy_maps_requires_running_instance() {
+    let (calls, script, _tap, connector) = fake_connector();
+    let repo = setup_running();
+    repo.update_runtime(
+        INS,
+        crate::domain::instance::RuntimeUpdate {
+            status: Some(InstanceStatus::Stopped),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let svc = PageService::with_connector(repo, connector);
+    let e = svc.set_proxy_maps(INS, map_state(vec![local_rule("/*", "/nonexistent-dist-dir")], vec![], None)).await.unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_SERVICE_UNAVAILABLE", 409));
+    assert!(calls.lock().unwrap().is_empty());
+    drop(script);
+}
+
+/// intercept_set 与 maps 并集：下发给 T1 的 patterns = agent ∪ maps；空 rules 时套组仍在
+/// → Fetch 保持武装（只剩 map patterns，不 disable）；响应 patterns 计数为并集
+#[tokio::test]
+async fn intercept_set_unions_with_maps_and_empty_rules_keep_maps_armed() {
+    let (svc, calls, _script, tap) = fake_service();
+    let (_watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("T1", "S1", "page")).unwrap();
+    eventually("T1 enable 链走完", || calls_of(&calls, "Page.getFrameTree").len() == 1).await;
+    let (_dir, dist) = local_fixture();
+    svc.set_proxy_maps(INS, map_state(vec![local_rule("/app/*", &dist)], vec![], None)).await.unwrap();
+    let patterns_of = |n: usize| calls_on(&calls, "Fetch.enable", "S1")[n].params["patterns"].clone();
+
+    let r = svc
+        .intercept_set(
+            INS,
+            "T1",
+            &json!({ "rules": [
+                { "id": "r1", "match": { "urlPattern": "https://example.com/api/*" }, "action": { "type": "block" } },
+                { "id": "r2", "match": { "urlPattern": "https://example.com/app/*" }, "action": { "type": "block" } }
+            ] }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["patterns"], json!(2), "agent 2 + map 1 − 重叠 1");
+    let p = patterns_of(1);
+    assert_eq!(p.as_array().unwrap().len(), 2);
+    assert!(p.to_string().contains("https://example.com/api/*"));
+    assert!(p.to_string().contains("https://example.com/app/*"), "map pattern 仍在并集里");
+    // 空 rules：套组仍在 → 只剩 map patterns，不 disable
+    let r = svc.intercept_set(INS, "T1", &json!({ "rules": [] })).await.unwrap();
+    assert_eq!(r["result"], json!("intercept cleared"));
+    let p = patterns_of(2);
+    assert_eq!(p, json!([{ "urlPattern": "https://example.com/app/*", "requestStage": "Request" }]));
+    assert!(calls_of(&calls, "Fetch.disable").is_empty(), "套组仍在时不 disable");
+    let g = svc.intercept_get(INS, "T1").await.unwrap();
+    assert_eq!(g["rules"], json!([]));
+    assert_eq!(g["proxyMaps"]["local"], json!(1));
+    // 事件路径：空 agent 规则 + maps → local-map 决策照常
+    tx.send(paused_event("S1", "https://example.com/app/app.js", "GET", no_headers())).unwrap();
+    eventually("fulfill 已发", || !calls_on(&calls, "Fetch.fulfillRequest", "S1").is_empty()).await;
+    let g = svc.intercept_get(INS, "T1").await.unwrap();
+    assert_eq!(g["journal"][0]["outcome"], json!("local-map"));
+    // 无套组时空 rules 才 disable：clear 后 intercept_set([]) → disable
+    svc.clear_proxy_maps(INS).await.unwrap();
+    svc.intercept_set(INS, "T1", &json!({ "rules": [] })).await.unwrap();
+    let disable = calls_of(&calls, "Fetch.disable");
+    assert!(disable.iter().any(|d| d.session.as_deref() == Some("S1")));
+    let g = svc.intercept_get(INS, "T1").await.unwrap();
+    assert!(g.get("note").is_some(), "无状态 → 披露 note");
+    assert_eq!(g["proxyMaps"], Value::Null);
+}
+
+/// 重连重下发：连接死亡 → Watched 被摘（服务级 maps 存活）→ 下次 ensure 的新连接上，
+/// 首批 attach 事件即重新 Fetch.enable（map patterns），而 agent 规则照旧失效
+#[tokio::test]
+async fn proxy_maps_survive_reconnect_and_rearm_on_attach() {
+    let (svc, calls, _script, tap) = fake_service();
+    let (watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("T1", "S1", "page")).unwrap();
+    eventually("T1 enable 链走完", || calls_of(&calls, "Page.getFrameTree").len() == 1).await;
+    drop(tx);
+    let (_dir, dist) = local_fixture();
+    svc.set_proxy_maps(INS, map_state(vec![local_rule("/*", &dist)], vec![], None)).await.unwrap();
+    watched.intercept.lock().unwrap().insert("T1".into(), InterceptState::new(vec![]));
+    assert_eq!(calls_of(&calls, "Fetch.enable").len(), 1);
+
+    // 模拟连接死亡：丢掉全部事件发送端（tap + 连接槽）→ watch_loop 退场并摘除 Watched
+    *tap.lock().unwrap() = None;
+    *watched.conn.lock().unwrap() = None;
+    eventually("旧 Watched 被摘除", || svc.watched.lock().unwrap().get(INS).is_none()).await;
+    assert!(svc.proxy_maps.lock().unwrap().contains_key(INS), "服务级状态跨连接代存活");
+
+    let (watched2, g2) = svc.ensure(INS).await.unwrap();
+    drop(g2);
+    assert!(!Arc::ptr_eq(&watched, &watched2), "新 Watched");
+    assert!(watched2.proxy_maps.lock().unwrap().is_some(), "establish 把服务级状态复制进新代");
+    assert!(watched2.intercept.lock().unwrap().is_empty(), "agent 规则照旧随连接重建失效");
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("T1", "S1B", "page")).unwrap();
+    eventually("新 session Fetch.enable", || !calls_on(&calls, "Fetch.enable", "S1B").is_empty()).await;
+    let p = calls_on(&calls, "Fetch.enable", "S1B")[0].params["patterns"].clone();
+    assert!(p.to_string().contains("https://example.com/*"), "{p}");
+    assert_eq!(calls_of(&calls, "Fetch.enable").len(), 2, "仅重建后的一次重下发");
+    // forget（实例删除）清服务级登记
+    svc.forget(INS);
+    assert!(!svc.proxy_maps.lock().unwrap().contains_key(INS));
+}
+
+/// 单个 session 下发失败不拖累其余：S1 的 Fetch.enable 被脚本拒绝、S2 正常 → 返回首个
+/// 错误但 S2 已武装；服务级状态仍登记（后续 attach 补发）
+#[tokio::test]
+async fn set_proxy_maps_continues_past_failed_session() {
+    let (svc, calls, script, tap) = fake_service();
+    let (watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("T1", "S1", "page")).unwrap();
+    tx.send(attach_event("T2", "S2", "page")).unwrap();
+    eventually("两条 enable 链走完", || calls_of(&calls, "Page.getFrameTree").len() == 2).await;
+    // attached_sessions 按 sid 排序：S1 先于 S2；首个 Fetch.enable 拒绝
+    script.lock().unwrap().insert("Fetch.enable".into(), vec![Err("session gone".into())].into());
+    let (_dir, dist) = local_fixture();
+    let e = svc.set_proxy_maps(INS, map_state(vec![local_rule("/*", &dist)], vec![], None)).await.unwrap_err();
+    assert_eq!(e.code(), "CDP_COMMAND_FAILED");
+    assert!(calls_on(&calls, "Fetch.enable", "S1").len() == 1 && calls_on(&calls, "Fetch.enable", "S2").len() == 1, "S2 仍被下发");
+    assert!(svc.proxy_maps.lock().unwrap().contains_key(INS));
+    assert!(watched.proxy_maps.lock().unwrap().is_some());
+}

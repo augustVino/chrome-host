@@ -160,6 +160,12 @@ pub(crate) struct Watched {
     /// cmd_lock）；拦截响应命令走 conn 的并发 send（&self），与 in-flight
     /// 工具命令互不阻塞。
     pub(crate) intercept: Mutex<HashMap<String, InterceptState>>,
+    /// 实例级代理套组状态（HTTPS 的 localMap / remoteMap 在页面层生效）。与
+    /// intercept 相反：**连接重建不清**——它随实例而非会话存活。但 Watched 本身
+    /// 会随断连被 watch_loop 摘除，所以真源在 PageService 级登记表，establish 时
+    /// 复制进新 Watched（先于 setAutoAttach，attach 钩子据此对每个新 session 重新
+    /// 下发 Fetch.enable，见 maps.rs 模块文档）。
+    pub(crate) proxy_maps: Mutex<Option<Arc<crate::application::page_service::maps::MapState>>>,
     /// 实例级下载运行态：Browser 域下载事件无 session 维度，整实例
     /// 一份（非 per-tab）。in_flight = WillBegin 登记；history = 终态环形
     /// 记录（容量 20）；waiters = download-wait 的等待者（先注册后触发，
@@ -232,6 +238,7 @@ impl Watched {
             sheets: Mutex::new(HashMap::new()),
             css_since: Mutex::new(HashMap::new()),
             intercept: Mutex::new(HashMap::new()),
+            proxy_maps: Mutex::new(None),
             downloads: Mutex::new(DownloadState::default()),
             last_snap: Mutex::new(HashMap::new()),
             profiler: Mutex::new(None),
