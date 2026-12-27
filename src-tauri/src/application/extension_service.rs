@@ -626,7 +626,6 @@ mod tests {
 
     struct Ctx {
         svc: ExtensionService,
-        settings: Arc<SettingsService>,
         templates: PathBuf,
         config_repo: Arc<ExtensionConfigRepository>,
         instances: Arc<InstanceRepository>,
@@ -688,7 +687,6 @@ mod tests {
         );
         Ctx {
             svc,
-            settings,
             templates,
             config_repo,
             instances,

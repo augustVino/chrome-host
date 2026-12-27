@@ -1173,7 +1173,6 @@ mod tests {
     #[tokio::test]
     async fn fetch_response_body_against_mock_cdp() {
         use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-        use axum::response::Response;
         use axum::routing::get;
         use axum::Router;
 

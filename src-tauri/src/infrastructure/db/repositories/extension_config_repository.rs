@@ -97,7 +97,7 @@ mod tests {
     fn per_env_overrides_global_in_resolve_map() {
         let repo = setup();
         repo.put(GLOBAL_ENV_ID, "ext_1", r#"{"block":["a.com"]}"#).unwrap();
-        repo.put("env_a", "ext_1", r#"{"block":["b.com"]}"#);
+        repo.put("env_a", "ext_1", r#"{"block":["b.com"]}"#).unwrap();
         repo.put("env_a", "ext_2", r#"{"block":["c.com"]}"#).unwrap();
 
         let env_a = repo.resolve_map_for_env("env_a").unwrap();
