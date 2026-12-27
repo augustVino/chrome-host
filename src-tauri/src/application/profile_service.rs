@@ -21,7 +21,6 @@ use crate::domain::environment::Environment;
 use crate::domain::login_profile::{LoginProfile, LoginProfileStatus};
 use crate::error::AppError;
 use crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository;
-use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
 use crate::infrastructure::db::repositories::login_profile_repository::LoginProfileRepository;
 use crate::infrastructure::paths::AppPaths;
 use crate::infrastructure::platform;
@@ -58,7 +57,6 @@ pub struct LoginProfileRow {
 
 pub struct ProfileService {
     envs: Arc<EnvironmentRepository>,
-    instances: Arc<InstanceRepository>,
     profiles: Arc<LoginProfileRepository>,
     process: Arc<dyn ProcessManager>,
     paths: AppPaths,
@@ -72,13 +70,12 @@ pub struct ProfileService {
 impl ProfileService {
     pub fn new(
         envs: Arc<EnvironmentRepository>,
-        instances: Arc<InstanceRepository>,
         profiles: Arc<LoginProfileRepository>,
         process: Arc<dyn ProcessManager>,
         paths: AppPaths,
         app: AppHandle,
     ) -> Self {
-        ProfileService { envs, instances, profiles, process, paths, app, gate: tokio::sync::Mutex::new(()) }
+        ProfileService { envs, profiles, process, paths, app, gate: tokio::sync::Mutex::new(()) }
     }
 
     // ---------- 查询 ----------
@@ -143,7 +140,7 @@ impl ProfileService {
         })
     }
 
-    /// 启动对账恢复（P1/H1）：Capturing 卡死行按快照版本分流（v0 →
+    /// 启动对账恢复：Capturing 卡死行按快照版本分流（v0 →
     /// not_configured 防 clone 放行空登录态；v>0 → ready 按旧版本号）；
     /// 并对全部母本目录执行换名残留处置（.old 是唯一母本时恢复回位，
     /// 不必等下次 capture 才发现）。main 启动编排调用
@@ -374,7 +371,7 @@ impl ProfileService {
     /// 并发复制可能产出撕裂的登录库（比空登录态更糟，且用户无法排查）。
     pub fn clone_for_instance(&self, env_id: &str, ins_id: &str) -> Result<Option<String>, AppError> {
         // 有变更操作在跑（capture/reset）→ 母本目录不稳定，降级。
-        // guard 必须持有到函数末尾（P2 竞态修复）：此前 `try_lock().is_err()` 的
+        // guard 必须持有到函数末尾：此前 `try_lock().is_err()` 的
         // 临时 guard 在语句结束即释放，后续长时间复制母本期间 gate 无保护——并发
         // promote 的 consolidate 会原子换名母本（dir→.old + tmp→dir），plan 中的
         // src 路径失效 → copy NotFound → create 500（「实例永远能创建」被破），

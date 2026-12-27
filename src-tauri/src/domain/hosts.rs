@@ -103,15 +103,11 @@ impl HostRules {
         serde_json::to_string(&self.0).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// 快照反序列化（启动重挂代理直接用它，不碰网络）。损坏 → 空表：
-    /// 代理照常起来（未命中直连/上游），后台刷新会把它换掉
-    pub fn from_snapshot_json(json: &str) -> Self {
-        serde_json::from_str::<BTreeMap<String, String>>(json)
-            .map(HostRules)
-            .unwrap_or_else(|e| {
-                tracing::warn!("[hosts] 实例规则快照损坏，按空表处理: {e}");
-                HostRules::default()
-            })
+    /// 快照反序列化（启动重挂代理直接用它，不碰网络）。损坏时把解析错误交给
+    /// 调用方决定降级方式（重挂代理按空表起 / fallback-cache 启动失败）并留痕——
+    /// domain 不记日志
+    pub fn from_snapshot_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str::<BTreeMap<String, String>>(json).map(HostRules)
     }
 }
 
@@ -126,7 +122,7 @@ pub(crate) fn normalize_host(host: &str) -> String {
 }
 
 /// IP 校验：严格按 std 解析（IPv4 点分 / IPv6）。之前 IPv4 段只判 u16 范围会放行
-/// `10.0.0.256`，含 `:` 一律放行会把任意串当地址——两者都通过创建校验、运行时代理 502，
+/// `192.0.2.256`，含 `:` 一律放行会把任意串当地址——两者都通过创建校验、运行时代理 502，
 /// 与前移校验的目标相悖
 pub fn is_valid_ip(value: &str) -> bool {
     value.parse::<std::net::Ipv4Addr>().is_ok() || value.parse::<std::net::Ipv6Addr>().is_ok()
@@ -202,15 +198,15 @@ bad_ip     x.com
     /// 这是代理热更新的查询面——规则键由 parse 小写化，而 host 来自浏览器请求行。
     #[test]
     fn lookup_normalizes_host() {
-        let rules = HostRules::parse("10.0.0.1 Alpha.test\n2600:cb00::1 v6.test\n");
-        assert_eq!(rules.lookup("alpha.test"), Some("10.0.0.1"));
-        assert_eq!(rules.lookup("ALPHA.TEST"), Some("10.0.0.1"), "大小写不敏感");
-        assert_eq!(rules.lookup(" alpha.test. "), Some("10.0.0.1"), "尾点与空白");
+        let rules = HostRules::parse("192.0.2.1 Alpha.test\n2600:cb00::1 v6.test\n");
+        assert_eq!(rules.lookup("alpha.test"), Some("192.0.2.1"));
+        assert_eq!(rules.lookup("ALPHA.TEST"), Some("192.0.2.1"), "大小写不敏感");
+        assert_eq!(rules.lookup(" alpha.test. "), Some("192.0.2.1"), "尾点与空白");
         assert_eq!(rules.lookup("[v6.test]"), Some("2600:cb00::1"), "IPv6 字面量方括号");
         assert_eq!(rules.lookup("beta.test"), None, "未命中");
         // 写入侧同款归一化：/etc/hosts 的绝对名写法 `host.` 必须能被 lookup 命中
-        let dotted = HostRules::parse("10.0.0.9  dotted.test.\n");
-        assert_eq!(dotted.lookup("dotted.test"), Some("10.0.0.9"), "尾点写入侧归一化");
+        let dotted = HostRules::parse("192.0.2.9  dotted.test.\n");
+        assert_eq!(dotted.lookup("dotted.test"), Some("192.0.2.9"), "尾点写入侧归一化");
     }
 
     /// from_map 绕过 parse 的回环过滤：代理单测把 host 指向本地假上游的前提
@@ -242,15 +238,21 @@ bad_ip     x.com
         assert!(!rules.to_snapshot_json().contains("loop.v6"), "回环 ::1 剧除");
     }
 
-    /// 快照往返：启动重挂代理只靠快照、不碰网络，反序列化必须无损；损坏按空表不 panic
+    /// 快照往返：启动重挂代理只靠快照、不碰网络，反序列化必须无损；损坏返回 Err
+    /// 而非吞成空表（降级与留痕由调用方决定），不 panic
     #[test]
     fn snapshot_json_roundtrip() {
         let rules = HostRules::parse("10.1.1.1 a.internal.com\n10.1.1.2 b.internal.com\n");
-        let back = HostRules::from_snapshot_json(&rules.to_snapshot_json());
+        let back = HostRules::from_snapshot_json(&rules.to_snapshot_json()).unwrap();
         assert_eq!(back, rules);
         assert_eq!(back.lookup("a.internal.com"), Some("10.1.1.1"));
-        assert_eq!(HostRules::from_snapshot_json("not json"), HostRules::default());
-        assert_eq!(HostRules::from_snapshot_json("{}"), HostRules::default());
+        assert!(HostRules::from_snapshot_json("not json").is_err(), "损坏快照交给调用方降级");
+        assert!(HostRules::from_snapshot_json("[1,2]").is_err(), "形状不对同样是损坏");
+        assert_eq!(
+            HostRules::from_snapshot_json("{}").unwrap(),
+            HostRules::default(),
+            "空对象 = 合法的空快照"
+        );
     }
 
     /// 任意 http(s) URL 合法（响应体按 hosts 文本解析）；其他协议/非 URL 拒绝

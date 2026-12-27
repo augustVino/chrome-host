@@ -20,7 +20,9 @@ impl AppPaths {
         self.root.join("logs")
     }
 
-    /// 日志文件：`<root>/logs/chrome-host.log`（轮转旧文件为 `.log.old`）
+    /// 日志文件：`<root>/logs/chrome-host.log`（轮转旧文件为 `.log.old`）。
+    /// 调用点只在 Windows release（main.rs 的文件日志初始化），其它平台编译期无引用
+    #[allow(dead_code)]
     pub fn log_file(&self) -> std::path::PathBuf {
         self.log_dir().join("chrome-host.log")
     }

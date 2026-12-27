@@ -335,7 +335,8 @@ pub async fn network_body(
 
 #[derive(Deserialize)]
 pub struct MetricsQuery {
-    /// 按 tab 过滤（targetId，由 GET tabs 获得）：多页面时必须带 tab 才能确定读哪个页面
+    /// 按 tab 过滤（targetId，由 GET tabs 获得）。可选：不带时返回全部 page session
+    /// 的指标（每个 tab 一项，含 targetUrl），由调用方自选，不臆造「当前页面」
     pub tab: Option<String>,
 }
 
@@ -410,7 +411,8 @@ pub fn parse_proxy_kind_filter(
 /// GET /api/v1/instances/{id}/proxy/stats：代理归因观测（hosts 命中统计 + 请求日志尾部
 /// + 证据边界 meta）。`kind` 可选过滤日志（过滤后取尾部 limit；hostsHits 与 meta
 /// 仍反映全局）。实例不存在 → 404 INSTANCE_NOT_FOUND；实例存在但代理未运行 →
-/// running=false + 空统计（不报错）
+/// running=false + 从落盘 JSONL 回读日志尾部（hostsHits 为空、persistedLines 为文件
+/// 总行数；文件不存在为空，不报错）
 pub async fn proxy_stats(
     State(state): State<ApiState>,
     Path(id): Path<String>,
