@@ -6,6 +6,10 @@
  *   - 路由真源：src-tauri/src/api/server.rs 的 .route("<path>", <method>(...)) 注册
  *   - 目录：    src/api/catalog.ts 的 API_CATALOG 条目（method/path 字段）
  *
+ * 第 3 方：文档面——AGENT-API.md 与 docs/guide/*.md 里以反引号写出的 `METHOD /api/v1/...` 路由，
+ *   每条都必须真实存在于 server.rs（文档不能教 Agent 调一个不存在的端点）。只做单向 ⊆：
+ *   文档没列全某路由不算错（手册按需收录），文档写了服务端没有才算漂移。
+ *
  * 规范化规则（两侧统一后比较，写清防再犯）：
  *   1. path 去掉 /api/v1 前缀（catalog 无前缀，server 有）；
  *   2. 路径参数形态统一为单个 ":" 占位符——server 的 {id}/{environment_id}/
@@ -26,6 +30,14 @@ import { fileURLToPath } from 'node:url';
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER_RS = path.join(root, 'src-tauri/src/api/server.rs');
 const CATALOG_TS = path.join(root, 'src/api/catalog.ts');
+/** 文档面：反引号里出现的 `METHOD /api/v1/...` 路由必须真实存在（docs/reference/ 是生成物，随根目录手册走） */
+const DOC_FILES = [
+  'AGENT-API.md',
+  ...fs
+    .readdirSync(path.join(root, 'docs/guide'))
+    .filter((f) => f.endsWith('.md'))
+    .map((f) => path.join('docs/guide', f)),
+];
 
 /**
  * 有意不进 GUI 目录的路由（规范化后的 METHOD path 形态）：
@@ -81,8 +93,23 @@ function parseCatalog(src) {
   return out;
 }
 
+/** 文档 → [["GET", "/environments/{id}/activity"], ...]：只认反引号内「METHOD + /api/v1/ 路径」，
+ *  query string 剥掉（?limit=50 是用法说明不是路由结构）。同一文件内重复引用只记一次。 */
+function parseDocRoutes(src) {
+  const out = [];
+  const re = /`(GET|POST|PUT|PATCH|DELETE)\s+(\/api\/v1\/[^`\s?]+)/g;
+  let m;
+  while ((m = re.exec(src))) out.push([m[1], m[2]]);
+  return out;
+}
+
 const serverRoutes = parseServerRoutes(fs.readFileSync(SERVER_RS, 'utf8'));
 const catalogItems = parseCatalog(fs.readFileSync(CATALOG_TS, 'utf8'));
+// 文档路由：file → [[METHOD, 原样路径], ...]；规范化后再与 server 集合比对
+const docRoutes = DOC_FILES.flatMap((rel) =>
+  parseDocRoutes(fs.readFileSync(path.join(root, rel), 'utf8')).map(([method, p]) => ({ rel, method, p })),
+);
+if (docRoutes.length === 0) throw new Error('文档面未解析到任何 /api/v1 路由——正则失明，请修脚本');
 
 const key = ([m, p]) => `${m} ${p}`;
 const serverSet = new Set(serverRoutes.map(key));
@@ -93,11 +120,28 @@ const stale = [...catalogSet].filter((k) => !serverSet.has(k)).sort();
 const exempted = [...serverSet].filter((k) => EXEMPT.has(k) && !catalogSet.has(k)).sort();
 const dupServer = serverRoutes.map(key).filter((k, i, a) => a.indexOf(k) !== i);
 const dupCatalog = catalogItems.map(key).filter((k, i, a) => a.indexOf(k) !== i);
+// 文档写了、server 没有：豁免清单里的基础设施端点（GET /health）允许在文档里出现
+const known = new Set([...serverSet, ...EXEMPT]);
+const docStaleSeen = new Set();
+const docStale = docRoutes.filter(({ method, p }) => {
+  const k = `${method} ${normPath(p)}`;
+  if (known.has(k) || docStaleSeen.has(k)) return false;
+  docStaleSeen.add(k);
+  return true;
+});
+const docCount = new Set(docRoutes.map(({ method, p }) => `${method} ${normPath(p)}`)).size;
 
-if (missing.length === 0 && stale.length === 0 && dupServer.length === 0 && dupCatalog.length === 0) {
+if (
+  missing.length === 0 &&
+  stale.length === 0 &&
+  dupServer.length === 0 &&
+  dupCatalog.length === 0 &&
+  docStale.length === 0
+) {
   console.log(
     `check-api-catalog: OK · server ${serverSet.size} 路由 = catalog ${catalogSet.size} 条目` +
-      `（豁免 ${exempted.length} 条：${[...EXEMPT].filter((k) => !catalogSet.has(k)).join('、') || '无'}）`,
+      `（豁免 ${exempted.length} 条：${[...EXEMPT].filter((k) => !catalogSet.has(k)).join('、') || '无'}）` +
+      ` · 文档面 ${docCount} 条路由均存在`,
   );
   process.exit(0);
 }
@@ -113,4 +157,8 @@ if (stale.length) {
 }
 if (dupServer.length) console.error(`  [重复] server.rs 重复注册：${[...new Set(dupServer)].join('、')}`);
 if (dupCatalog.length) console.error(`  [重复] catalog.ts 重复条目：${[...new Set(dupCatalog)].join('、')}`);
+if (docStale.length) {
+  console.error(`  [文档漂移] AGENT-API.md / docs/guide 写了 server.rs 没有的路由（${docStale.length} 条）：`);
+  docStale.forEach(({ rel, method, p }) => console.error(`    - ${rel}: ${method} ${p}`));
+}
 process.exit(1);

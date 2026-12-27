@@ -593,13 +593,12 @@ export default function EnvironmentsPage() {
             autoFocus
           />
         </Field>
-        <Field label="环境颜色" hint="默认自动按环境派生；选中色块即预览，新启动的实例按此色上主题/头像/色标">
-          <EnvColorPicker
-            id={form.name || 'auto'}
-            name={form.name}
-            value={form.color}
-            onChange={(color) => setForm({ ...form, color })}
-          />
+        <Field
+          label="环境颜色"
+          hint="不选则创建后按环境自动派生（创建前不预览具体色号，避免与创建后不一致）；选中色块即预览，新启动的实例按此色上主题/头像/色标"
+        >
+          {/* 自动项走中性占位：环境 id 创建时才生成，用名称冒充 id 算出的预览色和创建后必然不同 */}
+          <EnvColorPicker id="new-env" name={form.name} value={form.color} onChange={(color) => setForm({ ...form, color })} neutralAutoPreview />
         </Field>
         <Field label="hosts 来源">
           <Seg
@@ -620,7 +619,7 @@ export default function EnvironmentsPage() {
               className={`${inputCls} h-28 resize-y font-mono text-xs`}
               value={form.hostsLocalText}
               onChange={(e) => setForm({ ...form, hostsLocalText: e.target.value })}
-              placeholder={'10.0.0.1  api.example.com\n10.0.0.2  web.example.com'}
+              placeholder={'192.0.2.1  api.example.com\n192.0.2.2  web.example.com'}
               spellCheck={false}
             />
           </Field>

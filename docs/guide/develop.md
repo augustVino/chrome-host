@@ -15,11 +15,18 @@ pnpm tauri dev     # beforeDevCommand 自动构建 CLI sidecar 到 src-tauri/bin
 ## 测试与冒烟
 
 ```bash
-cd src-tauri && cargo test    # Rust 单测（服务层 / 仓储 / 进程管理 / CDP 客户端）
+cargo test --workspace        # Rust 单测全量：桌面应用（服务层 / 仓储 / 进程管理 / CDP 客户端）+ crates/cli 单测与契约测试
+                              # （只跑 cd src-tauri && cargo test 会漏掉 CLI 的契约测试）
 bash scripts/smoke.sh         # 冒烟（需应用运行中；HOSTS_SOURCE=<url> 可验证 hosts 注入）
-pnpm check:api                # API 目录守护：src/api/catalog.ts 与 server.rs 路由注册比对，不一致非零退出（可进 CI）
+pnpm check:api                # API 目录守护：server.rs 路由 ↔ catalog.ts 目录 ↔ 手册/文档站里引用的路由，不一致非零退出
+pnpm check:mcp                # MCP 守护：mcp.rs #[tool] ↔ MCP.md 总览 + 入参名代码→文档单向一致
+pnpm check:colors             # 环境身份色 g1..g8 三方同源（main.css / envColor.ts / env_color.rs）
+pnpm check:open-source        # 开源 denylist：非占位用户名路径 / 文档面私网 IP / 非占位邮箱；本地还会派生登录用户名与 SSH 别名
+pnpm check                    # 以上四项一次跑完（CI 同款）
 node evals/cli.mjs run        # 浏览器操控真机评估（page 命令族行为回归；需应用运行中，用法见 evals/README.md）
 ```
+
+开源 denylist 也可挂成本地 pre-commit（与 CI 同一脚本、只扫暂存区）：`git config core.hooksPath .githooks` 一次性启用。公司域名、真实主机别名这类**不能写进公开仓库**的规则，放 `.githooks/denylist.local`（每行一条正则，已被 `.gitignore` 的 `*.local` 忽略）或经 `CHROME_HOST_DENYLIST_FILE` 指向仓库外文件；登录用户名与 `~/.ssh/config` 的 Host 别名由脚本在本机自动派生，不必手写。
 
 evals 是顶级 `evals/` 目录的零依赖评估框架（fixture 页面本地起服、操作走 CLI 子进程、三类证据源三态判定）；修 page 命令族 bug 时应同步补 regression case。
 
@@ -50,9 +57,9 @@ pnpm docs:dev       # 本地预览（自动从根目录同步 CLI/AGENT-API/MCP 
 pnpm docs:build     # 构建产物在 docs/.vitepress/dist/
 ```
 
-根目录的 `CLI.md` / `AGENT-API.md` / `MCP.md` 是**单一事实源**（agent 直接读它们），文档站构建时经 `scripts/sync-docs.mjs` 复制并改写互链——修改手册内容改根目录文件，不要改 `docs/reference/`（生成物）。
+根目录的 `CLI.md` / `AGENT-API.md` / `MCP.md` 是**单一事实源**（agent 直接读它们），文档站构建时经 `scripts/sync-docs.mjs` 复制并改写互链——修改手册内容改根目录文件，不要改 `docs/reference/`（生成物）。同步完成后脚本会对生成物再跑一遍 `check-open-source`：手册里写进的真实路径会原样上线，命中即构建失败。
 
 ## 发布
 
 - push `v*` tag 触发 `.github/workflows/release.yml`：多平台构建 → GitHub Release（Tauri updater 产物同源）；
-- 版本号：根 `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` 三处同步。
+- 版本号：按 `scripts/verify-version.mjs` 校验的 4 个文件同步——根 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`crates/cli/Cargo.toml`——外加 `Cargo.lock` 里两个 workspace 包的版本（`cargo build` 会自动改写 lock，提交时一并带上）；发版 CI 对 tag 逐项校验，漏一处即失败。

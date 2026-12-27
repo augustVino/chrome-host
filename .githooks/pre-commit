@@ -1,0 +1,13 @@
+#!/bin/sh
+# 开源泄漏拦截（入库版）：与 CI、文档站构建共用 scripts/check-open-source.mjs，只扫暂存区
+# 变更文件（--staged）。本机专属规则不进仓库：公司域 / 真实别名等写进
+# .githooks/denylist.local（每行一条正则，已被 *.local 忽略），或经 CHROME_HOST_DENYLIST_FILE
+# 指向仓库外文件；登录用户名与 ~/.ssh/config 别名由脚本在本机自动派生，无需手写。
+#
+# 启用（每个克隆一次）：git config core.hooksPath .githooks
+# 误报可 git commit --no-verify 越过（CI 同一脚本 + gitleaks 兜底）。
+command -v node >/dev/null 2>&1 || {
+  echo "✗ pre-commit: 需要 node 在 PATH 中（用于 scripts/check-open-source.mjs）" >&2
+  exit 1
+}
+exec node scripts/check-open-source.mjs --staged
