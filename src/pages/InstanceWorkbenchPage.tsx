@@ -14,7 +14,19 @@ import type {
 import { useStore } from '../store';
 import { copyText } from '../lib/clipboard';
 import { confirm } from '../components/confirm';
-import { EmptyState, PageHeader, Seg, StatusDot, btnGhostSm, btnQuietDanger, inputCls } from '../components/ui';
+import {
+  EmptyState,
+  Field,
+  Modal,
+  PageHeader,
+  Seg,
+  StatusDot,
+  btnGhost,
+  btnGhostSm,
+  btnPrimary,
+  btnQuietDanger,
+  inputCls,
+} from '../components/ui';
 import { InstanceEvidence } from '../components/InstanceEvidence';
 import {
   LoginResetButton,
@@ -83,6 +95,7 @@ const TAB_OPTIONS = [
 type Tab = (typeof TAB_OPTIONS)[number][0];
 
 const KIND_OPTIONS = [
+  ['interesting', '重点（不含直连）'],
   ['all', '全部'],
   ['hosts', 'hosts'],
   ['upstream', 'upstream'],
@@ -286,8 +299,29 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   }, [refreshLogin, fetchEnvs, fetchInstances, env.id, fetchActivity, fetchProxy, loadExtensions]);
 
   const displayName = ins.name?.trim() || shortId(ins.id);
-  const tabUrl = settings?.defaultStartUrl?.trim() ?? '';
   const stopped = ins.status === 'stopped';
+
+  // Open tab 弹窗：默认起始页合法才预填，否则留空由用户输入
+  const [tabDialogOpen, setTabDialogOpen] = useState(false);
+  const [tabUrlInput, setTabUrlInput] = useState('');
+  const [tabUrlError, setTabUrlError] = useState<string | null>(null);
+
+  const defaultTabUrl = useMemo(() => {
+    const v = settings?.defaultStartUrl?.trim() ?? '';
+    return /^https?:\/\//i.test(v) ? v : '';
+  }, [settings?.defaultStartUrl]);
+
+  const openTabDialog = () => {
+    setTabUrlInput(defaultTabUrl);
+    setTabUrlError(null);
+    setTabDialogOpen(true);
+  };
+
+  const closeTabDialog = () => {
+    if (actionBusy === 'tab') return;
+    setTabDialogOpen(false);
+    setTabUrlError(null);
+  };
 
   const act = async (action: 'start' | 'stop' | 'restart' | 'focus' | 'delete') => {
     if (action === 'delete') {
@@ -304,8 +338,24 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
         await api.startInstance(ins.id);
         showToast('ok', '实例已启动');
       } else if (action === 'stop') {
+        let before = profile?.snapshotVersion;
+        if (before === undefined) {
+          try {
+            before = (await api.getLoginProfile(env.id))?.snapshotVersion ?? 0;
+          } catch {
+            before = 0;
+          }
+        }
         await api.stopInstance(ins.id);
-        showToast('ok', '实例已停止');
+        let after = before;
+        try {
+          const next = await api.getLoginProfile(env.id);
+          after = next?.snapshotVersion ?? 0;
+        } catch {
+          /* 登录态查询失败不阻塞停止结果提示 */
+        }
+        if (after > before) showToast('ok', `实例已停止 · 已保存为环境登录态 v${after}`);
+        else showToast('ok', '实例已停止');
       } else if (action === 'restart') {
         await api.restartInstance(ins.id);
         showToast('ok', '实例已重启');
@@ -341,12 +391,18 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
     }
   };
 
-  const openTab = async () => {
-    if (!tabUrl) return;
+  const submitOpenTab = async () => {
+    const url = tabUrlInput.trim();
+    if (!/^https?:\/\//i.test(url)) {
+      setTabUrlError('URL 必须以 http:// 或 https:// 开头');
+      return;
+    }
+    setTabUrlError(null);
     setActionBusy('tab');
     try {
-      await api.openTab(ins.id, tabUrl);
-      showToast('ok', '已打开新标签页');
+      await api.openTab(ins.id, url);
+      showToast('ok', '已打开标签页');
+      setTabDialogOpen(false);
     } catch (e) {
       if (isStaleConflict(e)) showToast('ok', '实例状态已更新');
       else showToast('err', errorText(e));
@@ -436,9 +492,9 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
                 </button>
                 <button
                   className={btnGhostSm}
-                  disabled={actionBusy !== null || !tabUrl}
-                  title={tabUrl ? `打开 ${tabUrl}` : '在 Settings 配置默认起始页后可用'}
-                  onClick={() => void openTab()}
+                  disabled={actionBusy !== null}
+                  title="在新标签页打开 URL"
+                  onClick={openTabDialog}
                 >
                   Open tab
                 </button>
@@ -485,6 +541,39 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
       <div className="mb-4">
         <Seg<Tab> value={tab} options={TAB_OPTIONS} onChange={setTab} />
       </div>
+
+      <Modal open={tabDialogOpen} title="打开标签页" onClose={closeTabDialog}>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (actionBusy === 'tab') return;
+            void submitOpenTab();
+          }}
+        >
+          <Field label="URL" hint="http/https 地址（新标签页）">
+            <input
+              className={inputCls}
+              value={tabUrlInput}
+              onChange={(e) => {
+                setTabUrlInput(e.target.value);
+                if (tabUrlError) setTabUrlError(null);
+              }}
+              placeholder="https://example.com/"
+              spellCheck={false}
+              autoFocus
+            />
+          </Field>
+          {tabUrlError && <p className="mb-2 text-xs text-coral">{tabUrlError}</p>}
+          <div className="mf">
+            <button type="button" className={btnGhost} disabled={actionBusy === 'tab'} onClick={closeTabDialog}>
+              取消
+            </button>
+            <button type="submit" className={btnPrimary} disabled={actionBusy === 'tab'}>
+              {actionBusy === 'tab' ? '打开中…' : '打开'}
+            </button>
+          </div>
+        </form>
+      </Modal>
 
       {tab === 'overview' && (
         <OverviewTab
@@ -724,7 +813,9 @@ function NetworkTab({
   onRefresh: () => void;
   onClear: () => void;
 }) {
-  const [kindFilter, setKindFilter] = useState<KindFilter>('all');
+  const [kindFilter, setKindFilter] = useState<KindFilter>('interesting');
+  const [harBusy, setHarBusy] = useState(false);
+  const showToast = useStore((s) => s.showToast);
   const [keyword, setKeyword] = useState('');
   const [order, setOrder] = useState<'desc' | 'asc'>('desc');
   const [collapsedHosts, setCollapsedHosts] = useState<Set<string>>(new Set());
@@ -734,7 +825,11 @@ function NetworkTab({
     const src = proxy?.logs ?? [];
     const kw = keyword.trim().toLowerCase();
     const out = src.filter((e) => {
-      if (kindFilter !== 'all' && e.kind !== kindFilter) return false;
+      if (kindFilter === 'interesting') {
+        if (e.kind === 'direct') return false;
+      } else if (kindFilter !== 'all' && e.kind !== kindFilter) {
+        return false;
+      }
       if (!kw) return true;
       return [e.host, e.url, e.upstream, e.method].some((v) => (v ?? '').toLowerCase().includes(kw));
     });
@@ -781,6 +876,26 @@ function NetworkTab({
     }
     return [...byHost.values()].map(({ aggMap, ...g }) => ({ ...g, aggs: [...aggMap.values()] }));
   }, [filtered]);
+
+  const directCount = useMemo(
+    () => (proxy?.logs ?? []).filter((e) => e.kind === 'direct').length,
+    [proxy?.logs],
+  );
+
+  const copyHar = async () => {
+    if (harBusy) return;
+    setHarBusy(true);
+    try {
+      const har = await api.getInstanceHar(ins.id);
+      const entries = Array.isArray(har?.log?.entries) ? har.log.entries : [];
+      await copyText(JSON.stringify(har, null, 2));
+      showToast('ok', `已复制 HAR（${entries.length} 条请求）`);
+    } catch (e) {
+      showToast('err', errorText(e));
+    } finally {
+      setHarBusy(false);
+    }
+  };
 
   const toggleHost = (host: string) => {
     setCollapsedHosts((prev) => {
@@ -903,6 +1018,11 @@ function NetworkTab({
                 匹配 {filtered.length} / {proxy.logs.length} 条
               </span>
             </div>
+            {kindFilter === 'interesting' && directCount > 0 && (
+              <p className="mt-1.5 text-[11px] text-ink-3">
+                已隐藏 {directCount} 条直连（浏览器后台）请求，切换「全部」查看
+              </p>
+            )}
 
             {filtered.length === 0 ? (
               <p className="mt-2 text-xs text-ink-3">暂无请求日志</p>
@@ -1028,13 +1148,18 @@ function NetworkTab({
 
       <section className="gcard p-5">
         <InstanceEvidence insId={ins.id} running={ins.status === 'running'} />
-        <p className="mt-2 text-[11px] text-ink-3">
-          HAR / 全量 network 只读入口：
-          <Link to="/agent-api" className="text-brand hover:underline">
-            Agent API
-          </Link>{' '}
-          （<code className="font-mono">GET /instances/{ins.id}/har</code>）
-        </p>
+        <div className="mt-3 flex flex-wrap items-center gap-1.5">
+          <button className={btnGhostSm} disabled={harBusy} onClick={() => void copyHar()}>
+            {harBusy ? '读取中…' : '复制 HAR'}
+          </button>
+          <p className="text-[11px] text-ink-3">
+            也可经{' '}
+            <Link to="/agent-api" className="text-brand hover:underline">
+              Agent API
+            </Link>{' '}
+            获取：<code className="font-mono">GET /instances/{ins.id}/har</code>
+          </p>
+        </div>
       </section>
     </div>
   );

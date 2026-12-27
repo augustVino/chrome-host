@@ -196,6 +196,9 @@ fn main() {
             // 路径 + 数据库
             let root = handle.path().app_data_dir()?;
             let paths = AppPaths::new(root);
+            // 历史残留清理：旧版本启动时生成的 macOS 每实例 .app 产物在 Dock 辨识上无效
+            // （Chrome 启动后向 LaunchServices 重注册），已停止生成；这里 best-effort 清掉自有目录
+            let _ = std::fs::remove_dir_all(paths.root.join("mac-apps"));
             // Windows release：日志落盘（启动时轮转，保留一份旧文件）
             #[cfg(all(target_os = "windows", not(debug_assertions)))]
             match log_writer.switch_to_file(&paths.log_file()) {

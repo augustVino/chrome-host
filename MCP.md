@@ -95,7 +95,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | 工具 | 输入 | 说明 |
 |---|---|---|
 | `list_environments` | — | 全部环境（含运行中实例摘要 runningInstances/totalInstances） |
-| `create_environment` | `name`；可选 `hostsSourceType`（`local`/`remote`，缺省按传了哪个字段推导：有 `hostsSourceUrl` → remote）、`hostsSourceUrl`（remote：返回 hosts 格式文本的 http(s) URL）、`hostsLocalText`（local：hosts 格式文本）；两者都不传则不做 hosts 注入 | 创建环境。**创建即校验**：remote 源会拉一次、local 源解析一次，不合法拒绝（`HOSTS_SOURCE_INVALID` / `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY`） |
+| `create_environment` | `name`；可选 `hostsSourceType`（`local`/`remote`，缺省按传了哪个字段推导：有 `hostsSourceUrl` → remote）、`hostsSourceUrl`（remote：返回 hosts 格式文本的 http(s) URL）、`hostsLocalText`（local：hosts 格式文本）、`color`（环境身份色 `g1`..`g8`，省略/null = 自动按 id 派生；非法值 → 400 `INVALID_REQUEST`）；hosts 两者都不传则不做 hosts 注入 | 创建环境。**创建即校验**：remote 源会拉一次、local 源解析一次，不合法拒绝（`HOSTS_SOURCE_INVALID` / `HOSTS_FETCH_FAILED` / `HOSTS_EMPTY`） |
 | `delete_environment` | `environmentId` | 删除环境（有运行中实例 → 409，可先 `stop_all_for_environment`） |
 | `set_keep_alive` | `environmentId`, `keepAlive: bool` | 实例意外退出自动重启（60s 窗口 3 次熔断） |
 | `stop_all_for_environment` | `environmentId` | 停止环境全部运行中实例（删除环境前置操作），返回停止的 id 列表 |

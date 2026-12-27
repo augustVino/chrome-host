@@ -6,6 +6,7 @@ import { useStore } from '../store';
 import { useFeed, type FeedItem } from '../feed';
 import { confirmDeleteEnv, deleteEnv } from '../lib/deleteEnv';
 import { envGradient, envInitial, hostsBadge } from '../lib/envColor';
+import { EnvColorPicker } from '../components/EnvColorPicker';
 import {
   EmptyState,
   Field,
@@ -101,7 +102,7 @@ function EnvCard({ g, instances, loaded, busy, onNew, onDelete, onRelease }: {
   const edge = useRef<HTMLElement>(null);
   const run = env.runningInstances;
   const bad = instances.filter((i) => i.status === 'error' || i.status === 'crashed').length;
-  const gi = envGradient(env.id);
+  const gi = envGradient(env.id, env.color);
   useTilt(card);
 
   // 入场（首批错峰上浮 / 运行期新增弹出）
@@ -259,7 +260,7 @@ function Deck({ envs }: { envs: EnvironmentSummary[] }) {
       </p>
       <div className="deck-wrap" ref={wrap}>
         {envs.map((e) => (
-          <div key={e.id} className={`dk g${envGradient(e.id)}`} data-env={e.id}>
+          <div key={e.id} className={`dk g${envGradient(e.id, e.color)}`} data-env={e.id}>
             <div className="dk-top">
               <span className="dk-chip">ENVIRONMENT</span>
               <svg className="dk-logo" viewBox="0 0 24 24">
@@ -339,13 +340,14 @@ function FeedPane() {
 export default function EnvironmentsPage() {
   const { envs, envsLoading, envsLoaded, instancesByEnv, kernel, fetchEnvs, fetchInstances, showToast } = useStore();
   const [creating, setCreating] = useState(false);
-  const [form, setForm] = useState<{ name: string; hostsType: HostsSourceType; hostsSourceUrl: string; hostsLocalText: string }>({
+  const [form, setForm] = useState<{ name: string; hostsType: HostsSourceType; hostsSourceUrl: string; hostsLocalText: string; color: string | null }>({
     name: '',
     hostsType: 'remote',
     hostsSourceUrl: '',
     hostsLocalText: '',
+    color: null,
   });
-  const emptyForm = { name: '', hostsType: 'remote' as HostsSourceType, hostsSourceUrl: '', hostsLocalText: '' };
+  const emptyForm = { name: '', hostsType: 'remote' as HostsSourceType, hostsSourceUrl: '', hostsLocalText: '', color: null as string | null };
   const [submitting, setSubmitting] = useState(false);
   /** 上次自动预填的名称：仅当名称仍为空或仍等于它（用户未手动改过）时，URL 变化才重填 */
   const autoFilledName = useRef('');
@@ -369,6 +371,7 @@ export default function EnvironmentsPage() {
         // 只发当前类型的那个源，另一字段置 null（避免切类型后残留值被服务端当终值）
         hostsSourceUrl: form.hostsType === 'remote' ? form.hostsSourceUrl || null : null,
         hostsLocalText: form.hostsType === 'local' ? form.hostsLocalText || null : null,
+        color: form.color,
       });
       setCreating(false);
       setForm(emptyForm);
@@ -588,6 +591,14 @@ export default function EnvironmentsPage() {
             }}
             placeholder="Staging"
             autoFocus
+          />
+        </Field>
+        <Field label="环境颜色" hint="默认自动按环境派生；选中色块即预览，新启动的实例按此色上主题/头像/色标">
+          <EnvColorPicker
+            id={form.name || 'auto'}
+            name={form.name}
+            value={form.color}
+            onChange={(color) => setForm({ ...form, color })}
           />
         </Field>
         <Field label="hosts 来源">

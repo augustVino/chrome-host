@@ -41,6 +41,8 @@ pub struct EnvHostsInput<'a> {
     pub text: Option<&'a str>,
     pub icon: Option<&'a str>,
     pub session_capture: Option<&'a str>,
+    /// 环境身份色（g1..g8）；None → null（自动派生），非白名单值交服务端校验
+    pub color: Option<&'a str>,
 }
 
 /// TCP 连接超时：API 绑定本机回环地址，3s 足够；连不上即按「服务不可达」（exit 8）。
@@ -478,6 +480,8 @@ impl AgentClient {
             "hostsLocalText": input.text,
             "icon": input.icon,
             "sessionCapture": input.session_capture,
+            // color 恒发（None → null）：与服务端 Create 的白名单校验契约一致
+            "color": input.color,
         });
         Self::decode(self.send(Method::POST, "/api/v1/environments", Some(body), false))
     }

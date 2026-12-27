@@ -314,6 +314,10 @@ fn build_create(input: CreateEnvironmentInput) -> Result<(Environment, HostsSour
 
     let now = chrono::Utc::now().timestamp_millis();
     let session_capture = parse_session_capture(input.session_capture.as_deref())?;
+    let color = match input.color.as_deref() {
+        None => None,
+        Some(raw) => Some(validate_color(raw)?),
+    };
     let env = Environment {
         id: format!("env_{}", Uuid::new_v4()),
         name: name.to_string(),
@@ -324,6 +328,7 @@ fn build_create(input: CreateEnvironmentInput) -> Result<(Environment, HostsSour
         startup_args: None,
         keep_alive: false,
         session_capture,
+        color,
         created_at: now,
         updated_at: now,
     };
@@ -385,6 +390,12 @@ fn apply_patch(
     if let Some(s) = input.session_capture {
         env.session_capture = parse_session_capture(Some(&s))?;
     }
+    if let Some(color) = input.color {
+        env.color = match color {
+            None => None,
+            Some(raw) => Some(validate_color(&raw)?),
+        };
+    }
 
     // 终值 url 合法性：只看会真正参与解析的那一份
     if let HostsSource::Remote(url) = env.hosts_source() {
@@ -425,6 +436,17 @@ fn parse_session_capture(s: Option<&str>) -> Result<crate::domain::environment::
             ))
         }),
     }
+}
+
+/// 环境色白名单校验：g1..g8（trim 后）；空串/未知值统一 400 INVALID_REQUEST，
+/// message 列出允许值（显式回自动用 null；不能用空串，避免两种置空写法分叉）
+fn validate_color(raw: &str) -> Result<String, AppError> {
+    crate::domain::env_color::normalize_color(raw).ok_or_else(|| {
+        AppError::invalid_request(format!(
+            "color 必须为 {} 之一（显式置空请用 null），实际: {raw:?}",
+            crate::domain::env_color::COLOR_KEYS.join(" / ")
+        ))
+    })
 }
 
 fn normalize_optional(value: &Option<String>) -> Option<String> {
@@ -734,6 +756,49 @@ mod tests {
         assert_eq!(rules_after_patch(false, &source).await.unwrap(), None, "未动 → None");
         let some = rules_after_patch(true, &source).await.unwrap().expect("动了非空 → Some");
         assert!(some.to_snapshot_json().contains("t.test"));
+    }
+
+    /// 环境色：create 接受 g1..g8 并在白名单内归一化；缺省/null = 自动
+    #[test]
+    fn create_accepts_valid_color_and_defaults_to_auto() {
+        let (env, _) = build_create(create_input(r#"{"name":"prod","color":"g1"}"#)).unwrap();
+        assert_eq!(env.color.as_deref(), Some("g1"));
+
+        let (env, _) = build_create(create_input(r#"{"name":"prod","color":" g8 "}"#)).unwrap();
+        assert_eq!(env.color.as_deref(), Some("g8"), "trim 后落库规范 key");
+
+        let (env, _) = build_create(create_input(r#"{"name":"prod"}"#)).unwrap();
+        assert_eq!(env.color, None, "缺省 = 自动派生");
+        let (env, _) = build_create(create_input(r#"{"name":"prod","color":null}"#)).unwrap();
+        assert_eq!(env.color, None, "null = 自动派生");
+    }
+
+    /// 非法环境色（含空串/空白/大小写变体）→ 400 INVALID_REQUEST，message 列出允许值
+    #[test]
+    fn create_and_patch_reject_invalid_color() {
+        for bad in ["", "  ", "g0", "g9", "G1", "red", "auto"] {
+            let e = build_create(create_input(&format!(r#"{{"name":"a","color":"{bad}"}}"#))).unwrap_err();
+            assert_eq!((e.status(), e.code()), (400, "INVALID_REQUEST"), "{bad:?}");
+            assert!(e.to_string().contains("g1"), "message 应列出允许值: {e}");
+        }
+
+        // PATCH：缺省不动 / null 置空回自动 / Some 设置 / 非法与空串拒绝
+        let base = base_env();
+        let (env, changed) = apply_patch(base.clone(), patch_input(r#"{"color":"g5"}"#)).unwrap();
+        assert_eq!(env.color.as_deref(), Some("g5"));
+        assert!(!changed, "改色不影响 hosts 热更新标记");
+
+        let (env, _) = apply_patch(env, patch_input(r#"{"color":null}"#)).unwrap();
+        assert_eq!(env.color, None, "null 显式置空回自动");
+
+        let (env, _) = apply_patch(base.clone(), patch_input(r#"{"name":"n"}"#)).unwrap();
+        assert_eq!(env.color, None, "缺省不动");
+
+        // 空串不是置空：必须 400（显式置空传 null）
+        let e = apply_patch(base.clone(), patch_input(r#"{"color":""}"#)).unwrap_err();
+        assert_eq!((e.status(), e.code()), (400, "INVALID_REQUEST"), "{e}");
+        let e = apply_patch(base, patch_input(r#"{"color":"g9"}"#)).unwrap_err();
+        assert_eq!((e.status(), e.code()), (400, "INVALID_REQUEST"), "{e}");
     }
 
     /// 非法 hostsSourceType / sessionCapture → 明确 400 码
