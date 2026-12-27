@@ -222,6 +222,16 @@ export default function SettingsPage() {
     setSavingUpstream(false);
   }, [upstreamProxy, updateSettings, showToast]);
 
+  const changeHostsStartupPolicy = useCallback(
+    async (policy: 'strict' | 'fallback-cache') => {
+      // 错误由 store.updateSettings 统一 Toast；成功才正向反馈
+      if (await updateSettings({ hostsStartupPolicy: policy })) {
+        showToast('ok', policy === 'fallback-cache' ? '远程 hosts 启动策略已设为 fallback-cache' : '远程 hosts 启动策略已设为 strict');
+      }
+    },
+    [updateSettings, showToast],
+  );
+
   const toggleAutoStart = useCallback(async () => {
     const next = !(autoStart ?? false);
     try {
@@ -501,6 +511,29 @@ export default function SettingsPage() {
           </button>
         </div>
         {upstreamProxy === null && (
+          <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent API 未连接）</p>
+        )}
+      </section>
+
+      {/* 远程 hosts 启动策略：strict 失败即失败 / fallback-cache 用实例规则快照降级 */}
+      <section className="gcard row-in mb-4 p-5">
+        <h2 className="text-sm font-medium text-ink">远程 hosts 启动策略</h2>
+        <p className="mt-0.5 text-xs text-ink-3">
+          实例启动时远程 hosts 拉取/解析失败怎么办。<b>strict</b>（默认）：失败即启动失败，不起缺环境的实例；
+          <b>fallback-cache</b>：改用该实例上次成功解析的规则快照启动，并记 Activity
+          hosts-fallback-used（无快照/快照空仍失败）。修改对之后的启动生效。
+        </p>
+        <div className="mt-3">
+          <Seg<'strict' | 'fallback-cache'>
+            value={settings?.hostsStartupPolicy ?? 'strict'}
+            onChange={(v) => void changeHostsStartupPolicy(v)}
+            options={[
+              ['strict', 'strict（默认）'],
+              ['fallback-cache', 'fallback-cache（用快照降级）'],
+            ]}
+          />
+        </div>
+        {settings === null && (
           <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent API 未连接）</p>
         )}
       </section>
@@ -871,6 +904,28 @@ export default function SettingsPage() {
                 </button>
               ))}
             </div>
+          </div>
+          <div>
+            <p className="mb-1.5 text-ink-2">实例主题色（Chrome 窗口按环境色着色）</p>
+            <div className="flex gap-1.5">
+              {([
+                ['on', '开启'],
+                ['off', '关闭'],
+              ] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
+                    (settings?.instanceThemeColor ?? 'on') === value
+                      ? 'bg-gradient-to-br from-brand to-brand-2 text-white shadow-[0_8px_18px_-6px_rgb(var(--brand)/0.42)]'
+                      : 'bg-surface-inset text-ink-2 hover:text-ink'
+                  }`}
+                  onClick={() => updateSettings({ instanceThemeColor: value })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-1 text-ink-3">修改后对新启动的实例生效；关闭仍保留 Profile 名/头像与系统色标。</p>
           </div>
         </div>
       </section>

@@ -128,6 +128,10 @@ export interface AppSettings {
   /** 上游代理（空 = 直连；http://host[:port] / socks5://host[:port]）：实例内未命中 hosts 的流量
    *  与 hosts 源拉取经它；命中 hosts 的流量永远直连映射 IP。保存即生效，无需重启 */
   upstreamProxy: string;
+  /** 实例主题色开关（'on' 默认 / 'off'：off 时不追加强制主题参数，profile 名/头像照旧） */
+  instanceThemeColor: 'on' | 'off';
+  /** 远程 hosts 启动策略：strict（默认，失败即失败）/ fallback-cache（失败时用实例规则快照降级） */
+  hostsStartupPolicy: 'strict' | 'fallback-cache';
 }
 
 /** 远程接入隧道状态（GET /remote-access/status） */
