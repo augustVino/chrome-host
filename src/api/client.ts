@@ -12,6 +12,7 @@ import type {
   InstanceNetworkEntry,
   LocalMapRule,
   LoginProfileView,
+  ProxySetBinding,
   ProxySetView,
   ProxyStatsView,
   ProxySetUpstream,
@@ -191,16 +192,17 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ color }),
     }),
-  /** 绑定 / 解绑实例的代理套组（null = 解绑）。运行中实例立即热更新；返回更新后的 Instance */
+  /** 绑定 / 解绑实例的代理套组（null = 解绑）。返回 { instance, proxySetApplied }：带代理的运行中实例立即热更新；
+   *  运行中但未经代理的实例 needs-restart（restart 后生效）；未运行 not-running（下次启动生效） */
   setInstanceProxySet: (id: string, proxySetId: string | null) =>
-    request<Instance>(`/instances/${id}`, {
+    request<ProxySetBinding>(`/instances/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({ proxySetId }),
     }),
 
   // proxy sets（本地目录映射 / 远程 URL 改写 / 套组级上游）
   listProxySets: () => request<ProxySetView[]>('/proxy-sets'),
-  /** 新建（无 id）或整组替换（有 id：未给字段清空）。返回 { set, appliedTo } */
+  /** 新建（无 id）或整组替换（有 id：未给字段清空）。返回 { set, appliedTo, needsRestart } */
   saveProxySet: (body: {
     id?: string | null;
     name: string;

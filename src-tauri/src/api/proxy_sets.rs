@@ -52,14 +52,20 @@ pub fn parse_save_body(body: &[u8]) -> Result<SaveProxySetInput, AppError> {
 }
 
 /// 保存后的热推送编排：对绑定该套组的全部存活实例推 maps + 实例级上游。
-/// 返回 `{ set, appliedTo }`——appliedTo 是**实际热更新成功**的实例 id（未运行的不在内）
+/// 返回 `{ set, appliedTo, needsRestart }`——`appliedTo` 是**实际热更新成功**的实例 id
+/// （未运行的不在内）；`needsRestart` 是运行中但未经代理的实例 id（Chrome 不带
+/// --proxy-server，restart 后才生效），两者互斥
 async fn save_and_push(state: &ApiState, input: SaveProxySetInput) -> Result<Value, AppError> {
     let result = state.proxy_set_service.save(&input)?;
-    let applied_to = state
+    let push = state
         .instance_service
         .push_proxy_policy_to_bound(&result.set.id)
         .await?;
-    Ok(json!({ "set": result.set, "appliedTo": applied_to }))
+    Ok(json!({
+        "set": result.set,
+        "appliedTo": push.applied_to,
+        "needsRestart": push.needs_restart,
+    }))
 }
 
 /// GET /api/v1/proxy-sets：全部套组（数组直接返回，与 /instances、/extensions 同风格）
@@ -70,7 +76,7 @@ pub async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AppError
 /// PUT /api/v1/proxy-sets：新建（id 缺）或整组替换（id 有）。
 /// 落库前规范化 + 校验；同名 → 409 PROXY_SET_NAME_CONFLICT；带 id 但不存在 →
 /// 404 PROXY_SET_NOT_FOUND；规则非法 → 400 INVALID_REQUEST 列字段；upstream 非法 →
-/// 400 UPSTREAM_PROXY_INVALID。响应 `{ set, appliedTo }`
+/// 400 UPSTREAM_PROXY_INVALID。响应 `{ set, appliedTo, needsRestart }`（见 save_and_push）
 pub async fn save(
     State(state): State<ApiState>,
     body: Bytes,

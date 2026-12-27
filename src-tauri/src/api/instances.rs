@@ -282,19 +282,19 @@ pub async fn patch_color(
 /// body `{"proxySetId": "ps_…" | null}`；缺失/空串/非字符串 → 400 INVALID_REQUEST；
 /// null = 解绑；套组不存在 → 404 PROXY_SET_NOT_FOUND；实例不存在 → 404 INSTANCE_NOT_FOUND。
 /// 绑定/解绑**立即热更新**到运行中实例（maps + 实例级上游；新连接生效，已在传输中的
-/// 连接不重连）；未运行实例只落库、下次 start 生效。返回更新后的完整 `Instance`
+/// 连接不重连）。响应 `{ instance, proxySetApplied }`：`instance` = 更新后的完整 Instance；
+/// `proxySetApplied` 三态披露本次是否真的生效——`applied`（代理在跑，已热推）/
+/// `needs-restart`（实例运行中但未经代理，Chrome 不带 --proxy-server，restart 后生效；
+/// 同时记 Activity `proxy-set-needs-restart`）/ `not-running`（下次 start 生效）
 pub async fn patch_proxy_set(
     State(state): State<ApiState>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let set_id = parse_proxy_set_patch_body(&body)?;
-    Ok(Json(json!(
-        state
-            .instance_service
-            .set_instance_proxy_set(&id, set_id.as_deref())
-            .await?
-    )))
+    let (instance, applied) =
+        state.instance_service.set_instance_proxy_set(&id, set_id.as_deref()).await?;
+    Ok(Json(json!({ "instance": instance, "proxySetApplied": applied })))
 }
 
 /// GET /api/v1/instances/{id}/cdp

@@ -177,7 +177,7 @@ chrome-host proxy-set save --name "本地联调" \
   --local-map '{"protocol":"http","host":"example.com","path":"/app/*","localDir":"/abs/dist"}' \
   --remote-map '{"match":"https://api.example.com/v1/*","target":"https://staging.example.com/v1/$1"}' \
   --upstream http://127.0.0.1:8899 --quiet               # 新建 → ps_xxx；--id <ps_> 为整组替换
-chrome-host instance proxy-set <insId> ps_xxx            # 绑定（运行中立即热更新）；none 解绑
+chrome-host instance proxy-set <insId> ps_xxx            # 绑定；none 解绑。回 proxySetApplied: needs-restart = 实例运行中但未经代理，需 instance restart 才生效（不要当作已热更新）
 chrome-host proxy-set delete ps_xxx --yes                # 被实例绑定 → 409 exit 5，先解绑
 ```
 

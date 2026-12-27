@@ -516,3 +516,26 @@ pub struct ProxySetUpstream {
     #[serde(default)]
     pub port: u16,
 }
+
+/// 来源：src-tauri/src/application/instance_service.rs `ProxyPolicyPush`（PATCH /instances/{id}
+/// 响应的 proxySetApplied）。绑定/解绑代理套组对运行中实例是否真的生效——`applied` 之外
+/// 两种都代表「本次没生效」，CLI 文案必须据此分流，不能一律报「已热更新」
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxySetApplied {
+    /// 代理在跑，maps + 套组级上游已热更新（新连接生效，在途连接不重连）
+    Applied,
+    /// 实例运行中但未经代理（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server）：restart 后生效
+    NeedsRestart,
+    /// 实例未运行：下次 start 生效
+    NotRunning,
+}
+
+/// 来源：PATCH /api/v1/instances/{id}（proxySetId）响应 `{ instance, proxySetApplied }`。
+/// table 模式渲染 instance 的 kv 行 + 一行生效状态；`--json` 原样回写整个结构
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxySetBinding {
+    pub instance: Instance,
+    pub proxy_set_applied: ProxySetApplied,
+}

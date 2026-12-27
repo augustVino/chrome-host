@@ -78,7 +78,7 @@ export default function ProxySetsPage() {
   const [drafts, setDrafts] = useState<Record<string, ProxySetView>>({});
   /** 最近一次成功保存的快照（JSON 串），用于 dirty 判定与保存后去抖 */
   const savedSnap = useRef<Record<string, string>>({});
-  const [saveState, setSaveState] = useState<{ status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[] }>({ status: 'idle' });
+  const [saveState, setSaveState] = useState<{ status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[]; needsRestart?: string[] }>({ status: 'idle' });
 
   const root = useRef<HTMLDivElement>(null);
   usePageEnter(root);
@@ -190,7 +190,7 @@ export default function ProxySetsPage() {
           setSets((prev) => (prev ?? []).map((s) => (s.id === id ? r.set : s)));
           // 服务端规范化（补 id / 补缺省字段）后的形态作为新基线；本地草稿不回滚
           setDrafts((prev) => ({ ...prev, [id]: { ...draft, id: r.set.id } }));
-          setSaveState({ status: 'saved', appliedTo: r.appliedTo });
+          setSaveState({ status: 'saved', appliedTo: r.appliedTo, needsRestart: r.needsRestart });
         } catch (e) {
           // 失败不回滚草稿：用户改一下再触发下一次保存即可
           setSaveState({ status: 'error', msg: errorText(e) });
@@ -335,7 +335,7 @@ export default function ProxySetsPage() {
   );
 }
 
-function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[] } }) {
+function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[]; needsRestart?: string[] } }) {
   if (state.status === 'saving') {
     return (
       <span className="flex items-center gap-1.5 text-[11px] text-ink-3">
@@ -354,10 +354,14 @@ function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 
   }
   if (state.status === 'saved') {
     const n = state.appliedTo?.length ?? 0;
+    // 运行中但未经代理的实例本次不生效，必须点名让用户 restart；否则会被读成「已全部热更新」
+    const m = state.needsRestart?.length ?? 0;
     return (
       <span className="flex items-center gap-1.5 text-[11px] text-ink-2">
         <StatusDot status="running" />
-        已保存{n > 0 ? ` · 已热更新 ${n} 个实例` : ' · 无运行中实例绑定，下次启动生效'}
+        已保存
+        {n > 0 ? ` · 已热更新 ${n} 个实例` : m > 0 ? '' : ' · 无运行中实例绑定，下次启动生效'}
+        {m > 0 && <span className="text-amber"> · {m} 个实例当前未经代理，restart 后生效</span>}
       </span>
     );
   }

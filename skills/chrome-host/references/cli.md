@@ -58,9 +58,9 @@ chrome-host instance screenshot <id> [--out F]  当前页 png（缺省 <id>.png�
 chrome-host instance har <id> [--out F]         请求环生成 HAR 1.2（缺省 <id>.har；body 可用条目含脱敏后 text）
 chrome-host instance proxy-stats <id> [--limit N] [--kind hosts,error] 代理归因观测：hosts 命中统计 + 请求日志（kind=hosts/local-map/remote-map/upstream/direct/error；url 只保留 scheme://host[:port]/path（去 query/fragment）；--kind 过滤后取尾部 limit；--json 含 meta 证据边界）
 chrome-host instance proxy-logs clear <id> [--yes] 清空代理日志（内存环 + 落盘 JSONL；非交互需 --yes）
-chrome-host instance proxy-set <id> <ps_id|none>   绑定/解绑代理套组（运行中立即热更新；none 解绑；--quiet 输出实例 id）
+chrome-host instance proxy-set <id> <ps_id|none>   绑定/解绑代理套组（带代理的运行中实例立即热更新；未经代理的回 needs-restart 需 instance restart；none 解绑；--quiet 输出实例 id）
 chrome-host proxy-set list                        代理套组列表（ID NAME LOCAL REMOTE UPSTREAM）
-chrome-host proxy-set save --name N [--id ps_] [--local-map J|@f]... [--remote-map J|@f]... [--upstream J|URL|none]  新建/整组替换套组（--quiet 输出套组 id；table 含 appliedTo）
+chrome-host proxy-set save --name N [--id ps_] [--local-map J|@f]... [--remote-map J|@f]... [--upstream J|URL|none]  新建/整组替换套组（--quiet 输出套组 id；table 含 appliedTo / needsRestart）
 chrome-host proxy-set delete <ps_id> [--yes]      删除套组（被实例绑定 → 409 exit 5）
 chrome-host instance metrics <id> [--tab T]    绘制里程碑（LCP/FCP/DCL/Load，ms，查询时现查），按标签页分组
 chrome-host env hosts refresh <envId>           重拉 remote hosts 并热更新运行中实例

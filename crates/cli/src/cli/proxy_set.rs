@@ -156,7 +156,7 @@ fn upstream_cell(s: &ProxySetView) -> String {
 }
 
 /// `proxy-set save`：本地校验先于网络请求（exit 2）。quiet 输出套组 id；table = id/name/三类
-/// 计数 + appliedTo 行；json = 响应原样 `{set, appliedTo}`。
+/// 计数 + appliedTo 行（+ needsRestart 行，非空时）；json = 响应原样 `{set, appliedTo, needsRestart}`。
 fn save(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -210,8 +210,19 @@ fn save(
     } else {
         format!("appliedTo: {}", applied.join(", "))
     };
+    // 运行中但未经代理的实例（Chrome 不带 --proxy-server）本次不生效，必须点名让使用者 restart
+    let needs_restart: Vec<&str> = resp
+        .get("needsRestart")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let restart_line = if needs_restart.is_empty() {
+        String::new()
+    } else {
+        format!("\nneedsRestart: {}（运行中但未经代理，需 instance restart 后生效）", needs_restart.join(", "))
+    };
     out.render_text(format!(
-        "{} {}\n{counts}\n{applied_line}",
+        "{} {}\n{counts}\n{applied_line}{restart_line}",
         if id.is_some() { "updated" } else { "created" },
         set["id"].as_str().unwrap_or("?")
     ));

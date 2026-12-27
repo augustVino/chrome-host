@@ -8,6 +8,7 @@ import type {
   InstanceExtensionItem,
   InstanceExtensionsView,
   ProxyLogEntry,
+  ProxySetApplied,
   ProxySetView,
   ProxyStatsView,
   SessionStatusView,
@@ -636,6 +637,19 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   );
 }
 
+/** 绑定/解绑结果文案：按服务端披露的三态分流。运行中但未经代理的实例（启动时无 hosts 且未绑定套组，
+ *  Chrome 不带 --proxy-server）热推无处可推，restart 后才生效——不点名的话用户会以为已热更新 */
+function bindResultText(verb: string, applied: ProxySetApplied): string {
+  switch (applied) {
+    case 'applied':
+      return `${verb}，运行中实例已热更新（新连接生效，在途连接不重连）`;
+    case 'needs-restart':
+      return `${verb}；该实例当前未经代理，restart 后生效`;
+    case 'not-running':
+      return `${verb}（下次启动生效）`;
+  }
+}
+
 /** 概览「绑定摘要」第三块：代理套组（下拉选 + 保存/清空；只读规则计数；规则编辑去 /proxy-sets） */
 function ProxySetCard({
   ins,
@@ -672,16 +686,9 @@ function ProxySetCard({
   const save = async () => {
     setBusy(true);
     try {
-      await api.setInstanceProxySet(ins.id, draft || null);
+      const r = await api.setInstanceProxySet(ins.id, draft || null);
       await onSaved();
-      showToast(
-        'ok',
-        draft
-          ? ins.status === 'running'
-            ? '已绑定代理套组，运行中实例已热更新（新连接生效，在途连接不重连）'
-            : '已绑定代理套组（下次启动生效）'
-          : '已解绑代理套组',
-      );
+      showToast('ok', draft ? bindResultText('已绑定代理套组', r.proxySetApplied) : bindResultText('已解绑代理套组', r.proxySetApplied));
     } catch (e) {
       showToast('err', errorText(e));
     } finally {
@@ -691,9 +698,9 @@ function ProxySetCard({
   const clear = async () => {
     setBusy(true);
     try {
-      await api.setInstanceProxySet(ins.id, null);
+      const r = await api.setInstanceProxySet(ins.id, null);
       await onSaved();
-      showToast('ok', ins.status === 'running' ? '已解绑代理套组，运行中实例已热更新' : '已解绑代理套组（下次启动生效）');
+      showToast('ok', bindResultText('已解绑代理套组', r.proxySetApplied));
     } catch (e) {
       showToast('err', errorText(e));
     } finally {
@@ -747,7 +754,7 @@ function ProxySetCard({
         </Link>
       </div>
       <p className="mt-1.5 text-[11px] text-ink-3">
-        {running ? '保存即热更新（新连接生效，已在传输中的连接不重连）' : '下次启动生效'}
+        {running ? '保存即热更新（新连接生效，在途连接不重连）；启动时未经代理的实例 restart 后生效' : '下次启动生效'}
         {' · '}本地/远程映射仅对明文 HTTP 生效
       </p>
     </div>

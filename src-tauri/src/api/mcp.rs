@@ -1267,7 +1267,7 @@ impl ChromeHostMcp {
         run_sync(|| self.state.proxy_set_service.list()).map_err(Into::into)
     }
 
-    #[tool(description = "保存代理套组（省略 id = 新建；有 id = 整组替换，未给的字段清空）。语义同 REST PUT /proxy-sets：规则落库前规范化 + 校验（非法 → 400 INVALID_REQUEST 列字段；upstream 非法 → 400 UPSTREAM_PROXY_INVALID；重名 → 409 PROXY_SET_NAME_CONFLICT；带 id 但不存在 → 404 PROXY_SET_NOT_FOUND）。兼容 {match, targetDir} / {match, target}（含 $1）glob 形态输入。保存后对绑定该套组的运行中实例立即热更新（响应 appliedTo = 实际热更新成功的实例 id）。优先级：hosts > localMap > remoteMap > 套组 upstream > 全局 upstream > 直连；localMap/remoteMap 当前仅对明文 HTTP 生效")]
+    #[tool(description = "保存代理套组（省略 id = 新建；有 id = 整组替换，未给的字段清空）。语义同 REST PUT /proxy-sets：规则落库前规范化 + 校验（非法 → 400 INVALID_REQUEST 列字段；upstream 非法 → 400 UPSTREAM_PROXY_INVALID；重名 → 409 PROXY_SET_NAME_CONFLICT；带 id 但不存在 → 404 PROXY_SET_NOT_FOUND）。兼容 {match, targetDir} / {match, target}（含 $1）glob 形态输入。保存后对绑定该套组的运行中实例热推：响应 { set, appliedTo, needsRestart }——appliedTo = 实际热更新成功的实例 id；needsRestart = 运行中但未经代理的实例 id（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server），需 restart_instance 才生效，两者互斥。优先级：hosts > localMap > remoteMap > 套组 upstream > 全局 upstream > 直连；localMap/remoteMap 当前仅对明文 HTTP 生效")]
     async fn save_proxy_set(
         &self,
         Parameters(a): Parameters<SaveProxySetArgs>,
@@ -1279,15 +1279,19 @@ impl ChromeHostMcp {
             remote_maps: a.remote_maps,
             upstream: a.upstream,
         };
-        // 与 REST handler 共用同一编排（保存 → 对绑定实例热推 → {set, appliedTo}）
+        // 与 REST handler 共用同一编排（保存 → 对绑定实例热推 → {set, appliedTo, needsRestart}）
         run(|| async {
             let result = self.state.proxy_set_service.save(&input)?;
-            let applied_to = self
+            let push = self
                 .state
                 .instance_service
                 .push_proxy_policy_to_bound(&result.set.id)
                 .await?;
-            Ok(serde_json::json!({ "set": result.set, "appliedTo": applied_to }))
+            Ok(serde_json::json!({
+                "set": result.set,
+                "appliedTo": push.applied_to,
+                "needsRestart": push.needs_restart,
+            }))
         })
         .await
     }
@@ -1300,14 +1304,21 @@ impl ChromeHostMcp {
         run_sync(|| self.state.proxy_set_service.delete(&a.proxy_set_id)).map_err(Into::into)
     }
 
-    #[tool(description = "绑定 / 解绑实例的代理套组（proxySetId 省略 / null / 空串 = 解绑）。运行中实例立即热更新 maps + 套组级上游（新连接生效，已在传输中的连接不重连）；未运行实例下次 start_instance 生效。套组不存在 → 404 PROXY_SET_NOT_FOUND；实例不存在 → 404 INSTANCE_NOT_FOUND。返回更新后的完整 Instance（含 proxySetId）")]
+    #[tool(description = "绑定 / 解绑实例的代理套组（proxySetId 省略 / null / 空串 = 解绑）。套组不存在 → 404 PROXY_SET_NOT_FOUND；实例不存在 → 404 INSTANCE_NOT_FOUND。响应 { instance, proxySetApplied }：instance = 更新后的完整 Instance（含 proxySetId）；proxySetApplied 三态——applied = 代理在跑，maps + 套组级上游已热更新（新连接生效，在途连接不重连）；needs-restart = 实例运行中但未经代理（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server），本次不生效，需 restart_instance；not-running = 未运行，下次 start_instance 生效。拿到 needs-restart 不要当作已生效")]
     async fn set_instance_proxy_set(
         &self,
         Parameters(a): Parameters<SetInstanceProxySetArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let set_id = a.proxy_set_id.filter(|s| !s.trim().is_empty());
-        run(|| self.state.instance_service.set_instance_proxy_set(&a.instance_id, set_id.as_deref()))
-            .await
+        run(|| async {
+            let (instance, applied) = self
+                .state
+                .instance_service
+                .set_instance_proxy_set(&a.instance_id, set_id.as_deref())
+                .await?;
+            Ok(serde_json::json!({ "instance": instance, "proxySetApplied": applied }))
+        })
+        .await
     }
 
 

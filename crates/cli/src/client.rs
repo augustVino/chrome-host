@@ -28,7 +28,7 @@ use crate::model::{
     AppEvent, AppSettingsView, CdpEndpoint, CdpSessionView, CdpTarget, EnvStatus,
     Environment, EnvironmentSummary, Extension, HealthReport, HostsRefreshResult, Instance,
     InstanceExtensionsView, InstanceStatusView, InstanceView, KernelStatus, LoginProfileRow,
-    LoginProfileView, ProxySetView, SessionCaptureResult, SessionStatus,
+    LoginProfileView, ProxySetBinding, ProxySetView, SessionCaptureResult, SessionStatus,
 };
 
 /// `env_create` 的 hosts 相关入参（与 clap flag 一一对应；收成结构体避免 7 参数长表，
@@ -983,7 +983,8 @@ impl AgentClient {
 
     /// PUT /api/v1/proxy-sets —— body `{id?, name, localMaps, remoteMaps, upstream}`；
     /// 三类字段恒发（None → null），与 REST「整组替换、未给即清空」语义一致。
-    /// 响应 `{set, appliedTo}` 原样 Value（appliedTo 是热更新成功的实例 id）
+    /// 响应 `{set, appliedTo, needsRestart}` 原样 Value（appliedTo = 热更新成功的实例 id；
+    /// needsRestart = 运行中但未经代理、restart 后才生效的实例 id）
     pub fn proxy_set_save(
         &self,
         name: &str,
@@ -1013,12 +1014,13 @@ impl AgentClient {
     }
 
     /// PATCH /api/v1/instances/{id} —— body `{proxySetId: "ps_…" | null}`；
-    /// None = 解绑（显式发 null，不是缺键）。响应为更新后的完整 Instance
+    /// None = 解绑（显式发 null，不是缺键）。响应 `{instance, proxySetApplied}`：更新后的完整
+    /// Instance + 本次是否真的对运行中实例生效（needs-restart = 未经代理，restart 后才生效）
     pub fn instance_set_proxy_set(
         &self,
         id: &str,
         proxy_set_id: Option<&str>,
-    ) -> Result<Instance, CliError> {
+    ) -> Result<ProxySetBinding, CliError> {
         let body = serde_json::json!({ "proxySetId": proxy_set_id });
         Self::decode(self.send(
             Method::PATCH,

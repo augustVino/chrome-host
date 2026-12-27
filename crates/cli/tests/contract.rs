@@ -456,7 +456,8 @@ fn fixture_router() -> Router {
         .route(
             "/api/v1/instances/ins_1",
             get(|| async { Json(canned_instance()) })
-                // PATCH 形状锁：body 必须含 proxySetId 键（null 也要显式发，不能缺键）；值原样回写
+                // PATCH 形状锁：body 必须含 proxySetId 键（null 也要显式发，不能缺键）；值原样回写。
+                // 响应 {instance, proxySetApplied}：canned 实例运行中但未经代理 → needs-restart（三态里最需点名的一态）
                 .patch(|Json(body): Json<serde_json::Value>| async move {
                     let Some(pid) = body.get("proxySetId") else {
                         return axum::response::IntoResponse::into_response((
@@ -466,7 +467,10 @@ fn fixture_router() -> Router {
                     };
                     let mut v = canned_instance();
                     v["proxySetId"] = pid.clone();
-                    axum::response::IntoResponse::into_response(Json(v))
+                    axum::response::IntoResponse::into_response(Json(json!({
+                        "instance": v,
+                        "proxySetApplied": "needs-restart",
+                    })))
                 })
                 .delete(|| async { Json(json!({ "ok": true })) }),
         )
@@ -506,7 +510,7 @@ fn fixture_router() -> Router {
                             set["name"] = body["name"].clone();
                             axum::response::IntoResponse::into_response((
                                 StatusCode::CREATED,
-                                Json(json!({ "set": set, "appliedTo": ["ins_1"] })),
+                                Json(json!({ "set": set, "appliedTo": ["ins_1"], "needsRestart": ["ins_2"] })),
                             ))
                         }
                         Some(id) => {
@@ -514,7 +518,7 @@ fn fixture_router() -> Router {
                             set["name"] = body["name"].clone();
                             axum::response::IntoResponse::into_response((
                                 StatusCode::OK,
-                                Json(json!({ "set": set, "appliedTo": [] })),
+                                Json(json!({ "set": set, "appliedTo": [], "needsRestart": [] })),
                             ))
                         }
                     }
@@ -1667,15 +1671,16 @@ fn instance_endpoints_full_surface() {
         .expect("instance_set_color null 应成功");
     assert!(inherited.color.is_none(), "null 回继承环境色");
 
-    // —— 代理套组：PATCH /instances/{id} 的 proxySetId 形状（null 显式发、不缺键）——
+    // —— 代理套组：PATCH /instances/{id} 的 proxySetId 形状（null 显式发、不缺键）；响应 {instance, proxySetApplied} ——
     let bound = client
         .instance_set_proxy_set("ins_1", Some("ps_1"))
         .expect("instance_set_proxy_set Some 应成功");
-    assert_eq!(bound.proxy_set_id.as_deref(), Some("ps_1"), "响应回写绑定");
+    assert_eq!(bound.instance.proxy_set_id.as_deref(), Some("ps_1"), "响应回写绑定");
+    assert_eq!(bound.proxy_set_applied, model::ProxySetApplied::NeedsRestart, "三态披露原样解出");
     let unbound = client
         .instance_set_proxy_set("ins_1", None)
         .expect("instance_set_proxy_set None 应成功（body 发 null 而非缺键）");
-    assert!(unbound.proxy_set_id.is_none(), "null 解绑");
+    assert!(unbound.instance.proxy_set_id.is_none(), "null 解绑");
 
     for status in [
         client.instance_start("ins_1").expect("start 应成功"),
@@ -3208,13 +3213,15 @@ fn proxy_set_save_contract() {
         .proxy_set_save("离线包", None, &[rule.clone()], &[], None)
         .expect("新建应成功");
     assert_eq!(created["set"]["id"], "ps_new");
-    assert_eq!(created["appliedTo"], serde_json::json!(["ins_1"]));
+    assert_eq!(created["appliedTo"], serde_json::json!(["ins_1"]), "appliedTo = 实际热更新成功的实例");
+    assert_eq!(created["needsRestart"], serde_json::json!(["ins_2"]), "needsRestart = 运行中但未经代理的实例，与 appliedTo 互斥");
     let replaced = client
         .proxy_set_save("改名", Some("ps_1"), &[], &[], Some(&serde_json::Value::Null))
         .expect("替换应成功");
     assert_eq!(replaced["set"]["id"], "ps_1");
     assert_eq!(replaced["set"]["name"], "改名");
     assert_eq!(replaced["appliedTo"], serde_json::json!([]), "无运行中绑定实例 → 空");
+    assert_eq!(replaced["needsRestart"], serde_json::json!([]), "无未经代理的运行中实例 → 空");
 
     // handler 分发：--upstream none → null；glob 形态规则对象原样透传；三态都成功
     for (json, quiet) in [(false, false), (true, false), (false, true)] {
@@ -3324,16 +3331,17 @@ fn proxy_set_delete_exit_codes() {
     // （整套契约测试挂起）；非交互拒绝与交互 y/N 由 confirm_with_reader 单测（注入 BufRead）覆盖
 }
 
-/// `instance proxy-set <ID> none` → body `{"proxySetId":null}`；ps_ id → 原样；响应为完整 Instance；
-/// name 引用经 resolve_instance_ref 解析
+/// `instance proxy-set <ID> none` → body `{"proxySetId":null}`；ps_ id → 原样；响应 `{instance, proxySetApplied}`
+/// （instance 为完整 Instance，proxySetApplied 三态原样解出）；name 引用经 resolve_instance_ref 解析
 #[test]
 fn instance_proxy_set_none_sends_null() {
     let base = fixture_base_url();
     let client = AgentClient::new(&base).unwrap();
     let bound = client.instance_set_proxy_set("ins_1", Some("ps_1")).unwrap();
-    assert_eq!(bound.proxy_set_id.as_deref(), Some("ps_1"));
+    assert_eq!(bound.instance.proxy_set_id.as_deref(), Some("ps_1"));
+    assert_eq!(bound.proxy_set_applied, model::ProxySetApplied::NeedsRestart, "fixture 回 needs-restart → 原样解出");
     let unbound = client.instance_set_proxy_set("ins_1", None).unwrap();
-    assert_eq!(unbound.proxy_set_id, None, "fixture 把 null 回写 → 解绑");
+    assert_eq!(unbound.instance.proxy_set_id, None, "fixture 把 null 回写 → 解绑");
 
     for (json, quiet) in [(false, false), (true, false), (false, true)] {
         cli::instance::run(

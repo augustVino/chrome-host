@@ -332,6 +332,18 @@ export interface SaveProxySetResult {
   set: ProxySetView;
   /** 实际热更新成功的运行中实例 id */
   appliedTo: string[];
+  /** 运行中但未经代理的实例 id（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server）：本次不生效，restart 后才生效；与 appliedTo 互斥 */
+  needsRestart: string[];
+}
+
+/** PATCH /instances/:id（proxySetId）响应的生效三态：运行中但未经代理的实例不能被报成「已热更新」 */
+export type ProxySetApplied = 'applied' | 'needs-restart' | 'not-running';
+
+/** PATCH /instances/:id（绑定 / 解绑代理套组）响应 */
+export interface ProxySetBinding {
+  instance: Instance;
+  /** applied = 代理在跑、已热推；needs-restart = 实例运行中但未经代理，restart 后生效；not-running = 下次启动生效 */
+  proxySetApplied: ProxySetApplied;
 }
 
 /** DELETE /proxy-sets/:id 响应 */

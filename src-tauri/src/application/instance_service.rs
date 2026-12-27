@@ -241,6 +241,42 @@ pub struct HostsRuntimeUpdate {
     pub skipped: Vec<String>,
 }
 
+/// 代理套组热推的三态结果（绑定/解绑与套组保存共用；REST `proxySetApplied` / MCP 同名字段 /
+/// CLI、GUI 文案分流都以它为准）。`Applied` 之外两种都代表「本次对运行中的 Chrome 不生效」，
+/// 必须让使用者看见——否则三条入口都会把运行中实例报成「已热更新」
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyPolicyPush {
+    /// 代理在跑，maps + 实例级上游已热推（新连接生效，在途连接不重连）
+    Applied,
+    /// 实例运行中但代理未运行（启动时无 hosts 且无套组，Chrome 进程不带 --proxy-server）：
+    /// restart 后生效
+    NeedsRestart,
+    /// 实例未运行：下次 start 生效
+    NotRunning,
+}
+
+/// 三态判定（纯函数）：推成功 = Applied；推不动时看实例是否存活
+pub fn classify_proxy_push(ins_alive: bool, pushed: bool) -> ProxyPolicyPush {
+    if pushed {
+        ProxyPolicyPush::Applied
+    } else if ins_alive {
+        ProxyPolicyPush::NeedsRestart
+    } else {
+        ProxyPolicyPush::NotRunning
+    }
+}
+
+/// 套组保存后批量热推的汇总（= `PUT /proxy-sets` / MCP `save_proxy_set` 响应的
+/// `appliedTo` / `needsRestart`）
+#[derive(Debug, Default)]
+pub struct ProxyPolicyUpdate {
+    /// 实际热更新成功的实例 id（未运行的不在内）
+    pub applied_to: Vec<String>,
+    /// 运行中但未经代理、restart 后才生效的实例 id
+    pub needs_restart: Vec<String>,
+}
+
 impl InstanceService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1190,12 +1226,14 @@ impl InstanceService {
     /// 绑定 / 解绑实例的代理套组（PATCH /instances/{id}、MCP set_instance_proxy_set、
     /// CLI instance proxy-set）。一次调用内完成：校验套组存在 → 落库 → 对运行中实例热推
     /// （maps + 实例级上游）。`None` = 解绑。实例不存在 → 404 INSTANCE_NOT_FOUND；
-    /// 套组不存在 → 404 PROXY_SET_NOT_FOUND。返回更新后的 Instance
+    /// 套组不存在 → 404 PROXY_SET_NOT_FOUND。返回更新后的 Instance + 本次热推三态
+    /// （[`ProxyPolicyPush`]）：运行中但代理未运行 → `NeedsRestart`，同时记 Activity
+    /// `proxy-set-needs-restart`——不点名的话三条入口与 GUI 都会报「运行中实例已热更新」
     pub async fn set_instance_proxy_set(
         &self,
         id: &str,
         set_id: Option<&str>,
-    ) -> Result<Instance, AppError> {
+    ) -> Result<(Instance, ProxyPolicyPush), AppError> {
         let ins = self.reconciler.reconciled(id).await?;
         if let Some(sid) = set_id {
             if !self.proxy_sets.exists(sid)? {
@@ -1206,27 +1244,52 @@ impl InstanceService {
             }
         }
         self.instances.set_proxy_set_id(&ins.id, set_id)?;
-        if ins.status.is_alive_status() {
-            if let Err(e) = self.push_proxy_policy(&ins.id).await {
-                // 落库已成功、热推失败：对运行中实例本次不生效，但不回滚绑定——下次
-                // start 会按新绑定现编译。记 warn 让用户知道要 restart
-                tracing::warn!("[proxy] 实例 {} 代理套组已落库但热推送失败（下次启动生效）: {e}", ins.id);
-                self.activity.record(
-                    "warn",
-                    "proxy-set-push-failed",
-                    Some(ins.environment_id.as_str()),
-                    Some(ins.id.as_str()),
-                    &format!("代理套组已保存但热更新失败（下次启动生效）: {e}"),
-                );
+        let push = if ins.status.is_alive_status() {
+            match self.push_proxy_policy(&ins.id).await {
+                Ok(ProxyPolicyPush::NeedsRestart) => {
+                    // 存活但没有代理 = 启动时环境无 hosts 且未绑定套组（Chrome 不带 --proxy-server），
+                    // 热推无处可推；绑定已落库，restart 才会带代理起
+                    tracing::info!(
+                        "[proxy] 实例 {} 运行中但未经代理，代理套组 restart 后生效",
+                        ins.id
+                    );
+                    self.activity.record(
+                        "info",
+                        "proxy-set-needs-restart",
+                        Some(ins.environment_id.as_str()),
+                        Some(ins.id.as_str()),
+                        &format!("实例 {} 运行中但当前未经代理（启动时无 hosts 且未绑定套组），代理套组 restart 后生效", ins.id),
+                    );
+                    ProxyPolicyPush::NeedsRestart
+                }
+                Ok(applied) => applied,
+                Err(e) => {
+                    // 落库已成功、热推失败：对运行中实例本次不生效，但不回滚绑定——下次
+                    // start 会按新绑定现编译。记 warn 让用户知道要 restart
+                    tracing::warn!("[proxy] 实例 {} 代理套组已落库但热推送失败（下次启动生效）: {e}", ins.id);
+                    self.activity.record(
+                        "warn",
+                        "proxy-set-push-failed",
+                        Some(ins.environment_id.as_str()),
+                        Some(ins.id.as_str()),
+                        &format!("代理套组已保存但热更新失败（下次启动生效）: {e}"),
+                    );
+                    // 同样要 restart 才生效，按同态披露
+                    ProxyPolicyPush::NeedsRestart
+                }
             }
-        }
-        self.get(&ins.id).await
+        } else {
+            ProxyPolicyPush::NotRunning
+        };
+        let updated = self.get(&ins.id).await?;
+        Ok((updated, push))
     }
 
     /// 把实例当前绑定（套组 maps + 实例级上游）推到运行中的代理（hosts 不动——hosts 由
-    /// update_hosts_runtime 单独推）。代理未运行 → Ok(false)（下次 start 现编译）。
-    /// 调用点：绑定/解绑、套组内容保存（handler 遍历 bound_instance_ids 逐个调用）
-    pub async fn push_proxy_policy(&self, ins_id: &str) -> Result<bool, AppError> {
+    /// update_hosts_runtime 单独推）。返回三态（[`ProxyPolicyPush`]）：推成功 → Applied；
+    /// 实例运行中但代理未运行 → NeedsRestart；实例未运行 → NotRunning（下次 start 现编译）。
+    /// 调用点：绑定/解绑、套组内容保存（push_proxy_policy_to_bound 逐个调用）
+    pub async fn push_proxy_policy(&self, ins_id: &str) -> Result<ProxyPolicyPush, AppError> {
         let ins = self.instances.get(ins_id)?;
         let set = self.resolve_bound_proxy_set(&ins);
         let maps_pushed = self.proxies.update_maps(
@@ -1240,7 +1303,8 @@ impl InstanceService {
                 .map_err(|m| AppError::business(400, "UPSTREAM_PROXY_INVALID", m))?,
         };
         let upstream_pushed = self.proxies.update_instance_upstream(ins_id, upstream)?;
-        if maps_pushed || upstream_pushed {
+        let pushed = maps_pushed || upstream_pushed;
+        if pushed {
             tracing::info!(
                 "[proxy] 实例 {ins_id} 代理套组策略已热更新（set={}，本地 {} 条 / 远程 {} 条 / 上游 {}）",
                 ins.proxy_set_id.as_deref().unwrap_or("none"),
@@ -1249,19 +1313,25 @@ impl InstanceService {
                 set.as_ref().and_then(|s| s.upstream_url.as_deref()).unwrap_or("跟随全局")
             );
         }
-        Ok(maps_pushed || upstream_pushed)
+        Ok(classify_proxy_push(ins.status.is_alive_status(), pushed))
     }
 
-    /// 套组保存后的批量热推送：对绑定该套组的**全部**实例推策略（未运行的推不动、返回
-    /// false 不算错）。返回实际热更新成功的实例 id（= 响应里的 appliedTo）
-    pub async fn push_proxy_policy_to_bound(&self, set_id: &str) -> Result<Vec<String>, AppError> {
-        let mut applied = Vec::new();
+    /// 套组保存后的批量热推送：对绑定该套组的**全部**实例推策略，按三态分桶——
+    /// `applied_to` = 实际热更新成功的实例 id（= 响应 appliedTo，未运行的不在内）；
+    /// `needs_restart` = 运行中但未经代理的实例 id（= 响应 needsRestart）。单个实例推送
+    /// 失败（Err）不算整体错误：记 warn、下次 start 现编译（不在此记 Activity——套组页
+    /// 每次自动保存都会走到这里，逐实例点名会刷屏；单实例绑定路径已记）
+    pub async fn push_proxy_policy_to_bound(&self, set_id: &str) -> Result<ProxyPolicyUpdate, AppError> {
+        let mut out = ProxyPolicyUpdate::default();
         for id in self.proxy_sets.instance_ids_bound_to(set_id)? {
-            if self.push_proxy_policy(&id).await.unwrap_or(false) {
-                applied.push(id);
+            match self.push_proxy_policy(&id).await {
+                Ok(ProxyPolicyPush::Applied) => out.applied_to.push(id),
+                Ok(ProxyPolicyPush::NeedsRestart) => out.needs_restart.push(id),
+                Ok(ProxyPolicyPush::NotRunning) => {}
+                Err(e) => tracing::warn!("[proxy] 套组 {set_id} 热推到实例 {id} 失败（下次启动生效）: {e}"),
             }
         }
-        Ok(applied)
+        Ok(out)
     }
 
     pub async fn list_by_env(&self, env_id: &str) -> Result<Vec<Instance>, AppError> {
@@ -2405,6 +2475,72 @@ mod tests {
         assert!(persist < alive_gate && alive_gate < push, "落库早于推送，且推送受存活门控");
         assert!(push < warn, "推送失败分支记 warn，不回滚（无 set_proxy_set_id 二次调用）");
         assert_eq!(f.matches("set_proxy_set_id(").count(), 1, "失败不回滚绑定：只写一次");
+    }
+
+    /// 三态判定矩阵：推成功即 Applied（与存活无关）；推不动时运行中 → NeedsRestart、
+    /// 未运行 → NotRunning。这是「运行中但未经代理的实例不能被报成已热更新」的唯一判定点
+    #[test]
+    fn classify_proxy_push_matrix() {
+        assert_eq!(classify_proxy_push(true, true), ProxyPolicyPush::Applied);
+        assert_eq!(classify_proxy_push(false, true), ProxyPolicyPush::Applied);
+        assert_eq!(classify_proxy_push(true, false), ProxyPolicyPush::NeedsRestart);
+        assert_eq!(classify_proxy_push(false, false), ProxyPolicyPush::NotRunning);
+        // 披露字符串 = REST / MCP / CLI 共用的契约值
+        assert_eq!(serde_json::to_value(ProxyPolicyPush::Applied).unwrap(), "applied");
+        assert_eq!(serde_json::to_value(ProxyPolicyPush::NeedsRestart).unwrap(), "needs-restart");
+        assert_eq!(serde_json::to_value(ProxyPolicyPush::NotRunning).unwrap(), "not-running");
+    }
+
+    /// 架构守卫：热推三态必须一路披露到使用者——① push_proxy_policy 以 classify_proxy_push
+    /// 收尾（不能把 pushed 布尔直接返回，否则运行中无代理的实例会被当成「无需处理」）；
+    /// ② set_instance_proxy_set 的 NeedsRestart 分支记 Activity `proxy-set-needs-restart` +
+    /// tracing；③ push_proxy_policy_to_bound 只把 Applied 放进 applied_to（= 响应 appliedTo），
+    /// NeedsRestart 单独进 needs_restart（= 响应 needsRestart），Err 记 warn 而非静默丢弃
+    #[test]
+    fn proxy_policy_push_three_state_is_disclosed() {
+        let src = include_str!("instance_service.rs");
+        // ①
+        let s = src.find("pub async fn push_proxy_policy(").expect("方法存在");
+        let body = &src[s..];
+        let e = body[1..]
+            .find("pub async fn push_proxy_policy_to_bound(")
+            .map(|i| i + 1)
+            .expect("之后紧跟 to_bound");
+        let f = &body[..e];
+        assert!(
+            f.contains("Ok(classify_proxy_push(ins.status.is_alive_status(), pushed))"),
+            "三态由 存活 × 是否推成功 判定"
+        );
+        assert!(!f.contains("Ok(maps_pushed || upstream_pushed)"), "不能把布尔直接当结果返回");
+        // ②
+        let s = src.find("pub async fn set_instance_proxy_set(").expect("方法存在");
+        let body = &src[s..];
+        let e = body[1..]
+            .find("pub async fn push_proxy_policy(")
+            .map(|i| i + 1)
+            .expect("之后紧跟 push_proxy_policy");
+        let f = &body[..e];
+        let branch = f.find("Ok(ProxyPolicyPush::NeedsRestart) =>").expect("NeedsRestart 分支");
+        let activity = f.find("\"proxy-set-needs-restart\"").expect("记 Activity");
+        let trace = f.find("[proxy] 实例 {} 运行中但未经代理").expect("tracing::info!");
+        assert!(branch < activity && branch < trace, "Activity 与 tracing 都在 NeedsRestart 分支内");
+        // ③
+        let s = src.find("pub async fn push_proxy_policy_to_bound(").expect("方法存在");
+        let body = &src[s..];
+        let e = body[1..]
+            .find("pub async fn list_by_env(")
+            .map(|i| i + 1)
+            .expect("之后紧跟 list_by_env");
+        let f = &body[..e];
+        assert!(
+            f.contains("Ok(ProxyPolicyPush::Applied) => out.applied_to.push(id)"),
+            "appliedTo 只含实际推成功的实例"
+        );
+        assert!(
+            f.contains("Ok(ProxyPolicyPush::NeedsRestart) => out.needs_restart.push(id)"),
+            "needsRestart 单独分桶"
+        );
+        assert!(!f.contains("unwrap_or(false)"), "Err / 推不动不能一律折成 false 静默丢弃");
     }
 
     /// 架构守卫：启动链路里「代理是否必须起」= 有 hosts ‖ 有套组；且 LaunchSpec.proxy_port
