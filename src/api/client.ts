@@ -161,6 +161,8 @@ export const api = {
   deleteInstance: (id: string) => request(`/instances/${id}`, { method: 'DELETE', timeoutMs: 120_000 }),
   getProxyStats: (id: string, limit = 200) =>
     request<ProxyStatsView>(`/instances/${id}/proxy/stats?limit=${limit}`),
+  getInstanceHar: (id: string) =>
+    request<{ log?: { entries?: unknown[] } } & Record<string, unknown>>(`/instances/${id}/har`),
   clearProxyLogs: (id: string) =>
     request<{ ok: boolean }>(`/instances/${id}/proxy/logs/clear`, { method: 'POST' }),
   getInstanceExtensions: (id: string) =>
