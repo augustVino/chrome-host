@@ -19,7 +19,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 
 use crate::domain::proxy_log::{
-    ProxyLogEntry, ProxyLogRing, PROXY_LOG_CAPACITY, PROXY_LOG_FILE_MAX_LINES,
+    ProxyKind, ProxyLogEntry, ProxyLogRing, PROXY_LOG_CAPACITY, PROXY_LOG_FILE_MAX_LINES,
 };
 
 /// 待写队列达到该条数立即触发一次异步落盘（否则由定时器兜底）
@@ -269,9 +269,9 @@ impl ProxyLogStore {
         blocking_io(move || sink.truncate_blocking()).await
     }
 
-    /// 最新 `limit` 条（时间正序）
-    pub fn snapshot(&self, limit: usize) -> Vec<ProxyLogEntry> {
-        self.ring.lock().unwrap().snapshot(limit)
+    /// 最新 `limit` 条（时间正序）；可选 kind 过滤在取尾部前应用
+    pub fn snapshot(&self, limit: usize, kinds: Option<&[ProxyKind]>) -> Vec<ProxyLogEntry> {
+        self.ring.lock().unwrap().snapshot(limit, kinds)
     }
 
     pub fn meta(&self) -> ProxyLogMeta {
@@ -366,10 +366,15 @@ where
     }
 }
 
-/// 读取落盘 JSONL 的尾部 `limit` 条合法条目（时间正序，跳过损坏/空行）并返回
-/// 文件总行数（含损坏行，与 [`count_lines`] 同口径）。文件不存在 → `(空, 0)`。
+/// 读取落盘 JSONL 的尾部 `limit` 条合法条目（时间正序，跳过损坏/空行；可选 kind
+/// 过滤在取尾部前应用）并返回文件总行数（含损坏行，与 [`count_lines`] 同口径；
+/// 始终是物理行数，不因过滤变化）。文件不存在 → `(空, 0)`。
 /// 供「代理未运行/无 handle」时回读持久化日志（分层：格式解析只在本模块）。
-pub fn read_log_tail(path: &Path, limit: usize) -> (Vec<ProxyLogEntry>, u64) {
+pub fn read_log_tail(
+    path: &Path,
+    limit: usize,
+    kinds: Option<&[ProxyKind]>,
+) -> (Vec<ProxyLogEntry>, u64) {
     let Ok(file) = File::open(path) else {
         return (Vec::new(), 0);
     };
@@ -389,6 +394,11 @@ pub fn read_log_tail(path: &Path, limit: usize) -> (Vec<ProxyLogEntry>, u64) {
             Ok(entry) => {
                 if limit == 0 {
                     continue;
+                }
+                if let Some(ks) = kinds {
+                    if !ks.contains(&entry.kind) {
+                        continue;
+                    }
                 }
                 if tail.len() >= limit {
                     tail.pop_front();
@@ -424,7 +434,7 @@ pub async fn truncate_log_file(path: PathBuf) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::proxy_log::ProxyKind;
+    
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("cem-proxy-log-{tag}-{}", uuid::Uuid::new_v4()));
@@ -493,14 +503,15 @@ mod tests {
         assert_eq!(file_lines(&path).len(), FLUSH_BATCH);
     }
 
-    /// 文件超 2000 行裁剪保留最新 2000 行，并披露 truncatedLines
+    /// 文件超上限裁剪保留最新 `PROXY_LOG_FILE_MAX_LINES` 行，并披露 truncatedLines
     #[tokio::test]
     async fn file_is_trimmed_to_latest_lines() {
         let dir = temp_dir("trim");
         let path = dir.join("ins_t.jsonl");
-        // 预置超限文件（3000 行）
+        // 预置超限文件（上限 + 1000 行）
+        let pre_lines = PROXY_LOG_FILE_MAX_LINES + 1000;
         let mut pre = String::new();
-        for i in 0..3000 {
+        for i in 0..pre_lines {
             pre.push_str(&format!("{{\"n\":{i}}}\n"));
         }
         std::fs::write(&path, pre).unwrap();
@@ -526,7 +537,7 @@ mod tests {
         store.flush().await.unwrap();
         assert_eq!(file_lines(&path).len(), 1);
         store.clear().await.unwrap();
-        assert!(store.snapshot(10).is_empty());
+        assert!(store.snapshot(10, None).is_empty());
         assert_eq!(store.meta().dropped, 0);
         assert_eq!(store.meta().persisted_lines, 0);
         assert_eq!(file_lines(&path).len(), 0);
@@ -545,7 +556,7 @@ mod tests {
         let meta = store.meta();
         assert_eq!(meta.capacity, PROXY_LOG_CAPACITY);
         assert_eq!(meta.dropped, 5);
-        let snap = store.snapshot(3);
+        let snap = store.snapshot(3, None);
         assert_eq!(snap.len(), 3);
         assert_eq!(snap[2].host, format!("h{}.example.com", PROXY_LOG_CAPACITY + 4));
     }
@@ -555,7 +566,7 @@ mod tests {
     async fn memory_only_mode_has_no_file() {
         let store = ProxyLogStore::new(None);
         store.record(entry("a.example.com"));
-        assert_eq!(store.snapshot(10).len(), 1);
+        assert_eq!(store.snapshot(10, None).len(), 1);
         assert!(!store.meta().persisted);
         assert_eq!(store.meta().capacity, PROXY_LOG_CAPACITY);
         assert_eq!(store.meta().dropped, 0);
@@ -580,7 +591,7 @@ mod tests {
     fn read_log_tail_skips_corrupt_lines_and_limits() {
         let dir = temp_dir("read-tail");
         let missing = dir.join("missing.jsonl");
-        let (entries, total) = read_log_tail(&missing, 10);
+        let (entries, total) = read_log_tail(&missing, 10, None);
         assert!(entries.is_empty() && total == 0, "文件不存在 → 空且 0 行");
 
         let path = dir.join("ins_tail.jsonl");
@@ -607,17 +618,57 @@ mod tests {
         text.push_str("\n");
         std::fs::write(&path, &text).unwrap();
 
-        let (entries, total) = read_log_tail(&path, 2);
+        let (entries, total) = read_log_tail(&path, 2, None);
         assert_eq!(total, 7, "5 条合法 + 1 损坏 + 1 空行 的物理行数");
         let hosts: Vec<&str> = entries.iter().map(|e| e.host.as_str()).collect();
         assert_eq!(hosts, vec!["h3.example.com", "h4.example.com"], "尾部 2 条合法，时间正序");
-        let (all, _) = read_log_tail(&path, 100);
+        let (all, _) = read_log_tail(&path, 100, None);
         assert_eq!(all.len(), 5, "损坏行被跳过但其余全部可读");
         assert_eq!(all[0].host, "h0.example.com");
         assert_eq!(all[4].ts, "2024-03-09T16:00:04.000Z");
-        let (none, total) = read_log_tail(&path, 0);
+        let (none, total) = read_log_tail(&path, 0, None);
         assert!(none.is_empty());
         assert_eq!(total, 7, "limit=0 仍披露文件总行数");
+    }
+
+    /// kind 过滤：内存环与落盘回读都先过滤再取尾部；total 仍是文件物理行数
+    #[tokio::test]
+    async fn kind_filter_applies_before_tail_on_ring_and_file() {
+        let dir = temp_dir("kind-filter");
+        let path = dir.join("ins_k.jsonl");
+        let store = ProxyLogStore::new(Some(path.clone()));
+        let make = |host: &str, kind: ProxyKind| {
+            let mut e = entry(host);
+            e.kind = kind;
+            e
+        };
+        store.record(make("d1.example.com", ProxyKind::Direct));
+        store.record(make("h1.example.com", ProxyKind::Hosts));
+        store.record(make("d2.example.com", ProxyKind::Direct));
+        store.record(make("e1.example.com", ProxyKind::Error));
+        store.flush().await.unwrap();
+
+        let direct = store.snapshot(10, Some(&[ProxyKind::Direct]));
+        assert_eq!(
+            direct.iter().map(|e| e.host.as_str()).collect::<Vec<_>>(),
+            vec!["d1.example.com", "d2.example.com"]
+        );
+        let tail_direct = store.snapshot(1, Some(&[ProxyKind::Direct]));
+        assert_eq!(tail_direct[0].host, "d2.example.com", "过滤后取尾部");
+        assert_eq!(store.snapshot(2, Some(&[ProxyKind::Hosts, ProxyKind::Error])).len(), 2);
+        assert!(store.snapshot(10, Some(&[])).is_empty(), "空过滤集合无匹配");
+
+        let (hosts, total) = read_log_tail(&path, 10, Some(&[ProxyKind::Hosts]));
+        assert_eq!(total, 4, "total 是文件物理行数，不因过滤变化");
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].host, "h1.example.com");
+        let (tail, total) = read_log_tail(&path, 1, Some(&[ProxyKind::Direct]));
+        assert_eq!(total, 4);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].host, "d2.example.com", "文件回读同样过滤后取尾部");
+        let (none, total) = read_log_tail(&path, 0, Some(&[ProxyKind::Hosts]));
+        assert!(none.is_empty());
+        assert_eq!(total, 4, "limit=0 仍披露物理总行数");
     }
 
     /// 无代理时清空日志文件；文件不存在也成功

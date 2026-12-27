@@ -327,17 +327,53 @@ pub async fn har(
 pub struct ProxyStatsQuery {
     /// 日志尾部条数（缺省 200，clamp 1..1000）
     pub limit: Option<usize>,
+    /// 逗号分隔 kind 列表（hosts,upstream,direct,error 的子集）；未知值 → 400
+    pub kind: Option<String>,
+}
+
+/// 解析 `kind` 过滤参数（纯函数，单测覆盖）：缺省 → None（不过滤）；
+/// 逗号分隔逐个解析，空项或未知值 → 400 INVALID_REQUEST。
+pub fn parse_proxy_kind_filter(
+    raw: Option<&str>,
+) -> Result<Option<Vec<crate::domain::proxy_log::ProxyKind>>, AppError> {
+    use crate::domain::proxy_log::ProxyKind;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut kinds = Vec::new();
+    for token in raw.split(',') {
+        let token = token.trim();
+        let kind = ProxyKind::parse(token).ok_or_else(|| {
+            AppError::invalid_request(format!(
+                "kind 参数不合法: {token:?}（支持 hosts/upstream/direct/error，逗号分隔）"
+            ))
+        })?;
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    if kinds.is_empty() {
+        return Err(AppError::invalid_request(
+            "kind 参数不能为空（支持 hosts/upstream/direct/error，逗号分隔）",
+        ));
+    }
+    Ok(Some(kinds))
 }
 
 /// GET /api/v1/instances/{id}/proxy/stats：代理归因观测（hosts 命中统计 + 请求日志尾部
-/// + 证据边界 meta）。实例不存在 → 404 INSTANCE_NOT_FOUND；实例存在但代理未运行 →
+/// + 证据边界 meta）。`kind` 可选过滤日志（过滤后取尾部 limit；hostsHits 与 meta
+/// 仍反映全局）。实例不存在 → 404 INSTANCE_NOT_FOUND；实例存在但代理未运行 →
 /// running=false + 空统计（不报错）
 pub async fn proxy_stats(
     State(state): State<ApiState>,
     Path(id): Path<String>,
     AppQuery(q): AppQuery<ProxyStatsQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let view = state.instance_service.proxy_stats(&id, q.limit).await?;
+    let kinds = parse_proxy_kind_filter(q.kind.as_deref())?;
+    let view = state
+        .instance_service
+        .proxy_stats(&id, q.limit, kinds.as_deref())
+        .await?;
     Ok(Json(json!(view)))
 }
 
@@ -406,7 +442,8 @@ pub async fn create_cdp_session(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_extensions_patch_body;
+    use super::{parse_extensions_patch_body, parse_proxy_kind_filter};
+    use crate::domain::proxy_log::ProxyKind;
 
     #[test]
     fn patch_body_missing_field_is_400_invalid_request() {
@@ -443,5 +480,29 @@ mod tests {
             parse_extensions_patch_body(b"{\"extensionIds\":[\"ext_a\",\"ext_b\"]}").unwrap(),
             Some(vec!["ext_a".to_string(), "ext_b".to_string()])
         );
+    }
+
+    #[test]
+    fn proxy_kind_filter_parses_subset_and_rejects_unknown() {
+        assert_eq!(parse_proxy_kind_filter(None).unwrap(), None, "缺省不过滤");
+        assert_eq!(
+            parse_proxy_kind_filter(Some("hosts")).unwrap(),
+            Some(vec![ProxyKind::Hosts])
+        );
+        assert_eq!(
+            parse_proxy_kind_filter(Some("hosts,error")).unwrap(),
+            Some(vec![ProxyKind::Hosts, ProxyKind::Error]),
+            "逗号分隔多值"
+        );
+        assert_eq!(
+            parse_proxy_kind_filter(Some("hosts, hosts")).unwrap(),
+            Some(vec![ProxyKind::Hosts]),
+            "重复值去重保序"
+        );
+        for bad in ["bogus", "hosts,bogus", "", "hosts,", "HOSTS", " hosts , "] {
+            let err = parse_proxy_kind_filter(Some(bad)).unwrap_err();
+            assert_eq!(err.status(), 400, "{bad:?}");
+            assert_eq!(err.code(), "INVALID_REQUEST", "{bad:?}");
+        }
     }
 }

@@ -62,6 +62,9 @@ pub struct Target {
     pub target_type: String,
     pub title: String,
     pub url: String,
+    /// 该 target 的调试 WS 地址（仅内部使用：不进对外 API 响应形状）
+    #[serde(skip_serializing)]
+    pub web_socket_debugger_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,6 +76,8 @@ struct RawTarget {
     title: String,
     #[serde(default)]
     url: String,
+    #[serde(default, rename = "webSocketDebuggerUrl")]
+    web_socket_debugger_url: Option<String>,
 }
 
 /// GET /json/list
@@ -97,6 +102,7 @@ pub async fn list_targets(port: u16) -> Result<Vec<Target>, AppError> {
             target_type: t.target_type,
             title: t.title,
             url: t.url,
+            web_socket_debugger_url: t.web_socket_debugger_url,
         })
         .collect())
 }
@@ -164,7 +170,57 @@ pub async fn new_target(port: u16, url: &str) -> Result<Target, AppError> {
         target_type: info.target_info.target_type,
         title: info.target_info.title,
         url: info.target_info.url,
+        web_socket_debugger_url: None,
     })
+}
+
+/// 单个 target 的 Page.reload 超时（连接 + 发送命令共用预算）
+const PAGE_RELOAD_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 可 reload 的 target 判定（纯函数）：仅 http(s) page target；about:blank、
+/// 扩展页、service worker、iframe 等跳过（reload 它们没有意义或不属于页面）
+fn is_reloadable_page_target(target: &Target) -> bool {
+    target.target_type == "page"
+        && (target.url.starts_with("http://") || target.url.starts_with("https://"))
+}
+
+/// 对当前已存在的 http(s) page target 逐个发 `Page.reload`，返回成功数。
+///
+/// 用途：恢复会话启动的老 profile，标签在扩展装入前已加载页面，新装入的
+/// content script 不会自动注入既有文档——reload 一次让扩展生效。
+/// 并发发起、每 target 2s 短超时；单 target 连接/命令失败只告警不阻断其它；
+/// CDP 目标列表获取失败（连接失败）整体 Err，由调用方按 best-effort 降级。
+pub async fn reload_page_targets(port: u16) -> Result<usize, AppError> {
+    let targets = list_targets(port).await?;
+    let ws_urls: Vec<String> = targets
+        .into_iter()
+        .filter(is_reloadable_page_target)
+        .filter_map(|t| t.web_socket_debugger_url)
+        .collect();
+    let results = futures_util::future::join_all(ws_urls.iter().map(|ws_url| async move {
+        let attempt = async {
+            let conn = CdpConnection::connect_ws(ws_url, PAGE_RELOAD_TIMEOUT).await?;
+            conn.send::<serde_json::Value>("Page.reload", json!({}), None)
+                .await
+                .map(|_| ())
+        };
+        match tokio::time::timeout(PAGE_RELOAD_TIMEOUT, attempt).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                tracing::warn!("[extensions] 恢复标签 Page.reload 失败（忽略）: {e}");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "[extensions] 恢复标签 Page.reload 超时（{}ms，忽略）",
+                    PAGE_RELOAD_TIMEOUT.as_millis()
+                );
+                false
+            }
+        }
+    }))
+    .await;
+    Ok(results.into_iter().filter(|ok| *ok).count())
 }
 
 /// WS Target.closeTarget：关闭标签页，成功返回 true。目标可能已被用户关闭：
@@ -226,6 +282,7 @@ pub async fn wait_until_ready(port: u16, timeout: Duration) -> Result<VersionInf
 mod tests {
     use super::*;
     use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+    use axum::extract::Path;
     use axum::routing::get;
     use axum::Router;
     use serde_json::Value;
@@ -271,6 +328,136 @@ mod tests {
             };
             let _ = socket.send(Message::Text(reply.to_string().into())).await;
         }
+    }
+
+    /// reload 测试用 mock：/json/list 返回混合 type/url 的 target 列表，
+    /// /ws/{name} 记录命令并按 name 决定行为（normal 回成功、close 立即断开、hang 不回）
+    type ReloadLog = Arc<Mutex<Vec<(String, Value)>>>;
+
+    async fn spawn_reload_mock(targets: Vec<Value>) -> (u16, ReloadLog) {
+        let log: ReloadLog = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let list: Vec<Value> = targets
+            .into_iter()
+            .map(|mut t| {
+                let name = t["name"].as_str().unwrap().to_string();
+                t.as_object_mut().unwrap().remove("name");
+                t["webSocketDebuggerUrl"] = json!(format!("ws://127.0.0.1:{port}/ws/{name}"));
+                t
+            })
+            .collect();
+        let log_ws = Arc::clone(&log);
+        let list_body = list.clone();
+        let app = Router::new()
+            .route(
+                "/json/version",
+                get(move || async move {
+                    axum::Json(json!({
+                        "Browser": "Chrome/131",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/ws/browser"),
+                    }))
+                }),
+            )
+            .route(
+                "/json/list",
+                get(move || {
+                    let body = list_body.clone();
+                    async move { axum::Json(body) }
+                }),
+            )
+            .route(
+                "/ws/{name}",
+                get(move |Path(name): Path<String>, ws: WebSocketUpgrade| async move {
+                    let log = Arc::clone(&log_ws);
+                    ws.on_upgrade(move |s| reload_socket(s, name, log))
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (port, log)
+    }
+
+    async fn reload_socket(mut socket: WebSocket, name: String, log: ReloadLog) {
+        if name == "close" {
+            // 连接建立后立即关闭：模拟 target 已消失/调试端口拒绝
+            drop(socket);
+            return;
+        }
+        while let Some(Ok(msg)) = socket.recv().await {
+            let Message::Text(text) = msg else { continue };
+            let v: Value = serde_json::from_str(&text).unwrap();
+            if name == "hang" {
+                // 不回响应：触发单 target 超时降级路径
+                log.lock().unwrap().push((name.clone(), v));
+                continue;
+            }
+            let Some(id) = v.get("id").and_then(|x| x.as_u64()) else {
+                continue;
+            };
+            log.lock().unwrap().push((name.clone(), v.clone()));
+            let reply = json!({ "id": id, "result": {} });
+            let _ = socket.send(Message::Text(reply.to_string().into())).await;
+        }
+    }
+
+    fn reload_target(name: &str, target_type: &str, url: &str) -> Value {
+        json!({ "id": name, "type": target_type, "title": "", "url": url, "name": name })
+    }
+
+    /// 恢复会话标签补扩展：只对 http(s) page target 发 Page.reload（about:blank、
+    /// service worker、扩展页跳过），命令走 target 自身 WS 且不带 session
+    #[tokio::test]
+    async fn reload_page_targets_only_targets_http_pages() {
+        let (port, log) = spawn_reload_mock(vec![
+            reload_target("page1", "page", "https://example.com/a?token=abc"),
+            reload_target("page2", "page", "http://plain.example.com/"),
+            reload_target("about", "page", "about:blank"),
+            reload_target("sw", "service_worker", "https://example.com/sw.js"),
+            reload_target("ext", "page", "chrome-extension://abc/page.html"),
+        ])
+        .await;
+        let n = reload_page_targets(port).await.unwrap();
+        assert_eq!(n, 2, "只有两个 http(s) page target 被 reload");
+        let cmds = log.lock().unwrap().clone();
+        let mut names: Vec<&str> = cmds.iter().map(|(name, _)| name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["page1", "page2"], "about:blank/SW/扩展页都不得收到 reload");
+        for (_, c) in &cmds {
+            assert_eq!(c["method"], "Page.reload");
+            assert!(c.get("sessionId").is_none(), "target 级连接不带 session");
+        }
+    }
+
+    /// 单 target 失败/超时降级：失败与挂起的 target 被忽略，其余仍成功，整体不 Err
+    #[tokio::test]
+    async fn reload_page_targets_ignores_failing_and_hanging_targets() {
+        let (port, log) = spawn_reload_mock(vec![
+            reload_target("good", "page", "https://example.com/"),
+            reload_target("close", "page", "https://closed.example.com/"),
+            reload_target("hang", "page", "https://hang.example.com/"),
+        ])
+        .await;
+        let started = Instant::now();
+        let n = reload_page_targets(port).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(n, 1, "仅 good 成功，close/hang 失败被忽略而非整体 Err");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "挂起 target 在单 target 2s 预算内降级，实际 {:?}",
+            elapsed
+        );
+        let cmds = log.lock().unwrap().clone();
+        assert!(cmds.iter().any(|(name, c)| name == "good" && c["method"] == "Page.reload"));
+        assert!(cmds.iter().any(|(name, c)| name == "hang" && c["method"] == "Page.reload"));
+    }
+
+    /// CDP 不可达（/json/list 拉取失败）→ 整体 Err，由调用方按 best-effort 降级
+    #[tokio::test]
+    async fn reload_page_targets_returns_err_when_cdp_unreachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert!(reload_page_targets(port).await.is_err());
     }
 
     /// 同端口起 HTTP /json/version（指向同端口 /ws）+ WS /ws：CdpConnection::connect

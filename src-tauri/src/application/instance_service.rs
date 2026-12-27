@@ -26,7 +26,7 @@ use crate::infrastructure::paths::AppPaths;
 use crate::infrastructure::platform;
 use crate::infrastructure::process::port_allocator;
 use crate::infrastructure::process::{LaunchSpec, ProcessManager};
-use crate::domain::proxy_log::ProxyLogEntry;
+use crate::domain::proxy_log::{ProxyKind, ProxyLogEntry};
 use crate::infrastructure::proxy::{HostHitView, ProxyLogMeta, ProxyManager};
 use crate::infrastructure::session_vault;
 
@@ -41,6 +41,9 @@ use super::session_service::SessionService;
 use super::settings_service::{HostsStartupPolicy, SettingsService};
 
 const CDP_READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// 恢复会话标签补扩展（逐 target Page.reload）的总体预算：best-effort，
+/// 超时即放弃剩余 target 继续启动，不让补扩展拖慢实例可用时间
+const RESTORE_RELOAD_TIMEOUT: Duration = Duration::from_secs(3);
 /// 代理日志查询默认尾部条数 / 上限（与 console/network 的 limit 口径一致）
 const PROXY_LOG_DEFAULT_LIMIT: usize = 200;
 const PROXY_LOG_MAX_LIMIT: usize = 1000;
@@ -946,6 +949,38 @@ impl InstanceService {
             );
         }
 
+        // 恢复会话标签补扩展：老 profile 的恢复标签由 Chrome 在 spawn 阶段即创建并加载，
+        // 早于本轮 Extensions.loadUnpacked；新装入的 content script 不会自动注入既有文档，
+        // 需对当前 http(s) page target 逐个 Page.reload 才能让内置角标/标题前缀与用户扩展
+        // 生效（只恢复会话且本轮有生效扩展时才做；新 profile 的启动页在扩展就位后经 CDP
+        // 打开，本就有 content script）。best-effort：总体预算内完成，失败/超时只告警，
+        // 不阻断启动也不回收实例。
+        if restore_session && !resolved_exts.is_empty() {
+            match tokio::time::timeout(
+                RESTORE_RELOAD_TIMEOUT,
+                cdp::client::reload_page_targets(cdp_port),
+            )
+            .await
+            {
+                Ok(Ok(reloaded)) => {
+                    if reloaded > 0 {
+                        tracing::info!(
+                            "[extensions] 实例 {} 恢复会话标签已 reload {reloaded} 个",
+                            ins.id
+                        );
+                    }
+                }
+                Ok(Err(e)) => tracing::warn!(
+                    "[extensions] 实例 {} 恢复会话标签补扩展失败（忽略，继续启动）: {e}",
+                    ins.id
+                ),
+                Err(_) => tracing::warn!(
+                    "[extensions] 实例 {} 恢复会话标签补扩展超时（忽略，继续启动）",
+                    ins.id
+                ),
+            }
+        }
+
         // 5c. 启动页：扩展就位后再开。失败即启动失败（不能让实例 running
         // 却没有页面）——与 CDP 未就绪分支同款回收。老 profile 走会话恢复，跳过强开页
         if let Some(start_url) = &start_url {
@@ -1371,12 +1406,13 @@ impl InstanceService {
         &self,
         id: &str,
         limit: Option<usize>,
+        kinds: Option<&[ProxyKind]>,
     ) -> Result<ProxyStatsResponse, AppError> {
         let ins = self.reconciler.reconciled(id).await?;
         let limit = limit
             .unwrap_or(PROXY_LOG_DEFAULT_LIMIT)
             .clamp(1, PROXY_LOG_MAX_LIMIT);
-        let view = self.proxies.instance_stats(&ins.id, limit);
+        let view = self.proxies.instance_stats_filtered(&ins.id, limit, kinds);
         Ok(ProxyStatsResponse {
             instance_id: ins.id.clone(),
             running: view.running,
@@ -2468,6 +2504,33 @@ mod tests {
         assert!(
             body.contains("if let Some(start_url) = &start_url"),
             "仅新 profile（start_url=Some）才 open_start_page"
+        );
+    }
+
+    /// 恢复会话补扩展守卫：仅 restore_session 且本轮有生效扩展时，在扩展同步之后、
+    /// 启动页之前 best-effort reload 已恢复标签，并用总体超时预算包住（失败不阻断启动）
+    #[test]
+    fn restore_session_reloads_pages_after_extension_sync() {
+        let src = include_str!("instance_service.rs");
+        let s = src.find("async fn launch_and_wait(").unwrap();
+        let e = src[s..].find("pub async fn get(").unwrap() + s;
+        let body = &src[s..e];
+        let sync = body
+            .find("reconcile_runtime_extensions(cdp_port")
+            .expect("扩展同步调用");
+        let reload = body
+            .find("reload_page_targets(cdp_port)")
+            .expect("恢复会话标签补扩展调用");
+        let start_page = body.find("open_start_page(cdp_port").expect("启动页打开");
+        assert!(sync < reload, "reload 必须在扩展装入之后（content script 已安装）");
+        assert!(reload < start_page, "reload 位于扩展同步与启动页之间");
+        assert!(
+            body.contains("if restore_session && !resolved_exts.is_empty()"),
+            "只在恢复会话且本轮有生效扩展时才 reload"
+        );
+        assert!(
+            body.contains("RESTORE_RELOAD_TIMEOUT"),
+            "整体 reload 必须套总体超时预算，超时降级不阻断启动"
         );
     }
 

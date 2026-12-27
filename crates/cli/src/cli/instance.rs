@@ -133,7 +133,7 @@ pub enum InstanceCommands {
 
     /// 代理归因观测（hosts 命中统计 + 请求日志尾部）
     #[command(
-        about = "代理归因观测：hosts 命中统计 + 请求日志尾部（kind/method/host/url/status/durationMs/upstream）；未运行时回读落盘日志；--limit 默认 200"
+        about = "代理归因观测：hosts 命中统计 + 请求日志尾部（kind/method/host/url/status/durationMs/upstream）；未运行时回读落盘日志；--limit 默认 200；--kind 按类别过滤"
     )]
     ProxyStats {
         /// 实例 id 或 name（name 全局唯一命中时自动解析）
@@ -141,6 +141,9 @@ pub enum InstanceCommands {
         /// 日志尾部条数（缺省 200，有效范围 1–1000，超出被钳制）
         #[arg(long)]
         limit: Option<usize>,
+        /// 按 kind 过滤（逗号分隔：hosts,upstream,direct,error）；不本地校验，非法值服务端 400
+        #[arg(long, value_name = "KINDS")]
+        kind: Option<String>,
     },
 
     /// 清空实例代理日志（内存环 + 落盘文件）
@@ -334,7 +337,9 @@ pub fn run(
             offset,
             limit,
         } => network_body(globals, client, id, request_id, *offset, *limit),
-        InstanceCommands::ProxyStats { id, limit } => proxy_stats(globals, client, id, *limit),
+        InstanceCommands::ProxyStats { id, limit, kind } => {
+            proxy_stats(globals, client, id, *limit, kind.as_deref())
+        }
         InstanceCommands::ProxyLogs { action } => match action {
             ProxyLogsCommands::Clear { id, yes } => proxy_logs_clear(globals, client, id, *yes),
         },
@@ -1605,10 +1610,26 @@ mod tests {
         .expect("proxy-stats 应可解析");
         match cli.command {
             Some(crate::cli::Commands::Instance {
-                command: InstanceCommands::ProxyStats { id, limit },
+                command: InstanceCommands::ProxyStats { id, limit, kind },
             }) => {
                 assert_eq!(id, "ins_x");
                 assert_eq!(limit, Some(50));
+                assert_eq!(kind, None, "--kind 缺省不过滤");
+            }
+            other => panic!("{other:?}"),
+        }
+        // --kind 逗号分隔值原样接收（不本地校验，交给服务端）
+        let cli = crate::cli::Cli::try_parse_from([
+            "chrome-host", "instance", "proxy-stats", "ins_x", "--kind", "hosts,error",
+        ])
+        .expect("proxy-stats --kind 应可解析");
+        match cli.command {
+            Some(crate::cli::Commands::Instance {
+                command: InstanceCommands::ProxyStats { id, limit, kind },
+            }) => {
+                assert_eq!(id, "ins_x");
+                assert_eq!(limit, None);
+                assert_eq!(kind.as_deref(), Some("hosts,error"));
             }
             other => panic!("{other:?}"),
         }
@@ -1874,18 +1895,20 @@ fn cdp_kv_pairs(endpoint: &CdpEndpoint) -> Vec<(String, String)> {
     ]
 }
 
-/// `chrome-host instance proxy-stats <ID|NAME> [--limit N]`：代理归因观测。
+/// `chrome-host instance proxy-stats <ID|NAME> [--limit N] [--kind KINDS]`：代理归因观测。
 /// quiet：每行 `ts\tkind\tmethod\tstatus\thost\turl`；json：服务端完整响应；
 /// table：运行态/证据边界摘要 + HOSTS HITS 表 + LOGS 表（URL 截断 60 列）。
+/// `--kind` 原样透传（服务端校验并过滤，非法值 400 → exit 7）；输出为过滤后结果。
 fn proxy_stats(
     globals: &GlobalArgs,
     client: &AgentClient,
     id: &str,
     limit: Option<usize>,
+    kind: Option<&str>,
 ) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
     let id = resolve_instance_ref(client, id)?;
-    let resp = client.instance_proxy_stats(&id, limit)?;
+    let resp = client.instance_proxy_stats(&id, limit, kind)?;
     print_out(&out, proxy_stats_out(&resp, &out));
     Ok(())
 }

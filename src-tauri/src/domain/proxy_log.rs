@@ -11,12 +11,11 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::hosts::normalize_host;
-use crate::domain::redact::redact_url;
 
 /// 内存日志环容量
-pub const PROXY_LOG_CAPACITY: usize = 1000;
+pub const PROXY_LOG_CAPACITY: usize = 2000;
 /// 落盘 JSONL 保留的最大行数（超出裁剪最旧行）
-pub const PROXY_LOG_FILE_MAX_LINES: usize = 2000;
+pub const PROXY_LOG_FILE_MAX_LINES: usize = 10000;
 /// 错误摘要字符上限（避免把整段底层错误堆栈写进每行日志）
 const ERROR_MAX_CHARS: usize = 300;
 
@@ -43,6 +42,17 @@ impl ProxyKind {
             ProxyKind::Error => "error",
         }
     }
+
+    /// 解析查询参数里的 kind 字面量（hosts/upstream/direct/error）；未知值 → None
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "hosts" => Some(ProxyKind::Hosts),
+            "upstream" => Some(ProxyKind::Upstream),
+            "direct" => Some(ProxyKind::Direct),
+            "error" => Some(ProxyKind::Error),
+            _ => None,
+        }
+    }
 }
 
 /// 单条代理请求日志（对外 JSON 形状即本结构，camelCase）
@@ -56,8 +66,8 @@ pub struct ProxyLogEntry {
     pub method: String,
     /// 归一化后的请求主机（与 hosts 查表同口径：小写、去方括号/尾点）
     pub host: String,
-    /// 已脱敏 URL：CONNECT 为 `https://host:port`；明文 HTTP 为原始 absolute/origin 形式
-    /// 拼出的 `http://host[:port]/path?query`（query 敏感参数已替换 `[redacted]`）
+    /// 链路归因 URL：只保留 `scheme://host[:port]/path`（去掉 query 与 fragment）；
+    /// CONNECT 为 `https://host:port`；明文 HTTP 由原始 absolute/origin 形式拼出
     pub url: String,
     /// 明文 HTTP 的响应状态码；CONNECT 隧道无响应状态（None）
     pub status: Option<u16>,
@@ -88,10 +98,17 @@ pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// URL 归一化入库口径：复用诊断的脱敏函数（query/fragment 敏感值替换 `[redacted]`，
-/// 超长截断）——代理日志与网络诊断的证据安全标准一致。
+/// URL 归一化入库口径：只保留 `scheme://host[:port]/path`，去掉 `?query` 与 `#fragment`。
+/// 代理日志只用于链路归因（host 另有独立字段），query/fragment 对归因无价值；
+/// query 常携带一次性令牌/密钥（如 `cup2key`），红名单词表存在漏网风险，
+/// 因此在入库口直接截断，而不是依赖敏感词替换。
 pub fn sanitize_url(raw: &str) -> String {
-    redact_url(raw)
+    let without_fragment = raw.split('#').next().unwrap_or(raw);
+    without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment)
+        .to_string()
 }
 
 /// 错误摘要：截断到固定字符数并追加标记，保留原始错误归因
@@ -109,7 +126,7 @@ pub fn normalize_log_host(host: &str) -> String {
     normalize_host(host)
 }
 
-/// 固定容量日志环：溢出丢最旧并累计 `dropped`，`snapshot(limit)` 取最新 N 条
+/// 固定容量日志环：溢出丢最旧并累计 `dropped`，`snapshot(limit, kinds)` 取最新 N 条
 /// （时间正序，便于调用方直接倒序展示）。`clear()` 同时重置 dropped。
 #[derive(Debug, Clone)]
 pub struct ProxyLogRing {
@@ -152,13 +169,25 @@ impl ProxyLogRing {
         self.entries.push_back(entry);
     }
 
-    /// 最新 `limit` 条（时间正序）；limit = 0 → 空
-    pub fn snapshot(&self, limit: usize) -> Vec<ProxyLogEntry> {
+    /// 最新 `limit` 条（时间正序）；可选 kind 过滤在取尾部前应用；limit = 0 → 空
+    pub fn snapshot(
+        &self,
+        limit: usize,
+        kinds: Option<&[ProxyKind]>,
+    ) -> Vec<ProxyLogEntry> {
         if limit == 0 {
             return Vec::new();
         }
-        let start = self.entries.len().saturating_sub(limit);
-        self.entries.iter().skip(start).cloned().collect()
+        let mut tail: Vec<ProxyLogEntry> = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| kinds.map_or(true, |ks| ks.contains(&e.kind)))
+            .take(limit)
+            .cloned()
+            .collect();
+        tail.reverse();
+        tail
     }
 
     /// 清空条目并重置 dropped（清日志语义）
@@ -201,7 +230,7 @@ mod tests {
             ring.push(e);
         }
         assert_eq!(ring.len(), 3, "容量固定");
-        let snap = ring.snapshot(10);
+        let snap = ring.snapshot(10, None);
         let hosts: Vec<&str> = snap.iter().map(|e| e.host.as_str()).collect();
         assert_eq!(hosts, vec!["h2.test", "h3.test", "h4.test"], "丢最旧保留最新，时间正序");
         assert_eq!(ring.dropped(), 2, "dropped 累计");
@@ -214,10 +243,53 @@ mod tests {
         for i in 0..5 {
             ring.push(entry(&format!("h{i}.test")));
         }
-        assert_eq!(ring.snapshot(2).iter().map(|e| e.host.clone()).collect::<Vec<_>>(), vec!["h3.test", "h4.test"]);
-        assert!(ring.snapshot(0).is_empty());
-        assert_eq!(ring.snapshot(100).len(), 5);
+        assert_eq!(
+            ring.snapshot(2, None).iter().map(|e| e.host.clone()).collect::<Vec<_>>(),
+            vec!["h3.test", "h4.test"]
+        );
+        assert!(ring.snapshot(0, None).is_empty());
+        assert_eq!(ring.snapshot(100, None).len(), 5);
         assert_eq!(ring.capacity(), PROXY_LOG_CAPACITY);
+    }
+
+    #[test]
+    fn snapshot_filters_by_kind_then_takes_tail() {
+        let mut ring = ProxyLogRing::new(10);
+        for (i, kind) in [
+            ProxyKind::Direct,
+            ProxyKind::Hosts,
+            ProxyKind::Direct,
+            ProxyKind::Error,
+            ProxyKind::Hosts,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut e = entry(&format!("h{i}.test"));
+            e.kind = kind;
+            ring.push(e);
+        }
+        let hosts = ring.snapshot(10, Some(&[ProxyKind::Hosts]));
+        assert_eq!(
+            hosts.iter().map(|e| e.host.as_str()).collect::<Vec<_>>(),
+            vec!["h1.test", "h4.test"],
+            "只保留命中 kind，时间正序"
+        );
+        let tail = ring.snapshot(1, Some(&[ProxyKind::Direct]));
+        assert_eq!(
+            tail.iter().map(|e| e.host.as_str()).collect::<Vec<_>>(),
+            vec!["h2.test"],
+            "limit 在过滤后取尾部（不是先取尾部再过滤）"
+        );
+        let multi = ring.snapshot(2, Some(&[ProxyKind::Error, ProxyKind::Hosts]));
+        assert_eq!(
+            multi.iter().map(|e| e.host.as_str()).collect::<Vec<_>>(),
+            vec!["h3.test", "h4.test"]
+        );
+        assert!(ring
+            .snapshot(10, Some(&[ProxyKind::Upstream]))
+            .is_empty());
+        assert_eq!(ring.snapshot(3, None).len(), 3, "None 不过滤");
     }
 
     #[test]
@@ -264,7 +336,23 @@ mod tests {
     fn url_and_error_sanitization_are_bounded() {
         assert_eq!(
             sanitize_url("https://api.example.com/x?token=abc&q=1"),
-            "https://api.example.com/x?token=[redacted]&q=1"
+            "https://api.example.com/x",
+            "query 整段丢弃（令牌不进日志）"
+        );
+        assert_eq!(
+            sanitize_url("https://api.example.com/x?token=abc#frag"),
+            "https://api.example.com/x",
+            "query 与 fragment 都丢弃"
+        );
+        assert_eq!(
+            sanitize_url("https://api.example.com/path#access_token=abc"),
+            "https://api.example.com/path",
+            "fragment 里的令牌同样不落日志"
+        );
+        assert_eq!(
+            sanitize_url("https://h:443"),
+            "https://h:443",
+            "CONNECT 形态（无 path/query）原样保留"
         );
         let long = "x".repeat(ERROR_MAX_CHARS + 10);
         let summary = summarize_error(&long);

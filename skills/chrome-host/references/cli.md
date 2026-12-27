@@ -56,7 +56,7 @@ chrome-host instance network <id> [--failed-only] [--tab T]               请求
 chrome-host instance network-body <id> <requestId> [--offset N] [--limit N]  读响应体（已脱敏；UTF-16 单位分页，truncated=true 时续读；404=不在环 409=不可读含归因）
 chrome-host instance screenshot <id> [--out F]  当前页 png（缺省 <id>.png）
 chrome-host instance har <id> [--out F]         请求环生成 HAR 1.2（缺省 <id>.har；body 可用条目含脱敏后 text）
-chrome-host instance proxy-stats <id> [--limit N] 代理归因观测：hosts 命中统计 + 请求日志（kind=hosts/upstream/direct/error；url 已脱敏；--json 含 meta 证据边界）
+chrome-host instance proxy-stats <id> [--limit N] [--kind hosts,error] 代理归因观测：hosts 命中统计 + 请求日志（kind=hosts/upstream/direct/error；url 只保留 scheme://host[:port]/path（去 query/fragment）；--kind 过滤后取尾部 limit；--json 含 meta 证据边界）
 chrome-host instance proxy-logs clear <id> [--yes] 清空代理日志（内存环 + 落盘 JSONL；非交互需 --yes）
 chrome-host instance metrics <id> [--tab T]    绘制里程碑（LCP/FCP/DCL/Load，ms，查询时现查），按标签页分组
 chrome-host env hosts refresh <envId>           重拉 remote hosts 并热更新运行中实例

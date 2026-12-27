@@ -82,7 +82,8 @@ fn cors() -> CorsLayer {
 
 /// 全量业务路由（无鉴权层）：两个监听器共享，仅中间件差异。
 fn routes(state: ApiState) -> Router {
-    // 实例级 page / tabs / navigate：可选 ?autoStart=true 自动拉起（仅挂这些路由）
+    // 实例级 page / tabs / navigate 与诊断端点（console/network/network body/
+    // screenshot/har/metrics）：可选 ?autoStart=true 自动拉起（仅挂这些路由）
     let auto_start_routes = Router::new()
         .route(
             "/api/v1/instances/{id}/tabs",
@@ -252,6 +253,33 @@ fn routes(state: ApiState) -> Router {
             "/api/v1/instances/{id}/page/extract",
             post(crate::api::pages::extract),
         )
+        // 诊断实例端点：与 page 族同一自动拉起语义（console/network/network body/
+        // screenshot/har/metrics）。network/{request_id}/body 的实例 id 仍取
+        // instances 后第一段，{request_id} 不参与解析
+        .route(
+            "/api/v1/instances/{id}/console",
+            get(crate::api::instances::console),
+        )
+        .route(
+            "/api/v1/instances/{id}/network",
+            get(crate::api::instances::network),
+        )
+        .route(
+            "/api/v1/instances/{id}/network/{request_id}/body",
+            get(crate::api::instances::network_body),
+        )
+        .route(
+            "/api/v1/instances/{id}/screenshot",
+            get(crate::api::instances::screenshot),
+        )
+        .route(
+            "/api/v1/instances/{id}/har",
+            get(crate::api::instances::har),
+        )
+        .route(
+            "/api/v1/instances/{id}/metrics",
+            get(crate::api::instances::metrics),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::api::auto_start::auto_start_middleware,
@@ -347,36 +375,12 @@ fn routes(state: ApiState) -> Router {
                 .patch(crate::api::instances::patch_extensions),
         )
         .route(
-            "/api/v1/instances/{id}/console",
-            get(crate::api::instances::console),
-        )
-        .route(
-            "/api/v1/instances/{id}/network",
-            get(crate::api::instances::network),
-        )
-        .route(
-            "/api/v1/instances/{id}/network/{request_id}/body",
-            get(crate::api::instances::network_body),
-        )
-        .route(
-            "/api/v1/instances/{id}/screenshot",
-            get(crate::api::instances::screenshot),
-        )
-        .route(
-            "/api/v1/instances/{id}/har",
-            get(crate::api::instances::har),
-        )
-        .route(
             "/api/v1/instances/{id}/proxy/stats",
             get(crate::api::instances::proxy_stats),
         )
         .route(
             "/api/v1/instances/{id}/proxy/logs/clear",
             post(crate::api::instances::clear_proxy_logs),
-        )
-        .route(
-            "/api/v1/instances/{id}/metrics",
-            get(crate::api::instances::metrics),
         )
         .route(
             "/api/v1/login-profiles",

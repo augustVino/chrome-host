@@ -262,8 +262,9 @@ fn transport_error_message(e: reqwest::Error) -> String {
     e.without_url().to_string()
 }
 
-/// 判断请求路径是否属于支持 `autoStart` 的端点：实例级 page/* 与 tabs/navigate
-/// （CLI 的 instance open 复用 POST tabs）。其它端点不附加 query。
+/// 判断请求路径是否属于支持 `autoStart` 的端点：实例级 page/*、tabs/navigate
+/// （CLI 的 instance open 复用 POST tabs）与诊断端点（console/network/network body/
+/// screenshot/har/metrics）。其它端点不附加 query。
 fn supports_auto_start(path: &str) -> bool {
     let clean = path.split('?').next().unwrap_or(path);
     let Some(rest) = clean.strip_prefix("/api/v1/instances/") else {
@@ -277,6 +278,9 @@ fn supports_auto_start(path: &str) -> bool {
     match (segs.next(), segs.next()) {
         (Some("page"), _) => true,
         (Some("tabs") | Some("navigate"), None) => true,
+        (Some("console") | Some("screenshot") | Some("har") | Some("metrics"), None) => true,
+        // GET network 与 network/{requestId}/body 同一族
+        (Some("network"), _) => true,
         _ => false,
     }
 }
@@ -385,13 +389,25 @@ mod tests {
     }
 
     #[test]
-    fn auto_start_scope_only_covers_page_tabs_navigate() {
+    fn auto_start_scope_covers_page_tabs_navigate_and_diagnostics() {
         assert!(supports_auto_start("/api/v1/instances/ins_1/page/snap"));
         assert!(supports_auto_start("/api/v1/instances/ins_1/page/dialogs?tab=t"));
         assert!(supports_auto_start("/api/v1/instances/ins_1/tabs"));
         assert!(supports_auto_start("/api/v1/instances/ins_1/navigate"));
+        // 诊断实例端点同样自动拉起
+        assert!(supports_auto_start("/api/v1/instances/ins_1/console"));
+        assert!(supports_auto_start("/api/v1/instances/ins_1/console?level=error"));
+        assert!(supports_auto_start("/api/v1/instances/ins_1/network"));
+        assert!(supports_auto_start("/api/v1/instances/ins_1/network/r1/body"));
+        assert!(supports_auto_start("/api/v1/instances/ins_1/network/r1/body?offset=0"));
+        assert!(supports_auto_start("/api/v1/instances/ins_1/screenshot"));
+        assert!(supports_auto_start("/api/v1/instances/ins_1/har"));
+        assert!(supports_auto_start("/api/v1/instances/ins_1/metrics?tab=t"));
+        // 非自动拉起端点不附加 query
         assert!(!supports_auto_start("/api/v1/instances/ins_1/start"));
         assert!(!supports_auto_start("/api/v1/instances/ins_1/cdp"));
+        assert!(!supports_auto_start("/api/v1/instances/ins_1/proxy/stats"));
+        assert!(!supports_auto_start("/api/v1/instances/ins_1/extensions"));
         assert!(!supports_auto_start("/api/v1/environments/env_1/open"));
         assert!(!supports_auto_start("/api/v1/instances"));
         assert_eq!(
@@ -761,7 +777,7 @@ impl AgentClient {
             Method::GET,
             &format!("/api/v1/instances/{id}/console{query}"),
             None,
-            false,
+            self.auto_start,
         ))
     }
 
@@ -783,7 +799,7 @@ impl AgentClient {
             Method::GET,
             &format!("/api/v1/instances/{id}/network{query}"),
             None,
-            false,
+            self.auto_start,
         ))
     }
 
@@ -806,7 +822,7 @@ impl AgentClient {
             Method::GET,
             &format!("/api/v1/instances/{id}/network/{}/body{query}", q(request_id)),
             None,
-            false,
+            self.auto_start,
         ))
     }
 
@@ -816,7 +832,7 @@ impl AgentClient {
             Method::GET,
             &format!("/api/v1/instances/{id}/screenshot"),
             None,
-            false,
+            self.auto_start,
         ))
     }
 
@@ -826,7 +842,7 @@ impl AgentClient {
             Method::GET,
             &format!("/api/v1/instances/{id}/har"),
             None,
-            false,
+            self.auto_start,
         ))
     }
 
@@ -842,18 +858,24 @@ impl AgentClient {
             Method::GET,
             &format!("/api/v1/instances/{id}/metrics{query}"),
             None,
-            false,
+            self.auto_start,
         ))
     }
 
     /// GET /api/v1/instances/{id}/proxy/stats —— 代理归因观测（hosts 命中统计 +
-    /// 请求日志尾部 + 证据边界 meta）；limit 可选 query（缺省 200，服务端 clamp 1..1000）
+    /// 请求日志尾部 + 证据边界 meta）；limit 可选 query（缺省 200，服务端 clamp 1..1000）；
+    /// kind 可选（逗号分隔 kind 列表，原样透传，不本地校验——非法值由服务端 400 拒绝）
     pub fn instance_proxy_stats(
         &self,
         id: &str,
         limit: Option<usize>,
+        kind: Option<&str>,
     ) -> Result<serde_json::Value, CliError> {
-        let query = join_query([limit.map(|n| format!("limit={n}")), None, None]);
+        let query = join_query([
+            limit.map(|n| format!("limit={n}")),
+            kind.map(|k| format!("kind={}", q(k))),
+            None,
+        ]);
         Self::decode(self.send(
             Method::GET,
             &format!("/api/v1/instances/{id}/proxy/stats{query}"),

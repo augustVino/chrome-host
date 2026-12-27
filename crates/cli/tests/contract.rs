@@ -55,6 +55,22 @@ fn error_body(code: &str) -> serde_json::Value {
     json!({ "error": { "code": code, "message": "x" } })
 }
 
+/// auto-start 端点 fixture：query 带 autoStart=true 才回 body，否则 400
+/// （把「客户端必须附加 autoStart query」变成服务端可观测断言）
+fn auto_start_json(
+    q: &std::collections::HashMap<String, String>,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    if q.get("autoStart").map(String::as_str) == Some("true") {
+        axum::response::IntoResponse::into_response(Json(body))
+    } else {
+        axum::response::IntoResponse::into_response((
+            StatusCode::BAD_REQUEST,
+            Json(error_body("AUTO_START_MISSING")),
+        ))
+    }
+}
+
 fn canned_env() -> serde_json::Value {
     json!({
         "id": "env_1",
@@ -598,7 +614,13 @@ fn fixture_router() -> Router {
         .route(
             "/api/v1/instances/ins_x/proxy/stats",
             get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
-                Json(json!({
+                if q.get("kind").map(String::as_str) == Some("bogus") {
+                    return axum::response::IntoResponse::into_response((
+                        StatusCode::BAD_REQUEST,
+                        Json(error_body("INVALID_REQUEST")),
+                    ));
+                }
+                axum::response::IntoResponse::into_response(Json(json!({
                     "instanceId": "ins_x",
                     "running": true,
                     "proxyPort": 18222,
@@ -626,13 +648,14 @@ fn fixture_router() -> Router {
                     ],
                     "meta": {
                         "dropped": 0,
-                        "capacity": 1000,
+                        "capacity": 2000,
                         "persisted": true,
                         "persistedLines": 1,
                         "truncatedLines": 0,
-                        "requestedLimit": q.get("limit").and_then(|v| v.parse::<usize>().ok())
+                        "requestedLimit": q.get("limit").and_then(|v| v.parse::<usize>().ok()),
+                        "requestedKind": q.get("kind").cloned()
                     }
-                }))
+                })))
             }),
         )
         .route(
@@ -757,6 +780,62 @@ fn fixture_router() -> Router {
                         Json(error_body("AUTO_START_MISSING")),
                     ))
                 }
+            }),
+        )
+        // --auto-start：诊断实例端点同样必须带 autoStart=true
+        .route(
+            "/api/v1/instances/ins_auto/console",
+            get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                auto_start_json(
+                    &q,
+                    json!({ "instanceId": "ins_auto", "entries": [], "meta": {} }),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_auto/network",
+            get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                auto_start_json(
+                    &q,
+                    json!({ "instanceId": "ins_auto", "entries": [], "meta": {} }),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_auto/network/{request_id}/body",
+            get(
+                |axum::extract::Path(request_id): axum::extract::Path<String>,
+                 Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    auto_start_json(
+                        &q,
+                        json!({
+                            "instanceId": "ins_auto",
+                            "requestId": request_id,
+                            "body": "ok",
+                            "totalLength": 2,
+                            "returned": 2,
+                            "truncated": false
+                        }),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/instances/ins_auto/screenshot",
+            get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                auto_start_json(&q, json!({ "instanceId": "ins_auto", "imageBase64": "iVBORw0KGgo=" }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_auto/har",
+            get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                auto_start_json(&q, json!({ "log": { "version": "1.2", "entries": [] } }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_auto/metrics",
+            get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                auto_start_json(&q, json!({ "instanceId": "ins_auto", "tabs": [], "meta": {} }))
             }),
         )
         .route(
@@ -2552,7 +2631,7 @@ fn unreachable_when_no_server_listening() {
 fn proxy_stats_and_clear_logs_contract() {
     let client = test_client();
     let stats = client
-        .instance_proxy_stats("ins_x", Some(50))
+        .instance_proxy_stats("ins_x", Some(50), None)
         .expect("proxy stats 应成功");
     assert_eq!(stats["instanceId"], "ins_x");
     assert_eq!(stats["running"], true);
@@ -2565,15 +2644,35 @@ fn proxy_stats_and_clear_logs_contract() {
     assert_eq!(stats["logs"][0]["method"], "CONNECT");
     assert_eq!(stats["logs"][0]["durationMs"], 12);
     assert_eq!(stats["logs"][0]["status"], serde_json::Value::Null);
-    assert_eq!(stats["meta"]["capacity"], 1000);
+    assert_eq!(stats["meta"]["capacity"], 2000);
     assert_eq!(stats["meta"]["persisted"], true);
     assert_eq!(stats["meta"]["dropped"], 0);
     assert_eq!(stats["meta"]["requestedLimit"], 50, "limit 经 query 透传");
 
     let no_limit = client
-        .instance_proxy_stats("ins_x", None)
+        .instance_proxy_stats("ins_x", None, None)
         .expect("无 limit 应成功");
     assert_eq!(no_limit["meta"]["requestedLimit"], serde_json::Value::Null);
+    assert_eq!(no_limit["meta"]["requestedKind"], serde_json::Value::Null, "缺省不带 kind");
+
+    // --kind 透传：逗号分隔值原样进 query（不本地校验）
+    let filtered = client
+        .instance_proxy_stats("ins_x", None, Some("hosts,error"))
+        .expect("kind 过滤应成功");
+    assert_eq!(filtered["meta"]["requestedKind"], "hosts,error");
+
+    // 非法 kind：服务端 400 INVALID_REQUEST → exit 7
+    let bad_kind = client
+        .instance_proxy_stats("ins_x", None, Some("bogus"))
+        .unwrap_err();
+    match &bad_kind {
+        CliError::Api { status, code, .. } => {
+            assert_eq!(*status, 400);
+            assert_eq!(code, "INVALID_REQUEST");
+        }
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
+    assert_eq!(exit::from_cli_error(&bad_kind).as_u8(), 7);
 
     let cleared = client
         .instance_proxy_logs_clear("ins_x")
@@ -2581,7 +2680,7 @@ fn proxy_stats_and_clear_logs_contract() {
     assert_eq!(cleared["ok"], true);
 
     let err = client
-        .instance_proxy_stats("ins_gone", None)
+        .instance_proxy_stats("ins_gone", None, None)
         .unwrap_err();
     match &err {
         CliError::Api { status, code, .. } => {
@@ -2602,7 +2701,8 @@ fn proxy_stats_and_clear_logs_contract() {
     }
 }
 
-/// --auto-start：page 族与 instance tabs/navigate/open 请求附带 `autoStart=true`，
+/// --auto-start：page 族、instance tabs/navigate/open 与诊断实例端点
+/// （console/network/network body/screenshot/har/metrics）请求附带 `autoStart=true`，
 /// 未开启时请求形状不变；全局 flag 默认为 false。
 #[test]
 fn auto_start_flag_appends_query_to_supported_endpoints() {
@@ -2644,6 +2744,30 @@ fn auto_start_flag_appends_query_to_supported_endpoints() {
         .expect("navigate autoStart 应成功");
     assert_eq!(nav.id, "tab_1");
 
+    // 诊断实例端点同样附加 autoStart=true
+    let console = client
+        .instance_console("ins_auto", None, None, None)
+        .expect("console autoStart 应成功");
+    assert_eq!(console["instanceId"], "ins_auto");
+    let network = client
+        .instance_network("ins_auto", false, None, None)
+        .expect("network autoStart 应成功");
+    assert_eq!(network["instanceId"], "ins_auto");
+    let network_body = client
+        .instance_network_body("ins_auto", "r1", None, None)
+        .expect("network body autoStart 应成功");
+    assert_eq!(network_body["requestId"], "r1");
+    let screenshot = client
+        .instance_screenshot("ins_auto")
+        .expect("screenshot autoStart 应成功");
+    assert_eq!(screenshot["instanceId"], "ins_auto");
+    let har = client.instance_har("ins_auto").expect("har autoStart 应成功");
+    assert!(har["log"].is_object());
+    let metrics = client
+        .instance_metrics("ins_auto", None)
+        .expect("metrics autoStart 应成功");
+    assert_eq!(metrics["instanceId"], "ins_auto");
+
     // 默认客户端（--auto-start 未传）：page 请求形状不变，不附带 autoStart
     let plain = test_client();
     let snap = plain
@@ -2654,6 +2778,17 @@ fn auto_start_flag_appends_query_to_supported_endpoints() {
         "未开启时不得出现 autoStart query: {}",
         snap["query"]
     );
+    // 未开启时诊断端点不带 autoStart（fixture 缺 query 回 400）
+    let plain_diag = plain
+        .instance_metrics("ins_auto", None)
+        .expect_err("默认客户端不得附带 autoStart");
+    match &plain_diag {
+        CliError::Api { status, code, .. } => {
+            assert_eq!(*status, 400);
+            assert_eq!(code, "AUTO_START_MISSING");
+        }
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
     // 非支持端点即使开启 --auto-start 也不附加 query（ins_auto/start 收到 query 会 400）
     let client = test_client().with_auto_start(true);
     let started = client

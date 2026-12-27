@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 use crate::domain::hosts::HostRules;
 use crate::domain::proxy_log::{
-    HostHitStat, ProxyLogEntry, PROXY_LOG_CAPACITY,
+    HostHitStat, ProxyKind, ProxyLogEntry, PROXY_LOG_CAPACITY,
 };
 use crate::error::AppError;
 use crate::infrastructure::process::port_allocator;
@@ -69,6 +69,14 @@ pub trait ProxyManager: Send + Sync {
     /// 实例代理观测视图（hosts 命中统计 + 日志尾部 + 证据边界）；
     /// 无运行中代理 → 空视图（running=false，不报错）
     fn instance_stats(&self, ins_id: &str, limit: usize) -> ProxyStatsView;
+    /// 同 [`ProxyManager::instance_stats`]，但日志按 kind 过滤后再取尾部
+    /// （hostsHits 与 meta 仍为全局账本，不受过滤影响）
+    fn instance_stats_filtered(
+        &self,
+        ins_id: &str,
+        limit: usize,
+        kinds: Option<&[ProxyKind]>,
+    ) -> ProxyStatsView;
     /// 清空实例的代理日志（内存环 + 落盘文件）；返回是否成功
     fn clear_logs<'a>(
         &'a self,
@@ -309,11 +317,20 @@ impl ProxyManager for ProxyRegistry {
     }
 
     fn instance_stats(&self, ins_id: &str, limit: usize) -> ProxyStatsView {
+        self.instance_stats_filtered(ins_id, limit, None)
+    }
+
+    fn instance_stats_filtered(
+        &self,
+        ins_id: &str,
+        limit: usize,
+        kinds: Option<&[ProxyKind]>,
+    ) -> ProxyStatsView {
         let Some(handle) = self.handle(ins_id) else {
             // 代理未运行（或无 handle）：回读落盘 JSONL 尾部（持久化的意义所在），
             // 顺序与对外响应形状与运行态一致；文件不存在 → 空且 persistedLines=0。
             let (logs, persisted_lines) = match self.log_file(ins_id) {
-                Some(path) => super::log::read_log_tail(&path, limit),
+                Some(path) => super::log::read_log_tail(&path, limit, kinds),
                 None => (Vec::new(), 0),
             };
             return ProxyStatsView {
@@ -348,7 +365,7 @@ impl ProxyManager for ProxyRegistry {
             running: true,
             proxy_port: Some(handle.port),
             hosts_hits,
-            logs: handle.logs.snapshot(limit),
+            logs: handle.logs.snapshot(limit, kinds),
             meta: handle.logs.meta(),
         }
     }
@@ -1442,9 +1459,10 @@ mod tests {
         proxy.shutdown("ins_err").await;
     }
 
-    /// 明文 HTTP：日志记录 method/host/status/duration，URL 过脱敏（敏感 query 值替换）
+    /// 明文 HTTP：日志记录 method/host/status/duration，URL 去掉 query/fragment
+    /// （令牌不进日志，防红名单漏网）
     #[tokio::test]
-    async fn plain_http_log_redacts_url_and_records_status() {
+    async fn plain_http_log_strips_query_and_records_status() {
         let (up_port, up) = upstream_http_echo().await;
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
@@ -1474,10 +1492,11 @@ mod tests {
         assert_eq!(log.status, Some(200), "从响应状态行解析");
         assert_eq!(
             log.url,
-            format!("http://web.test:{up_port}/x?token=[redacted]&q=1"),
-            "敏感 query 值脱敏"
+            format!("http://web.test:{up_port}/x"),
+            "query 整段丢弃（只留 scheme://host[:port]/path）"
         );
         assert!(!log.url.contains("secret123"), "原始凭据不落日志");
+        assert!(!log.url.contains("token"), "敏感参数名也不进日志");
         assert_eq!(log.upstream, format!("127.0.0.1:{up_port}"));
         assert_eq!(v.hosts_hits[0].stat.hits, 1);
         assert_eq!(v.hosts_hits[0].stat.configured_ip, "127.0.0.1");
@@ -1529,9 +1548,13 @@ mod tests {
     }
 
     fn file_entry(host: &str, ts: &str) -> ProxyLogEntry {
+        file_entry_kind(host, ts, ProxyKind::Hosts)
+    }
+
+    fn file_entry_kind(host: &str, ts: &str, kind: ProxyKind) -> ProxyLogEntry {
         ProxyLogEntry {
             ts: ts.into(),
-            kind: ProxyKind::Hosts,
+            kind,
             method: "CONNECT".into(),
             host: host.into(),
             url: format!("https://{host}:443"),
@@ -1575,7 +1598,7 @@ mod tests {
         assert!(v.meta.persisted);
         assert_eq!(v.meta.persisted_lines, 6, "文件总行数含损坏行");
         assert_eq!(v.meta.dropped, 0);
-        assert_eq!(v.meta.capacity, 1000);
+        assert_eq!(v.meta.capacity, PROXY_LOG_CAPACITY);
         assert_eq!(v.meta.truncated_lines, 0);
 
         let all = proxy.instance_stats("ins_off", 100);
@@ -1625,6 +1648,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// kind 过滤在 manager 视图上生效：运行态内存环与离线文件回读都先过滤再取尾部；
+    /// hostsHits / meta.persistedLines 仍反映全局，不伪造成过滤后的数字
+    #[tokio::test]
+    async fn filtered_stats_apply_kind_on_running_and_offline() {
+        // 运行态：直接往 handle 的日志环写入混合 kind 条目
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy
+            .start("ins_kind", port, HostRules::from_map(std::collections::BTreeMap::new()))
+            .await
+            .unwrap();
+        let handle = proxy.handle("ins_kind").unwrap();
+        for (i, kind) in [
+            ProxyKind::Direct,
+            ProxyKind::Hosts,
+            ProxyKind::Direct,
+            ProxyKind::Error,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            handle.logs.record(file_entry_kind(
+                &format!("h{i}.example.com"),
+                &format!("2024-03-09T16:00:0{i}.000Z"),
+                kind,
+            ));
+        }
+        let direct = proxy.instance_stats_filtered("ins_kind", 1, Some(&[ProxyKind::Direct]));
+        assert!(direct.running);
+        assert_eq!(direct.logs.len(), 1, "过滤后取尾部");
+        assert_eq!(direct.logs[0].host, "h2.example.com");
+        assert!(direct.hosts_hits.is_empty());
+        assert_eq!(direct.meta.capacity, PROXY_LOG_CAPACITY);
+        let hosts = proxy.instance_stats_filtered("ins_kind", 10, Some(&[ProxyKind::Hosts]));
+        assert_eq!(hosts.logs.len(), 1);
+        assert_eq!(hosts.logs[0].host, "h1.example.com");
+        drop(handle);
+        proxy.shutdown("ins_kind").await;
+
+        // 离线态：落盘文件回读同样按 kind 过滤，persistedLines 仍报物理总行数
+        let dir = std::env::temp_dir().join(format!("cem-proxy-kind-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxy = ProxyRegistry::with_log_dir(dir.clone());
+        let path = dir.join("ins_offkind.jsonl");
+        let mut text = String::new();
+        for (host, kind) in [
+            ("a.example.com", ProxyKind::Hosts),
+            ("b.example.com", ProxyKind::Direct),
+            ("c.example.com", ProxyKind::Hosts),
+            ("d.example.com", ProxyKind::Error),
+        ] {
+            text.push_str(
+                &serde_json::to_string(&file_entry_kind(host, "2024-03-09T16:00:00.000Z", kind))
+                    .unwrap(),
+            );
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        let v = proxy.instance_stats_filtered("ins_offkind", 1, Some(&[ProxyKind::Hosts]));
+        assert!(!v.running);
+        assert_eq!(v.logs.len(), 1);
+        assert_eq!(v.logs[0].host, "c.example.com", "离线回读过滤后取尾部");
+        assert_eq!(v.meta.persisted_lines, 4, "persistedLines 是全局物理行数");
+        let all = proxy.instance_stats("ins_offkind", 10);
+        assert_eq!(all.logs.len(), 4, "无过滤返回全部");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 无运行中代理且无落盘目录 → 空统计（running=false、不报错）
     #[tokio::test]
     async fn stats_for_unknown_instance_returns_empty_view() {
@@ -1634,7 +1725,7 @@ mod tests {
         assert_eq!(v.proxy_port, None);
         assert!(v.hosts_hits.is_empty());
         assert!(v.logs.is_empty());
-        assert_eq!(v.meta.capacity, 1000);
+        assert_eq!(v.meta.capacity, PROXY_LOG_CAPACITY);
         assert!(!v.meta.persisted);
         // 清不存在的日志也成功（幂等）
         proxy.clear_logs("ghost").await.unwrap();
