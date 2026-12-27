@@ -307,6 +307,7 @@ mod tests {
             quiet,
             verbose: false,
             no_color: false,
+            auto_start: false,
             yes: false,
             api_url: None,
             token: None,

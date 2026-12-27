@@ -61,7 +61,8 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 { "error": { "code": "INSTANCE_ALREADY_RUNNING", "message": "...", "status": 409 } }
 ```
 
-2. **字段 camelCase**，与 REST 完全一致；`id` 前缀约定：环境 `env_`、实例 `ins_`、扩展 `ext_`。
+2. **字段 camelCase**，与 REST 完全一致（`auto_start` 例外：snake_case，兼容 `autoStart` 别名）；`id` 前缀约定：环境 `env_`、实例 `ins_`、扩展 `ext_`。
+   **可选 `auto_start`**：全部 `page_*` 工具与 `list_tabs` / `open_tab` / `navigate` 支持，默认 false；true 时先自动拉起 stopped 实例并等 CDP 就绪（starting 等待；失败返回 `INSTANCE_START_FAILED`），再执行原工具。
 3. **时间戳**为 Unix epoch 毫秒。
 4. **内核 = 本机 Google Chrome**（自动探测或 Settings `chromePath` 指定）——找不到时 `create_instance` 返回 `KERNEL_NOT_READY`，复杂任务可先调 `kernel_status` 预判。
 5. 扩展启停只影响**之后启动的实例**；实例创建非幂等（每次新增一个）。可选 `name` 在同环境内唯一——重名创建会得到 409，可先 `list_instances` 查名再建。

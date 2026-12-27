@@ -237,9 +237,9 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 | `GET /api/v1/instances/{id}/metrics?tab=` | **绘制/导航里程碑水位**（`FirstContentfulPaint` / `LargestContentfulPaint` / `DomContentLoadedEventEnd` / `LoadEventEnd`，整数 ms，相对导航起点），按标签页分组 `tabs[]`（每项 `targetId/targetUrl/metrics`，attach 序，仅 page 目标）；多页面全部返回，`?tab=` 只看指定页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；已停止/错误 → 409 |
 | `GET /api/v1/instances/{id}/screenshot` | 当前页面 png 截图（base64，复用常驻连接）。已停止/错误/连接未就绪/无 http 页/超时（5s，页面可能处于后台未渲染）→ 409 |
 | `GET /api/v1/instances/{id}/har` | 请求环生成 HAR 1.2 文档（未采集字段按规范 -1/空集占位，语义见顶层 `_meta.uncollected`；`_targetUrl` 标注归属页面；body 可用条目的 `response.content.text` 嵫脱敏后内容，含非 ASCII 时 base64+encoding） |
-| `GET /api/v1/instances/{id}/tabs` | 页面标签列表（仅 `type: "page"`） |
-| `POST /api/v1/instances/{id}/tabs` | 新开标签页并导航。请求体 `{ "url": "https://…" }`（须含协议） |
-| `POST /api/v1/instances/{id}/navigate` | 导航既有标签页。请求体 `{ "tabId": "...", "url": "..." }`（new+close 组合近似，旧页历史丢失；**推荐改用 `page/navigate`**——同 tab 内导航保留历史，本端点保留给 GUI） |
+| `GET /api/v1/instances/{id}/tabs` | 页面标签列表（仅 `type: "page"`）；支持 `?autoStart=true`（行为见下） |
+| `POST /api/v1/instances/{id}/tabs` | 新开标签页并导航。请求体 `{ "url": "https://…" }`（须含协议）；支持 `?autoStart=true` |
+| `POST /api/v1/instances/{id}/navigate` | 导航既有标签页。请求体 `{ "tabId": "...", "url": "..." }`（new+close 组合近似，旧页历史丢失；**推荐改用 `page/navigate`**——同 tab 内导航保留历史，本端点保留给 GUI）；支持 `?autoStart=true` |
 | `POST /api/v1/instances/{id}/cdp/sessions` | **发放 CDP 会话**（远程/代理访问用，`201`）：`{ sessionId, baseUrl, expiresAt }`，30 分钟有效。实例须运行中（否则 409）。经 17891 访问需 Bearer token |
 
 ```json
@@ -334,6 +334,8 @@ base64 + `encoding: "base64"`，HAR 惯例）；`_meta.uncollected` 逐行声明
 
 拿到 `webSocketUrl` 后可直接接入 Playwright（`connectOverCDP`）/ Puppeteer / chrome-remote-interface。
 
+**可选自动拉起（`?autoStart=true`）**：实例级 `tabs`（GET/POST）与 `navigate` 端点支持；缺省或 `false` 时行为与既有完全一致。为 `true` 时先确保实例运行——`running` 直接放行；`starting` 轮询等待 CDP 就绪（上限 30s）；`stopped/created/error/crashed` 自动 `start` 并等待就绪；并发启动竞争由启动 CAS 收口（不双开 Chrome）。参数值支持 `true/1/yes` 与 `false/0/no`（大小写不敏感），非法值 → `400 INVALID_REQUEST`；实例不存在 → `404 INSTANCE_NOT_FOUND`；自动拉起失败/等待就绪超时 → `500 INSTANCE_START_FAILED`（message 说明状态/超时）；`start` 的其它错误（如 `HOSTS_FETCH_FAILED`、`KERNEL_NOT_READY`）原样复用。
+
 ### 页面控制（Page Control）
 
 实例级常驻 CDP 连接上的页面操作面：`snap` 产生 @eN 引用，`click`/`fill`/
@@ -343,8 +345,17 @@ base64 + `encoding: "base64"`，HAR 惯例）；`_meta.uncollected` 逐行声明
 对话框日志；`eval`/`html`/`clickxy`/`loadall`/`type` 为兜底五件；`navigate`/`back`/`forward`/`reload` 为导航
 四件套（page session 内导航/历史回退/重载，保留历史——实例级 `navigate`
 的 new+close 组合近似会丢历史，保留给 GUI）。连接惰性建立（实例首次 page
-命令时），与常驻诊断连接互不干扰；仅对运行中实例可用（否则 `409
+命令时），与常驻诊断连接互不干扰；默认仅对运行中实例可用（否则 `409
 PAGE_SERVICE_UNAVAILABLE`）。
+
+**可选自动拉起（`?autoStart=true`）**：所有 `/api/v1/instances/{id}/page/*`
+端点均支持该 query（缺省或 `false` 行为不变）。为 `true` 时先确保实例运行再进入
+原 handler：`running` 直接放行；`starting` 轮询等待 CDP 就绪（上限 30s）；
+`stopped/created/error/crashed` 自动 `start` 并等待就绪；并发启动竞争由启动 CAS
+收口（不双开 Chrome）。参数值支持 `true/1/yes` 与 `false/0/no`（大小写不敏感），
+非法值 → `400 INVALID_REQUEST`；实例不存在 → `404 INSTANCE_NOT_FOUND`；自动拉起
+失败/等待就绪超时 → `500 INSTANCE_START_FAILED`（message 说明状态/超时）；
+`start` 的其它错误（如 `HOSTS_FETCH_FAILED`、`KERNEL_NOT_READY`）原样复用。
 
 | 端点 | 说明 |
 |---|---|

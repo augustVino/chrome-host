@@ -137,6 +137,11 @@ pub struct GlobalArgs {
     #[arg(long, global = true)]
     pub no_color: bool,
 
+    /// 自动拉起：对 page 族与 instance tabs/navigate/open 生效，实例未运行（含启动中等待）
+    /// 时先自动 start 并等 CDP 就绪；其它命令忽略。默认关闭（不改变既有行为）
+    #[arg(long, global = true)]
+    pub auto_start: bool,
+
     /// 跳过危险操作确认（非交互环境必需，缺失时 exit 2，绝不静默执行）
     #[arg(long)]
     pub yes: bool,
@@ -260,6 +265,7 @@ mod tests {
             quiet: false,
             verbose: false,
             no_color: false,
+            auto_start: false,
             yes,
             api_url: None,
             token: None,

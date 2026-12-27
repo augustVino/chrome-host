@@ -698,6 +698,65 @@ fn fixture_router() -> Router {
             "/api/v1/instances/ins_1/focus",
             post(|| async { Json(canned_instance()) }),
         )
+        // --auto-start：URL query 透传验证（支持端点必须带 autoStart=true，默认不带）
+        .route(
+            "/api/v1/instances/ins_auto/page/snap",
+            post(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                Json(json!({ "targetId": "TAB9F", "query": q }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_auto/tabs",
+            get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                if q.get("autoStart").map(String::as_str) == Some("true") {
+                    axum::response::IntoResponse::into_response(Json(json!([canned_target()])))
+                } else {
+                    axum::response::IntoResponse::into_response((
+                        StatusCode::BAD_REQUEST,
+                        Json(error_body("AUTO_START_MISSING")),
+                    ))
+                }
+            })
+            .post(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                if q.get("autoStart").map(String::as_str) == Some("true") {
+                    axum::response::IntoResponse::into_response((
+                        StatusCode::CREATED,
+                        Json(canned_target()),
+                    ))
+                } else {
+                    axum::response::IntoResponse::into_response((
+                        StatusCode::BAD_REQUEST,
+                        Json(error_body("AUTO_START_MISSING")),
+                    ))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_auto/start",
+            post(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                if q.contains_key("autoStart") {
+                    axum::response::IntoResponse::into_response((
+                        StatusCode::BAD_REQUEST,
+                        Json(error_body("AUTO_START_UNEXPECTED")),
+                    ))
+                } else {
+                    axum::response::IntoResponse::into_response(Json(canned_instance()))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_auto/navigate",
+            post(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                if q.get("autoStart").map(String::as_str) == Some("true") {
+                    axum::response::IntoResponse::into_response(Json(canned_target()))
+                } else {
+                    axum::response::IntoResponse::into_response((
+                        StatusCode::BAD_REQUEST,
+                        Json(error_body("AUTO_START_MISSING")),
+                    ))
+                }
+            }),
+        )
         .route(
             "/api/v1/instances/err_409/focus",
             post(|| async { (StatusCode::CONFLICT, Json(error_body("INSTANCE_NOT_RUNNING"))) }),
@@ -2536,4 +2595,64 @@ fn proxy_stats_and_clear_logs_contract() {
         }
         other => panic!("应为 Api 变体: {other:?}"),
     }
+}
+
+/// --auto-start：page 族与 instance tabs/navigate/open 请求附带 `autoStart=true`，
+/// 未开启时请求形状不变；全局 flag 默认为 false。
+#[test]
+fn auto_start_flag_appends_query_to_supported_endpoints() {
+    // 全局 flag 解析：前置/后置含默认关闭
+    let cli = <crate::cli::Cli as clap::Parser>::try_parse_from([
+        "chrome-host",
+        "--auto-start",
+        "page",
+        "snap",
+        "ins_x",
+    ])
+    .expect("--auto-start 全局 flag 应可解析");
+    assert!(cli.globals.auto_start);
+    let cli = <crate::cli::Cli as clap::Parser>::try_parse_from([
+        "chrome-host",
+        "page",
+        "snap",
+        "ins_x",
+    ])
+    .expect("无 flag 应可解析");
+    assert!(!cli.globals.auto_start, "默认关闭");
+
+    let client = test_client().with_auto_start(true);
+    let snap = client
+        .page_snap("ins_auto", None, &SnapFlags::default())
+        .expect("snap autoStart 应成功");
+    assert_eq!(snap["query"]["autoStart"], "true", "page 族请求必须带 autoStart=true");
+
+    let tabs = client.instance_tabs("ins_auto").expect("tabs autoStart 应成功");
+    assert_eq!(tabs.len(), 1, "GET tabs 带 autoStart=true 时服务端放行");
+
+    let opened = client
+        .instance_open("ins_auto", "https://example.com/")
+        .expect("open（POST tabs）autoStart 应成功");
+    assert_eq!(opened.id, "tab_1");
+
+    let nav = client
+        .instance_navigate("ins_auto", "tab_1", "https://example.com/next")
+        .expect("navigate autoStart 应成功");
+    assert_eq!(nav.id, "tab_1");
+
+    // 默认客户端（--auto-start 未传）：page 请求形状不变，不附带 autoStart
+    let plain = test_client();
+    let snap = plain
+        .page_snap("ins_auto", None, &SnapFlags::default())
+        .expect("默认 snap 应成功");
+    assert!(
+        snap["query"].get("autoStart").is_none(),
+        "未开启时不得出现 autoStart query: {}",
+        snap["query"]
+    );
+    // 非支持端点即使开启 --auto-start 也不附加 query（ins_auto/start 收到 query 会 400）
+    let client = test_client().with_auto_start(true);
+    let started = client
+        .instance_start("ins_auto")
+        .expect("非支持端点不得附加 autoStart query");
+    assert_eq!(started.id, "ins_1");
 }

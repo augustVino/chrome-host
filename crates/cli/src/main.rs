@@ -49,7 +49,8 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CliError> {
     // verbose：--verbose 时 client.send() 向 stderr 输出请求摘要行。
     let client = AgentClient::new(&globals.api_url())?
         .with_verbose(globals.verbose)
-        .with_token(globals.token());
+        .with_token(globals.token())
+        .with_auto_start(globals.auto_start);
     match cli.command.as_ref() {
         Some(Commands::Env { command }) => {
             cli::env::run(command, globals, &client).map(|_| ExitCode::SUCCESS)
