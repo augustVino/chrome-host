@@ -36,6 +36,10 @@ pub struct UpdateSettingsBody {
     /// 实例主题色开关（"on" 默认 / "off"）
     #[serde(rename = "instanceThemeColor")]
     pub instance_theme_color: Option<String>,
+    /// 远程 hosts 启动策略：`strict`（默认，失败即失败）/ `fallback-cache`
+    /// （失败时用实例 DB 的 host_rules 快照启动，Activity 记 `hosts-fallback-used`）
+    #[serde(rename = "hostsStartupPolicy")]
+    pub hosts_startup_policy: Option<String>,
 }
 
 /// PUT /api/v1/settings（部分更新：只更新传入字段）
@@ -67,6 +71,7 @@ pub async fn put(
         body.chrome_path,
         body.upstream_proxy,
         body.instance_theme_color,
+        body.hosts_startup_policy,
     ) {
         Ok(v) => v,
         Err(e) => {

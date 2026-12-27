@@ -15,6 +15,7 @@ use std::time::Duration;
 use once_cell::sync::Lazy;
 
 use crate::domain::hosts::HostRules;
+use crate::domain::hosts_source::{parse_source_body, HostsSourceParseError};
 use crate::domain::environment::HostsSource;
 use crate::domain::redact::redact_url;
 use crate::error::AppError;
@@ -97,6 +98,23 @@ fn fetch_failed_message(url: &str, err: &reqwest::Error, upstream: Option<&str>)
 
 const LOCAL_HOSTS_PATH: &str = "/etc/hosts";
 
+/// hosts 源响应体字节上限（2 MiB）：防上游返回超大/无限响应体把内存吃满。
+/// 流式 chunk 累计，超限即中止并报 HOSTS_FETCH_FAILED（与读取失败同码，消息说明上限）
+pub const MAX_SOURCE_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// 源文本解析统一映射：hosts 文本与 JSON 包装同入口（[`parse_source_body`]）；
+/// JSON 语法错误 / 不支持的 JSON 结构 → 400 HOSTS_SOURCE_INVALID（不静默当文本）。
+/// message 不含 URL：远程源 query 常携凭据，不能借解析错误回显
+fn parse_source_text(body: &str, origin: &str) -> Result<HostRules, AppError> {
+    parse_source_body(body).map_err(|e: HostsSourceParseError| {
+        AppError::business(
+            400,
+            "HOSTS_SOURCE_INVALID",
+            format!("hosts 源解析失败（{origin}）: {e}"),
+        )
+    })
+}
+
 /// 读取本地 hosts 打底；读不到（权限/平台差异）返回空映射，不阻断启动
 pub fn read_local_hosts() -> HostRules {
     std::fs::read_to_string(LOCAL_HOSTS_PATH)
@@ -116,7 +134,7 @@ pub async fn fetch_remote_via(url: &str, upstream: Option<&str>) -> Result<HostR
     // （`error sending request for url (http://...?token=x)`），原样拼入 message 会把 query 里的
     // 凭据写进 Activity / API 错误体 / CLI 输出。without_url 只剥 URL、不改 source 链，
     // is_dns_failure 的遍历判定不受影响
-    let resp = client
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -130,19 +148,37 @@ pub async fn fetch_remote_via(url: &str, upstream: Option<&str>) -> Result<HostR
             AppError::business(500, "HOSTS_FETCH_FAILED", format!("HTTP 请求失败: {e}"))
         })?;
     // body 中途断连同样归 HOSTS_FETCH_FAILED（否则走 From<reqwest::Error> 变 INTERNAL_ERROR：
-    // CLI exit 1、MCP 得内部错误，与连接失败同因不同码）
-    let text = resp.text().await.map_err(|e| {
-        let e = e.without_url();
-        AppError::business(500, "HOSTS_FETCH_FAILED", format!("读取 hosts 源响应体失败: {e}"))
-    })?;
-    Ok(HostRules::parse(&text))
+    // CLI exit 1、MCP 得内部错误，与连接失败同因不同码）。
+    // 流式累计带上限：不能用 resp.text()（无大小上界，恶意/错配源可返回 GB 级 body）
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        let chunk = resp.chunk().await.map_err(|e| {
+            let e = e.without_url();
+            AppError::business(500, "HOSTS_FETCH_FAILED", format!("读取 hosts 源响应体失败: {e}"))
+        })?;
+        let Some(chunk) = chunk else { break };
+        if raw.len() + chunk.len() > MAX_SOURCE_BODY_BYTES {
+            return Err(AppError::business(
+                500,
+                "HOSTS_FETCH_FAILED",
+                format!(
+                    "hosts 源响应体超过上限 {} MiB，已中止拉取",
+                    MAX_SOURCE_BODY_BYTES / 1024 / 1024
+                ),
+            ));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&raw);
+    parse_source_text(&text, "remote")
 }
 
 /// 解析实例要注入的 HostRules（local / remote 同构：源自身非空才继续，本地 /etc/hosts 打底，源同名覆盖）：
 /// - None → Ok(None)（不注入）
-/// - Local(text) → 文本解析后为空（全注释/全无效）→ HOSTS_EMPTY；否则与 /etc/hosts 合并
-/// - Remote(url) → 现拉后同样「源自身为空 → HOSTS_EMPTY」；拉取失败 → HOSTS_FETCH_FAILED
-///   （不接受缓存降级，由调用方决定：Instance 启动即失败，不起"缺环境"实例）
+/// - Local(text) → 解析（hosts 文本或 JSON 包装同入口）后为空（全注释/全无效）→ HOSTS_EMPTY；
+///   JSON 语法/结构不受支持 → 400 HOSTS_SOURCE_INVALID；否则与 /etc/hosts 合并
+/// - Remote(url) → 现拉后同解析同判空（HOSTS_EMPTY / HOSTS_SOURCE_INVALID）；拉取失败 →
+///   HOSTS_FETCH_FAILED（本层不接受缓存降级；启动降级策略由 InstanceService 按设置决定）
 ///
 /// 「源自身为空」独立于「合并后为空」判定（why）：/etc/hosts 打底是代理必须承担的
 /// （走 --proxy-server 后 Chrome 不再查系统 hosts），但它不是用户配的源——用户填了空文本
@@ -154,7 +190,7 @@ pub async fn fetch_remote_via(url: &str, upstream: Option<&str>) -> Result<HostR
 pub async fn resolve(source: &HostsSource) -> Result<Option<HostRules>, AppError> {
     let source_rules = match source {
         HostsSource::None => return Ok(None),
-        HostsSource::Local(text) => HostRules::parse(text),
+        HostsSource::Local(text) => parse_source_text(text, "local")?,
         HostsSource::Remote(url) => fetch_remote(url).await?,
     };
 
@@ -356,6 +392,97 @@ mod tests {
             .expect("有有效条目 → Some");
         let json = rules.to_snapshot_json();
         assert!(json.contains("p4-remote.test") && json.contains("10.5.5.5"));
+    }
+
+    /// 本地源允许粘贴 JSON 包装（与远程同构）：hosts 文本 / JSON 包装都走 parse_source_body
+    #[tokio::test]
+    async fn local_source_accepts_json_wrapper() {
+        let rules = resolve(&HostsSource::Local(
+            r#"{"hosts":[{"ip":"10.7.7.7","host":"json-local.example.com"}]}"#.into(),
+        ))
+        .await
+        .unwrap()
+        .expect("有效 JSON 条目 → Some");
+        assert_eq!(rules.lookup("json-local.example.com"), Some("10.7.7.7"));
+    }
+
+    /// 本地源坏 JSON / 未知结构 → 400 HOSTS_SOURCE_INVALID（显式报错，不当 hosts 文本静默）
+    #[tokio::test]
+    async fn local_source_invalid_json_is_source_invalid() {
+        let err = resolve(&HostsSource::Local("{ \"hosts\": ".into())).await.unwrap_err();
+        assert_eq!((err.status(), err.code()), (400, "HOSTS_SOURCE_INVALID"));
+        assert!(err.to_string().contains("语法错误"), "{err}");
+
+        let err = resolve(&HostsSource::Local(r#"{"foo":1}"#.into())).await.unwrap_err();
+        assert_eq!((err.status(), err.code()), (400, "HOSTS_SOURCE_INVALID"));
+        assert!(err.to_string().contains("content"), "消息列出支持的包装: {err}");
+    }
+
+    /// 一次性 HTTP 假上游：先读掉请求再回指定 body（不读请求就关连接会因接收缓冲有
+    /// 未读数据发 RST，客户端可能拿不到完整 body），写完 shutdown 优雅发 FIN
+    async fn serve_body(body: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = vec![0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, head.as_bytes()).await;
+            // 客户端可能在超限时提前断连，写失败忽略
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, &body).await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut sock).await;
+        });
+        format!("http://{addr}/hosts")
+    }
+
+    /// 远程源回 JSON 包装（数组 / content / data）→ 同构解析入表
+    #[tokio::test]
+    async fn remote_json_wrappers_are_parsed() {
+        let url = serve_body(
+            br#"{"data":{"list":[{"ip":"10.5.5.10","host":"remote-json.example.com"},{"ip":"127.0.0.1","host":"loop.example.com"}]}}"#
+                .to_vec(),
+        )
+        .await;
+        let rules = fetch_remote_via(&url, None).await.unwrap();
+        assert_eq!(rules.lookup("remote-json.example.com"), Some("10.5.5.10"));
+        assert_eq!(rules.lookup("loop.example.com"), None, "JSON 条目不得绕过回环过滤");
+
+        let url = serve_body(b"[{\"ip\":\"10.5.5.11\",\"host\":\"array-json.example.com\"}]".to_vec()).await;
+        let rules = fetch_remote_via(&url, None).await.unwrap();
+        assert_eq!(rules.lookup("array-json.example.com"), Some("10.5.5.11"));
+    }
+
+    /// 远程源坏 JSON / 未知结构 → 400 HOSTS_SOURCE_INVALID（不静默当文本），
+    /// message 不含 query 凭据
+    #[tokio::test]
+    async fn remote_invalid_json_is_source_invalid() {
+        let url = serve_body(b"{ \"hosts\": ".to_vec()).await;
+        let url = format!("{url}?token=abc");
+        let err = fetch_remote_via(&url, None).await.unwrap_err();
+        assert_eq!((err.status(), err.code()), (400, "HOSTS_SOURCE_INVALID"));
+        let msg = err.to_string();
+        assert!(msg.contains("语法错误"), "{msg}");
+        assert!(!msg.contains("abc"), "不泄露 query 凭据: {msg}");
+
+        let url = serve_body(br#"{"nope":1}"#.to_vec()).await;
+        let err = fetch_remote_via(&url, None).await.unwrap_err();
+        assert_eq!((err.status(), err.code()), (400, "HOSTS_SOURCE_INVALID"));
+        assert!(err.to_string().contains("list"), "列出支持包装: {err}");
+    }
+
+    /// 响应体超 2MiB → HOSTS_FETCH_FAILED，message 说明上限（流式累计，不读满内存）
+    #[tokio::test]
+    async fn remote_body_over_limit_is_fetch_failed() {
+        let mut body = vec![b'#'; MAX_SOURCE_BODY_BYTES + 1024];
+        body.extend_from_slice(b"\n10.0.0.1 over.example.com\n");
+        let url = serve_body(body).await;
+        let err = fetch_remote_via(&url, None).await.unwrap_err();
+        assert_eq!(err.code(), "HOSTS_FETCH_FAILED");
+        assert!(err.to_string().contains("上限"), "{err}");
     }
 
     /// 拉取失败 message 不回显含 query 的原始 URL（hosts 源常以 `?token=` 携带凭据，message 会落

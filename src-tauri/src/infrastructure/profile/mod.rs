@@ -1,6 +1,8 @@
 pub mod branding;
 pub mod copier;
 
+pub mod lock;
+
 use std::path::Path;
 
 /// 老会话判定：该实例 profile 是否已有可恢复的用户数据。
@@ -67,3 +69,4 @@ mod tests {
         assert!(profile_has_prior_session(&c));
     }
 }
+

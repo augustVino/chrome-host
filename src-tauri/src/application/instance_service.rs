@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use uuid::Uuid;
@@ -16,7 +16,7 @@ use crate::infrastructure::db::repositories::environment_repository::Environment
 use crate::infrastructure::db::repositories::extension_config_repository::ExtensionConfigRepository;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
 use crate::infrastructure::hosts;
-use crate::infrastructure::profile::branding;
+use crate::infrastructure::profile::{branding, lock};
 use crate::infrastructure::kernel::ChromeLocator;
 use crate::infrastructure::paths::AppPaths;
 use crate::infrastructure::platform;
@@ -33,9 +33,16 @@ use super::page_service::PageService;
 use super::profile_service::ProfileService;
 use super::reconciler::Reconciler;
 use super::session_service::SessionService;
-use super::settings_service::SettingsService;
+use super::settings_service::{HostsStartupPolicy, SettingsService};
 
 const CDP_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 优雅关闭：CDP `Browser.close` 的等待上限（通常几百 ms 内断连），超时即降级 TERM/KILL
+const CDP_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// 优雅关闭：发出 `Browser.close` 后轮询等进程退出的上限，超时回退 `terminate`
+const GRACEFUL_EXIT_WAIT: Duration = Duration::from_secs(5);
+/// 优雅关闭：进程探活轮询间隔
+const GRACEFUL_EXIT_POLL: Duration = Duration::from_millis(200);
 
 /// create 路径等待母本在途固化的上限：超过则不再等、按 clone_for_instance 的 try_lock 降级，
 /// 并记 Activity warn `login-clone-degraded`（gate 卡死时「实例永远能创建」的承诺仍成立）
@@ -410,12 +417,41 @@ impl InstanceService {
             }
         };
 
-        // 1. hosts 解析（在 spawn 之前；失败即失败，不起"缺环境"的实例）
+        // 1. hosts 解析（在 spawn 之前）：strict（默认）失败即失败，不起"缺环境"的实例；
+        //    fallback-cache 时可用实例 DB 的 host_rules 快照降级（见 fallback_snapshot_for）
         let rules = match hosts::resolver::resolve(&env.hosts_source()).await {
             Ok(r) => r,
             Err(e) => {
-                self.mark_error(&ins.id, &e);
-                return Err(e);
+                let policy = self
+                    .settings
+                    .get()
+                    .map(|v| HostsStartupPolicy::from_db(&v.hosts_startup_policy))
+                    .unwrap_or_default();
+                if let Some(snapshot_rules) =
+                    fallback_snapshot_for(policy, ins.host_rules.as_deref())
+                {
+                    // 原错误 message 在 resolver 已脱敏（URL query 不落库/不回显）
+                    let summary = format!("{}: {e}", e.code());
+                    tracing::warn!(
+                        "[hosts] 实例 {} 启动时 hosts 解析失败（{summary}），按 fallback-cache 策略改用实例快照（{} 条）",
+                        ins.id,
+                        snapshot_rules.len()
+                    );
+                    self.activity.record(
+                        "warn",
+                        "hosts-fallback-used",
+                        Some(env.id.as_str()),
+                        Some(ins.id.as_str()),
+                        &format!(
+                            "hosts 解析失败（{summary}），按 fallback-cache 策略使用实例快照（{} 条映射）",
+                            snapshot_rules.len()
+                        ),
+                    );
+                    Some(snapshot_rules)
+                } else {
+                    self.mark_error(&ins.id, &e);
+                    return Err(e);
+                }
             }
         };
         if let Some(rules) = &rules {
@@ -775,6 +811,48 @@ impl InstanceService {
             .unwrap_or_else(|_| environment_id.to_string())
     }
 
+    /// 实例进程的优雅终止：CDP `Browser.close` → 轮询等退出 → 回退 `terminate`（TERM→3s→KILL）
+    /// → 确认进程已退出后清理 profile 的 Singleton 锁。
+    ///
+    /// 独立于 `self`（只依赖 [`ProcessManager`] 适配器）便于用 fake 进程管理器做行为单测。
+    /// 调用约束（stop / stop_all_for_env 保证，源码守卫测试锁住）：
+    /// - `sessions.on_instance_stopping`（CDP 导 Cookie）必须在之前完成——进程一走 CDP 即不可用；
+    /// - `sessions.begin_promote` 必须在之前完成——close/terminate 都可能让进程立即退出，
+    ///   退出 watcher 会抢 CAS 并 spawn promote。
+    async fn shutdown_gracefully(
+        process: &dyn ProcessManager,
+        pid: u32,
+        cdp_port: Option<u16>,
+        profile_dir: &std::path::Path,
+    ) -> Result<(), AppError> {
+        // 探活失败按「仍存活」处理：宁可多走一次 terminate，也不在进程可能活着时删锁
+        let alive = || process.is_alive(pid, profile_dir).unwrap_or(true);
+        // 只有进程活着且有 CDP 端口才发 Browser.close：端口可能已被别的进程复用
+        if let (Some(port), true) = (cdp_port, alive()) {
+            if let Err(e) = cdp::client::close_browser(port, CDP_CLOSE_TIMEOUT).await {
+                tracing::warn!(
+                    "[process] CDP Browser.close 未能完成（pid={pid} port={port}），等待后按存活情况降级: {e}"
+                );
+            }
+            let deadline = Instant::now() + GRACEFUL_EXIT_WAIT;
+            while alive() && Instant::now() < deadline {
+                tokio::time::sleep(GRACEFUL_EXIT_POLL).await;
+            }
+        }
+        if alive() {
+            process.terminate(pid)?;
+        }
+        if alive() {
+            tracing::warn!(
+                "[process] pid={pid} 终止后仍存活，跳过 Singleton 锁清理（进程活着时删锁会导致双开撕裂 profile）"
+            );
+        } else {
+            // 只在确认已退出后清锁：强杀/崩溃残留的 Singleton 锁会挡住下次启动
+            lock::clear_singleton_locks(profile_dir);
+        }
+        Ok(())
+    }
+
     pub async fn stop(&self, id: &str) -> Result<Instance, AppError> {
         let ins = self.reconciler.reconciled(id).await?;
         match ins.status {
@@ -794,15 +872,21 @@ impl InstanceService {
         // stop 语义已定，无需再为将退出的 Chrome 接受新连接
         self.proxies.shutdown(id).await;
         if ins.pid.is_some() {
-            // 身份层挂钩 A：terminate 前经 CDP 导出实例 Cookie（尽力而为，不阻塞停止）
+            // 身份层挂钩 A：终止前经 CDP 导出实例 Cookie（尽力而为，不阻塞停止）
             self.sessions.on_instance_stopping(&ins).await;
         }
-        // 预登记（方案 D）：有 pid 才会有退出 watcher 竞争；terminate 之后进程随时可能退出，
-        // watcher 赢得 CAS 后 spawn 异步 promote。登记必须早于「进程可能退出」，guard 保证
-        // terminate 的 `?` 早退也注销
+        // 预登记（方案 D）：有 pid 才会有退出 watcher 竞争；终止动作（Browser.close/terminate）
+        // 之后进程随时可能退出，watcher 赢得 CAS 后 spawn 异步 promote。登记必须早于
+        // 「进程可能退出」，guard 保证 shutdown_gracefully 的 `?` 早退也注销
         let inflight = ins.pid.map(|_| self.sessions.begin_promote(id));
         if let Some(pid) = ins.pid {
-            self.process.terminate(pid)?;
+            Self::shutdown_gracefully(
+                self.process.as_ref(),
+                pid,
+                ins.cdp_port,
+                std::path::Path::new(&ins.profile_dir),
+            )
+            .await?;
         }
         // CAS 停止置位：退出 watcher 可能已抢先（terminate 后 reaper 回调先到），
         // 抢不到则事件/promote 由 watcher 持有，本路径不重复执行
@@ -844,7 +928,13 @@ impl InstanceService {
             self.sessions.on_instance_stopping(&ins).await;
             let inflight = ins.pid.map(|_| self.sessions.begin_promote(&ins.id));
             if let Some(pid) = ins.pid {
-                self.process.terminate(pid)?;
+                Self::shutdown_gracefully(
+                    self.process.as_ref(),
+                    pid,
+                    ins.cdp_port,
+                    std::path::Path::new(&ins.profile_dir),
+                )
+                .await?;
             }
             if self
                 .instances
@@ -1443,6 +1533,24 @@ impl InstanceService {
     }
 }
 
+/// hostsStartupPolicy 降级决策（纯函数，便于单测）：
+/// - `Strict`（默认）→ None（保留原错误，失败即失败）；
+/// - `FallbackCache` → 仅当实例 DB 的 host_rules 快照非空且可解析时返回 Some(快照规则)；
+///   无快照/空快照/损坏快照 → None（仍按原错误失败，不静默起"缺环境"实例）。
+/// 快照字节来自本实例上次启动时解析并通过校验的规则（to_snapshot_json），
+/// 与 reattach_proxies 同源同用法，不额外重算
+fn fallback_snapshot_for(
+    policy: HostsStartupPolicy,
+    snapshot_json: Option<&str>,
+) -> Option<HostRules> {
+    if policy != HostsStartupPolicy::FallbackCache {
+        return None;
+    }
+    let snapshot = snapshot_json?;
+    let rules = HostRules::from_snapshot_json(snapshot);
+    (!rules.is_empty()).then_some(rules)
+}
+
 /// insert 唯一约束错误 → 409 INSTANCE_NAME_CONFLICT（冻结契约码）。
 /// 独立成色函数供单测：并发竞态兜底语义不依赖完整服务装配即可验证。
 fn map_insert_unique_violation(e: AppError, name: &Option<String>) -> AppError {
@@ -1518,6 +1626,46 @@ mod tests {
         assert!(body.contains("spawn"), "刷新必须在后台任务里");
     }
 
+    /// hosts 启动降级策略（纯函数分支）：strict 失败即失败；fallback-cache 用非空快照；
+    /// 无快照 / 空快照 / 损坏快照仍失败（不静默起「缺环境」实例）
+    #[test]
+    fn hosts_startup_policy_fallback_uses_snapshot_only_when_valid() {
+        let snapshot = HostRules::parse("10.1.1.1 fallback.example.com\n").to_snapshot_json();
+        assert!(
+            fallback_snapshot_for(HostsStartupPolicy::Strict, Some(&snapshot)).is_none(),
+            "strict 失败即失败，即使有快照也不用"
+        );
+        let rules = fallback_snapshot_for(HostsStartupPolicy::FallbackCache, Some(&snapshot))
+            .expect("fallback-cache 且快照非空 → 用快照");
+        assert_eq!(rules.lookup("fallback.example.com"), Some("10.1.1.1"));
+        assert!(fallback_snapshot_for(HostsStartupPolicy::FallbackCache, None).is_none(), "无快照仍失败");
+        assert!(
+            fallback_snapshot_for(HostsStartupPolicy::FallbackCache, Some("{}")).is_none(),
+            "空快照仍失败"
+        );
+        assert!(
+            fallback_snapshot_for(HostsStartupPolicy::FallbackCache, Some("not json")).is_none(),
+            "损坏快照仍失败"
+        );
+    }
+
+    /// 架构守卫：launch_and_wait 的 hosts 失败分支必须接上策略并用快照降级时打标
+    #[test]
+    fn launch_fallback_is_wired_and_tagged() {
+        let src = include_str!("instance_service.rs");
+        let start = src.find("async fn launch_and_wait(").expect("launch_and_wait 存在");
+        let body = &src[start..];
+        let end = body[1..]
+            .find("pub async fn get(")
+            .map(|i| i + 1)
+            .expect("launch_and_wait 之后紧跟 get");
+        let body = &body[..end];
+        assert!(body.contains("fallback_snapshot_for("), "失败分支需走策略决策");
+        assert!(body.contains("\"hosts-fallback-used\""), "用快照时需记 Activity 打标");
+        assert!(body.contains("tracing::warn!"), "用快照时需 warn 日志");
+        assert!(body.contains("HostsStartupPolicy::from_db"), "策略从设置读取");
+    }
+
     /// 架构守卫（方案 D 的死锁关键顺序）：stop / stop_all_for_env / 退出 watcher 回调里
     /// 「预登记」必须早于「进程可能退出」（terminate / spawn 之后由 watcher 登记），
     /// CAS 输者必须「先注销（drop guard）再 wait_idle」——反了会等自己永久挂起；
@@ -1537,9 +1685,11 @@ mod tests {
             ("stop_all_for_env", "pub async fn stop_all_for_env(", "pub async fn restart("),
         ] {
             let f = body(start, end);
-            let begin = f.find("begin_promote").expect("terminate 前预登记");
-            let terminate = f.find("terminate(pid)").expect("terminate");
-            assert!(begin < terminate, "{name}: 预登记必须早于 terminate");
+            let begin = f.find("begin_promote").expect("终止前预登记");
+            let shutdown = f.find("shutdown_gracefully(").expect("优雅关闭调用");
+            assert!(begin < shutdown, "{name}: 预登记必须早于终止动作（shutdown_gracefully）");
+            let stopping = f.find("on_instance_stopping(").expect("Cookie 导出");
+            assert!(stopping < begin, "{name}: Cookie 导出必须早于终止（进程一走 CDP 就不可用）");
             let cas = f.find("mark_stopped_if_alive").unwrap();
             let drop_guard = f.find("drop(").unwrap();
             let wait = f.find("wait_idle()").unwrap();
@@ -1553,6 +1703,15 @@ mod tests {
             assert_eq!(f.matches("drop(g)").count(), 1, "{name}: drop(g) 只允许出现一次");
             assert!(else_if < f.find("drop(g)").unwrap(), "{name}: drop(g) 必须在 CAS 输的 else-if 分支内，CAS 赢的分支不得注销");
         }
+        // 优雅关闭 helper 内部：CDP Browser.close 早于 TERM/KILL 回退，锁清理在 terminate 之后
+        // （且只在确认已退出后清——alive() 分支见下方行为测试）
+        let graceful = body("async fn shutdown_gracefully(", "pub async fn stop(");
+        let close = graceful.find("close_browser(").expect("CDP 优雅关闭");
+        let terminate = graceful.find("terminate(pid)").expect("TERM/KILL 回退");
+        let clear = graceful.find("clear_singleton_locks(").expect("Singleton 锁清理");
+        assert!(close < terminate, "Browser.close 必须先于 terminate 尝试");
+        assert!(terminate < clear, "锁清理必须在 terminate 之后");
+        assert!(graceful.find("alive()").is_some(), "锁清理必须受存活检查守护");
         // 退出 watcher 回调：begin_promote 在 spawn 之前；CAS 输的分支直接 return、不碰登记
         let watcher = body("fn attach_exit_watcher(", "fn mark_error(");
         let cas_lost_return = watcher.find("if !won").unwrap();
@@ -1825,5 +1984,176 @@ mod tests {
             body.contains("if let Some(start_url) = &start_url"),
             "仅新 profile（start_url=Some）才 open_start_page"
         );
+    }
+
+    /// 可编程进程管理器：记录 terminate 调用，按需模拟「terminate 后退出」或「terminate 后仍存活」
+    struct FakeProcess {
+        alive: std::sync::atomic::AtomicBool,
+        terminate_clears_alive: bool,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeProcess {
+        fn new(alive: bool, terminate_clears_alive: bool) -> Self {
+            Self {
+                alive: std::sync::atomic::AtomicBool::new(alive),
+                terminate_clears_alive,
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ProcessManager for FakeProcess {
+        fn launch(&self, _spec: &LaunchSpec) -> Result<u32, AppError> {
+            unreachable!("shutdown_gracefully 不启动进程")
+        }
+
+        fn attach_exit_watcher(
+            &self,
+            _pid: u32,
+            _on_exit: Box<dyn FnOnce(Option<i32>) + Send + Sync>,
+        ) -> Result<(), AppError> {
+            unreachable!("shutdown_gracefully 不挂 watcher")
+        }
+
+        fn terminate(&self, pid: u32) -> Result<(), AppError> {
+            self.calls.lock().unwrap().push(format!("terminate:{pid}"));
+            if self.terminate_clears_alive {
+                self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn is_alive(&self, _pid: u32, _profile_dir: &std::path::Path) -> Result<bool, AppError> {
+            Ok(self.alive.load(std::sync::atomic::Ordering::SeqCst))
+        }
+
+        fn command_line_contains(&self, _pid: u32, _needle: &str) -> bool {
+            false
+        }
+    }
+
+    fn temp_profile_with_locks() -> (std::path::PathBuf, Vec<&'static str>) {
+        let dir = std::env::temp_dir().join(format!("cem-ins-graceful-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let locks = vec!["lockfile", "SingletonLock", "SingletonCookie", "SingletonSocket"];
+        for name in &locks {
+            std::fs::write(dir.join(name), "stale").unwrap();
+        }
+        std::fs::write(dir.join("Local State"), "{}").unwrap();
+        (dir, locks)
+    }
+
+    /// 最小 mock CDP：/json/version 指向同端口 /ws，收到 Browser.close 时回响应并触发 on_close
+    /// （模拟 Chrome：确认关闭请求后开始退出）
+    async fn spawn_mock_cdp_graceful(on_close: std::sync::Arc<dyn Fn() + Send + Sync>) -> u16 {
+        use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+        use axum::routing::get;
+        use axum::Router;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new()
+            .route(
+                "/json/version",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "Browser": "Chrome/131",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/ws"),
+                    }))
+                }),
+            )
+            .route(
+                "/ws",
+                get(move |ws: WebSocketUpgrade| {
+                    let on_close = std::sync::Arc::clone(&on_close);
+                    async move {
+                        ws.on_upgrade(move |mut socket: WebSocket| async move {
+                            while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                                    continue;
+                                };
+                                if v["method"] == "Browser.close" {
+                                    if let Some(id) = v.get("id").and_then(|x| x.as_u64()) {
+                                        let reply = serde_json::json!({ "id": id, "result": {} });
+                                        let _ = socket
+                                            .send(Message::Text(reply.to_string().into()))
+                                            .await;
+                                    }
+                                    on_close();
+                                }
+                            }
+                        })
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    /// 优雅关闭主路径：Browser.close 生效后进程自行退出 → 不再回退 terminate → 清锁
+    #[tokio::test]
+    async fn shutdown_gracefully_via_cdp_close_skips_terminate_and_clears_locks() {
+        let (dir, locks) = temp_profile_with_locks();
+        let fake = std::sync::Arc::new(FakeProcess::new(true, true));
+        let fake_for_cdp = std::sync::Arc::clone(&fake);
+        let port = spawn_mock_cdp_graceful(std::sync::Arc::new(move || {
+            fake_for_cdp
+                .alive
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }))
+        .await;
+
+        InstanceService::shutdown_gracefully(fake.as_ref(), 4242, Some(port), &dir)
+            .await
+            .unwrap();
+
+        assert!(
+            !fake.calls().iter().any(|c| c.starts_with("terminate")),
+            "Browser.close 已让进程退出，不得再 TERM/KILL: {:?}",
+            fake.calls()
+        );
+        for name in &locks {
+            assert!(!dir.join(name).exists(), "{name} 应在确认退出后被清理");
+        }
+        assert!(dir.join("Local State").exists(), "非锁文件不得被删");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// CDP 端口缺失时直接回退 terminate，进程退掉后清锁
+    #[tokio::test]
+    async fn shutdown_gracefully_falls_back_to_terminate_and_clears_locks() {
+        let (dir, locks) = temp_profile_with_locks();
+        let fake = FakeProcess::new(true, true);
+
+        InstanceService::shutdown_gracefully(&fake, 4243, None, &dir)
+            .await
+            .unwrap();
+
+        assert_eq!(fake.calls(), vec!["terminate:4243".to_string()]);
+        for name in &locks {
+            assert!(!dir.join(name).exists(), "{name} 应在 terminate 确认退出后清理");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 进程始终存活（清理失败）→ 绝不删锁：进程活着时删锁会让第二个 Chrome 共用 profile
+    #[tokio::test]
+    async fn shutdown_gracefully_keeps_locks_when_process_survives_terminate() {
+        let (dir, locks) = temp_profile_with_locks();
+        let fake = FakeProcess::new(true, false);
+
+        InstanceService::shutdown_gracefully(&fake, 4244, None, &dir)
+            .await
+            .unwrap();
+
+        assert!(fake.calls().iter().any(|c| c == "terminate:4244"));
+        for name in &locks {
+            assert!(dir.join(name).exists(), "{name} 不得在进程仍存活时被删");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

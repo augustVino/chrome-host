@@ -26,6 +26,24 @@ import { AMB, qMode } from '../motion/quality';
 import { enterDelay, useFlipOnChange, useGhostList, usePageEnter, useTilt, type GhostItem } from '../motion/hooks';
 import { markLaunch, setPendingFlip } from '../motion/launch';
 
+/**
+ * 从远程 hosts URL 的 query 取预填环境名：name 优先，其次 env / environment；
+ * URL 解码用 URLSearchParams（%XX 与 + → 空格）。非法 URL / 无参数 → null
+ */
+function suggestedEnvNameFromUrl(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  for (const key of ['name', 'env', 'environment']) {
+    const value = url.searchParams.get(key)?.trim();
+    if (value) return value;
+  }
+  return null;
+}
+
 const COLORS: Record<FeedItem['kind'], string> = {
   ok: 'rgb(var(--mint))',
   warn: 'rgb(var(--amber))',
@@ -329,6 +347,8 @@ export default function EnvironmentsPage() {
   });
   const emptyForm = { name: '', hostsType: 'remote' as HostsSourceType, hostsSourceUrl: '', hostsLocalText: '' };
   const [submitting, setSubmitting] = useState(false);
+  /** 上次自动预填的名称：仅当名称仍为空或仍等于它（用户未手动改过）时，URL 变化才重填 */
+  const autoFilledName = useRef('');
   const [tab, setTab] = useState<'envs' | 'feed'>('envs');
   const [busyEnv, setBusyEnv] = useState<string | null>(null);
   const [quickEnv, setQuickEnv] = useState('');
@@ -352,6 +372,7 @@ export default function EnvironmentsPage() {
       });
       setCreating(false);
       setForm(emptyForm);
+      autoFilledName.current = '';
       showToast('ok', '环境已创建');
       fetchEnvs();
     } catch (e) {
@@ -561,7 +582,10 @@ export default function EnvironmentsPage() {
           <input
             className={inputCls}
             value={form.name}
-            onChange={(e) => setForm({ ...form, name: e.target.value })}
+            onChange={(e) => {
+              autoFilledName.current = '';
+              setForm({ ...form, name: e.target.value });
+            }}
             placeholder="Staging"
             autoFocus
           />
@@ -579,7 +603,7 @@ export default function EnvironmentsPage() {
         {form.hostsType === 'local' ? (
           <Field
             label="hosts 文本（可选）"
-            hint="hosts 格式，每行「IP 域名…」，# 注释。创建时解析一次校验（全无效 → 拒绝）；实例启动时与系统 hosts 合并注入"
+            hint="支持 hosts 文本或 JSON 包装（content / hosts / list / data）。hosts 文本每行「IP 域名…」，# 注释；创建时解析一次校验（全无效 → 拒绝）；实例启动时与系统 hosts 合并注入"
           >
             <textarea
               className={`${inputCls} h-28 resize-y font-mono text-xs`}
@@ -592,13 +616,24 @@ export default function EnvironmentsPage() {
         ) : (
           <Field
             label="hosts 配置源 URL（可选）"
-            hint="返回 hosts 格式文本的 http(s) URL；创建时拉一次校验，实例启动时现拉最新配置并注入"
+            hint="返回 hosts 文本或 JSON 包装的 http(s) URL；创建时拉一次校验，实例启动时现拉最新配置并注入。query 含 name / env 时自动预填环境名称"
           >
             <input
               className={inputCls}
               value={form.hostsSourceUrl}
-              onChange={(e) => setForm({ ...form, hostsSourceUrl: e.target.value })}
-              placeholder="https://example.com/hosts.txt"
+              onChange={(e) => {
+                const url = e.target.value;
+                const suggested = suggestedEnvNameFromUrl(url);
+                setForm((prev) => {
+                  // 不覆盖用户已填值：仅当名称为空，或仍为上次自动预填的值
+                  if (!suggested || (prev.name !== '' && prev.name !== autoFilledName.current)) {
+                    return { ...prev, hostsSourceUrl: url };
+                  }
+                  autoFilledName.current = suggested;
+                  return { ...prev, hostsSourceUrl: url, name: suggested };
+                });
+              }}
+              placeholder="https://example.com/hosts?env=qa"
             />
           </Field>
         )}

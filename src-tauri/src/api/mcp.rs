@@ -107,10 +107,10 @@ struct CreateEnvironmentArgs {
         description = "hosts 源类型：local（hostsLocalText 文本）或 remote（hostsSourceUrl 现拉）。不传则按旧语义推导：传了 hostsSourceUrl → remote，否则 local"
     )]
     hosts_source_type: Option<String>,
-    #[schemars(description = "local 源：hosts 格式文本（每行 `IP host1 host2`，# 注释）。创建时解析一次校验，全无效 → 500 HOSTS_EMPTY")]
+    #[schemars(description = "local 源：hosts 文本（每行 `IP host1 host2`，# 注释）或 JSON 包装（[entries] / {content} / {hosts} / {list} / {data}，条目 ip|address + host|domain|hostname，可选 enabled）。创建时解析一次校验；坏 JSON / 不支持结构 → 400 HOSTS_SOURCE_INVALID；全无效 → 500 HOSTS_EMPTY")]
     hosts_local_text: Option<String>,
     #[schemars(
-        description = "remote 源：hosts 格式文本的 http(s) URL。创建时拉一次仅校验（失败 → 500 HOSTS_FETCH_FAILED）；实例启动时现拉"
+        description = "remote 源：返回 hosts 文本或 JSON 包装（同 local 支持的形态）的 http(s) URL，响应体 ≤ 2 MiB。创建时拉一次仅校验（失败 → 500 HOSTS_FETCH_FAILED；坏 JSON / 不支持结构 → 400 HOSTS_SOURCE_INVALID）；实例启动时现拉"
     )]
     hosts_source_url: Option<String>,
 }
@@ -849,7 +849,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "创建环境（name + hosts 源：local 文本或 remote URL，创建时前移校验一次）。实例起始页由 Settings 默认起始页决定，未配置则打开 about:blank"
+        description = "创建环境（name + hosts 源：local 文本或 remote URL，均支持 hosts 文本或 JSON 包装，创建时前移校验一次）。实例起始页由 Settings 默认起始页决定，未配置则打开 about:blank"
     )]
     async fn create_environment(
         &self,
