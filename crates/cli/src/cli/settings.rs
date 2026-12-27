@@ -7,7 +7,7 @@
 //!
 //! 校验边界：`--env-label-position` /
 //! `--env-label-color` / `--start-url` / `--chrome-path` / `--upstream-proxy` /
-//! `--hosts-startup-policy` 一律透传，
+//! `--instance-theme-color` / `--hosts-startup-policy` 一律透传，
 //! CLI 不做本地校验。服务端是唯一校验源（src-tauri/src/application/
 //! settings_service.rs：position / color 白名单 + start URL 空值合法、非空须 http(s)
 //! 前缀 + chromePath 须为已存在文件 + upstreamProxy 须 http/socks5 且不指向运行中
@@ -58,6 +58,10 @@ pub enum SettingsCommands {
         /// 实例流量与 hosts 源拉取经它，命中 hosts 的流量永远直连映射 IP；保存即生效
         #[arg(long, value_name = "URL")]
         upstream_proxy: Option<String>,
+        /// 实例主题色开关（on / off，白名单由服务端定义，非法 → exit 7）；off 时不追加强制主题
+        /// 参数/不写 theme prefs（Profile 名、头像与系统色标照旧）
+        #[arg(long, value_name = "STATE")]
+        instance_theme_color: Option<String>,
         /// 远程 hosts 启动策略（strict / fallback-cache，取自白名单由服务端定义，非法 → exit 7）；
         /// strict（默认）= 失败即失败；fallback-cache = 失败时用实例上次规则快照降级启动
         #[arg(long, value_name = "POLICY")]
@@ -80,6 +84,7 @@ pub fn run(
             start_url,
             chrome_path,
             upstream_proxy,
+            instance_theme_color,
             hosts_startup_policy,
         } => update(
             globals,
@@ -90,6 +95,7 @@ pub fn run(
             start_url.as_deref(),
             chrome_path.as_deref(),
             upstream_proxy.as_deref(),
+            instance_theme_color.as_deref(),
             hosts_startup_policy.as_deref(),
         ),
     }
@@ -114,6 +120,7 @@ fn settings_kv_pairs(s: &AppSettingsView) -> Vec<(String, String)> {
         ),
         ("chromePath".into(), s.chrome_path.clone()),
         ("upstreamProxy".into(), s.upstream_proxy.clone()),
+        ("instanceThemeColor".into(), s.instance_theme_color.clone()),
         ("hostsStartupPolicy".into(), s.hosts_startup_policy.clone()),
     ]
 }
@@ -154,6 +161,7 @@ fn update(
     start_url: Option<&str>,
     chrome_path: Option<&str>,
     upstream_proxy: Option<&str>,
+    instance_theme_color: Option<&str>,
     hosts_startup_policy: Option<&str>,
 ) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
@@ -164,6 +172,7 @@ fn update(
         start_url,
         chrome_path,
         upstream_proxy,
+        instance_theme_color,
         hosts_startup_policy,
     )?;
 
@@ -194,6 +203,7 @@ fn build_update_body(
     start_url: Option<&str>,
     chrome_path: Option<&str>,
     upstream_proxy: Option<&str>,
+    instance_theme_color: Option<&str>,
     hosts_startup_policy: Option<&str>,
 ) -> Result<serde_json::Map<String, serde_json::Value>, CliError> {
     if developer_mode.is_none()
@@ -202,12 +212,13 @@ fn build_update_body(
         && start_url.is_none()
         && chrome_path.is_none()
         && upstream_proxy.is_none()
+        && instance_theme_color.is_none()
         && hosts_startup_policy.is_none()
     {
         return Err(CliError::Local(
             "至少提供一个要更新的字段：--developer-mode / --env-label-position / \
              --env-label-color / --start-url / --chrome-path / --upstream-proxy / \
-             --hosts-startup-policy"
+             --instance-theme-color / --hosts-startup-policy"
                 .into(),
         ));
     }
@@ -230,6 +241,9 @@ fn build_update_body(
     }
     if let Some(v) = upstream_proxy {
         body.insert("upstreamProxy".into(), str(v));
+    }
+    if let Some(v) = instance_theme_color {
+        body.insert("instanceThemeColor".into(), str(v));
     }
     if let Some(v) = hosts_startup_policy {
         body.insert("hostsStartupPolicy".into(), str(v));
@@ -301,10 +315,10 @@ mod tests {
     /// `--upstream-proxy ""` 是「清空 = 直连」的合法路径，键必须在且为空串
     #[test]
     fn update_body_only_contains_passed_flags() {
-        assert!(build_update_body(None, None, None, None, None, None, None).is_err(), "空更新本地拦截");
+        assert!(build_update_body(None, None, None, None, None, None, None, None).is_err(), "空更新本地拦截");
 
-        let body = build_update_body(None, None, None, None, None, Some(""), None).unwrap();
-        let policy_only = build_update_body(None, None, None, None, None, None, Some("fallback-cache")).unwrap();
+        let body = build_update_body(None, None, None, None, None, Some(""), None, None).unwrap();
+        let policy_only = build_update_body(None, None, None, None, None, None, None, Some("fallback-cache")).unwrap();
         assert_eq!(policy_only["hostsStartupPolicy"], serde_json::json!("fallback-cache"), "策略键 camelCase 落位");
         assert_eq!(body.len(), 1, "只含传入字段: {body:?}");
         assert_eq!(body["upstreamProxy"], serde_json::json!(""), "空串 = 清空为直连，原样透传");
@@ -316,6 +330,7 @@ mod tests {
             None,
             Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
             Some("socks5://127.0.0.1:1080"),
+            Some("off"),
             Some("strict"),
         )
         .unwrap();
@@ -325,6 +340,7 @@ mod tests {
         assert!(!body.contains_key("defaultStartUrl"), "未传的 flag 不出现");
         assert_eq!(body["chromePath"], serde_json::json!("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
         assert_eq!(body["upstreamProxy"], serde_json::json!("socks5://127.0.0.1:1080"));
+        assert_eq!(body["instanceThemeColor"], serde_json::json!("off"));
         assert_eq!(body["hostsStartupPolicy"], serde_json::json!("strict"));
     }
 }

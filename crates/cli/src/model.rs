@@ -317,10 +317,18 @@ pub struct AppSettingsView {
     /// 的流量与 hosts 源拉取经它）。0.8.0 新增，serde default 保证旧版应用兼容
     #[serde(default)]
     pub upstream_proxy: String,
+    /// 实例主题色开关：on（默认）/ off（off 时不追加强制主题参数/不写 theme prefs）。
+    /// 旧版应用无此字段 → serde default 兜底为 on（不破 CLI 兼容）
+    #[serde(default = "default_instance_theme_color")]
+    pub instance_theme_color: String,
     /// 远程 hosts 启动策略：strict（默认）/ fallback-cache。旧版应用无此字段 → serde default
     /// 兜底为 strict（不破 CLI 兼容）
     #[serde(default = "default_hosts_startup_policy")]
     pub hosts_startup_policy: String,
+}
+
+fn default_instance_theme_color() -> String {
+    "on".to_string()
 }
 
 fn default_hosts_startup_policy() -> String {

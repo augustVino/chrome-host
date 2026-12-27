@@ -355,8 +355,8 @@ chrome-host extension disable <ext_id>     # 只影响之后启动的实例
 
 | 命令 | 说明 |
 |---|---|
-| `settings get` | 查看全局设置（developerMode / envLabelPosition / envLabelColor / defaultStartUrl / remoteAccessEnabled / remoteAccessSshTarget / remoteAccessToken / chromePath / upstreamProxy）。table 模式 `remoteAccessToken` 脱敏为 `***（已配置…）`；**`--json` 含令牌明文**（agent 配 SSH 隧道取值用） |
-| `settings update [--developer-mode <BOOL>] [--env-label-position <POSITION>] [--env-label-color <COLOR>] [--start-url <URL>] [--chrome-path <PATH>] [--upstream-proxy <URL>] [--hosts-startup-policy <strict\|fallback-cache>]` | 部分更新：只更新传入的 flag（至少传一个）。`--upstream-proxy`：实例内未命中 hosts 的流量与 hosts 源拉取经该上游（`http://host[:port]` / `socks5://host[:port]`），命中 hosts 的永远直连映射 IP；空串 = 直连；保存即生效（非法 → 400 `UPSTREAM_PROXY_INVALID` exit 7）。`--hosts-startup-policy`：远程 hosts 启动失败策略（默认 `strict` 失败即失败；`fallback-cache` 用实例规则快照降级），非法 → 400 exit 7 |
+| `settings get` | 查看全局设置（developerMode / envLabelPosition / envLabelColor / defaultStartUrl / remoteAccessEnabled / remoteAccessSshTarget / remoteAccessToken / chromePath / upstreamProxy / instanceThemeColor / hostsStartupPolicy）。table 模式 `remoteAccessToken` 脱敏为 `***（已配置…）`；**`--json` 含令牌明文**（agent 配 SSH 隧道取值用） |
+| `settings update [--developer-mode <BOOL>] [--env-label-position <POSITION>] [--env-label-color <COLOR>] [--start-url <URL>] [--chrome-path <PATH>] [--upstream-proxy <URL>] [--instance-theme-color <on\|off>] [--hosts-startup-policy <strict\|fallback-cache>]` | 部分更新：只更新传入的 flag（至少传一个）。`--upstream-proxy`：实例内未命中 hosts 的流量与 hosts 源拉取经该上游（`http://host[:port]` / `socks5://host[:port]`），命中 hosts 的永远直连映射 IP；空串 = 直连；保存即生效（非法 → 400 `UPSTREAM_PROXY_INVALID` exit 7）。`--instance-theme-color`：实例主题色开关（默认 `on`；`off` 时不追加强制主题参数/不写 theme prefs，Profile 名/头像/系统色标照旧），非法 → 400 exit 7。`--hosts-startup-policy`：远程 hosts 启动失败策略（默认 `strict` 失败即失败；`fallback-cache` 用实例规则快照降级），非法 → 400 exit 7 |
 
 ### runtime 内核定位
 

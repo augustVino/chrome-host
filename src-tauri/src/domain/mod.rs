@@ -1,5 +1,6 @@
 pub mod diagnostics;
 pub mod emulate;
+pub mod env_color;
 pub mod environment;
 pub mod extension;
 pub mod fetch_rules;
