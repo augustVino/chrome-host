@@ -28,7 +28,7 @@ use crate::model::{
     AppEvent, AppSettingsView, CdpEndpoint, CdpSessionView, CdpTarget, EnvStatus,
     Environment, EnvironmentSummary, Extension, HealthReport, HostsRefreshResult, Instance,
     InstanceExtensionsView, InstanceStatusView, InstanceView, KernelStatus, LoginProfileRow,
-    LoginProfileView, SessionCaptureResult, SessionStatus,
+    LoginProfileView, ProxySetBinding, ProxySetView, SessionCaptureResult, SessionStatus,
 };
 
 /// `env_create` 的 hosts 相关入参（与 clap flag 一一对应；收成结构体避免 7 参数长表，
@@ -971,6 +971,60 @@ impl AgentClient {
         Self::decode(self.send(
             Method::PATCH,
             &format!("/api/v1/instances/{id}/color"),
+            Some(body),
+            false,
+        ))
+    }
+
+    /// GET /api/v1/proxy-sets —— 代理套组列表。
+    pub fn proxy_set_list(&self) -> Result<Vec<ProxySetView>, CliError> {
+        Self::decode(self.send(Method::GET, "/api/v1/proxy-sets", None, false))
+    }
+
+    /// PUT /api/v1/proxy-sets —— body `{id?, name, localMaps, remoteMaps, upstream}`；
+    /// 三类字段恒发（None → null），与 REST「整组替换、未给即清空」语义一致。
+    /// 响应 `{set, appliedTo, needsRestart}` 原样 Value（appliedTo = 热更新成功的实例 id；
+    /// needsRestart = 运行中但未经代理、restart 后才生效的实例 id）
+    pub fn proxy_set_save(
+        &self,
+        name: &str,
+        id: Option<&str>,
+        local_maps: &[serde_json::Value],
+        remote_maps: &[serde_json::Value],
+        upstream: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, CliError> {
+        let body = serde_json::json!({
+            "id": id,
+            "name": name,
+            "localMaps": local_maps,
+            "remoteMaps": remote_maps,
+            "upstream": upstream,
+        });
+        Self::decode(self.send(Method::PUT, "/api/v1/proxy-sets", Some(body), false))
+    }
+
+    /// DELETE /api/v1/proxy-sets/{id} —— 被 409 PROXY_SET_IN_USE（exit 5）/ 404（exit 3）。
+    pub fn proxy_set_delete(&self, id: &str) -> Result<serde_json::Value, CliError> {
+        Self::decode(self.send(
+            Method::DELETE,
+            &format!("/api/v1/proxy-sets/{id}"),
+            None,
+            false,
+        ))
+    }
+
+    /// PATCH /api/v1/instances/{id} —— body `{proxySetId: "ps_…" | null}`；
+    /// None = 解绑（显式发 null，不是缺键）。响应 `{instance, proxySetApplied}`：更新后的完整
+    /// Instance + 本次是否真的对运行中实例生效（needs-restart = 未经代理，restart 后才生效）
+    pub fn instance_set_proxy_set(
+        &self,
+        id: &str,
+        proxy_set_id: Option<&str>,
+    ) -> Result<ProxySetBinding, CliError> {
+        let body = serde_json::json!({ "proxySetId": proxy_set_id });
+        Self::decode(self.send(
+            Method::PATCH,
+            &format!("/api/v1/instances/{id}"),
             Some(body),
             false,
         ))

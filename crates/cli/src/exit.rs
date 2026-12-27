@@ -240,6 +240,23 @@ mod tests {
                 api(409, "PROFILE_IN_USE"),
                 ExitCode::RUNTIME,
             ),
+            // —— 代理套组：被实例绑定不可删 / 重名（409 族 → 5）——
+            (
+                "409 PROXY_SET_IN_USE（套组仍被实例绑定）",
+                api(409, "PROXY_SET_IN_USE"),
+                ExitCode::RUNTIME,
+            ),
+            (
+                "409 PROXY_SET_NAME_CONFLICT（套组重名）",
+                api(409, "PROXY_SET_NAME_CONFLICT"),
+                ExitCode::RUNTIME,
+            ),
+            // —— 代理套组：不存在（404 族 → 3）——
+            (
+                "404 PROXY_SET_NOT_FOUND（套组不存在：带 id 保存 / 绑定 / 删除）",
+                api(404, "PROXY_SET_NOT_FOUND"),
+                ExitCode::NOT_FOUND,
+            ),
             // —— Api 500：运行时错误码族 → 5 ——
             (
                 "500 KERNEL_NOT_READY",

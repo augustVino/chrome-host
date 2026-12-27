@@ -54,6 +54,8 @@ export interface Instance {
   proxyPort?: number | null;
   /** 实例覆盖色（g1..g8）；null = 继承环境身份色（同环境多实例并行区分用） */
   color: string | null;
+  /** 绑定的代理套组 id；null = 未绑定（旧版应用无此字段） */
+  proxySetId?: string | null;
   loginProfileId: string | null;
   profileDir: string;
   pid: number | null;
@@ -250,7 +252,7 @@ export interface InstanceNetworkEntry {
 export interface ProxyLogEntry {
   /** ISO 8601 UTC 毫秒（条目结束时刻） */
   ts: string;
-  kind: 'hosts' | 'upstream' | 'direct' | 'error';
+  kind: 'hosts' | 'local-map' | 'remote-map' | 'upstream' | 'direct' | 'error';
   method: string;
   /** 归一化后的请求主机（与 hosts 查表同口径） */
   host: string;
@@ -271,6 +273,83 @@ export interface ProxyHostHit {
   lastPeerAddr: string;
   hits: number;
   lastHitAt: string;
+}
+
+/** 代理套组的本地目录映射规则（规范形态；PUT 时也接受 {match, targetDir} glob 输入） */
+export interface LocalMapRule {
+  id?: string;
+  enabled?: boolean;
+  /** http / https / 空串（两者都匹配） */
+  protocol?: string;
+  /** 精确 host，不支持通配 */
+  host: string;
+  /** 尾部 * = 前缀通配（最长前缀优先）；空 = /* */
+  path?: string;
+  /** 本地绝对路径（目录或单文件） */
+  localDir: string;
+  caseSensitive?: boolean;
+}
+
+/** 代理套组的远程 URL 改写规则 */
+export interface RemoteMapRule {
+  id?: string;
+  enabled?: boolean;
+  protocol?: string;
+  host: string;
+  path?: string;
+  /** 空 → https */
+  targetProtocol?: string;
+  targetHost: string;
+  /** 尾部 * 处替换请求余量；空 = /* */
+  targetPath?: string;
+  caseSensitive?: boolean;
+}
+
+/** 套组级上游代理 */
+export interface ProxySetUpstream {
+  enabled?: boolean;
+  /** http / socks5 */
+  scheme?: string;
+  host: string;
+  /** 0 / 缺省 = 按协议默认端口 */
+  port?: number;
+}
+
+/** GET /proxy-sets 元素 / PUT /proxy-sets 响应的 set */
+export interface ProxySetView {
+  id: string;
+  name: string;
+  localMaps: LocalMapRule[];
+  remoteMaps: RemoteMapRule[];
+  /** null = 跟随全局 upstreamProxy */
+  upstream: ProxySetUpstream | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** PUT /proxy-sets 响应 */
+export interface SaveProxySetResult {
+  set: ProxySetView;
+  /** 实际热更新成功的运行中实例 id */
+  appliedTo: string[];
+  /** 运行中但未经代理的实例 id（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server）：本次不生效，restart 后才生效；与 appliedTo 互斥 */
+  needsRestart: string[];
+}
+
+/** PATCH /instances/:id（proxySetId）响应的生效三态：运行中但未经代理的实例不能被报成「已热更新」 */
+export type ProxySetApplied = 'applied' | 'needs-restart' | 'not-running';
+
+/** PATCH /instances/:id（绑定 / 解绑代理套组）响应 */
+export interface ProxySetBinding {
+  instance: Instance;
+  /** applied = 代理在跑、已热推；needs-restart = 实例运行中但未经代理，restart 后生效；not-running = 下次启动生效 */
+  proxySetApplied: ProxySetApplied;
+}
+
+/** DELETE /proxy-sets/:id 响应 */
+export interface DeleteProxySetResult {
+  deleted: boolean;
+  id: string;
 }
 
 /** GET /instances/:id/proxy/stats 响应 */

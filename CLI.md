@@ -18,6 +18,7 @@
   - [instance 实例管理](#instance-实例管理)
   - [page 页面控制](#page-页面控制)
   - [extension 扩展管理](#extension-扩展管理)
+  - [proxy-set 代理套组](#proxy-set-代理套组)
   - [login-profile 登录态生命周期](#login-profile-登录态生命周期)
   - [settings 全局设置](#settings-全局设置)
   - [runtime 内核定位](#runtime-内核定位)
@@ -125,9 +126,9 @@ env_d4285b49-...
 | 0 | 成功 | — |
 | 1 | 一般错误 | 响应协议破坏、未知 5xx、doctor 存在失败检查项 |
 | 2 | 参数错误 | clap 解析失败、`--json --quiet` 互斥、非 TTY 危险操作缺 `--yes`、本地校验失败（如 `instance open` 的 URL 缺协议） |
-| 3 | 资源不存在 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` 等 404 族（含 page 族 `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND`；`PAGE_REF_NOT_FOUND`：先 `page snap`） |
+| 3 | 资源不存在 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` / `PROXY_SET_NOT_FOUND` 等 404 族（含 page 族 `PAGE_TAB_NOT_FOUND` / `PAGE_REF_NOT_FOUND` / `PAGE_ELEMENT_NOT_FOUND`；`PAGE_REF_NOT_FOUND`：先 `page snap`） |
 | 4 | 资源已存在 | `EXTENSION_ALREADY_EXISTS`（`extension add` 对同目录重复注册；也覆盖未来 `*_ALREADY_EXISTS` 后缀的新码——后缀规则优先于 status 分支） |
-| 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`SESSION_CAPTURE_FAILED`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` / `PAGE_PROFILER_ALREADY_ACTIVE` / `PAGE_RECORD_ALREADY_ACTIVE` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PROFILE_SNAPSHOT_FAILED`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_PROFILER_INCOMPLETE`、`PAGE_NAV_FAILED`、`PAGE_DOWNLOAD_FAILED`、`PAGE_RAW_FAILED`；`PROXY_PORT_UNAVAILABLE` 的两种形态——500 bind 失败 / 409 与上游代理端口冲突——**均 exit 5**） |
+| 5 | 运行时状态冲突 / 运行时错误 | 409 族（`INSTANCE_ALREADY_RUNNING`、`INSTANCE_NOT_RUNNING`、`PROFILE_IN_USE`、`SESSION_CAPTURE_FAILED`、`ENVIRONMENT_HAS_RUNNING_INSTANCES`、`PROXY_SET_IN_USE`、`PROXY_SET_NAME_CONFLICT`、page 族 `PAGE_REF_STALE` / `PAGE_TAB_AMBIGUOUS` / `PAGE_WAIT_TIMEOUT` / `PAGE_NAV_NO_HISTORY` / `PAGE_PROFILER_ALREADY_ACTIVE` / `PAGE_RECORD_ALREADY_ACTIVE` 等）+ 500/504 运行时族（`KERNEL_NOT_READY`、`INSTANCE_START_FAILED`、`CDP_PORT_UNAVAILABLE`、`CDP_CONNECTION_FAILED`、`HOSTS_FETCH_FAILED`、`HOSTS_EMPTY`、`PROFILE_SNAPSHOT_FAILED`、`PAGE_DISPATCH_FAILED`、`PAGE_TOOL_TIMEOUT`、`PAGE_PROFILER_INCOMPLETE`、`PAGE_NAV_FAILED`、`PAGE_DOWNLOAD_FAILED`、`PAGE_RAW_FAILED`；`PROXY_PORT_UNAVAILABLE` 的两种形态——500 bind 失败 / 409 与上游代理端口冲突——**均 exit 5**） |
 | 6 | 权限拒绝 | `EXTENSION_SYSTEM_LOCKED`（内置扩展锁定） |
 | 7 | 请求校验失败 | 400 族（`INVALID_REQUEST`、`HOSTS_SOURCE_INVALID`、`CHROME_PATH_INVALID`、`UPSTREAM_PROXY_INVALID` 等；含 page 族非法 CSS 选择器——click/fill/hover/tap/wait 等的 `Invalid selector`，是语法错误不是元素不存在）与 422 族（page 族 `PAGE_ELEMENT_NOT_VISIBLE` / `PAGE_ELEMENT_DISABLED` / `PAGE_TARGET_NOT_FILLABLE` / `PAGE_SELECT_NO_OPTION`） |
 | 8 | 服务不可达 | Agent API 连接拒绝 / 连接超时（桌面应用未运行） |
@@ -196,10 +197,11 @@ chrome-host env delete <id> --yes
 | `instance get <ID\|NAME>` | 实例详情（name/status/pid/cdpPort/proxyPort/color/browserVersion/profileDir；`proxyPort` 无代理时为 `-`/null；`color` 为实例覆盖色，继承环境色时显示 `-`/null） |
 | `instance status <ID\|NAME>` | 轻量轮询视图（id/status/pid/cdpPort/browserVersion/color）；全量详情（含 proxyPort/profileDir）用 `get` |
 | `instance set-color <ID\|NAME> --color <g1..g8\|auto>` | 设置实例覆盖色（用于同环境多实例并行区分；同时驱动 Chrome 主题色/头像/系统色标与页面角标）。`auto` = 显式清空覆盖、继承环境身份色（body 发 `{"color":null}`）；`g1`..`g8` 覆盖；其它值（含空串）原样透传服务端校验，非法 → 400 `INVALID_REQUEST` exit 7；实例不存在 → 404 exit 3。`--quiet` 输出实例 id；`--json` 输出更新后的完整 `Instance`。下次启动/重启生效 |
+| `instance proxy-set <ID\|NAME> <SET_ID\|none>` | 绑定 / 解绑实例的代理套组（本地目录映射 / 远程 URL 改写 / 套组级上游）。`none` = 解绑（body 发 `{"proxySetId":null}`）；`ps_` id 原样透传，不存在 → 404 exit 3。带代理的运行中实例**立即热更新**（新连接生效，在途连接不重连）；**运行中但未经代理的实例**（启动时无 hosts 且未绑定套组，Chrome 不带 `--proxy-server`）本次不生效，需 `instance restart`；未运行下次 `start` 生效。`--quiet` 输出实例 id；table 含 `proxySetId` 行 + 一行 `proxySetApplied: applied\|needs-restart\|not-running`（needs-restart 时明确提示「需重启后生效」）；`--json` 原样 `{instance, proxySetApplied}`。**脚本/agent 拿到 `needs-restart` 不要当作已生效** |
 | `instance metrics <ID\|NAME> [--tab <TAB_ID>]` | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，未发生的键不出现），按标签页分组（多页面每行 `[tabId]` 前缀）；`--json` 含 `tabs[]` 与 meta.since/live/unreadable。`tabs: []` 按 live 区分「尚无 page 会话」与「诊断未就绪」；已停止/错误 → 409 exit 5 |
 | `instance console <ID\|NAME> [--level error] [--tab T] [--limit 50]` | 常驻 console 环（500 条，进程内态）：console API + 未捕获异常/unhandledrejection（SOURCE 列 `exception`）+ 页面日志；table 列 LEVEL/SOURCE/TEXT。`--tab` 按 targetId 过滤，**只匹配该 target 自身**——跨域 iframe（OOPIF）是独立子 target，其 console/network 需不带 `--tab` 全量查。`--json` 输出服务端完整响应对象 `{instanceId, entries[], meta}`（meta 含 dropped/capacity/since/live 证据边界） |
 | `instance network <ID\|NAME> [--failed-only] [--tab T] [--limit 50]` | 常驻请求环（1000 条，完成/失败才入环，进行中不可见）；`--failed-only` 只看失败/HTTP≥400；`--tab` 同 console（只匹配该 target 自身，OOPIF 子 target 需不带 `--tab` 全量查）；`--json` 输出服务端完整响应对象 `{instanceId, entries[], meta}`（meta 另含 `scope:"completed"`）。table 列 METHOD/STATUS/URL/BODY（BODY = bodyState，unavailable 附归因）；`--quiet` 每行 `status\turl\trequestId`（requestId 供 network-body；重定向链各跳同 requestId，逐跳独立成行） |
-| `instance proxy-stats <ID\|NAME> [--limit N] [--kind <KINDS>]` | 代理归因观测（本地 hosts 代理侧）：hosts 命中统计（HOST/CONFIGURED_IP/PEER_ADDR/HITS/LAST_HIT）+ 请求日志（TS/KIND/METHOD/STATUS/HOST/URL/MS/ERROR）；`KIND` = `hosts`/`upstream`/`direct`/`error`；URL 只保留 `scheme://host[:port]/path`（去掉 query/fragment，防令牌泄漏）；`--limit` 缺省 200（范围 1–1000）；`--kind` 可选逗号分隔列表（`hosts,upstream,direct,error` 子集，如 `--kind hosts,error`），原样透传服务端（不本地校验，未知值 400 → exit 7），过滤后再取尾部 limit，`--json` 的 hostsHits/meta 仍反映全局。日志环容量 2000、落盘文件上限 10000 行。`--json` 输出服务端完整响应 `{instanceId, running, proxyPort, hostsHits[], logs[], meta}`（meta 含 dropped/capacity/persisted/persistedLines/persistedFailedLines/truncatedLines 证据边界；`persistedFailedLines` = 累计落盘失败行数，非零即文件比内存环缺行、落盘证据不完整——`persistedLines` 只计成功写入的行，清日志归零，回读路径恒为 0）；`--quiet` 每行 `ts\tkind\tmethod\tstatus\thost\turl`；实例未运行 → `running: false` + 回读落盘 JSONL 尾部日志（hostsHits 为空、persistedLines=文件总行数，文件不存在为空；不报错）；实例不存在 → 404 exit 3 |
+| `instance proxy-stats <ID\|NAME> [--limit N] [--kind <KINDS>]` | 代理归因观测（本地 hosts 代理侧）：hosts 命中统计（HOST/CONFIGURED_IP/PEER_ADDR/HITS/LAST_HIT）+ 请求日志（TS/KIND/METHOD/STATUS/HOST/URL/MS/ERROR）；`KIND` = `hosts`/`local-map`/`remote-map`/`upstream`/`direct`/`error`（`local-map` = 套组本地目录映射由本机文件响应，`remote-map` = 套组远程 URL 改写）；URL 只保留 `scheme://host[:port]/path`（去掉 query/fragment，防令牌泄漏）；`--limit` 缺省 200（范围 1–1000）；`--kind` 可选逗号分隔列表（`hosts,local-map,remote-map,upstream,direct,error` 子集，如 `--kind hosts,error`），原样透传服务端（不本地校验，未知值 400 → exit 7），过滤后再取尾部 limit，`--json` 的 hostsHits/meta 仍反映全局。日志环容量 2000、落盘文件上限 10000 行。`--json` 输出服务端完整响应 `{instanceId, running, proxyPort, hostsHits[], logs[], meta}`（meta 含 dropped/capacity/persisted/persistedLines/persistedFailedLines/truncatedLines 证据边界；`persistedFailedLines` = 累计落盘失败行数，非零即文件比内存环缺行、落盘证据不完整——`persistedLines` 只计成功写入的行，清日志归零，回读路径恒为 0）；`--quiet` 每行 `ts\tkind\tmethod\tstatus\thost\turl`；实例未运行 → `running: false` + 回读落盘 JSONL 尾部日志（hostsHits 为空、persistedLines=文件总行数，文件不存在为空；不报错）；实例不存在 → 404 exit 3 |
 | `instance proxy-logs clear <ID\|NAME> [--yes]` | 清空实例代理日志（内存环 + 落盘 JSONL 文件，`dropped`/`persistedLines`/`persistedFailedLines`/`truncatedLines` 归零）。清日志为破坏性证据操作：非交互环境需 `--yes`（动作前确认，先按 NAME 解析再确认）；`--json` 输出 `{"ok":true}`，`--quiet` 输出实例 id |
 | `instance network-body <ID\|NAME> <REQUEST_ID> [--offset N] [--limit N]` | 分页读响应体（脱敏后；UTF-16 单位计量，不劈代理对；缺省 8192/上限 65536）。仅 bodyState available/partial 可读：404（不在环）exit 3、409（不可读，message 含 bodyState/bodyReason）exit 5；`--quiet` 输出 body 原文；`truncated=true` 时续读 `--offset += returned` |
 | `instance screenshot <ID\|NAME> [--out <path>]` | 当前页面 png（base64 解码 + PNG 魔数校验后写文件，缺省 `<id>.png`；`--json` 输出响应原样）；目标 = attach 序最先的 http(s) page（跳过 SW/iframe）；后台/隐藏页 5s 未渲染 → 409 exit 5 |
@@ -218,6 +220,29 @@ chrome-host env delete <id> --yes
 | `instance extensions set <ID\|NAME> (--extension-id <EXT_ID>... \| --reset \| --none)` | 设置实例级扩展选择（唯一生效权威）。`--extension-id` 可重复（列入的用户扩展即生效，不受库级 `enabled`/默认启用影响；服务端校验存在并去重保序）；`--reset` = 重置为未配置（沿用库默认启用的用户扩展）；`--none` = 明确不装任何用户扩展；**三者互斥且至少传一个（违规 exit 2，请求不发出）**。未知扩展 id → 400 `INVALID_REQUEST` 列出缺失 id（exit 7）；实例不存在 → 404（exit 3）。`--quiet` 输出实例 id。运行中实例不即时生效，下一次 `start` / `restart` 生效；本轮不再生效的上一轮扩展经 CDP `Extensions.uninstall` 卸载 |
 
 实例状态机：`starting → running → stopped`，异常路径 `error`（`crashed` 为保留值，当前不写入）。读路径全部经过对账（以真实进程为准，不轻信数据库）。
+
+### proxy-set 代理套组
+
+套组 = 一组「本地目录映射 / 远程 URL 改写 / 套组级上游」规则，按实例绑定（`instance proxy-set`），保存即对绑定的运行中实例热更新。
+求值顺序：`hosts > 本地映射 > 远程映射 > 套组上游 > 全局上游 > 直连`。本地/远程映射当前只对**明文 HTTP** 生效；套组上游对 HTTP 与 HTTPS 都生效。
+
+| 命令 | 说明 |
+|---|---|
+| `proxy-set list` | 全部套组。列：ID NAME LOCAL REMOTE UPSTREAM（LOCAL/REMOTE 为启用条数；UPSTREAM 为 `scheme://host[:port]`、`off`（配置了但关着）或 `-`（跟随全局））。`--quiet` 每行一个 id；`--json` 原样 |
+| `proxy-set save --name <NAME> [--id <SET_ID>] [--local-map <JSON\|@FILE>]... [--remote-map <JSON\|@FILE>]... [--upstream <JSON\|URL\|none>]` | 新建（省略 `--id` → 201）或**整组替换**（给 `--id` → 200；未传的类清空）。`--local-map` / `--remote-map` 可重复，每条是单个规则 JSON 对象（或 `@file`；传数组 → exit 2，拆成多个 flag）：本地 `{"protocol":"http","host":"example.com","path":"/app/*","localDir":"/abs/dist"}`（也接受 `{"match":"http://example.com/app/*","targetDir":"/abs/dist"}`）；远程 `{"protocol":"https","host":"api.example.com","path":"/v1/*","targetHost":"staging.example.com","targetPath":"/v1/*"}`（也接受 `{"match":"…","target":"https://staging.example.com/v1/$1"}`）。`--upstream` 为 `{"scheme":"http","host":"127.0.0.1","port":8899}` 或 `http://host[:port]`；`none` 显式清空（跟随全局）。`--quiet` 输出套组 id；table 输出 `created/updated <id>` + 三类计数 + `appliedTo`（实际热更新成功的实例）+ `needsRestart`（运行中但未经代理、需 `instance restart` 的实例，非空时才出）；`--json` 原样 `{set, appliedTo, needsRestart}`。规则非法 → 400 exit 7（message 列字段）；重名 → 409 exit 5；`--id` 不存在 → 404 exit 3 |
+| `proxy-set delete <SET_ID> [--yes]` | 删除。仍被实例绑定 → 409 `PROXY_SET_IN_USE`（exit 5，message 列实例 id；先 `instance proxy-set <ID> none` 解绑）；不存在 → 404 exit 3。危险操作：非 TTY 缺 `--yes` → exit 2。`--quiet` 输出被删 id |
+
+```bash
+# 把线上 /app/* 映射到本地构建产物；API 改写到预发；未命中流量走本机代理
+chrome-host proxy-set save --name "本地联调" \
+  --local-map '{"protocol":"http","host":"example.com","path":"/app/*","localDir":"'$PWD'/dist"}' \
+  --remote-map '{"match":"https://api.example.com/v1/*","target":"https://staging.example.com/v1/$1"}' \
+  --upstream http://127.0.0.1:8899 --quiet          # → ps_xxx
+chrome-host instance proxy-set e2e-task ps_xxx      # 带代理的运行中实例立即生效；若回 proxySetApplied: needs-restart（实例启动时未经代理）→ 需 instance restart
+chrome-host instance proxy-set e2e-task none        # 解绑
+chrome-host instance proxy-stats e2e-task --kind local-map   # 看归因：status 200 = 本地文件命中
+chrome-host proxy-set delete ps_xxx --yes
+```
 
 ### page 页面控制
 

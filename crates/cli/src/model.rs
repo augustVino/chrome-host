@@ -113,6 +113,9 @@ pub struct Instance {
     /// 实例覆盖色（g1..g8）；缺省/null = 继承环境身份色（旧服务端无此字段 → None）
     #[serde(default)]
     pub color: Option<String>,
+    /// 绑定的代理套组 id；null = 未绑定（旧服务端无此字段 → None）
+    #[serde(default)]
+    pub proxy_set_id: Option<String>,
     pub status: InstanceStatus,
     /// 启动时固化的 hosts 映射快照 JSON（服务端原样字符串，CLI 不解析）
     pub host_rules: Option<String>,
@@ -482,4 +485,57 @@ pub struct SessionCaptureResult {
     pub instance_id: String,
     pub generation: i64,
     pub cookie_count: i64,
+}
+
+/// 来源：src-tauri/src/application/proxy_set_service.rs `ProxySetView`（GET /proxy-sets 元素、
+/// PUT /proxy-sets 响应的 set）。规则以规范形态回显；旧服务端无这些端点 → 请求 404（路由不存在）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxySetView {
+    pub id: String,
+    pub name: String,
+    /// 规范形态规则（CLI 只计数与 --json 回写，不解析字段）
+    pub local_maps: Vec<serde_json::Value>,
+    pub remote_maps: Vec<serde_json::Value>,
+    /// 套组级上游；null = 跟随全局 upstreamProxy
+    pub upstream: Option<ProxySetUpstream>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// 来源：src-tauri/src/domain/proxy_rules.rs `RemoteProxy`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxySetUpstream {
+    /// false = 配置了但关着（跟随全局）
+    pub enabled: bool,
+    /// http / socks5
+    pub scheme: String,
+    pub host: String,
+    /// 0 = 按缺省（http 80 / socks5 1080）
+    #[serde(default)]
+    pub port: u16,
+}
+
+/// 来源：src-tauri/src/application/instance_service.rs `ProxyPolicyPush`（PATCH /instances/{id}
+/// 响应的 proxySetApplied）。绑定/解绑代理套组对运行中实例是否真的生效——`applied` 之外
+/// 两种都代表「本次没生效」，CLI 文案必须据此分流，不能一律报「已热更新」
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxySetApplied {
+    /// 代理在跑，maps + 套组级上游已热更新（新连接生效，在途连接不重连）
+    Applied,
+    /// 实例运行中但未经代理（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server）：restart 后生效
+    NeedsRestart,
+    /// 实例未运行：下次 start 生效
+    NotRunning,
+}
+
+/// 来源：PATCH /api/v1/instances/{id}（proxySetId）响应 `{ instance, proxySetApplied }`。
+/// table 模式渲染 instance 的 kv 行 + 一行生效状态；`--json` 原样回写整个结构
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxySetBinding {
+    pub instance: Instance,
+    pub proxy_set_applied: ProxySetApplied,
 }

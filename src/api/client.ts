@@ -1,6 +1,7 @@
 import type {
   ApiError,
   AppEvent,
+  DeleteProxySetResult,
   Environment,
   ExtensionConfigView,
   HostsRefreshResult,
@@ -9,8 +10,14 @@ import type {
   InstanceConsoleEntry,
   InstanceExtensionsView,
   InstanceNetworkEntry,
+  LocalMapRule,
   LoginProfileView,
+  ProxySetBinding,
+  ProxySetView,
   ProxyStatsView,
+  ProxySetUpstream,
+  RemoteMapRule,
+  SaveProxySetResult,
   SessionCapture,
   SessionStatusView,
 } from './types';
@@ -42,6 +49,10 @@ const ERROR_TEXT: Record<string, string> = {
   EXTENSION_NOT_FOUND: '扩展不存在',
   EXTENSION_CONFIG_INVALID: '扩展配置不合法（仅声明 configFile 的内置扩展可配置；体 ≤64KB；须为 JSON 对象）',
   INVALID_REQUEST: '请求参数不合法',
+  PROXY_SET_NOT_FOUND: '代理套组不存在（可能已被删除，请刷新）',
+  PROXY_SET_IN_USE: '代理套组仍被实例绑定，请先在实例上解绑',
+  PROXY_SET_NAME_CONFLICT: '代理套组名已存在',
+  UPSTREAM_PROXY_INVALID: '上游代理无效（仅支持 http:// / socks5://，不接受账号密码与路径）',
   UNAUTHORIZED: '远程访问令牌缺失或不正确（Bearer token）',
   REMOTE_ACCESS_TARGET_INVALID: 'SSH 目标不能为空，且不能以 - 开头或包含空白字符',
   CLIENT_TIMEOUT: '请求超时，请重试',
@@ -181,6 +192,27 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ color }),
     }),
+  /** 绑定 / 解绑实例的代理套组（null = 解绑）。返回 { instance, proxySetApplied }：带代理的运行中实例立即热更新；
+   *  运行中但未经代理的实例 needs-restart（restart 后生效）；未运行 not-running（下次启动生效） */
+  setInstanceProxySet: (id: string, proxySetId: string | null) =>
+    request<ProxySetBinding>(`/instances/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ proxySetId }),
+    }),
+
+  // proxy sets（本地目录映射 / 远程 URL 改写 / 套组级上游）
+  listProxySets: () => request<ProxySetView[]>('/proxy-sets'),
+  /** 新建（无 id）或整组替换（有 id：未给字段清空）。返回 { set, appliedTo, needsRestart } */
+  saveProxySet: (body: {
+    id?: string | null;
+    name: string;
+    localMaps?: LocalMapRule[];
+    remoteMaps?: RemoteMapRule[];
+    upstream?: ProxySetUpstream | null;
+  }) =>
+    request<SaveProxySetResult>('/proxy-sets', { method: 'PUT', body: JSON.stringify(body) }),
+  deleteProxySet: (id: string) =>
+    request<DeleteProxySetResult>(`/proxy-sets/${id}`, { method: 'DELETE' }),
 
   // login profile / session
   getLoginProfile: (envId: string) =>

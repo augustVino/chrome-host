@@ -64,6 +64,9 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CliError> {
         Some(Commands::Extension { command }) => {
             cli::extension::run(command, globals, &client).map(|_| ExitCode::SUCCESS)
         }
+        Some(Commands::ProxySet { command }) => {
+            cli::proxy_set::run(command, globals, &client).map(|_| ExitCode::SUCCESS)
+        }
         Some(Commands::LoginProfile { command }) => {
             cli::login_profile::run(command, globals, &client).map(|_| ExitCode::SUCCESS)
         }

@@ -19,25 +19,48 @@ pub const PROXY_LOG_FILE_MAX_LINES: usize = 10000;
 /// 错误摘要字符上限（避免把整段底层错误堆栈写进每行日志）
 const ERROR_MAX_CHARS: usize = 300;
 
-/// 归因类别：
+/// 归因类别（求值顺序即枚举声明序）：
 /// - `hosts`：命中 hosts 规则，直连映射 IP
-/// - `upstream`：未命中规则，经上游代理
+/// - `local-map`：命中代理套组的本地目录映射，由本机文件响应
+/// - `remote-map`：命中代理套组的远程 URL 改写，按改写后的目标转发
+/// - `upstream`：未命中规则，经上游代理（实例套组级或全局）
 /// - `direct`：未命中规则且无上游，按原 host 直连
 /// - `error`：建连失败（失败摘要见 `error`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyKind {
     Hosts,
+    /// 字面量 `local-map`（serde 的 lowercase 只会小写不插连字符，显式 rename 钉住契约）
+    #[serde(rename = "local-map")]
+    LocalMap,
+    #[serde(rename = "remote-map")]
+    RemoteMap,
     Upstream,
     Direct,
     Error,
 }
 
 impl ProxyKind {
-    /// 解析查询参数里的 kind 字面量（hosts/upstream/direct/error）；未知值 → None
+    /// 字面量形态（与 serde rename 一致）。生产路径经 serde 序列化落盘，本方法只给
+    /// 单测做 parse/as_str 互逆断言用
+    #[cfg(test)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProxyKind::Hosts => "hosts",
+            ProxyKind::LocalMap => "local-map",
+            ProxyKind::RemoteMap => "remote-map",
+            ProxyKind::Upstream => "upstream",
+            ProxyKind::Direct => "direct",
+            ProxyKind::Error => "error",
+        }
+    }
+
+    /// 解析查询参数里的 kind 字面量；未知值 → None
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "hosts" => Some(ProxyKind::Hosts),
+            "local-map" => Some(ProxyKind::LocalMap),
+            "remote-map" => Some(ProxyKind::RemoteMap),
             "upstream" => Some(ProxyKind::Upstream),
             "direct" => Some(ProxyKind::Direct),
             "error" => Some(ProxyKind::Error),
@@ -296,11 +319,18 @@ mod tests {
         assert_eq!(v["upstream"], "127.0.0.1:80");
         assert!(v["url"].is_string());
         assert!(v.get("duration_ms").is_none(), "禁止 snake_case 泄漏");
-        let kinds: Vec<String> = [ProxyKind::Hosts, ProxyKind::Upstream, ProxyKind::Direct, ProxyKind::Error]
-            .iter()
-            .map(|k| serde_json::to_value(k).unwrap().as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(kinds, vec!["hosts", "upstream", "direct", "error"]);
+        let kinds: Vec<String> = [
+            ProxyKind::Hosts, ProxyKind::LocalMap, ProxyKind::RemoteMap, ProxyKind::Upstream,
+            ProxyKind::Direct, ProxyKind::Error,
+        ]
+        .iter()
+        .map(|k| serde_json::to_value(k).unwrap().as_str().unwrap().to_string())
+        .collect();
+        assert_eq!(kinds, vec!["hosts", "local-map", "remote-map", "upstream", "direct", "error"]);
+        for k in ["hosts", "local-map", "remote-map", "upstream", "direct", "error"] {
+            assert_eq!(ProxyKind::parse(k).map(|k| k.as_str()), Some(k), "parse/as_str 互逆");
+        }
+        assert_eq!(ProxyKind::parse("bogus"), None);
 
         let hit = HostHitStat {
             configured_ip: "192.0.2.10".into(),

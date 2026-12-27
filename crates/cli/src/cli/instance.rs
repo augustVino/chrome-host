@@ -18,7 +18,7 @@ use crate::client::AgentClient;
 use crate::error::CliError;
 use crate::model::{
     CdpEndpoint, CdpSessionView, CdpTarget, ExtensionType, Instance, InstanceExtensionsView,
-    InstanceStatus, InstanceStatusView, InstanceView,
+    InstanceStatus, InstanceStatusView, InstanceView, ProxySetApplied,
 };
 
 /// instance 子命令树。
@@ -141,7 +141,7 @@ pub enum InstanceCommands {
         /// 日志尾部条数（缺省 200，有效范围 1–1000，超出被钳制）
         #[arg(long)]
         limit: Option<usize>,
-        /// 按 kind 过滤（逗号分隔：hosts,upstream,direct,error）；不本地校验，非法值服务端 400
+        /// 按 kind 过滤（逗号分隔：hosts,local-map,remote-map,upstream,direct,error）；不本地校验，非法值服务端 400
         #[arg(long, value_name = "KINDS")]
         kind: Option<String>,
     },
@@ -252,6 +252,18 @@ pub enum InstanceCommands {
         /// 覆盖色 g1..g8，或 auto（继承环境身份色；其它值透传服务端校验，非法 → exit 7）
         #[arg(long, value_name = "COLOR")]
         color: String,
+    },
+
+    /// 绑定 / 解绑实例的代理套组（带代理的运行中实例立即热更新；未经代理的需 restart；未运行下次启动生效）
+    #[command(
+        about = "绑定/解绑实例的代理套组：`instance proxy-set <ID|NAME> <SET_ID|none>`；none = 解绑。带代理的运行中实例立即热更新（新连接生效，在途连接不重连）；运行中但未经代理的实例需 instance restart 后生效（文本模式输出 proxySetApplied 行提示）；未运行下次 start 生效"
+    )]
+    ProxySet {
+        /// 实例 id 或 name（name 全局唯一命中时自动解析）
+        id: String,
+        /// 代理套组 id（ps_ 前缀）或 none（解绑）
+        #[arg(value_name = "SET_ID|none")]
+        set: String,
     },
 
     /// 读写实例级扩展选择（system 扩展恒加载；user 扩展按实例选择，下一次 start/restart 生效）
@@ -369,6 +381,7 @@ pub fn run(
         InstanceCommands::CdpSession { id } => cdp_session(globals, client, id),
         InstanceCommands::Delete { id, yes } => delete(globals, client, id, *yes),
         InstanceCommands::SetColor { id, color } => set_color(globals, client, id, color),
+        InstanceCommands::ProxySet { id, set } => proxy_set(globals, client, id, set),
         InstanceCommands::Extensions { cmd, read } => extensions(globals, client, cmd.as_ref(), read.id.as_deref()),
     }
 }
@@ -394,6 +407,56 @@ fn set_color(
     let id = resolve_instance_ref(client, id)?;
     let instance = client.instance_set_color(&id, color_arg_to_api(color))?;
     render_mutated(globals, instance)
+}
+
+/// `instance proxy-set <ID|NAME> <SET_ID|none>`：`none` → body `{"proxySetId":null}`（解绑）；
+/// 其它值原样透传（存在性由服务端校验，不存在 → 404 exit 3）。响应 `{instance, proxySetApplied}`：
+/// quiet 输出实例 id；table = Instance kv 行（与 set-color 同形状）+ 一行生效状态——
+/// needs-restart 必须点名，否则 agent/用户会把运行中但未经代理的实例当成已热更新；json 原样回写
+fn proxy_set(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    id: &str,
+    set: &str,
+) -> Result<(), CliError> {
+    let id = resolve_instance_ref(client, id)?;
+    let set_id = proxy_set_arg_to_api(set);
+    let binding = client.instance_set_proxy_set(&id, set_id)?;
+    if !globals.json {
+        // quiet 只出 id（单行契约）；table 出 kv 行后再补生效状态行
+        render_mutated(globals, binding.instance.clone())?;
+        if !globals.quiet {
+            OutputCtx::from(globals).render_text(proxy_set_applied_line(binding.proxy_set_applied).to_string());
+        }
+        return Ok(());
+    }
+    OutputCtx::from(globals).render_kv(
+        &[],
+        serde_json::to_value(&binding).expect("纯数据 DTO 的序列化不会失败"),
+    );
+    Ok(())
+}
+
+/// 生效状态行（纯函数）：三态各给一句可执行的话；键名与 `--json` 字段一致，便于 grep
+fn proxy_set_applied_line(applied: ProxySetApplied) -> &'static str {
+    match applied {
+        ProxySetApplied::Applied => "proxySetApplied: applied（运行中实例已热更新，新连接生效，在途连接不重连）",
+        ProxySetApplied::NeedsRestart => {
+            "proxySetApplied: needs-restart（需重启后生效：实例运行中但未经代理，执行 instance restart）"
+        }
+        ProxySetApplied::NotRunning => "proxySetApplied: not-running（实例未运行，下次 start 生效）",
+    }
+}
+
+/// `<SET_ID|none>` → REST body 值（纯函数）：`none`（大小写不敏感）→ None（解绑）；
+/// 空串拒绝（与 REST 的「空串 → 400」一致，不把拼写错误归一成解绑）；其它原样
+fn proxy_set_arg_to_api(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(t)
+    }
 }
 
 /// `instance extensions` 分发：有 set 子命令走写路径，否则读路径要求位置 id。
@@ -689,6 +752,10 @@ fn instance_kv_pairs(instance: &Instance) -> Vec<(String, String)> {
         (
             "color".into(),
             instance.color.clone().unwrap_or_else(|| "-".into()),
+        ),
+        (
+            "proxySetId".into(),
+            instance.proxy_set_id.clone().unwrap_or_else(|| "-".into()),
         ),
         (
             "browserVersion".into(),
@@ -1166,6 +1233,7 @@ mod tests {
                 cdp_port: None,
                 proxy_port: None,
                 color: None,
+                proxy_set_id: None,
                 status: crate::model::InstanceStatus::Stopped,
                 host_rules: None,
                 browser_version: None,
@@ -1723,6 +1791,24 @@ mod tests {
             .is_err(),
             "--color 必填"
         );
+    }
+
+    /// `instance proxy-set` 的生效状态行：三态各有一句、键名与 `--json` 字段同名（grep 得到）；
+    /// needs-restart 必须含「需重启」与 restart 动作——这是本次修复要披露给 agent/用户的核心信息
+    #[test]
+    fn proxy_set_applied_line_names_restart_for_needs_restart() {
+        let applied = proxy_set_applied_line(ProxySetApplied::Applied);
+        let restart = proxy_set_applied_line(ProxySetApplied::NeedsRestart);
+        let idle = proxy_set_applied_line(ProxySetApplied::NotRunning);
+        for line in [applied, restart, idle] {
+            assert!(line.starts_with("proxySetApplied: "), "键名与 --json 字段一致: {line}");
+        }
+        assert!(applied.contains("applied（") && applied.contains("已热更新") && !applied.contains("restart"));
+        assert!(
+            restart.contains("needs-restart（") && restart.contains("需重启后生效") && restart.contains("instance restart"),
+            "needs-restart 必须点名需重启与动作: {restart}"
+        );
+        assert!(idle.contains("not-running（") && idle.contains("下次 start 生效"));
     }
 }
 

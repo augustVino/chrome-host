@@ -21,6 +21,7 @@ use crate::domain::hosts::HostRules;
 use crate::domain::proxy_log::{
     HostHitStat, ProxyKind, ProxyLogEntry, PROXY_LOG_CAPACITY,
 };
+use crate::domain::proxy_rules::{LocalMapRule, RemoteMapRule};
 use crate::error::AppError;
 use crate::infrastructure::lock::lock_or_poison;
 use crate::infrastructure::process::port_allocator;
@@ -42,18 +43,34 @@ const RELEASE_WAIT_ATTEMPTS: usize = 100;
 /// 以 `Pin<Box<dyn Future>>` 返回类型换取 `Arc<dyn ProxyManager>` 装配。
 /// 实现体用私有 `async fn` 承载逻辑，trait 方法只做 Box::pin。
 pub trait ProxyManager: Send + Sync {
-    /// 在 port 上启动代理并以 rules 初始化规则表。bind 失败 → PROXY_PORT_UNAVAILABLE。
-    /// 同实例重复 start（未 shutdown）不报错、不双 listener：同端口 → 整表替换规则后 Ok
-    /// （幂等但吃到新规则）；端口不同 → warn 并 Ok（保持首代）。启动对账窗口内 reattach 与
-    /// launch 叠加是无害的幂等调用。
+    /// 在 port 上启动代理并以 config 初始化策略（hosts + maps + 实例级上游）。
+    /// bind 失败 → PROXY_PORT_UNAVAILABLE；实例级回环上游指向任一运行中代理端口
+    /// （含本实例）→ 400 UPSTREAM_PROXY_INVALID。同实例重复 start（未 shutdown）不报错、
+    /// 不双 listener：同端口 → 整表替换策略后 Ok（幂等但吃到新策略）；端口不同 → warn 并 Ok
+    /// （保持首代）。启动对账窗口内 reattach 与 launch 叠加是无害的幂等调用。
     fn start<'a>(
         &'a self,
         ins_id: &'a str,
         port: u16,
-        rules: HostRules,
+        config: InstanceProxyConfig,
     ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>>;
-    /// 整表替换规则（热更新）；无代理运行 → false
-    fn update_rules(&self, ins_id: &str, rules: &HostRules) -> bool;
+    /// 只换 hosts 子表（hosts 热更新路径；不覆盖 maps / 实例级上游）；无代理运行 → false
+    fn update_hosts(&self, ins_id: &str, hosts: &HostRules) -> bool;
+    /// 只换 maps 子表（套组切换 / 套组内容保存；不覆盖 hosts / 实例级上游）；
+    /// 无代理运行 → false
+    fn update_maps(
+        &self,
+        ins_id: &str,
+        local: &[LocalMapRule],
+        remote: &[RemoteMapRule],
+    ) -> bool;
+    /// 只换实例级上游（None = 交回全局）；回环端口撞任一运行中代理端口 → 400
+    /// UPSTREAM_PROXY_INVALID（策略不变）；无代理运行 → Ok(false)
+    fn update_instance_upstream(
+        &self,
+        ins_id: &str,
+        upstream: Option<Upstream>,
+    ) -> Result<bool, AppError>;
     /// 幂等停代理（停 accept；已建立连接不动）
     fn shutdown<'a>(&'a self, ins_id: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
     /// 登记的代理端口（测试断言用；生产路径以 Instance.proxy_port 为准）
@@ -64,8 +81,10 @@ pub trait ProxyManager: Send + Sync {
     /// 回环上游的端口与任一运行中代理端口相同 → 400 UPSTREAM_PROXY_INVALID（否则未命中
     /// 流量连回实例代理形成递归到 fd 耗尽）
     fn set_upstream(&self, upstream: Option<Upstream>) -> Result<(), AppError>;
-    /// 回环上游的端口（非回环 / 未配置 → None）：端口分配须避开它
-    fn reserved_port(&self) -> Option<u16>;
+    /// 全部需要避开的回环上游端口：全局 + 各实例代理的实例级上游（去重、升序）。
+    /// 实例代理端口分配用它而不是 `reserved_port`——实例级上游同样会把未命中流量连回
+    /// 某个代理端口
+    fn reserved_ports(&self) -> Vec<u16>;
     fn is_running(&self, ins_id: &str) -> bool;
     /// 实例代理观测视图（hosts 命中统计 + 日志尾部 + 证据边界）；日志先按 kind 过滤
     /// （None = 不过滤）再取尾部，hostsHits 与 meta 仍为全局账本、不受过滤影响；
@@ -103,9 +122,38 @@ pub struct ProxyStatsView {
     pub meta: ProxyLogMeta,
 }
 
+/// 单实例代理的完整策略（hosts + maps + 实例级上游），`ProxyHandle` 与请求上下文
+/// 共享同一个 `Arc<RwLock<…>>`：registry 侧字段级热替换，server 侧建连时现读
+#[derive(Debug, Clone, Default)]
+pub struct InstancePolicy {
+    pub hosts: HostRules,
+    /// 已按最长前缀排序、已剔除 disabled
+    pub local_maps: Vec<LocalMapRule>,
+    pub remote_maps: Vec<RemoteMapRule>,
+    /// 实例级上游；None = 跟随全局 Settings.upstreamProxy
+    pub upstream: Option<Upstream>,
+}
+
+/// 实例代理的初始配置（maps 用已编译形态：已排序、已剔除 disabled）
+#[derive(Debug, Clone, Default)]
+pub struct InstanceProxyConfig {
+    pub hosts: HostRules,
+    pub local_maps: Vec<LocalMapRule>,
+    pub remote_maps: Vec<RemoteMapRule>,
+    pub upstream: Option<Upstream>,
+}
+
+impl From<HostRules> for InstanceProxyConfig {
+    fn from(hosts: HostRules) -> Self {
+        InstanceProxyConfig { hosts, ..Default::default() }
+    }
+}
+
+pub(super) type Policy = Arc<RwLock<InstancePolicy>>;
+
 struct ProxyHandle {
     port: u16,
-    rules: Arc<RwLock<HostRules>>,
+    policy: Policy,
     /// hosts 命中统计（仅命中规则并成功建连的转发更新）
     hits: server::Hits,
     /// 请求日志（内存环 + 可选 JSONL 落盘）
@@ -159,14 +207,34 @@ impl Default for ProxyRegistry {
 
 impl ProxyRegistry {
     /// start 的真实实现（trait 方法只做 Box::pin）
-    async fn start_inner(&self, ins_id: &str, port: u16, rules: HostRules) -> Result<(), AppError> {
+    async fn start_inner(&self, ins_id: &str, port: u16, config: InstanceProxyConfig) -> Result<(), AppError> {
+        // 实例级回环上游指向任一运行中代理端口（含自己）→ 拒绝：未命中流量连回代理形成递归
+        if let Some(u) = &config.upstream {
+            // 本实例即将监听的端口也算：上游指向自己同样递归
+            if u.is_loopback() && u.port == port {
+                return Err(AppError::business(
+                    400,
+                    "UPSTREAM_PROXY_INVALID",
+                    format!(
+                        "实例 {ins_id} 的套组上游 {} 的端口与实例代理端口相同，未命中流量会连回实例代理形成回环",
+                        u.to_url()
+                    ),
+                ));
+            }
+            self.check_loopback_collision(u)?;
+        }
         if let Some(handle) = self.handle(ins_id) {
             if handle.port == port {
-                // 同端口重复 start = 幂等调用（启动对账窗口内 reattach 与 launch 叠加），但规则表
+                // 同端口重复 start = 幂等调用（启动对账窗口内 reattach 与 launch 叠加），但策略
                 // 要换成本次的：崩溃 → shutdown → start 衔接时，若 start 先于 shutdown 完成注册表
                 // 移除，新 Chrome 进程会一直吃崩溃前的旧 hosts，与同时 emit 的 hosts-resolved 新条数矛盾
-                *handle.rules.write().unwrap() = rules;
-                tracing::info!("[proxy] 实例 {ins_id} 的代理已在运行（port={port}），重复 start 仅更新规则表");
+                *handle.policy.write().unwrap() = InstancePolicy {
+                    hosts: config.hosts,
+                    local_maps: config.local_maps,
+                    remote_maps: config.remote_maps,
+                    upstream: config.upstream,
+                };
+                tracing::info!("[proxy] 实例 {ins_id} 的代理已在运行（port={port}），重复 start 仅更新策略");
                 return Ok(());
             }
             // 端口不同不是任何合法调用序会产生的状态（launch 用 ins.proxy_port；ensure_port_ready 重分配
@@ -175,7 +243,7 @@ impl ProxyRegistry {
             tracing::warn!("[proxy] 实例 {ins_id} 的代理已在运行（port={}），忽略 port={port} 的重复 start", handle.port);
             return Ok(());
         }
-        if self.reserved_port() == Some(port) {
+        if self.reserved_ports().contains(&port) {
             return Err(AppError::conflict(
                 "PROXY_PORT_UNAVAILABLE",
                 format!("代理端口 {port} 与上游代理端口相同（会形成回环），无法为实例 {ins_id} 启动代理"),
@@ -189,13 +257,18 @@ impl ProxyRegistry {
                 format!("代理端口 {port} 无法绑定（实例 {ins_id}）"),
             )
         })?;
-        let rules = Arc::new(RwLock::new(rules));
+        let policy: Policy = Arc::new(RwLock::new(InstancePolicy {
+            hosts: config.hosts,
+            local_maps: config.local_maps,
+            remote_maps: config.remote_maps,
+            upstream: config.upstream,
+        }));
         let hits: server::Hits = Arc::new(RwLock::new(HashMap::new()));
         let logs = ProxyLogStore::new(self.log_file(ins_id));
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let handle = Arc::new(ProxyHandle {
             port,
-            rules: Arc::clone(&rules),
+            policy: Arc::clone(&policy),
             hits: Arc::clone(&hits),
             logs: Arc::clone(&logs),
             cancel: cancel_tx,
@@ -208,7 +281,7 @@ impl ProxyRegistry {
         // （diagnostics 从 main 的同步 setup 调用，才需要 tauri 全局 runtime）
         let upstream = Arc::clone(&self.upstream);
         let ctx = ProxyCtx {
-            rules,
+            policy,
             upstream,
             hits,
             logs: Arc::clone(&logs),
@@ -248,19 +321,51 @@ impl ProxyManager for ProxyRegistry {
         &'a self,
         ins_id: &'a str,
         port: u16,
-        rules: HostRules,
+        config: InstanceProxyConfig,
     ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>> {
-        Box::pin(self.start_inner(ins_id, port, rules))
+        Box::pin(self.start_inner(ins_id, port, config))
     }
 
-    fn update_rules(&self, ins_id: &str, rules: &HostRules) -> bool {
+    // 写锁只被「读首块后查表」的连接短暂持有（微秒级、不跨 await），字段级替换是
+    // O(1) 指针/Vec 交换；同步签名天然适配 std 锁。三个 update_* 各自只动自己的字段，
+    // hosts 热更新与套组切换互不覆盖
+
+    fn update_hosts(&self, ins_id: &str, hosts: &HostRules) -> bool {
         let Some(handle) = self.handle(ins_id) else {
             return false;
         };
-        // 写锁只被「读首块后查表」的连接短暂持有（微秒级、不跨 await），
-        // 整表替换是 O(1) 指针交换；同步签名天然适配 std 锁
-        *handle.rules.write().unwrap() = rules.clone();
+        handle.policy.write().unwrap().hosts = hosts.clone();
         true
+    }
+
+    fn update_maps(
+        &self,
+        ins_id: &str,
+        local: &[LocalMapRule],
+        remote: &[RemoteMapRule],
+    ) -> bool {
+        let Some(handle) = self.handle(ins_id) else {
+            return false;
+        };
+        let mut policy = handle.policy.write().unwrap();
+        policy.local_maps = local.to_vec();
+        policy.remote_maps = remote.to_vec();
+        true
+    }
+
+    fn update_instance_upstream(
+        &self,
+        ins_id: &str,
+        upstream: Option<Upstream>,
+    ) -> Result<bool, AppError> {
+        let Some(handle) = self.handle(ins_id) else {
+            return Ok(false);
+        };
+        if let Some(u) = &upstream {
+            self.check_loopback_collision(u)?;
+        }
+        handle.policy.write().unwrap().upstream = upstream;
+        Ok(true)
     }
 
     fn shutdown<'a>(&'a self, ins_id: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
@@ -273,36 +378,37 @@ impl ProxyManager for ProxyRegistry {
 
     fn set_upstream(&self, upstream: Option<Upstream>) -> Result<(), AppError> {
         if let Some(u) = &upstream {
-            if u.is_loopback() {
-                let colliding: Vec<String> = lock_or_poison(&self.inner)
-                    .iter()
-                    .filter(|(_, h)| h.port == u.port)
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                if !colliding.is_empty() {
-                    return Err(AppError::business(
-                        400,
-                        "UPSTREAM_PROXY_INVALID",
-                        format!(
-                            "上游代理 {} 的端口与运行中实例代理相同（{}），未命中流量会连回实例代理形成回环",
-                            u.to_url(),
-                            colliding.join(", ")
-                        ),
-                    ));
-                }
-            }
+            self.check_loopback_collision(u)?;
         }
         *self.upstream.write().unwrap() = upstream;
         Ok(())
     }
 
-    fn reserved_port(&self) -> Option<u16> {
-        self.upstream
+    fn reserved_ports(&self) -> Vec<u16> {
+        let mut ports: Vec<u16> = self
+            .upstream
             .read()
             .unwrap()
             .as_ref()
             .filter(|u| u.is_loopback())
             .map(|u| u.port)
+            .into_iter()
+            .collect();
+        for handle in lock_or_poison(&self.inner).values() {
+            if let Some(u) = handle
+                .policy
+                .read()
+                .unwrap()
+                .upstream
+                .as_ref()
+                .filter(|u| u.is_loopback())
+            {
+                ports.push(u.port);
+            }
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        ports
     }
 
     fn is_running(&self, ins_id: &str) -> bool {
@@ -370,6 +476,31 @@ impl ProxyManager for ProxyRegistry {
 }
 
 impl ProxyRegistry {
+    /// 回环上游的端口撞任一运行中代理端口 → 400（指向别的实例代理同样递归，
+    /// 不区分是不是自己）
+    fn check_loopback_collision(&self, u: &Upstream) -> Result<(), AppError> {
+        if !u.is_loopback() {
+            return Ok(());
+        }
+        let colliding: Vec<String> = lock_or_poison(&self.inner)
+            .iter()
+            .filter(|(_, h)| h.port == u.port)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !colliding.is_empty() {
+            return Err(AppError::business(
+                400,
+                "UPSTREAM_PROXY_INVALID",
+                format!(
+                    "上游代理 {} 的端口与运行中实例代理相同（{}），未命中流量会连回实例代理形成回环",
+                    u.to_url(),
+                    colliding.join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     async fn clear_logs_inner(&self, ins_id: &str) -> Result<(), AppError> {
         if let Some(handle) = self.handle(ins_id) {
             return handle
@@ -604,7 +735,7 @@ mod tests {
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
         proxy
-            .start("ins_a", port, rules("api.test", "127.0.0.1"))
+            .start("ins_a", port, rules("api.test", "127.0.0.1").into())
             .await
             .unwrap();
         assert!(proxy.is_running("ins_a"));
@@ -640,7 +771,7 @@ mod tests {
         let (up_port, up) = upstream_echo().await;
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_b", port, HostRules::default()).await.unwrap();
+        proxy.start("ins_b", port, HostRules::default().into()).await.unwrap();
 
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         client
@@ -663,7 +794,7 @@ mod tests {
         let (up_port, up) = upstream_http_echo().await;
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_c", port, rules("web.test", "127.0.0.1")).await.unwrap();
+        proxy.start("ins_c", port, rules("web.test", "127.0.0.1").into()).await.unwrap();
 
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         client
@@ -697,7 +828,7 @@ mod tests {
         let (up_port, up) = upstream_collect_body().await;
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_h", port, rules("web.test", "127.0.0.1")).await.unwrap();
+        proxy.start("ins_h", port, rules("web.test", "127.0.0.1").into()).await.unwrap();
 
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         // 头 + body 一次 write 发出：模拟 Chrome 把整个请求写进一个段
@@ -737,7 +868,7 @@ mod tests {
         });
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_k", port, rules("web.test", "127.0.0.1")).await.unwrap();
+        proxy.start("ins_k", port, rules("web.test", "127.0.0.1").into()).await.unwrap();
 
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         client
@@ -884,7 +1015,7 @@ mod tests {
         proxy.set_upstream(parse_upstream(&format!("http://127.0.0.1:{px_port}")).unwrap()).unwrap();
         let port = free_port().await;
         proxy
-            .start("ins_m", port, rules("api.test", "127.0.0.1"))
+            .start("ins_m", port, rules("api.test", "127.0.0.1").into())
             .await
             .unwrap();
         assert!(connect_through(port, "api.test", up_port, b"direct\n").await, "命中规则直连映射 IP");
@@ -911,7 +1042,7 @@ mod tests {
         let proxy = ProxyRegistry::new();
         proxy.set_upstream(parse_upstream(&format!("http://127.0.0.1:{px_port}")).unwrap()).unwrap();
         let port = free_port().await;
-        proxy.start("ins_u", port, HostRules::default()).await.unwrap();
+        proxy.start("ins_u", port, HostRules::default().into()).await.unwrap();
 
         // CONNECT：经上游 CONNECT 隧道 → 200 → 裸数据到目标
         assert!(connect_through(port, "127.0.0.1", up_port, b"via-http\n").await, "经 http 上游的 CONNECT 走通");
@@ -951,7 +1082,7 @@ mod tests {
             .set_upstream(parse_upstream(&format!("socks5://127.0.0.1:{px_port}")).unwrap())
             .unwrap();
         let port = free_port().await;
-        proxy.start("ins_s", port, HostRules::default()).await.unwrap();
+        proxy.start("ins_s", port, HostRules::default().into()).await.unwrap();
         assert!(connect_through(port, "localhost", up_port, b"via-socks\n").await, "经 socks5 上游走通（域名型）");
         assert!(
             connect_through(port, "127.0.0.1", up_port, b"via-socks\n").await,
@@ -1032,7 +1163,7 @@ mod tests {
         });
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_p", port, HostRules::default()).await.unwrap();
+        proxy.start("ins_p", port, HostRules::default().into()).await.unwrap();
         let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let body = vec![b'x'; 64 * 1024];
         c.write_all(
@@ -1088,7 +1219,7 @@ mod tests {
         });
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_w", port, HostRules::default()).await.unwrap();
+        proxy.start("ins_w", port, HostRules::default().into()).await.unwrap();
         let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         c.write_all(
             format!(
@@ -1120,7 +1251,7 @@ mod tests {
     async fn malformed_requests_after_head_get_502() {
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_m", port, HostRules::default()).await.unwrap();
+        proxy.start("ins_m", port, HostRules::default().into()).await.unwrap();
         let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         c.write_all(b"GET /path HTTP/1.1\r\n\r\n").await.unwrap();
         let resp = read_until_closed(&mut c).await;
@@ -1138,22 +1269,22 @@ mod tests {
     async fn set_upstream_rejects_loopback_port_of_running_proxy() {
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_l", port, HostRules::default()).await.unwrap();
+        proxy.start("ins_l", port, HostRules::default().into()).await.unwrap();
         let err = proxy
             .set_upstream(parse_upstream(&format!("http://127.0.0.1:{port}")).unwrap())
             .unwrap_err();
         assert_eq!(err.code(), "UPSTREAM_PROXY_INVALID");
         assert!(err.to_string().contains("ins_l"), "点名冲突实例: {err}");
         assert!(err.to_string().contains("回环"), "说明原因: {err}");
-        assert_eq!(proxy.reserved_port(), None, "拒绝后上游不变（未配置）");
+        assert!(proxy.reserved_ports().is_empty(), "拒绝后上游不变（未配置）");
 
         let other = free_port().await;
         proxy.set_upstream(parse_upstream(&format!("http://127.0.0.1:{other}")).unwrap()).unwrap();
-        assert_eq!(proxy.reserved_port(), Some(other), "非冲突回环端口放行并登记为保留端口");
+        assert_eq!(proxy.reserved_ports(), vec![other], "非冲突回环端口放行并登记为保留端口");
         proxy
             .set_upstream(parse_upstream("http://proxy.corp:8080").unwrap())
             .unwrap();
-        assert_eq!(proxy.reserved_port(), None, "非回环上游不占端口");
+        assert!(proxy.reserved_ports().is_empty(), "非回环上游不占端口");
         proxy.shutdown("ins_l").await;
     }
 
@@ -1164,7 +1295,7 @@ mod tests {
         let (px_port, px_log) = fake_http_proxy().await;
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_h", port, HostRules::default()).await.unwrap();
+        proxy.start("ins_h", port, HostRules::default().into()).await.unwrap();
 
         // 无上游：直连（目标就是回环字面量，直连可达）
         assert!(connect_through(port, "127.0.0.1", up_port, b"direct\n").await);
@@ -1189,7 +1320,7 @@ mod tests {
         let (up_port, up) = upstream_echo().await;
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_i", port, rules("api.test", "127.0.0.1")).await.unwrap();
+        proxy.start("ins_i", port, rules("api.test", "127.0.0.1").into()).await.unwrap();
 
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         client
@@ -1206,28 +1337,28 @@ mod tests {
         proxy.shutdown("ins_i").await;
     }
 
-    /// 热更新：update_rules 整表替换后，新连接立即命中新规则（查表在代理内，
+    /// 热更新：update_hosts 整表替换后，新连接立即命中新规则（查表在代理内，
     /// 不经 Chrome DNS 缓存——这正是改用代理替代启动期 resolver 规则注入的原因）。
     /// 两个假上游绑不同回环 IP（127.0.0.1 / ::1），规则 v1/v2 把同一 host 指向不同 IP：
     /// 以「连到谁」验证规则替换，不依赖未命中时的系统 DNS 行为
     #[tokio::test]
-    async fn update_rules_applies_to_new_connections_immediately() {
+    async fn update_hosts_applies_to_new_connections_immediately() {
         let (a_port, a) = upstream_echo_on("127.0.0.1").await;
         let (b_port, b) = upstream_echo_on("::1").await;
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
         proxy
-            .start("ins_d", port, rules("api.test", "127.0.0.1"))
+            .start("ins_d", port, rules("api.test", "127.0.0.1").into())
             .await
             .unwrap();
-        assert!(!proxy.update_rules("ins_none", &HostRules::default()), "无代理 → false");
+        assert!(!proxy.update_hosts("ins_none", &HostRules::default()), "无代理 → false");
 
         // v1：api.test → 127.0.0.1
         assert!(connect_through(port, "api.test", a_port, b"v1\n").await, "v1 规则下 CONNECT 走通");
         assert!(tokio::time::timeout(Duration::from_secs(2), a).await.unwrap().unwrap().contains("v1"));
 
         // 整表替换为 v2：api.test → ::1。已建立的旧连接不受影响（无），新连接走新表
-        assert!(proxy.update_rules("ins_d", &rules("api.test", "::1")));
+        assert!(proxy.update_hosts("ins_d", &rules("api.test", "::1")));
         assert!(connect_through(port, "api.test", b_port, b"v2\n").await, "v2 规则下 CONNECT 走通");
         assert!(
             tokio::time::timeout(Duration::from_secs(2), b).await.unwrap().unwrap().contains("v2"),
@@ -1241,13 +1372,13 @@ mod tests {
     async fn shutdown_is_idempotent_and_clears_registry() {
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_e", port, HostRules::default()).await.unwrap();
+        proxy.start("ins_e", port, HostRules::default().into()).await.unwrap();
         assert!(proxy.is_running("ins_e"));
         proxy.shutdown("ins_e").await;
         proxy.shutdown("ins_e").await;
         assert!(!proxy.is_running("ins_e"));
         assert_eq!(proxy.port_of("ins_e"), None);
-        assert!(!proxy.update_rules("ins_e", &HostRules::default()));
+        assert!(!proxy.update_hosts("ins_e", &HostRules::default()));
         // 端口随 listener 释放：停代理后可重新分配
         assert!(port_allocator::is_free(port).await, "listener 应已释放");
     }
@@ -1258,7 +1389,7 @@ mod tests {
         let holder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = holder.local_addr().unwrap().port();
         let proxy = ProxyRegistry::new();
-        let err = proxy.start("ins_f", port, HostRules::default()).await.unwrap_err();
+        let err = proxy.start("ins_f", port, HostRules::default().into()).await.unwrap_err();
         assert_eq!(err.code(), "PROXY_PORT_UNAVAILABLE");
         assert_eq!(err.status(), 500);
         assert!(!proxy.is_running("ins_f"), "失败不登记");
@@ -1276,8 +1407,8 @@ mod tests {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             l.local_addr().unwrap().port()
         };
-        proxy.start("ins_g", p1, HostRules::default()).await.unwrap();
-        proxy.start("ins_g", p2, HostRules::default()).await.unwrap();
+        proxy.start("ins_g", p1, HostRules::default().into()).await.unwrap();
+        proxy.start("ins_g", p2, HostRules::default().into()).await.unwrap();
         assert_eq!(proxy.port_of("ins_g"), Some(p1), "重复 start 保持首代端口");
         assert!(
             port_allocator::is_free(p2).await,
@@ -1290,25 +1421,25 @@ mod tests {
     /// 衔接时，start 可能先于 shutdown 的注册表移除执行；若此分支只 return Ok 不换规则，
     /// 新 Chrome 进程会一直吃崩溃前的旧 hosts（F-B-06）
     #[tokio::test]
-    async fn duplicate_start_same_port_replaces_rules() {
+    async fn duplicate_start_same_port_replaces_policy() {
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
         let mut rules_a = std::collections::BTreeMap::new();
         rules_a.insert("api.test".to_string(), "192.0.2.1".to_string());
         proxy
-            .start("ins_r", port, HostRules::from_map(rules_a))
+            .start("ins_r", port, HostRules::from_map(rules_a).into())
             .await
             .unwrap();
         let mut rules_b = std::collections::BTreeMap::new();
         rules_b.insert("api.test".to_string(), "192.0.2.2".to_string());
         proxy
-            .start("ins_r", port, HostRules::from_map(rules_b))
+            .start("ins_r", port, HostRules::from_map(rules_b).into())
             .await
             .unwrap();
         assert_eq!(proxy.port_of("ins_r"), Some(port), "同端口重复 start 不换端口");
         let handle = proxy.handle("ins_r").expect("代理仍在注册表");
         assert_eq!(
-            handle.rules.read().unwrap().lookup("api.test"),
+            handle.policy.read().unwrap().hosts.lookup("api.test"),
             Some("192.0.2.2"),
             "重复 start 后规则表是本次传入的"
         );
@@ -1339,7 +1470,7 @@ mod tests {
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
         proxy
-            .start("ins_stats", port, rules("api.test", "127.0.0.1"))
+            .start("ins_stats", port, rules("api.test", "127.0.0.1").into())
             .await
             .unwrap();
         assert!(connect_through(port, "api.test", up_port, b"ping\n").await);
@@ -1385,7 +1516,7 @@ mod tests {
         let (up_port, up) = upstream_echo().await;
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
-        proxy.start("ins_direct", port, HostRules::default()).await.unwrap();
+        proxy.start("ins_direct", port, HostRules::default().into()).await.unwrap();
         assert!(connect_through(port, "127.0.0.1", up_port, b"hello\n").await);
         let _ = up.await.unwrap();
         let v = wait_logs(&proxy, "ins_direct", 1).await;
@@ -1408,7 +1539,7 @@ mod tests {
             .set_upstream(parse_upstream(&format!("http://127.0.0.1:{px_port}")).unwrap())
             .unwrap();
         let port = free_port().await;
-        proxy.start("ins_up", port, HostRules::default()).await.unwrap();
+        proxy.start("ins_up", port, HostRules::default().into()).await.unwrap();
         assert!(connect_through(port, "127.0.0.1", up_port, b"via\n").await);
         let v = wait_logs(&proxy, "ins_up", 1).await;
         let log = &v.logs[0];
@@ -1424,7 +1555,7 @@ mod tests {
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
         proxy
-            .start("ins_err", port, rules("dead.test", "127.0.0.1"))
+            .start("ins_err", port, rules("dead.test", "127.0.0.1").into())
             .await
             .unwrap();
         let dead_port = free_port().await;
@@ -1458,7 +1589,7 @@ mod tests {
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
         proxy
-            .start("ins_http", port, rules("web.test", "127.0.0.1"))
+            .start("ins_http", port, rules("web.test", "127.0.0.1").into())
             .await
             .unwrap();
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -1503,7 +1634,7 @@ mod tests {
         let (up_port, up) = upstream_echo().await;
         let port = free_port().await;
         proxy
-            .start("ins_file", port, rules("api.test", "127.0.0.1"))
+            .start("ins_file", port, rules("api.test", "127.0.0.1").into())
             .await
             .unwrap();
         assert!(connect_through(port, "api.test", up_port, b"x\n").await);
@@ -1522,7 +1653,7 @@ mod tests {
         let (up_port2, up2) = upstream_echo().await;
         let port2 = free_port().await;
         proxy
-            .start("ins_file", port2, rules("api.test", "127.0.0.1"))
+            .start("ins_file", port2, rules("api.test", "127.0.0.1").into())
             .await
             .unwrap();
         assert!(connect_through(port2, "api.test", up_port2, b"y\n").await);
@@ -1621,7 +1752,7 @@ mod tests {
         let (up_port, up) = upstream_echo().await;
         let port = free_port().await;
         proxy
-            .start("ins_off2", port, rules("api.test", "127.0.0.1"))
+            .start("ins_off2", port, rules("api.test", "127.0.0.1").into())
             .await
             .unwrap();
         assert!(connect_through(port, "api.test", up_port, b"z\n").await);
@@ -1647,7 +1778,7 @@ mod tests {
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
         proxy
-            .start("ins_kind", port, HostRules::from_map(std::collections::BTreeMap::new()))
+            .start("ins_kind", port, HostRules::from_map(std::collections::BTreeMap::new()).into())
             .await
             .unwrap();
         let handle = proxy.handle("ins_kind").unwrap();
@@ -1720,5 +1851,333 @@ mod tests {
         assert!(!v.meta.persisted);
         // 清不存在的日志也成功（幂等）
         proxy.clear_logs("ghost").await.unwrap();
+    }
+
+    // ---------------- 代理套组：localMap / remoteMap / 实例级上游 / 优先级 ----------------
+
+    use crate::domain::proxy_rules::{LocalMapRule, RemoteMapRule};
+
+    fn local_rule(host: &str, path: &str, dir: &std::path::Path) -> LocalMapRule {
+        LocalMapRule {
+            id: "lm_t".into(),
+            enabled: true,
+            protocol: String::new(),
+            host: host.into(),
+            path: path.into(),
+            local_dir: dir.to_string_lossy().to_string(),
+            case_sensitive: true,
+        }
+    }
+
+    /// 目标端口拼进 `target_host`（`host:port`）——remoteMap 的目标就是 URL 的 authority
+    fn remote_rule(host: &str, path: &str, target_host: &str, target_path: &str) -> RemoteMapRule {
+        RemoteMapRule {
+            id: "rm_t".into(),
+            enabled: true,
+            protocol: String::new(),
+            host: host.into(),
+            path: path.into(),
+            target_protocol: "http".into(),
+            target_host: target_host.into(),
+            target_path: target_path.into(),
+            case_sensitive: true,
+        }
+    }
+
+    /// 经代理发一条明文 GET，读到对端关闭为止，返回原始响应字节
+    async fn http_get(proxy_port: u16, target: &str, host: &str) -> String {
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c.write_all(format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).await.unwrap();
+        read_until_closed(&mut c).await
+    }
+
+    /// 本地 HTTP 回显服务：记录收到的请求头原文，回显 path 到响应体
+    async fn http_echo() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    seen.lock().unwrap().push(req.clone());
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let body = format!("echo {path}");
+                    let _ = sock
+                        .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                        .await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// 等日志环里出现指定 kind 的条目（请求处理与日志写入异步，给 2s 窗口）
+    async fn wait_kind(proxy: &ProxyRegistry, ins: &str, kind: ProxyKind) -> ProxyLogEntry {
+        for _ in 0..100 {
+            let logs = proxy.instance_stats_filtered(ins, 50, None).logs;
+            if let Some(e) = logs.iter().rev().find(|e| e.kind == kind) {
+                return e.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("未等到 kind={:?} 的日志: {:?}", kind, proxy.instance_stats_filtered(ins, 50, None).logs);
+    }
+
+    /// localMap 明文命中：200 + 按扩展名 Content-Type + 文件字节 + 披露头；嵌套 index.html；
+    /// HEAD 只发头；未命中 → 404 固定文案；穿越 → 404 + rejected；非 GET/HEAD → 405
+    #[tokio::test]
+    async fn local_map_serves_files_with_mime_and_404_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("dist");
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("app/index.html"), b"<h1>LOCAL-MAP-OK</h1>").unwrap();
+        std::fs::write(root.join("app/app.js"), b"console.log(1)".to_vec()).unwrap();
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        let mut cfg = InstanceProxyConfig::default();
+        cfg.local_maps = vec![local_rule("example.com", "/*", &root)];
+        proxy.start("ins_lm", port, cfg).await.unwrap();
+
+        let resp = http_get(port, "http://example.com/app/index.html", "example.com").await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.contains("Content-Type: text/html; charset=utf-8"), "{resp}");
+        assert!(resp.contains("X-Chrome-Host-Local-Map: 1"), "{resp}");
+        assert!(resp.contains("Cache-Control: no-store"), "{resp}");
+        assert!(resp.ends_with("<h1>LOCAL-MAP-OK</h1>"), "{resp}");
+        // 嵌套目录 → index.html；JS 扩展名 MIME
+        let resp = http_get(port, "http://example.com/app/", "example.com").await;
+        assert!(resp.ends_with("<h1>LOCAL-MAP-OK</h1>"), "目录取 index.html: {resp}");
+        let resp = http_get(port, "http://example.com/app/app.js", "example.com").await;
+        assert!(resp.contains("Content-Type: text/javascript; charset=utf-8"), "{resp}");
+        // HEAD 只发头
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"HEAD http://example.com/app/index.html HTTP/1.1\r\nHost: example.com\r\n\r\n").await.unwrap();
+        let resp = read_until_closed(&mut c).await;
+        assert!(resp.starts_with("HTTP/1.1 200") && !resp.contains("LOCAL-MAP-OK"), "HEAD 无体: {resp}");
+        // 未命中文件 → 404 固定文案
+        let resp = http_get(port, "http://example.com/app/missing.js", "example.com").await;
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"), "{resp}");
+        assert!(resp.ends_with(crate::domain::proxy_rules::LOCAL_MAP_NOT_FOUND_BODY), "{resp}");
+        // 穿越被拒 → 404（不泄露存在性）
+        let resp = http_get(port, "http://example.com/app/..%2F..%2Fetc%2Fpasswd", "example.com").await;
+        assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+        // 非 GET/HEAD → 405
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"POST http://example.com/app/index.html HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        let resp = read_until_closed(&mut c).await;
+        assert!(resp.starts_with("HTTP/1.1 405"), "{resp}");
+        // 归因日志 kind=local-map，status 200/404/405 都记；200 那条的 upstream 是相对路径
+        wait_kind(&proxy, "ins_lm", ProxyKind::LocalMap).await;
+        let logs = proxy.instance_stats_filtered("ins_lm", 50, None).logs;
+        let ok = logs.iter().find(|e| e.kind == ProxyKind::LocalMap && e.status == Some(200) && e.url.ends_with("/app/index.html")).expect("200 local-map 条目");
+        assert_eq!(ok.host, "example.com");
+        assert_eq!(ok.upstream, "app/index.html", "upstream 记相对路径不落绝对路径: {}", ok.upstream);
+        assert!(logs.iter().any(|e| e.kind == ProxyKind::LocalMap && e.status == Some(405)), "405 也记 local-map");
+        let stats = proxy.instance_stats_filtered("ins_lm", 50, Some(&[ProxyKind::LocalMap]));
+        assert!(stats.logs.iter().all(|e| e.kind == ProxyKind::LocalMap));
+        assert!(stats.logs.iter().any(|e| e.status == Some(404)));
+        assert!(stats.logs.iter().any(|e| e.upstream == "rejected"), "穿越被拒记 rejected");
+        proxy.shutdown("ins_lm").await;
+    }
+
+    /// remoteMap 明文改写：Host 头换成目标 authority、path+query 保留、响应来自目标；
+    /// hosts 优先于 remoteMap；改写后的目标 host 仍查 hosts
+    #[tokio::test]
+    async fn remote_map_rewrites_host_and_path_keeping_query() {
+        let (echo_port, seen) = http_echo().await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        let mut cfg = InstanceProxyConfig::default();
+        cfg.remote_maps = vec![remote_rule("example.com", "/*", &format!("127.0.0.1:{echo_port}"), "/mirror/*")];
+        proxy.start("ins_rm", port, cfg).await.unwrap();
+
+        let resp = http_get(port, "http://example.com/v1/ping?x=1", "example.com").await;
+        assert!(resp.contains("echo /mirror/v1/ping"), "余量替换到 targetPath 的 * 处: {resp}");
+        let req = seen.lock().unwrap()[0].clone();
+        assert!(req.starts_with("GET /mirror/v1/ping?x=1 HTTP/1.1\r\n"), "origin-form + 保留 query: {req}");
+        assert!(req.contains(&format!("Host: 127.0.0.1:{echo_port}\r\n")), "Host 头换成目标 authority: {req}");
+        assert!(req.contains("Connection: close") && !req.contains("Proxy-Connection"), "{req}");
+        let hit = wait_kind(&proxy, "ins_rm", ProxyKind::RemoteMap).await;
+        assert_eq!(hit.status, Some(200));
+        assert_eq!(hit.url, "http://example.com/v1/ping", "日志归因仍用原 URL（去 query）");
+
+        // hosts 优先于 remoteMap：example.com 映射到 echo → 不改写，直接打到映射 IP（path 原样）
+        seen.lock().unwrap().clear();
+        let mut hosts = HostRules::default();
+        hosts.merge_from(HostRules::from_map(std::collections::BTreeMap::from([(
+            "example.com".to_string(),
+            "127.0.0.1".to_string(),
+        )])));
+        assert!(proxy.update_hosts("ins_rm", &hosts));
+        // hosts 只换 IP 不换端口：URL 带上 echo 端口才能打通
+        let resp = http_get(port, &format!("http://example.com:{echo_port}/v1/ping?x=1"), &format!("example.com:{echo_port}")).await;
+        assert!(resp.contains("echo /v1/ping"), "命中 hosts 不经 remoteMap: {resp}");
+        let hit = wait_kind(&proxy, "ins_rm", ProxyKind::Hosts).await;
+        assert_eq!(hit.url, format!("http://example.com:{echo_port}/v1/ping"));
+        // 清空 hosts → 又回到 remoteMap（URL 不带端口 → 不命中 hosts 查表？host 查表只看 host 名，端口无关；
+        // 这里 hosts 已清空，所以一定走 remoteMap）
+        assert!(proxy.update_hosts("ins_rm", &HostRules::default()));
+        let resp = http_get(port, "http://example.com/v1/ping", "example.com").await;
+        assert!(resp.contains("echo /mirror/v1/ping"), "{resp}");
+
+        // 改写后的目标 host 仍查 hosts：target.test 映射到 127.0.0.1 → 打到 echo 端口所在 IP
+        proxy.shutdown("ins_rm").await;
+        let port3 = free_port().await;
+        let mut cfg3 = InstanceProxyConfig::default();
+        cfg3.hosts = HostRules::from_map(std::collections::BTreeMap::from([("target.test".to_string(), "127.0.0.1".to_string())]));
+        cfg3.remote_maps = vec![remote_rule("src.test", "/*", &format!("target.test:{echo_port}"), "/t/*")];
+        proxy.start("ins_rm3", port3, cfg3).await.unwrap();
+        let resp = http_get(port3, "http://src.test/x", "src.test").await;
+        assert!(resp.contains("echo /t/x"), "目标 host 命中 hosts → 打到映射 IP: {resp}");
+        let hit = wait_kind(&proxy, "ins_rm3", ProxyKind::Hosts).await;
+        assert_eq!(hit.kind, ProxyKind::Hosts, "remoteMap 目标命中 hosts 时归因为 hosts");
+        proxy.shutdown("ins_rm3").await;
+    }
+
+    /// hosts 优先于 localMap；清空 hosts 后同一请求变 localMap（kind 从 hosts 变 local-map）
+    #[tokio::test]
+    async fn hosts_wins_over_local_map_until_hosts_cleared() {
+        let (echo_port, _seen) = http_echo().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), b"<h1>LOCAL</h1>").unwrap();
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        let mut cfg = InstanceProxyConfig::default();
+        cfg.hosts = HostRules::from_map(std::collections::BTreeMap::from([("example.com".to_string(), "127.0.0.1".to_string())]));
+        cfg.local_maps = vec![local_rule("example.com", "/*", dir.path())];
+        proxy.start("ins_prio", port, cfg).await.unwrap();
+        // 端口随请求 URL 走（hosts 只换 IP 不换端口）：指向 echo 服务
+        let target = format!("http://example.com:{echo_port}/index.html");
+
+        let resp = http_get(port, &target, "example.com").await;
+        assert!(resp.contains("echo /index.html"), "hosts 优先: {resp}");
+        assert!(!resp.contains("<h1>LOCAL</h1>"));
+        wait_kind(&proxy, "ins_prio", ProxyKind::Hosts).await;
+
+        assert!(proxy.update_hosts("ins_prio", &HostRules::default()));
+        let resp = http_get(port, &target, &format!("example.com:{echo_port}")).await;
+        assert!(resp.ends_with("<h1>LOCAL</h1>"), "清空 hosts 后落到 localMap: {resp}");
+        wait_kind(&proxy, "ins_prio", ProxyKind::LocalMap).await;
+        proxy.shutdown("ins_prio").await;
+    }
+
+    /// 最长前缀优先：/app/v2/* 比 /app/* 具体，乱序给出也命中 v2
+    #[tokio::test]
+    async fn longest_prefix_wins_across_local_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("x.js"), b"from-app").unwrap();
+        std::fs::write(b.join("x.js"), b"from-v2").unwrap();
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        let mut cfg = InstanceProxyConfig::default();
+        cfg.local_maps = vec![
+            local_rule("example.com", "/app/*", &a),
+            local_rule("example.com", "/app/v2/*", &b),
+        ];
+        // 模拟服务层的编译：按最长前缀排序
+        cfg.local_maps = crate::domain::proxy_rules::sort_local_maps(cfg.local_maps);
+        proxy.start("ins_lp", port, cfg).await.unwrap();
+        let resp = http_get(port, "http://example.com/app/v2/x.js", "example.com").await;
+        assert!(resp.ends_with("from-v2"), "{resp}");
+        let resp = http_get(port, "http://example.com/app/x.js", "example.com").await;
+        assert!(resp.ends_with("from-app"), "{resp}");
+        proxy.shutdown("ins_lp").await;
+    }
+
+    /// 清空即时生效：update_maps(&[]) 后同一端口的新连接不再由 localMap 响应
+    #[tokio::test]
+    async fn update_maps_clears_rules_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.js"), b"local").unwrap();
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        let mut cfg = InstanceProxyConfig::default();
+        cfg.local_maps = vec![local_rule("example.com", "/*", dir.path())];
+        proxy.start("ins_clr", port, cfg).await.unwrap();
+        let resp = http_get(port, "http://example.com/x.js", "example.com").await;
+        assert!(resp.ends_with("local"), "{resp}");
+        assert!(proxy.update_maps("ins_clr", &[], &[]));
+        // 直连一个不存在的域名：解析失败 → 502；关键是响应不再是本地文件
+        let resp = http_get(port, "http://does-not-exist.invalid/x.js", "does-not-exist.invalid").await;
+        assert!(resp.starts_with("HTTP/1.1 502"), "规则已撤除、直连解析失败: {resp}");
+        assert!(!resp.contains("X-Chrome-Host-Local-Map"), "不再带 localMap 披露头: {resp}");
+        wait_kind(&proxy, "ins_clr", ProxyKind::Error).await;
+        proxy.shutdown("ins_clr").await;
+    }
+
+    /// 实例级上游覆盖全局：全局 None 时未命中流量走实例上游；update_instance_upstream(None) 回直连；
+    /// 回环端口撞任一代理端口 → UPSTREAM_PROXY_INVALID
+    #[tokio::test]
+    async fn instance_upstream_overrides_global_and_validates_loopback() {
+        // 假 http 上游（absolute-form 直连上游）
+        let (up_port, seen) = upstream_echo_multi().await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        let up = super::super::parse_upstream(&format!("http://127.0.0.1:{up_port}")).unwrap();
+        let mut cfg = InstanceProxyConfig::default();
+        cfg.upstream = up.clone();
+        proxy.start("ins_up", port, cfg).await.unwrap();
+
+        let resp = http_get(port, "http://unmatched.test/p", "unmatched.test").await;
+        assert!(resp.contains("pong"), "经实例级上游: {resp}");
+        assert!(seen.lock().unwrap()[0].starts_with("GET http://unmatched.test/p HTTP/1.1"), "经 http 上游保持 absolute-form");
+        wait_kind(&proxy, "ins_up", ProxyKind::Upstream).await;
+
+        // 回交全局（None）→ 直连 unmatched.test（解析失败 → 502）
+        assert!(proxy.update_instance_upstream("ins_up", None).unwrap());
+        let resp = http_get(port, "http://unmatched.test/p", "unmatched.test").await;
+        assert!(resp.starts_with("HTTP/1.1 502"), "无上游直连解析失败: {resp}");
+
+        // 回环上游指向自己端口 → 400
+        let self_up = super::super::parse_upstream(&format!("http://127.0.0.1:{port}")).unwrap().unwrap();
+        let err = proxy.update_instance_upstream("ins_up", Some(self_up)).unwrap_err();
+        assert_eq!(err.code(), "UPSTREAM_PROXY_INVALID");
+        // reserved_ports 含全局与实例级
+        proxy.set_upstream(super::super::parse_upstream("http://127.0.0.1:1").unwrap()).unwrap();
+        let inst_up = super::super::parse_upstream(&format!("http://127.0.0.1:{up_port}")).unwrap().unwrap();
+        proxy.update_instance_upstream("ins_up", Some(inst_up)).unwrap();
+        let ports = proxy.reserved_ports();
+        assert!(ports.contains(&1) && ports.contains(&up_port), "全局 + 实例级: {ports:?}");
+        proxy.shutdown("ins_up").await;
+    }
+
+    /// 字段级热替换互不覆盖：update_hosts 不清 maps，update_maps 不清 hosts 与 upstream
+    #[tokio::test]
+    async fn field_level_updates_do_not_clobber_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.js"), b"local").unwrap();
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        let mut cfg = InstanceProxyConfig::default();
+        cfg.local_maps = vec![local_rule("example.com", "/*", dir.path())];
+        // 实例级上游指向一个本机无人监听的端口：建连立刻被拒（不是 15s 超时）
+        let dead_port = free_port().await;
+        cfg.upstream = super::super::parse_upstream(&format!("http://127.0.0.1:{dead_port}")).unwrap();
+        proxy.start("ins_mix", port, cfg).await.unwrap();
+        // 换 hosts：maps 与 upstream 仍在
+        proxy.update_hosts("ins_mix", &HostRules::from_map(std::collections::BTreeMap::from([("h.test".to_string(), "127.0.0.1".to_string())])));
+        let resp = http_get(port, "http://example.com/x.js", "example.com").await;
+        assert!(resp.ends_with("local"), "update_hosts 不清 maps: {resp}");
+        // 换 maps：upstream 仍在（经实例上游建连被拒 → 502 而不是 localMap 响应）
+        proxy.update_maps("ins_mix", &[], &[]);
+        let resp = http_get(port, "http://example.com/x.js", "example.com").await;
+        assert!(resp.starts_with("HTTP/1.1 502") && !resp.contains("X-Chrome-Host-Local-Map"), "maps 已清、仍走实例上游: {resp}");
+        // 上游建连失败按既有口径归因 Error，upstream 字段记上游地址——它非空即证明走的还是实例级上游
+        let hit = wait_kind(&proxy, "ins_mix", ProxyKind::Error).await;
+        assert_eq!(hit.upstream, format!("http://127.0.0.1:{dead_port}"), "实例级上游仍在（update_maps 没清它）");
+        proxy.shutdown("ins_mix").await;
     }
 }

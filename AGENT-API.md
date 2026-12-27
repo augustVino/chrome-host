@@ -11,6 +11,7 @@
 - [Login Profile 登录态快照](#login-profile-登录态快照)
 - [Instances 实例](#instances-实例)
 - [Extensions 扩展](#extensions-扩展)
+- [Proxy Sets 代理套组](#proxy-sets-代理套组)
 - [Settings 应用设置](#settings-应用设置)
 - [内核（系统 Google Chrome）](#内核-系统-google-chrome)
 - [Events 事件流（SSE）](#events-事件流-sse)
@@ -239,7 +240,8 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 | `GET /api/v1/instances/{id}/console?level=&limit=&tab=` | 常驻订阅 console 环（500 条）：console API + 未捕获异常/unhandledrejection（`source: "exception"`）+ 页面日志。level 精确匹配，limit 缺省 100。响应 meta 恒带证据边界（见[证据边界契约](#证据边界契约-evidence-bounds)）；`tab` 只匹配该 target 自身，OOPIF 子 target 需不带 tab 全量查；支持 `?autoStart=true`（行为见下） |
 | `GET /api/v1/instances/{id}/network?failedOnly=&limit=&tab=` | 常驻订阅请求环（1000 条，请求完成/失败时入环，进行中不可见——meta `scope:"completed"` 声明）。failedOnly = 失败或 HTTP≥400；条目携带 `bodyState`/`bodyReason`（见[证据边界契约](#证据边界契约-evidence-bounds)）与 `remoteAddress`（`ip:port`，来自 CDP `responseReceived` 的 `remoteIPAddress`/`remotePort`，缺失为 null 不编造；HAR `response.serverIPAddress` 取其中 IP 部分）；支持 `?autoStart=true` |
 | `GET /api/v1/instances/{id}/network/{requestId}/body?offset=&limit=` | **分页读响应体**（脱敏后；UTF-16 code unit 计量）。仅 `bodyState` available/partial 可读；404 `NETWORK_BODY_NOT_FOUND` = requestId 不在环；409 `NETWORK_BODY_UNAVAILABLE` = 状态不可读（message 携带归因）；支持 `?autoStart=true` |
-| `GET /api/v1/instances/{id}/proxy/stats?limit=&kind=` | **代理归因观测**（本地 hosts 代理侧证据，与浏览器侧 console/network 互补）：响应 `{instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, persistedFailedLines, truncatedLines}}`。`kind` = `hosts`（命中 hosts 映射）/`upstream`（未命中经上游）/`direct`（未命中直连）/`error`（建连失败 + error 摘要）；`hostsHits` 仅统计命中 hosts 映射 IP 的**成功**转发；`url` 只保留 `scheme://host[:port]/path`（**去掉 `?query` 与 `#fragment`**——归因不需要 query，且 query 常携带令牌/密钥如 `cup2key`，避免红名单漏网；CONNECT 为 `https://host:port`、status=null）；`limit` 缺省 200、范围 1–1000；`kind` 可选，逗号分隔 kind 列表（`hosts,upstream,direct,error` 的子集），只返回匹配 kind 的日志（**过滤后**再取尾部 `limit`；`hostsHits` 与 `meta.persistedLines`/`dropped` 仍反映全局账本，不伪造成过滤后的数字）；未知 kind → 400 `INVALID_REQUEST`。日志环容量 2000（溢出累计 `meta.dropped`），落盘 JSONL `logs/proxy/<id>.jsonl` 每行一条、超 10000 行裁剪最旧（`truncatedLines` 披露）；落盘失败的行累计 `persistedFailedLines`（非零 = 文件比内存环缺行、落盘证据不完整；`persistedLines` 只计成功写入的行；清日志归零；代理未运行时的回读路径拿不到进程内计数，恒为 0；`persisted` 仍只表示是否配置了落盘，不随失败变化）。实例存在但代理未运行 → `running:false` + 从落盘 JSONL 回读尾部（`hostsHits` 为空、`dropped:0`、`persistedLines`=文件总行数、`logs` 时间正序并跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 `INSTANCE_NOT_FOUND`；实例删除时日志文件一并清理 |
+| `PATCH /api/v1/instances/{id}` | **部分更新实例**（当前仅 `proxySetId`）。body `{"proxySetId": "ps_…" \| null}`：绑定代理套组 / `null` 解绑。缺失字段、空串、非字符串 → 400 `INVALID_REQUEST`（空串被拒而非归一成 null：两种写法表达同一意图会掩盖拼写错误）；未知字段忽略；套组不存在 → 404 `PROXY_SET_NOT_FOUND`；实例不存在 → 404 `INSTANCE_NOT_FOUND`。带代理的运行中实例**立即热更新**（代理层 maps + 套组级上游：新连接生效，已在传输中的连接不重连）；**运行中但未经代理的实例**（启动时无 hosts 且未绑定套组，Chrome 不带 `--proxy-server`）热推无处可推，`restart` 后才生效；未运行实例只落库、下次 `start` 生效。响应 `{ instance, proxySetApplied }`：`instance` = 更新后的完整 `Instance`（含 `proxySetId`）；`proxySetApplied` 三态披露本次是否真的生效——`applied`（已热推）/ `needs-restart`（需 restart，同时记 Activity info 级 `proxy-set-needs-restart`）/ `not-running`（下次 start 生效）。**拿到 `needs-restart` 不要当作已生效**。HTTPS 的映射走页面层（后续切片），本端点对 HTTPS 当前只热更新套组级上游 |
+| `GET /api/v1/instances/{id}/proxy/stats?limit=&kind=` | **代理归因观测**（本地 hosts 代理侧证据，与浏览器侧 console/network 互补）：响应 `{instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, persistedFailedLines, truncatedLines}}`。`kind` = `hosts`（命中 hosts 映射）/`local-map`（命中代理套组本地目录映射，由本机文件响应；`upstream` 字段记相对路径、未命中记 `miss`、被拒记 `rejected`、方法不允许记 `method-not-allowed`、超限记 `too-large`）/`remote-map`（命中套组远程 URL 改写，按改写后目标转发；`url` 仍记来源 URL）/`upstream`（未命中经上游）/`direct`（未命中直连）/`error`（建连失败 + error 摘要）；`hostsHits` 仅统计命中 hosts 映射 IP 的**成功**转发；`url` 只保留 `scheme://host[:port]/path`（**去掉 `?query` 与 `#fragment`**——归因不需要 query，且 query 常携带令牌/密钥如 `cup2key`，避免红名单漏网；CONNECT 为 `https://host:port`、status=null）；`limit` 缺省 200、范围 1–1000；`kind` 可选，逗号分隔 kind 列表（`hosts,local-map,remote-map,upstream,direct,error` 的子集），只返回匹配 kind 的日志（**过滤后**再取尾部 `limit`；`hostsHits` 与 `meta.persistedLines`/`dropped` 仍反映全局账本，不伪造成过滤后的数字）；未知 kind → 400 `INVALID_REQUEST`。日志环容量 2000（溢出累计 `meta.dropped`），落盘 JSONL `logs/proxy/<id>.jsonl` 每行一条、超 10000 行裁剪最旧（`truncatedLines` 披露）；落盘失败的行累计 `persistedFailedLines`（非零 = 文件比内存环缺行、落盘证据不完整；`persistedLines` 只计成功写入的行；清日志归零；代理未运行时的回读路径拿不到进程内计数，恒为 0；`persisted` 仍只表示是否配置了落盘，不随失败变化）。实例存在但代理未运行 → `running:false` + 从落盘 JSONL 回读尾部（`hostsHits` 为空、`dropped:0`、`persistedLines`=文件总行数、`logs` 时间正序并跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 `INSTANCE_NOT_FOUND`；实例删除时日志文件一并清理 |
 | `POST /api/v1/instances/{id}/proxy/logs/clear` | 清空实例代理归因日志（内存环 + 落盘文件，计数归零），返回 `{ "ok": true }`；实例不存在 → 404 `INSTANCE_NOT_FOUND` |
 | `GET /api/v1/instances/{id}/metrics?tab=` | **绘制/导航里程碑水位**（`FirstContentfulPaint` / `LargestContentfulPaint` / `DomContentLoadedEventEnd` / `LoadEventEnd`，整数 ms，相对导航起点），按标签页分组 `tabs[]`（每项 `targetId/targetUrl/metrics`，attach 序，仅 page 目标）；多页面全部返回，`?tab=` 只看指定页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；已停止/错误 → 409；支持 `?autoStart=true` |
 | `GET /api/v1/instances/{id}/screenshot` | 当前页面 png 截图（base64，复用常驻连接）。已停止/错误/连接未就绪/无 http 页/超时（5s，页面可能处于后台未渲染）→ 409；支持 `?autoStart=true` |
@@ -633,6 +635,54 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 
 配置形状由扩展自身定义（声明 `configFile` 的物化型扩展把 body 原样写入其 config 文件）；非法 JSON / 非对象 / >64KB（至 64KB+1 字节）→ `400 EXTENSION_CONFIG_INVALID`；超过 64KB+1 字节由 HTTP 层 413 拒绝（非统一 ErrorBody，CLI 报 Protocol → exit 1）。
 
+## Proxy Sets 代理套组
+
+套组 = 一组「本地目录映射（localMap）/ 远程 URL 改写（remoteMap）/ 套组级上游」规则，**按实例绑定**
+（`Instance.proxySetId`，一个实例至多一个套组），保存即对绑定的运行中实例热更新。REST / MCP / CLI / GUI 同源。
+
+**求值顺序（对外契约）**：`hosts 命中 > localMap > remoteMap > 套组 upstream > 全局 Settings.upstreamProxy > 直连`。
+hosts 永远优先于映射；remoteMap 改写后的目标 host 仍会查 hosts，但不再匹配 map（防环）。
+
+**规则语义**（服务端落库前规范化，两类都兼容 `{match, targetDir}` / `{match, target}`（含 `$1`）glob 形态输入，落库一律规范成结构化）：
+- `path` 尾部 `*` = 前缀通配（捕获余量），否则精确匹配；空 = `/*`；不以 `/` 开头补 `/`；远程映射的来源 `/` ≡ `/*`
+- **最长前缀优先**（与数组顺序无关；等长保数组序；精确路径比同前缀通配更具体）
+- `host` 精确匹配（不支持通配，含 `*` → 400）；`protocol` 空串 = http/https 都匹配；`caseSensitive` 缺省 `true`（host 比较恒不区分大小写，只放宽 path）
+- localMap：余量 `%XX` 解码 → 拒 `..` / `.` / `\` / NUL 组件 → `canonicalize` 后必须仍在 `localDir` 内（符号链接逃逸防线）→ 目录取 `index.html`；`localDir` 须 app 主机**绝对路径**，可为单文件（此时余量必须为空）；单文件 ≤ 64 MiB
+- remoteMap：保留请求 query、丢 fragment；`targetPath` 尾 `*` 处替换余量；来源通配但 `targetPath` 不以 `*` 结尾 → 目录拼接；`targetProtocol` 空 → `https`
+- `upstream`：`{enabled?, scheme: http|socks5, host, port?}` 或 `"scheme://host[:port]"`；缺 port 按 80/1080；启用时覆盖全局（命中 hosts 的流量仍直连不经上游）；`enabled:false` / `null` = 跟随全局
+
+**当前边界（诚实披露）**：localMap / remoteMap **只对明文 HTTP 生效**——HTTPS 走 CONNECT 隧道，代理看不到 path；
+套组级 upstream 对 HTTP 与 HTTPS 都生效。service worker / WebSocket 不经映射。清空套组（解绑）= 新连接即时回到
+hosts + 全局上游；已在传输中的连接不重连。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET /api/v1/proxy-sets` | 套组列表（数组直接返回，与 `/instances` 同风格）。元素 `{id, name, localMaps[], remoteMaps[], upstream, createdAt, updatedAt}`，规则以**规范形态**回显（含 `enabled:false` 的条目，供 GUI 重新启用） |
+| `PUT /api/v1/proxy-sets` | 新建（`id` 缺 → `201`）或**整组替换**（`id` 有 → `200`；未给的字段 = 清空，没有「只改一类」的局部语义）。body `{id?, name, localMaps?, remoteMaps?, upstream?}`。响应 `{set, appliedTo, needsRestart}`，`appliedTo` = 实际热更新成功的运行中实例 id（未运行的不在内）；`needsRestart` = 运行中但未经代理的实例 id（启动时无 hosts 且未绑定套组，Chrome 不带 `--proxy-server`，restart 后才生效），两者互斥。错误：规则非法 → 400 `INVALID_REQUEST`（message 列字段路径如 `localMaps[0]`）；`upstream` 非法 → 400 `UPSTREAM_PROXY_INVALID`；同名 → 409 `PROXY_SET_NAME_CONFLICT`；带 id 但不存在 → 404 `PROXY_SET_NOT_FOUND` |
+| `DELETE /api/v1/proxy-sets/{id}` | 删除。仍被实例绑定 → 409 `PROXY_SET_IN_USE`（message 列出实例 id，最多 5 个 + 剩余计数；先在各实例 `PATCH proxySetId: null` 解绑）。不存在 → 404 `PROXY_SET_NOT_FOUND`。返回 `{deleted: true, id}` |
+
+`Instance` 增加 `proxySetId: string | null`（`null` = 未绑定）。
+
+```json
+// PUT /api/v1/proxy-sets
+{
+  "name": "离线包 + CDN",
+  "localMaps": [{ "protocol": "http", "host": "example.com", "path": "/app/*", "localDir": "/abs/dist", "caseSensitive": true }],
+  "remoteMaps": [{ "protocol": "https", "host": "api.example.com", "path": "/v1/*", "targetProtocol": "https", "targetHost": "staging.example.com", "targetPath": "/v1/*" }],
+  "upstream": { "enabled": true, "scheme": "http", "host": "127.0.0.1", "port": 8899 }
+}
+// → 201 { "set": { "id": "ps_…", … }, "appliedTo": ["ins_a"], "needsRestart": ["ins_b"] }
+
+// PATCH /api/v1/instances/ins_b  body { "proxySetId": "ps_…" }
+// → 200 { "instance": { … }, "proxySetApplied": "needs-restart" }   // ins_b 运行中但未经代理 → instance restart 后生效
+```
+
+**热更新语义**：保存套组 → 对绑定该套组的运行中实例推 maps + 套组级上游（hosts 不动）；`PATCH /instances/{id}` 改绑定 →
+同一推送路径；hosts 热更新（`PATCH /environments/{id}` / `hosts/refresh`）只换 hosts、不碰 maps。三者字段级独立，互不覆盖。
+**「运行中」≠「已热更新」**：启动时环境无 hosts 且未绑定套组的实例不起代理（Chrome 不带 `--proxy-server`），对它推策略无处可推——
+`appliedTo` 不含它、进 `needsRestart`；`PATCH /instances/{id}` 则回 `proxySetApplied: "needs-restart"` 并记 Activity `proxy-set-needs-restart`。要让它吃到套组必须 `restart`。
+代理端口分配会避开全局与各实例级回环上游端口；实例级回环上游指向任一运行中代理端口（含自己）→ 400 `UPSTREAM_PROXY_INVALID`。
+
 ## Settings 应用设置
 
 | 端点 | 说明 |
@@ -785,13 +835,13 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 
 | HTTP | code | 场景 |
 |---|---|---|
-| 400 | `INVALID_REQUEST` | 请求体校验失败（含非代理端点访问 `/cdp/*`）；page 族非法 CSS/XPath 选择器（click/fill/press/hover/scroll/drag/select/check/tap 的 `Invalid selector`、wait 的 `selector 非法`——语法错误 ≠ 元素不存在，修选择器而非重 snap） |
+| 400 | `INVALID_REQUEST` | 请求体校验失败（含非代理端点访问 `/cdp/*`；含代理套组规则非法：host 通配 / `localDir` 非绝对路径 / `path` 中间 `*` / 条数超 32 / `$2` 及以上 / `proxySetId` 空串或缺失）；page 族非法 CSS/XPath 选择器（click/fill/press/hover/scroll/drag/select/check/tap 的 `Invalid selector`、wait 的 `selector 非法`——语法错误 ≠ 元素不存在，修选择器而非重 snap） |
 | 400 | `HOSTS_SOURCE_INVALID` | hosts 配置非法：`hostsSourceType` 非 local/remote、remote 源缺 url / url 非法、local 源调用 refresh（含 remote 源未配 url 时调用 refresh）；**源内容为坏 JSON 语法 / JSON 无受支持包装 / 条目数超 50,000**（本地与远程同码，创建、更新、启动、refresh 同语义） |
 | 400 | `REMOTE_ACCESS_TARGET_INVALID` | 开启远程接入时 SSH 目标缺失/非法（含空白、`-` 开头、超长；已开启时置空） |
 | 400 | `REMOTE_ACCESS_UNSUPPORTED` | 主机平台不支持远程接入隧道（Windows 主机开启 `remoteAccessEnabled=true`；隧道仅支持 macOS / Linux 主机） |
 | 400 | `EXTENSION_CONFIG_INVALID` | 扩展配置写入非法（非 configFile 扩展 / 非 JSON 对象 / >64KB） |
 | 400 | `CHROME_PATH_INVALID` | Settings `chromePath` 指向的文件不存在或是目录 |
-| 400 | `UPSTREAM_PROXY_INVALID` | Settings `upstreamProxy` 非 http/socks5、缺主机、端口 0、带路径/查询串或账号密码；回环上游指向运行中实例的代理端口（会形成回环） |
+| 400 | `UPSTREAM_PROXY_INVALID` | Settings `upstreamProxy` 或套组 `upstream` 非 http/socks5、缺主机、端口 0、带路径/查询串或账号密码；回环上游指向运行中实例的代理端口（会形成回环） |
 | 500 | `HOSTS_EMPTY` | hosts 源自身为空（local 文本无有效行 / remote 返回空 body / JSON 包装解析后 0 条有效条目）；创建、更新、启动、refresh 同码 |
 | 500 / 409 | `PROXY_PORT_UNAVAILABLE` | 实例本地代理端口 bind 失败（500）；端口与上游代理端口冲突（409）。启动预检被占用时**自动换端口**不再报错 |
 | 401 | `UNAUTHORIZED` | 17891 访问缺少/错误 Bearer token（隧道与应用均在线的信号） |
@@ -801,6 +851,9 @@ CDP_BASE=$(chrome-host instance cdp-session <ins_id> --quiet) # 交给任意 CDP
 | 404 | `ENVIRONMENT_NOT_FOUND` / `INSTANCE_NOT_FOUND` / `EXTENSION_NOT_FOUND` | 资源不存在 |
 | 409 | `ENVIRONMENT_HAS_RUNNING_INSTANCES` | 删环境前须 stop-all |
 | 409 | `INSTANCE_NAME_CONFLICT` | 创建实例时 `name` 与同环境既有实例重名（NULL 不参与唯一约束） |
+| 404 | `PROXY_SET_NOT_FOUND` | 代理套组不存在：`PUT /proxy-sets` 带 id 但不存在 / `PATCH /instances/{id}` 绑定不存在的套组 / 删除不存在的套组 |
+| 409 | `PROXY_SET_IN_USE` | `DELETE /proxy-sets/{id}` 时仍有实例绑定该套组（message 列实例 id；先解绑） |
+| 409 | `PROXY_SET_NAME_CONFLICT` | 代理套组重名（新建 / 替换改名撞已有名） |
 | 409 | `INSTANCE_ALREADY_RUNNING` | 重复 start；删除运行中实例 |
 | 409 | `INSTANCE_NOT_RUNNING` | 对停止实例 open/stop/焦点操作 |
 | 409 | `DIAGNOSTICS_UNAVAILABLE` | 诊断查询（console/network/network-body/screenshot/har/metrics）：实例已停止/错误（启动中返回空投影且 `live: false`）、常驻连接未就绪、截图超时（页面可能处于后台未渲染），或无 http(s) 页面目标 |

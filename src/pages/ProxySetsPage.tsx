@@ -1,0 +1,632 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { open } from '@tauri-apps/plugin-dialog';
+import { api, errorText } from '../api/client';
+import {
+  type LocalMapRule,
+  type ProxySetView,
+  type ProxySetUpstream,
+  type RemoteMapRule,
+} from '../api/types';
+import { useStore } from '../store';
+import { confirm } from '../components/confirm';
+import { StatusDot } from '../components/StatusDot';
+import {
+  EmptyState,
+  PageHeader,
+  Seg,
+  Switch,
+  btnGhostSm,
+  btnPrimary,
+  btnQuietDanger,
+  inputCls,
+} from '../components/ui';
+import { splitUrl, type UrlParts } from '../lib/urlParts';
+import { usePageEnter } from '../motion/hooks';
+
+/** 自动保存防抖（PUT 会对绑定的运行中实例热推，略长于输入节奏） */
+const AUTOSAVE_MS = 500;
+const MAX_MAPS = 32;
+
+/** 协议三态 ↔ 规则字段（空串 = http/https 都匹配） */
+const PROTOCOL_OPTIONS = [
+  ['', '任意'],
+  ['https', 'https'],
+  ['http', 'http'],
+] as const;
+type ProtocolKey = (typeof PROTOCOL_OPTIONS)[number][0];
+
+const Uid = () => Math.random().toString(36).slice(2, 10);
+
+function newLocalMap(): LocalMapRule {
+  return { id: `lm_${Uid()}`, enabled: true, protocol: 'http', host: '', path: '/*', localDir: '', caseSensitive: true };
+}
+
+function newRemoteMap(): RemoteMapRule {
+  return {
+    id: `rm_${Uid()}`,
+    enabled: true,
+    protocol: 'https',
+    host: '',
+    path: '/*',
+    targetProtocol: 'https',
+    targetHost: '',
+    targetPath: '/*',
+    caseSensitive: true,
+  };
+}
+
+const blankSet = (): ProxySetView => ({
+  id: '',
+  name: '',
+  localMaps: [],
+  remoteMaps: [],
+  upstream: null,
+  createdAt: 0,
+  updatedAt: 0,
+});
+
+export default function ProxySetsPage() {
+  const instancesByEnv = useStore((s) => s.instancesByEnv);
+  const envs = useStore((s) => s.envs);
+  const showToast = useStore((s) => s.showToast);
+
+  const [sets, setSets] = useState<ProxySetView[] | null>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  /** 草稿：键为套组 id（套组创建即落库，没有「未落库的草稿」形态） */
+  const [drafts, setDrafts] = useState<Record<string, ProxySetView>>({});
+  /** 最近一次成功保存的快照（JSON 串），用于 dirty 判定与保存后去抖 */
+  const savedSnap = useRef<Record<string, string>>({});
+  const [saveState, setSaveState] = useState<{ status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[]; needsRestart?: string[] }>({ status: 'idle' });
+
+  const root = useRef<HTMLDivElement>(null);
+  usePageEnter(root);
+
+  const load = useCallback(async () => {
+    try {
+      const list = await api.listProxySets();
+      setSets(list);
+      setLoadErr(null);
+      setDrafts((prev) => {
+        const next: Record<string, ProxySetView> = {};
+        for (const s of list) {
+          // 保留本地未保存的草稿（列表轮询不覆盖正在编辑的内容）
+          next[s.id] = prev[s.id] ?? s;
+        }
+        return next;
+      });
+      for (const s of list) savedSnap.current[s.id] = JSON.stringify(s);
+      setSelectedId((cur) => cur ?? list[0]?.id ?? null);
+    } catch (e) {
+      setLoadErr(errorText(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const selected = selectedId ? drafts[selectedId] ?? null : null;
+
+  /** 修改草稿；effect 按草稿变化安排防抖自动保存 */
+  const mutate = useCallback(
+    (fn: (d: ProxySetView) => void) => {
+      if (!selectedId) return;
+      setDrafts((prev) => {
+        const cur = prev[selectedId] ?? blankSet();
+        const next = { ...cur, localMaps: [...cur.localMaps], remoteMaps: [...cur.remoteMaps], upstream: cur.upstream ? { ...cur.upstream } : null };
+        fn(next);
+        return { ...prev, [selectedId]: next };
+      });
+    },
+    [selectedId],
+  );
+
+  /** 创建空套组：先落库拿到 id，再进入编辑 */
+  const create = useCallback(async () => {
+    try {
+      const r = await api.saveProxySet({ name: `新套组 ${new Date().toLocaleTimeString()}`, localMaps: [], remoteMaps: [], upstream: null });
+      setSets((prev) => [...(prev ?? []), r.set]);
+      setDrafts((prev) => ({ ...prev, [r.set.id]: r.set }));
+      savedSnap.current[r.set.id] = JSON.stringify(r.set);
+      setSelectedId(r.set.id);
+    } catch (e) {
+      showToast('err', errorText(e));
+    }
+  }, [showToast]);
+
+  const remove = useCallback(
+    async (set: ProxySetView) => {
+      // 引用预检（服务端 409 是最终防线，这里先拦住常见误操作）
+      const referrers = envs.flatMap((e) => (instancesByEnv[e.id] ?? []).filter((i) => i.proxySetId === set.id).map((i) => i.name || i.id));
+      if (referrers.length > 0) {
+        showToast('err', `「${set.name}」仍被 ${referrers.length} 个实例绑定（${referrers.slice(0, 3).join('、')}${referrers.length > 3 ? '…' : ''}），请先在实例工作台解绑`);
+        return;
+      }
+      const ok = await confirm({
+        title: '删除代理套组',
+        message: [`将删除「${set.name}」及其全部规则。`, '已绑定该套组的实例会立即回到「只走 hosts + 全局上游」。'],
+        confirmText: '删除',
+      });
+      if (!ok) return;
+      try {
+        await api.deleteProxySet(set.id);
+        setSets((prev) => (prev ?? []).filter((s) => s.id !== set.id));
+        setDrafts((prev) => {
+          const { [set.id]: _, ...rest } = prev;
+          return rest;
+        });
+        delete savedSnap.current[set.id];
+        setSelectedId((cur) => (cur === set.id ? null : cur));
+        showToast('ok', '已删除代理套组');
+      } catch (e) {
+        showToast('err', errorText(e));
+      }
+    },
+    [envs, instancesByEnv, showToast],
+  );
+
+  /** 串行保存队列：同一时刻只有一个 PUT 在途；保存成功后比对快照决定是否继续 */
+  const chain = useRef<Promise<void>>(Promise.resolve());
+
+  const flush = useCallback(
+    (id: string) => {
+      const draft = drafts[id];
+      if (!draft) return;
+      const snap = JSON.stringify(draft);
+      if (savedSnap.current[id] === snap) return;
+      chain.current = chain.current.then(async () => {
+        setSaveState({ status: 'saving' });
+        try {
+          const r = await api.saveProxySet({
+            id: draft.id,
+            name: draft.name.trim() || '未命名套组',
+            localMaps: draft.localMaps,
+            remoteMaps: draft.remoteMaps,
+            upstream: draft.upstream,
+          });
+          savedSnap.current[id] = JSON.stringify(draft);
+          setSets((prev) => (prev ?? []).map((s) => (s.id === id ? r.set : s)));
+          // 服务端规范化（补 id / 补缺省字段）后的形态作为新基线；本地草稿不回滚
+          setDrafts((prev) => ({ ...prev, [id]: { ...draft, id: r.set.id } }));
+          setSaveState({ status: 'saved', appliedTo: r.appliedTo, needsRestart: r.needsRestart });
+        } catch (e) {
+          // 失败不回滚草稿：用户改一下再触发下一次保存即可
+          setSaveState({ status: 'error', msg: errorText(e) });
+        }
+      });
+    },
+    [drafts],
+  );
+
+  /** 自动保存：草稿变化后 500ms 防抖。savedSnap 没有该 id = 套组尚未落库（理论不会发生），跳过 */
+  useEffect(() => {
+    if (!selectedId) return;
+    if (!(selectedId in savedSnap.current)) return;
+    const t = setTimeout(() => flush(selectedId), AUTOSAVE_MS);
+    return () => clearTimeout(t);
+  }, [selectedId, drafts, flush]);
+
+  /** 左栏计数文案 */
+  const countLine = (s: ProxySetView) =>
+    `本地 ${s.localMaps.filter((r) => r.enabled).length} · 远程 ${s.remoteMaps.filter((r) => r.enabled).length} · ${
+      s.upstream?.enabled ? `${s.upstream.scheme}://${s.upstream.host}${s.upstream.port ? `:${s.upstream.port}` : ''}` : '上游跟随全局'
+    }`;
+
+  return (
+    <div ref={root} className="mx-auto max-w-6xl">
+      <PageHeader
+        title="代理套组"
+        sub="本地目录映射 · 远程 URL 改写 · 套组级上游；按实例绑定，保存即热更新。优先级：hosts > 本地映射 > 远程映射 > 套组上游 > 全局上游 > 直连"
+        right={
+          <button className={`${btnPrimary} btn-lg`} onClick={() => void create()}>
+            + 新建套组
+          </button>
+        }
+      />
+
+      {loadErr && <p className="mb-3 text-xs text-coral">{loadErr}</p>}
+      {sets === null && !loadErr && <p className="text-xs text-ink-3">加载中…</p>}
+
+      {sets !== null && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[300px_1fr]">
+          {/* 左：套组列表 */}
+          <section className="gcard rv p-3">
+            {sets.length === 0 ? (
+              <EmptyState title="还没有套组" desc="点「新建套组」开始：把线上路径映射到本地目录，或把请求改写到另一台主机。" />
+            ) : (
+              <ul className="space-y-1">
+                {sets.map((s) => {
+                  const d = drafts[s.id] ?? s;
+                  const dirty = JSON.stringify(d) !== savedSnap.current[s.id];
+                  return (
+                    <li key={s.id}>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedId(s.id)}
+                        className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left transition hover:bg-ink/5 ${
+                          selectedId === s.id ? 'bg-brand/15' : ''
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-medium text-ink">{d.name || '未命名套组'}</p>
+                          <p className="truncate text-[11px] text-ink-3">{countLine(d)}</p>
+                        </div>
+                        {dirty && <span className="badge warn">未保存</span>}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
+          {/* 右：规则表单 */}
+          {selected ? (
+            <section className="gcard rv p-5">
+              <div className="flex flex-wrap items-start gap-3">
+                <div className="min-w-0 flex-1">
+                  <input
+                    className={`${inputCls} text-sm font-medium`}
+                    value={selected.name}
+                    onChange={(e) => mutate((d) => (d.name = e.target.value))}
+                    placeholder="套组名"
+                    aria-label="套组名"
+                  />
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <SaveStatus state={saveState} />
+                    <span className="text-[11px] text-ink-3">修改后 0.5s 自动保存；规则变更立即热更新到绑定的运行中实例</span>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Link to="/instances" className={btnGhostSm}>
+                    绑定实例
+                  </Link>
+                  <button className={btnQuietDanger} onClick={() => void remove(selected)}>
+                    删除套组
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-5 space-y-5">
+                <RulesCard
+                  title="本地映射"
+                  hint="线上路径 → 本机目录。路径以 * 结尾表示该路径及其子路径（选文件夹）；填具体文件则必须精确匹配（选文件）。请求 /app/ 时自动取目录下的 index.html。"
+                  addLabel="添加本地映射"
+                  onAdd={() => mutate((d) => d.localMaps.push(newLocalMap()))}
+                  canAdd={selected.localMaps.length < MAX_MAPS}
+                >
+                  {selected.localMaps.map((r, i) => (
+                    <LocalMapCard key={r.id} rule={r} onChange={(nr) => mutate((d) => (d.localMaps[i] = nr))} onRemove={() => mutate((d) => void d.localMaps.splice(i, 1))} />
+                  ))}
+                </RulesCard>
+
+                <RulesCard
+                  title="远程映射"
+                  hint="线上路径 → 另一主机的路径。来源路径 / 或留空表示整站；目标路径 * 处按请求余量替换；地址栏仍是来源网址，响应来自目标。保留请求 query。"
+                  addLabel="添加远程映射"
+                  onAdd={() => mutate((d) => d.remoteMaps.push(newRemoteMap()))}
+                  canAdd={selected.remoteMaps.length < MAX_MAPS}
+                >
+                  {selected.remoteMaps.map((r, i) => (
+                    <RemoteMapCard key={r.id} rule={r} onChange={(nr) => mutate((d) => (d.remoteMaps[i] = nr))} onRemove={() => mutate((d) => void d.remoteMaps.splice(i, 1))} />
+                  ))}
+                </RulesCard>
+
+                <UpstreamCard
+                  upstream={selected.upstream}
+                  onChange={(u) => mutate((d) => (d.upstream = u))}
+                />
+              </div>
+
+              <p className="mt-5 text-[11px] leading-4 text-ink-3">
+                当前边界：本地映射 / 远程映射只对 <b>明文 HTTP</b> 生效（HTTPS 走隧道，代理看不到路径）；套组上游对 HTTP 与 HTTPS 都生效。命中 hosts 的流量永远优先于映射、不经上游。
+              </p>
+            </section>
+          ) : (
+            <section className="gcard rv flex items-center justify-center p-8">
+              <p className="text-xs text-ink-3">{sets.length === 0 ? '先新建一个套组' : '在左侧选择一个套组'}</p>
+            </section>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[]; needsRestart?: string[] } }) {
+  if (state.status === 'saving') {
+    return (
+      <span className="flex items-center gap-1.5 text-[11px] text-ink-3">
+        <StatusDot status="starting" />
+        保存中…
+      </span>
+    );
+  }
+  if (state.status === 'error') {
+    return (
+      <span className="flex items-center gap-1.5 text-[11px] text-coral">
+        <StatusDot status="error" />
+        保存失败：{state.msg}
+      </span>
+    );
+  }
+  if (state.status === 'saved') {
+    const n = state.appliedTo?.length ?? 0;
+    // 运行中但未经代理的实例本次不生效，必须点名让用户 restart；否则会被读成「已全部热更新」
+    const m = state.needsRestart?.length ?? 0;
+    return (
+      <span className="flex items-center gap-1.5 text-[11px] text-ink-2">
+        <StatusDot status="running" />
+        已保存
+        {n > 0 ? ` · 已热更新 ${n} 个实例` : m > 0 ? '' : ' · 无运行中实例绑定，下次启动生效'}
+        {m > 0 && <span className="text-amber"> · {m} 个实例当前未经代理，restart 后生效</span>}
+      </span>
+    );
+  }
+  return <span className="text-[11px] text-ink-3">已保存</span>;
+}
+
+function RulesCard({
+  title,
+  hint,
+  addLabel,
+  onAdd,
+  canAdd,
+  children,
+}: {
+  title: string;
+  hint: string;
+  addLabel: string;
+  onAdd: () => void;
+  canAdd: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="rounded-2xl bg-surface-inset p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-medium text-ink">{title}</h2>
+        {canAdd && (
+          <button className={btnGhostSm} onClick={onAdd}>
+            + {addLabel}
+          </button>
+        )}
+      </div>
+      <p className="mt-1 text-[11px] leading-4 text-ink-3">{hint}</p>
+      <div className="mt-3 space-y-3">
+        {children}
+        {!canAdd && <p className="text-[11px] text-amber">已达上限 {MAX_MAPS} 条</p>}
+      </div>
+    </div>
+  );
+}
+
+/** 三字段输入 + 「粘贴整条 URL 自动拆」：任一字段粘贴出含 URL 形态的文本时，整侧三字段经 onApplyParts **一次**提交。
+ *  不能分三次调 onProtocol/onHost/onPath：Card 的 onChange 以渲染时闭包里的旧 rule 展开，三次调用互相覆盖，
+ *  最后一次会把前两次写入的字段冲回旧值（丢 host）。单字段输入仍走 onProtocol/onHost/onPath */
+function UrlFields({
+  protocol,
+  host,
+  path,
+  onProtocol,
+  onHost,
+  onPath,
+  onApplyParts,
+  protocolOptions,
+  idPrefix,
+}: {
+  protocol: ProtocolKey;
+  host: string;
+  path: string;
+  onProtocol: (p: ProtocolKey) => void;
+  onHost: (h: string) => void;
+  onPath: (p: string) => void;
+  onApplyParts: (p: UrlParts) => void;
+  protocolOptions: readonly (readonly [ProtocolKey, string])[];
+  idPrefix: string;
+}) {
+  const applyUrl = (raw: string): boolean => {
+    const parts = splitUrl(raw);
+    if (!parts) return false;
+    onApplyParts(parts);
+    return true;
+  };
+  const onPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const text = e.clipboardData.getData('text');
+    if (applyUrl(text)) {
+      e.preventDefault();
+    }
+  };
+  return (
+    <div className="grid grid-cols-1 gap-2 sm:grid-cols-[auto_1fr_1fr]">
+      <Seg<ProtocolKey>
+        value={protocol}
+        options={protocolOptions}
+        onChange={onProtocol}
+        className="justify-self-start"
+      />
+      <input
+        className={inputCls}
+        value={host}
+        onPaste={onPaste}
+        onChange={(e) => onHost(e.target.value)}
+        placeholder="host（如 example.com，不支持通配）"
+        aria-label={`${idPrefix}-host`}
+        spellCheck={false}
+      />
+      <input
+        className={`${inputCls} font-mono text-xs`}
+        value={path}
+        onPaste={onPaste}
+        onChange={(e) => onPath(e.target.value)}
+        placeholder="路径（如 /app/*）"
+        aria-label={`${idPrefix}-path`}
+        spellCheck={false}
+      />
+    </div>
+  );
+}
+
+function LocalMapCard({ rule, onChange, onRemove }: { rule: LocalMapRule; onChange: (r: LocalMapRule) => void; onRemove: () => void }) {
+  const set = (patch: Partial<LocalMapRule>) => onChange({ ...rule, ...patch });
+  const pickDir = async (file: boolean) => {
+    const selected = await open({ directory: !file, multiple: false, title: file ? '选择文件' : '选择本地目录' });
+    if (typeof selected === 'string') set({ localDir: selected });
+  };
+  return (
+    <div className="rounded-2xl bg-surface-card p-3">
+      <div className="flex items-center gap-2">
+        <Switch checked={rule.enabled} onClick={() => set({ enabled: !rule.enabled })} label="启用" />
+        <span className="text-xs font-medium text-ink">{rule.enabled ? '启用' : '已停用'}</span>
+        <div className="ml-auto flex items-center gap-1.5">
+          <label className="flex items-center gap-1 text-[11px] text-ink-3">
+            <input type="checkbox" className="size-3.5 accent-brand" checked={rule.caseSensitive} onChange={(e) => set({ caseSensitive: e.target.checked })} />
+            区分大小写
+          </label>
+          <button className={btnQuietDanger} onClick={onRemove}>
+            删除
+          </button>
+        </div>
+      </div>
+      <div className="mt-2">
+        <UrlFields
+          protocol={(rule.protocol ?? '') as ProtocolKey}
+          host={rule.host}
+          path={rule.path ?? ''}
+          onProtocol={(p) => set({ protocol: p })}
+          onHost={(h) => set({ host: h })}
+          onPath={(p) => set({ path: p })}
+          onApplyParts={(p) => onChange({ ...rule, protocol: p.protocol, host: p.host, path: p.path })}
+          protocolOptions={PROTOCOL_OPTIONS}
+          idPrefix="local"
+        />
+      </div>
+      <div className="mt-2 flex gap-1.5">
+        <input
+          className={`${inputCls} flex-1 font-mono text-xs`}
+          value={rule.localDir}
+          onChange={(e) => set({ localDir: e.target.value })}
+          placeholder="/absolute/path/to/dist（app 主机上的绝对路径）"
+          aria-label="localDir"
+          spellCheck={false}
+        />
+        <button className={btnGhostSm} onClick={() => void pickDir(false)}>
+          选文件夹
+        </button>
+        <button className={btnGhostSm} onClick={() => void pickDir(true)}>
+          选文件
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function RemoteMapCard({ rule, onChange, onRemove }: { rule: RemoteMapRule; onChange: (r: RemoteMapRule) => void; onRemove: () => void }) {
+  const set = (patch: Partial<RemoteMapRule>) => onChange({ ...rule, ...patch });
+  return (
+    <div className="rounded-2xl bg-surface-card p-3">
+      <div className="flex items-center gap-2">
+        <Switch checked={rule.enabled} onClick={() => set({ enabled: !rule.enabled })} label="启用" />
+        <span className="text-xs font-medium text-ink">{rule.enabled ? '启用' : '已停用'}</span>
+        <div className="ml-auto flex items-center gap-1.5">
+          <label className="flex items-center gap-1 text-[11px] text-ink-3">
+            <input type="checkbox" className="size-3.5 accent-brand" checked={rule.caseSensitive} onChange={(e) => set({ caseSensitive: e.target.checked })} />
+            区分大小写
+          </label>
+          <button className={btnQuietDanger} onClick={onRemove}>
+            删除
+          </button>
+        </div>
+      </div>
+      <p className="mt-2 text-[11px] font-medium text-ink-3">来源</p>
+      <div className="mt-1">
+        <UrlFields
+          protocol={(rule.protocol ?? '') as ProtocolKey}
+          host={rule.host}
+          path={rule.path ?? ''}
+          onProtocol={(p) => set({ protocol: p })}
+          onHost={(h) => set({ host: h })}
+          onPath={(p) => set({ path: p })}
+          onApplyParts={(p) => onChange({ ...rule, protocol: p.protocol, host: p.host, path: p.path })}
+          protocolOptions={PROTOCOL_OPTIONS}
+          idPrefix="remote-src"
+        />
+      </div>
+      <p className="mt-2 text-[11px] font-medium text-ink-3">目标</p>
+      <div className="mt-1">
+        <UrlFields
+          protocol={(rule.targetProtocol || 'https') as ProtocolKey}
+          host={rule.targetHost}
+          path={rule.targetPath ?? ''}
+          onProtocol={(p) => set({ targetProtocol: p === '' ? 'https' : p })}
+          onHost={(h) => set({ targetHost: h })}
+          onPath={(p) => set({ targetPath: p })}
+          onApplyParts={(p) => onChange({ ...rule, targetProtocol: p.protocol, targetHost: p.host, targetPath: p.path })}
+          protocolOptions={[
+            ['https', 'https'],
+            ['http', 'http'],
+          ]}
+          idPrefix="remote-dst"
+        />
+      </div>
+    </div>
+  );
+}
+
+function UpstreamCard({ upstream, onChange }: { upstream: ProxySetUpstream | null; onChange: (u: ProxySetUpstream | null) => void }) {
+  const enabled = !!upstream?.enabled;
+  const scheme = upstream?.scheme ?? 'http';
+  const setAll = (patch: Partial<ProxySetUpstream>) => onChange({ enabled: true, scheme: 'http', host: '', port: 0, ...(upstream ?? {}), ...patch });
+  return (
+    <div className="rounded-2xl bg-surface-inset p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-sm font-medium text-ink">上游代理</h2>
+        <span className="text-[11px] text-ink-3">命中 hosts 的流量仍直连，不经上游；未命中流量优先走这里，其次全局上游</span>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Switch checked={enabled} onClick={() => (enabled ? onChange(null) : setAll({ enabled: true }))} label="启用套组级上游" />
+        <span className="text-xs text-ink-2">{enabled ? '套组级（覆盖全局）' : '跟随全局设置'}</span>
+      </div>
+      {upstream && (
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-[auto_1fr_100px]">
+          <Seg<'http' | 'socks5'>
+            value={scheme === 'socks5' ? 'socks5' : 'http'}
+            options={[
+              ['http', 'http'],
+              ['socks5', 'socks5'],
+            ]}
+            onChange={(s) => setAll({ scheme: s })}
+            className="justify-self-start"
+          />
+          <input
+            className={inputCls}
+            value={upstream.host}
+            onPaste={(e) => {
+              const text = e.clipboardData.getData('text');
+              const parts = splitUrl(text);
+              if (parts) {
+                e.preventDefault();
+                setAll({ scheme: parts.protocol === 'https' ? 'http' : parts.protocol, host: parts.host, port: parts.port ?? 0 });
+              }
+            }}
+            onChange={(e) => setAll({ host: e.target.value })}
+            placeholder="上游主机（如 127.0.0.1）"
+            aria-label="upstream-host"
+            spellCheck={false}
+          />
+          <input
+            className={`${inputCls} font-mono text-xs`}
+            type="number"
+            min={0}
+            max={65535}
+            value={upstream.port || ''}
+            onChange={(e) => setAll({ port: Number(e.target.value) || 0 })}
+            placeholder="端口（空=默认）"
+            aria-label="upstream-port"
+          />
+        </div>
+      )}
+    </div>
+  );
+}

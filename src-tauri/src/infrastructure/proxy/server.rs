@@ -4,8 +4,11 @@
 //! - mock / MITM：CONNECT 只做 TCP 隧道不解密，改写 https 内容需根证书注入，
 //!   超出「hosts 注入」目标；页面级拦截已由 fetch_mock.rs（CDP agent）承担
 //! - 规则语法：规则是上游已解析好的 HostRules，本层只做查表
-//! - 上游代理（可选，全局）：命中规则的流量直连映射 IP、**永不经上游**；未命中的
-//!   经上游（http CONNECT 隧道 / socks5 / 普通 HTTP 以 absolute-form 原样交 http
+//! - 代理套组的本地映射 / 远程改写只在**明文 HTTP** 生效（CONNECT 是 TCP 隧道，
+//!   看不到 path）；匹配/路径安全/改写语义全部来自 `domain::proxy_rules`，本层不
+//!   复制一份。求值顺序：hosts → localMap → remoteMap → 实例级上游 → 全局上游 → 直连
+//! - 上游代理（可选，全局或实例级）：命中 hosts 的流量直连映射 IP、**永不经上游**；
+//!   未命中的经上游（http CONNECT 隧道 / socks5 / 普通 HTTP 以 absolute-form 原样交 http
 //!   上游）或直连（系统解析）。协议细节见 [`super::upstream`]
 //!
 //! 一条客户端连接只服务一个请求：Chrome 对同一目标主机会复用代理连接（keep-alive），
@@ -25,14 +28,19 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::domain::hosts::HostRules;
 use crate::domain::proxy_log::{
     normalize_log_host, now_iso, sanitize_url, summarize_error, HostHitStat, ProxyKind,
     ProxyLogEntry,
 };
+use crate::domain::proxy_rules::{
+    first_local_map, first_remote_map, resolve_local_path, rewrite_remote, LocalResolution,
+    LOCAL_MAP_HEADER, LOCAL_MAP_MAX_BYTES, LOCAL_MAP_METHOD_NOT_ALLOWED_BODY,
+    LOCAL_MAP_NOT_FOUND_BODY,
+};
 
 use super::log::ProxyLogStore;
 use super::upstream::{connect_tcp, dial_via_upstream, Upstream, UpstreamScheme};
+use super::manager::{InstancePolicy, Policy};
 
 /// 读首块的目标大小：足以覆盖「请求行 + 头」的常见形态
 const FIRST_CHUNK: usize = 8 * 1024;
@@ -56,17 +64,16 @@ struct Head {
     host_header: String,
 }
 
-/// 规则表：std 同步锁——查表是微秒级且从不跨 await 持有（lookup 结果在 await 前
-/// 已 clone 成 String），同步锁避免 blocking_write 在 async 上下文的隐患
-pub(super) type Rules = Arc<RwLock<HostRules>>;
 /// 上游引用：全局一项，所有实例代理共享；建连时现读，set_upstream 即时生效
 pub(super) type UpstreamRef = Arc<RwLock<Option<Upstream>>>;
 /// hosts 命中统计：键为归一化 host；仅命中规则并成功建连的转发才更新
 pub(super) type Hits = Arc<RwLock<HashMap<String, HostHitStat>>>;
 
-/// 单实例代理的共享请求处理上下文（规则 / 上游 / 命中统计 / 日志存储）
+/// 单实例代理的共享请求处理上下文（策略 / 全局上游 / 命中统计 / 日志存储）。
+/// `policy` 与 registry 侧 handle 共享同一个 Arc：update_hosts/update_maps/
+/// update_instance_upstream 字段级热替换，建连时现读
 pub(super) struct ProxyCtx {
-    pub(super) rules: Rules,
+    pub(super) policy: Policy,
     pub(super) upstream: UpstreamRef,
     pub(super) hits: Hits,
     pub(super) logs: Arc<ProxyLogStore>,
@@ -250,7 +257,9 @@ async fn tunnel_connect(
         }
     };
     let url = format!("https://{host}:{port}");
-    let route = match resolve_route(&host, port, &ctx.rules, &ctx.upstream, Dial::Tunnel, self_port) {
+    // 策略读成 owned 快照（锁不跨 await）；CONNECT 只看 hosts 与上游，maps 不参与
+    let policy = ctx.policy.read().unwrap().clone();
+    let route = match resolve_route(&host, port, &policy, &ctx.upstream, Dial::Tunnel, self_port) {
         Ok(r) => r,
         Err(e) => {
             let _ = client.write_all(BAD_GATEWAY).await;
@@ -348,6 +357,111 @@ fn request_url(head: &Head, authority: &str) -> String {
     }
 }
 
+/// localMap 命中：由本机文件直接响应，不建连。路径安全（`..`/编码穿越/符号链接）在
+/// `domain::proxy_rules::resolve_local_path` 完成，本层只负责 HTTP 形态：
+/// - `GET` → 200 + 按扩展名的 Content-Type + 披露头 + `Cache-Control: no-store`（改文件即生效）
+/// - `HEAD` → 只发头
+/// - 其它方法 → 405（本地映射不是可写源）
+/// - `Miss` / `Rejected` → 404 + 固定文案；`Rejected` 另记 warn（不含绝对路径）
+/// - 文件超过 `LOCAL_MAP_MAX_BYTES` → 413（整文件读入内存必须有界）
+/// 归因日志 kind = `local-map`，`upstream` 字段记相对路径或 `rejected`；不计入 hosts hits
+async fn serve_local_file(
+    client: TcpStream,
+    ctx: &ProxyCtx,
+    started: Instant,
+    method: &str,
+    host: &str,
+    url: &str,
+    rule: &crate::domain::proxy_rules::LocalMapRule,
+    rest: &str,
+) -> std::io::Result<()> {
+    let mut client = client;
+    let method_upper = method.to_ascii_uppercase();
+    if !matches!(method_upper.as_str(), "GET" | "HEAD") {
+        let body = LOCAL_MAP_METHOD_NOT_ALLOWED_BODY;
+        let resp = format!(
+            "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n{LOCAL_MAP_HEADER}: 1\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        record_entry(ctx, started, ProxyKind::LocalMap, method, host, url, Some(405), "method-not-allowed", None);
+        return Ok(());
+    }
+    let resolution = resolve_local_path(rule, rest);
+    match resolution {
+        LocalResolution::Hit(path) => {
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(_) => {
+                    return respond_local_not_found(client, ctx, started, method, host, url, "vanished").await;
+                }
+            };
+            if meta.len() > LOCAL_MAP_MAX_BYTES {
+                let body = "413 Payload Too Large (chrome-host local map)";
+                let resp = format!(
+                    "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n{LOCAL_MAP_HEADER}: 1\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = client.write_all(resp.as_bytes()).await;
+                tracing::warn!("[proxy] localMap 文件超过 {} MiB 上限，拒绝响应（{} 字节）", LOCAL_MAP_MAX_BYTES / 1024 / 1024, meta.len());
+                record_entry(ctx, started, ProxyKind::LocalMap, method, host, url, Some(413), "too-large", None);
+                return Ok(());
+            }
+            let bytes = match tokio::fs::read(&path).await {
+                Ok(b) => b,
+                Err(_) => {
+                    return respond_local_not_found(client, ctx, started, method, host, url, "read-failed").await;
+                }
+            };
+            let mime = crate::domain::proxy_rules::mime_for_ext(&path);
+            let mut resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{LOCAL_MAP_HEADER}: 1\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            )
+            .into_bytes();
+            if method_upper == "GET" {
+                resp.extend_from_slice(&bytes);
+            }
+            let result = client.write_all(&resp).await;
+            // 日志里的 upstream 记相对路径（不落绝对路径）：path 已 canonicalize，
+            // root 也要用 canonicalize 后的形态才能 strip（macOS 的 /var → /private/var）
+            let rel = std::path::Path::new(&rule.local_dir)
+                .canonicalize()
+                .ok()
+                .and_then(|root| path.strip_prefix(root).ok())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            record_entry(ctx, started, ProxyKind::LocalMap, method, host, url, Some(200), &rel, result.as_ref().err().map(|e| e.to_string()));
+            result
+        }
+        LocalResolution::Miss => respond_local_not_found(client, ctx, started, method, host, url, "miss").await,
+        LocalResolution::Rejected(reason) => {
+            tracing::warn!("[proxy] localMap 请求路径被拒绝（{}），host={host}", reason);
+            respond_local_not_found(client, ctx, started, method, host, url, "rejected").await
+        }
+    }
+}
+
+/// localMap 404：固定文案（对外契约）+ 允许 CORS（本机文件可能被跨源页面引用）
+async fn respond_local_not_found(
+    mut client: TcpStream,
+    ctx: &ProxyCtx,
+    started: Instant,
+    method: &str,
+    host: &str,
+    url: &str,
+    tag: &str,
+) -> std::io::Result<()> {
+    let body = LOCAL_MAP_NOT_FOUND_BODY;
+    let resp = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n{LOCAL_MAP_HEADER}: 1\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let result = client.write_all(resp.as_bytes()).await;
+    record_entry(ctx, started, ProxyKind::LocalMap, method, host, url, Some(404), tag, result.as_ref().err().map(|e| e.to_string()));
+    result
+}
+
 async fn plain_http(
     client: TcpStream,
     head: &Head,
@@ -399,7 +513,41 @@ async fn plain_http(
             return Err(err);
         }
     };
-    let route = match resolve_route(&host, port, &ctx.rules, &ctx.upstream, Dial::PlainHttp, self_port) {
+    // 套组映射只在明文 HTTP 求值（求值顺序 hosts > localMap > remoteMap，见模块文档）。
+    // 策略在 await 之前读成 owned 快照：锁不跨 await
+    let policy = ctx.policy.read().unwrap().clone();
+    let parsed = url::Url::parse(&url).ok();
+    if let Some((rule, rest)) = parsed.as_ref().and_then(|u| first_local_map(&policy.local_maps, u)) {
+        // hosts 优先于 localMap：命中 hosts 的请求按契约走映射 IP
+        if policy.hosts.lookup(&host).is_none() {
+            return serve_local_file(client, ctx, started, &method, &host, &url, rule, &rest).await;
+        }
+    }
+    // remoteMap：改写目标 URL；新 host 再做一次 hosts 查表（见 resolve_route_for），
+    // 但不再匹配 map（防环）
+    let mut rewritten: Option<(String, String, u16)> = None;
+    if let Some(parsed) = &parsed {
+        if policy.hosts.lookup(&host).is_none() {
+            if let Some(rule) = first_remote_map(&policy.remote_maps, parsed) {
+                let rest = crate::domain::proxy_rules::rule_matches(
+                    &rule.protocol,
+                    &rule.host,
+                    &rule.path,
+                    rule.case_sensitive,
+                    parsed,
+                )
+                .unwrap_or_default();
+                if let Some(target) = rewrite_remote(rule, &rest, parsed) {
+                    if let Ok(t) = url::Url::parse(&target) {
+                        let t_host = t.host_str().unwrap_or_default().to_string();
+                        let t_port = t.port_or_known_default().unwrap_or(80);
+                        rewritten = Some((target, t_host, t_port));
+                    }
+                }
+            }
+        }
+    }
+    let route = match resolve_route_for(rewritten.as_ref(), &host, port, &policy, &ctx.upstream, Dial::PlainHttp, self_port) {
         Ok(r) => r,
         Err(e) => {
             let mut client = client;
@@ -418,7 +566,7 @@ async fn plain_http(
             return Err(e);
         }
     };
-    let connected = dial_route(&host, port, &route).await;
+    let connected = dial_route(&route.dial_host, route.dial_port, &route).await;
     let remote = match connected {
         Ok(c) => c,
         Err(e) => {
@@ -443,8 +591,13 @@ async fn plain_http(
     }
     let via_http_upstream = remote.via_http_upstream;
     let (mut remote_rd, mut remote_wr) = remote.stream.into_split();
-    // 头 + 已读到的 body 前缀一次写出（少一个 TCP 段，也避免对端只读到半截）
-    let mut request = rewrite_request(head, via_http_upstream);
+    // 头 + 已读到的 body 前缀一次写出（少一个 TCP 段，也避免对端只读到半截）。
+    // 远程映射命中：请求行换成改写后 URL 的 path+query（经 http 上游时用完整 URL）、
+    // Host 头换成目标 authority；其余头处理与普通转发同款
+    let mut request = match &route.rewritten_url {
+        Some(target) => rewrite_mapped_request(head, target, via_http_upstream),
+        None => rewrite_request(head, via_http_upstream),
+    };
     request.extend_from_slice(&head.body_prefix);
     if let Err(e) = remote_wr.write_all(&request).await {
         let mut client = client;
@@ -622,10 +775,15 @@ struct Connected {
 #[derive(Debug, Clone)]
 struct Route {
     kind: ProxyKind,
-    /// 命中 hosts → `映射IP:端口`；上游 → 上游地址；直连 → 空串
+    /// 命中 hosts → `映射IP:端口`；上游 → 上游地址；直连 → 空串；localMap → 相对路径
     upstream: String,
     mapped_ip: Option<String>,
     target: DialTarget,
+    /// remoteMap 命中时的改写后 URL（请求行 / Host 头据此重写）；其余 None
+    rewritten_url: Option<String>,
+    /// 实际建连的 host:port（remoteMap 时是目标 host，日志归因仍用原 host）
+    dial_host: String,
+    dial_port: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -638,26 +796,9 @@ enum DialTarget {
     Direct,
 }
 
-/// 规则查表与归因：命中 → 映射 IP（永不经上游）；未命中 → 上游（有配置）或直连。
-/// `self_port`：回环上游指向本代理自身端口时拒绝（否则递归到 fd 耗尽）。
-fn resolve_route(
-    host: &str,
-    port: u16,
-    rules: &Rules,
-    upstream: &UpstreamRef,
-    dial: Dial,
-    self_port: u16,
-) -> std::io::Result<Route> {
-    let mapped = rules.read().unwrap().lookup(host).map(str::to_string);
-    if let Some(ip) = mapped {
-        return Ok(Route {
-            kind: ProxyKind::Hosts,
-            upstream: format!("{ip}:{port}"),
-            mapped_ip: Some(ip.clone()),
-            target: DialTarget::MappedIp(ip),
-        });
-    }
-    let current = upstream.read().unwrap().clone();
+/// 有效上游 = 实例级（policy.upstream）优先，否则全局；回环且指向本代理自身端口 → 拒绝
+fn effective_upstream(policy: &InstancePolicy, global: &UpstreamRef, self_port: u16) -> std::io::Result<Option<Upstream>> {
+    let current = policy.upstream.clone().or_else(|| global.read().unwrap().clone());
     if let Some(u) = &current {
         if u.is_loopback() && u.port == self_port {
             return Err(std::io::Error::new(
@@ -666,6 +807,53 @@ fn resolve_route(
             ));
         }
     }
+    Ok(current)
+}
+
+/// 只按 hosts + 上游/直连决策（CONNECT 隧道用；保留给既有单测与语义清晰的调用点）。
+/// 策略在调用前已 clone 成 owned，锁不跨 await
+fn resolve_route(
+    host: &str,
+    port: u16,
+    policy: &InstancePolicy,
+    global_upstream: &UpstreamRef,
+    dial: Dial,
+    self_port: u16,
+) -> std::io::Result<Route> {
+    resolve_route_for(None, host, port, policy, global_upstream, dial, self_port)
+}
+
+/// 完整路由决策（明文 HTTP 用）。`rewritten` = remoteMap 改写后的 (url, host, port)：
+/// 有则对新 host 再做一次 hosts 查表（hosts 优先于映射后的目标），并按未命中 hosts 的
+/// 出口转发；`rewritten=None` 按原 host 查表。求值顺序（模块文档）在本函数之后已不含
+/// localMap——命中 localMap 的请求在 plain_http 顶部已直接由本机文件响应，不会到这里
+fn resolve_route_for(
+    rewritten: Option<&(String, String, u16)>,
+    host: &str,
+    port: u16,
+    policy: &InstancePolicy,
+    global_upstream: &UpstreamRef,
+    dial: Dial,
+    self_port: u16,
+) -> std::io::Result<Route> {
+    let (dial_host, dial_port, rewritten_url) = match rewritten {
+        Some((url, th, tp)) => (th.clone(), *tp, Some(url.clone())),
+        None => (host.to_string(), port, None),
+    };
+    // hosts 查表：对实际要建连的 host 做（原 host，或改写后的目标 host）
+    if let Some(ip) = policy.hosts.lookup(&dial_host).map(str::to_string) {
+        return Ok(Route {
+            kind: ProxyKind::Hosts,
+            upstream: format!("{ip}:{dial_port}"),
+            mapped_ip: Some(ip.clone()),
+            target: DialTarget::MappedIp(ip),
+            rewritten_url,
+            dial_host,
+            dial_port,
+        });
+    }
+    let current = effective_upstream(policy, global_upstream, self_port)?;
+    let kind = if rewritten.is_some() { ProxyKind::RemoteMap } else { ProxyKind::Upstream };
     Ok(match current {
         Some(u) => {
             let target = if dial == Dial::PlainHttp && u.scheme == UpstreamScheme::Http {
@@ -674,17 +862,23 @@ fn resolve_route(
                 DialTarget::UpstreamTunnel(u.clone())
             };
             Route {
-                kind: ProxyKind::Upstream,
+                kind,
                 upstream: u.to_url(),
                 mapped_ip: None,
                 target,
+                rewritten_url,
+                dial_host,
+                dial_port,
             }
         }
         None => Route {
-            kind: ProxyKind::Direct,
+            kind: if rewritten.is_some() { ProxyKind::RemoteMap } else { ProxyKind::Direct },
             upstream: String::new(),
             mapped_ip: None,
             target: DialTarget::Direct,
+            rewritten_url,
+            dial_host,
+            dial_port,
         },
     })
 }
@@ -711,12 +905,12 @@ async fn dial_route(host: &str, port: u16, route: &Route) -> std::io::Result<Con
 async fn connect_upstream(
     host: &str,
     port: u16,
-    rules: &Rules,
+    policy: &InstancePolicy,
     upstream: &UpstreamRef,
     dial: Dial,
     self_port: u16,
 ) -> std::io::Result<Connected> {
-    let route = resolve_route(host, port, rules, upstream, dial, self_port)?;
+    let route = resolve_route(host, port, policy, upstream, dial, self_port)?;
     dial_route(host, port, &route).await
 }
 
@@ -754,18 +948,56 @@ async fn copy(client: &mut TcpStream, upstream: TcpStream) -> std::io::Result<()
 /// 响应体不受影响（Content-Length/chunked 帧由上游照常产出）
 fn rewrite_request(head: &Head, absolute: bool) -> Vec<u8> {
     let text = String::from_utf8_lossy(&head.raw);
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
+    let request_line = text.split("\r\n").next().unwrap_or("");
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     let method = parts.first().copied().unwrap_or("");
     let version = parts.get(2).copied().unwrap_or("HTTP/1.1");
     let target = if absolute { head.target.as_str() } else { request_path(&head.target) };
+    filter_head(head, method, target, version, None)
+}
+
+/// 远程映射命中后的请求改写：请求行 target 换成改写后 URL 的 path+query（经 http 上游
+/// 时用完整 URL），`Host` 头换成目标 authority，其余头处理与 [`rewrite_request`] 同款
+/// （升级请求整段原样；逐跳头剔除；`Connection: close` 收尾）。请求体路径不变
+fn rewrite_mapped_request(head: &Head, target_url: &str, absolute: bool) -> Vec<u8> {
+    let text = String::from_utf8_lossy(&head.raw);
+    let request_line = text.split("\r\n").next().unwrap_or("");
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    let method = parts.first().copied().unwrap_or("");
+    let version = parts.get(2).copied().unwrap_or("HTTP/1.1");
+    let Ok(parsed) = url::Url::parse(target_url) else {
+        return rewrite_request(head, absolute);
+    };
+    let mut path = parsed.path().to_string();
+    if let Some(q) = parsed.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+    let target = if absolute { target_url.to_string() } else { path };
+    let host = parsed.host_str().unwrap_or_default();
+    let host_override = match parsed.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    };
+    filter_head(head, method, &target, version, Some(&host_override))
+}
+
+/// 请求头过滤的唯一实现（[`rewrite_request`] / [`rewrite_mapped_request`] 共用）：
+/// 请求行按入参重组，去逐跳头 `Proxy-Connection` / `Connection` / `Keep-Alive`（上游收到会
+/// 误以为本代理与它之间还有一跳），`host_override` 非空时替换/插入 `Host` 头，统一以
+/// `Connection: close` 收尾——上游响应随之 `Connection: close`，Chrome 不复用本代理连接，
+/// 每个请求都走完整的改写路径（见模块文档）；响应体不受影响
+fn filter_head(head: &Head, method: &str, target: &str, version: &str, host_override: Option<&str>) -> Vec<u8> {
     // 升级请求（WebSocket 等）：`Connection: Upgrade` 是服务端触发 upgrade 事件的必要条件
     // （Node/Nginx 只认 Connection 含 upgrade），整段原样转发，不追加 close
     let upgrade = has_header(&head.raw, "upgrade");
+    let text = String::from_utf8_lossy(&head.raw);
+    let mut lines = text.split("\r\n");
+    let _ = lines.next();
 
     let mut out = Vec::with_capacity(head.raw.len());
     out.extend_from_slice(format!("{method} {target} {version}\r\n").as_bytes());
+    let mut host_written = false;
     for line in lines {
         // raw 以 `\r\n\r\n` 结尾，split 后尾部有两个空串（两个分隔符各产一个）：
         // 全部跳过，结束空行由循环后统一补一个——否则上游收到多余空行会当作
@@ -781,8 +1013,20 @@ fn rewrite_request(head: &Head, absolute: bool) -> Vec<u8> {
         if hop_by_hop {
             continue;
         }
+        // Host 替换：原 Host 头所在位置写入新值（保持头序稳定）
+        if let Some(h) = host_override {
+            if name.eq_ignore_ascii_case("host") {
+                out.extend_from_slice(format!("Host: {h}\r\n").as_bytes());
+                host_written = true;
+                continue;
+            }
+        }
         out.extend_from_slice(line.as_bytes());
         out.extend_from_slice(b"\r\n");
+    }
+    // 请求无 Host 头（HTTP/1.0 形态）但目标换了 host：在尾部补一个
+    if let (Some(h), false) = (host_override, host_written) {
+        out.extend_from_slice(format!("Host: {h}\r\n").as_bytes());
     }
     out.extend_from_slice(if upgrade { b"\r\n" } else { b"Connection: close\r\n\r\n" });
     out
@@ -835,16 +1079,16 @@ mod tests {
     /// 回环上游指向本代理端口 → 拒绝建连（否则连回自己递归到 fd 耗尽）；非自身端口放行
     #[tokio::test]
     async fn connect_upstream_refuses_loopback_self_port() {
-        let rules: Rules = Arc::new(RwLock::new(HostRules::default()));
+        let policy = InstancePolicy::default();
         let upstream: UpstreamRef =
             Arc::new(RwLock::new(super::super::parse_upstream("http://127.0.0.1:18222").unwrap()));
-        let err = connect_upstream("unmatched.test", 80, &rules, &upstream, Dial::Tunnel, 18222)
+        let err = connect_upstream("unmatched.test", 80, &policy, &upstream, Dial::Tunnel, 18222)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("回环"), "{err}");
         // 非自身端口：会真的去连 18222（本机大概率无人监听 → 连接错误，而不是回环拒绝）
-        let err = connect_upstream("unmatched.test", 80, &rules, &upstream, Dial::Tunnel, 18223)
+        let err = connect_upstream("unmatched.test", 80, &policy, &upstream, Dial::Tunnel, 18223)
             .await
             .unwrap_err();
         assert!(!err.to_string().contains("回环"), "{err}");

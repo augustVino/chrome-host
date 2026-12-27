@@ -18,8 +18,8 @@ impl InstanceRepository {
     pub fn insert(&self, ins: &Instance) -> Result<(), AppError> {
         let conn = self.pool.get()?;
         conn.execute(
-            "INSERT INTO instances (id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name, proxy_port, color)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO instances (id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name, proxy_port, color, proxy_set_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 ins.id,
                 ins.environment_id,
@@ -37,6 +37,7 @@ impl InstanceRepository {
                 ins.name,
                 ins.proxy_port,
                 ins.color,
+                ins.proxy_set_id,
             ],
         )?;
         Ok(())
@@ -250,6 +251,24 @@ impl InstanceRepository {
         Ok(())
     }
 
+    /// 写入绑定的代理套组 id（None = 置 NULL 解绑）。
+    /// 专用方法的原因同 set_instance_color：update_runtime 的 Option 语义是「不更新」，
+    /// 无法表达「置 NULL」。实例不存在 → 404
+    pub fn set_proxy_set_id(&self, id: &str, set_id: Option<&str>) -> Result<(), AppError> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE instances SET proxy_set_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![set_id, chrono::Utc::now().timestamp_millis(), id],
+        )?;
+        if n == 0 {
+            return Err(AppError::not_found(
+                "INSTANCE_NOT_FOUND",
+                format!("实例不存在: {id}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// 读取上一轮装入 Chrome 的扩展映射 `{registry_id: chrome_id}`。
     /// NULL / 损坏 JSON / 非对象一律按空对象处理（记录用途，不阻断启动）。实例不存在 → 404。
     pub fn installed_chrome_ids(&self, id: &str) -> Result<BTreeMap<String, String>, AppError> {
@@ -427,7 +446,7 @@ impl InstanceRepository {
     }
 
     const SELECT: &'static str =
-        "SELECT id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name, proxy_port, color
+        "SELECT id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name, proxy_port, color, proxy_set_id
          FROM instances";
 
     fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Instance> {
@@ -444,6 +463,7 @@ impl InstanceRepository {
             cdp_port: cdp_port.map(|p| p as u16),
             proxy_port: proxy_port.map(|p| p as u16),
             color: row.get(15)?,
+            proxy_set_id: row.get(16)?,
             status: InstanceStatus::from_db(&row.get::<_, String>(6)?),
             host_rules: row.get(7)?,
             browser_version: row.get(8)?,
@@ -562,6 +582,7 @@ mod tests {
             updated_at: 100,
             proxy_port: None,
             color: None,
+            proxy_set_id: None,
         }
     }
 
@@ -671,6 +692,41 @@ mod tests {
         let used = instances.used_proxy_ports().unwrap();
         assert_eq!(used.into_iter().collect::<Vec<_>>(), vec![18223, 18299], "含已停止实例，升序");
         assert!(instances.used_ports().unwrap().contains(&9222), "CDP 端口集合不受影响");
+    }
+
+    /// proxy_set_id：insert 带绑定往返、set_proxy_set_id 的 None 必须能置 NULL（不能复用
+    /// update_runtime 的「None = 不更新」语义）、实例不存在 → 404
+    #[test]
+    fn proxy_set_id_roundtrip_and_clear() {
+        let (_pool, envs, instances) = setup();
+        envs.insert(&Environment {
+            id: "env_a".into(),
+            name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
+            hosts_source_url: None,
+            icon: None,
+            startup_args: None,
+            keep_alive: false,
+            session_capture: Default::default(),
+            color: None,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        let mut a = sample_instance("env_a", "ins_1", 9222);
+        a.proxy_set_id = Some("ps_1".into());
+        instances.insert(&a).unwrap();
+        assert_eq!(instances.get("ins_1").unwrap().proxy_set_id.as_deref(), Some("ps_1"), "insert 带绑定往返");
+
+        instances.set_proxy_set_id("ins_1", Some("ps_2")).unwrap();
+        assert_eq!(instances.get("ins_1").unwrap().proxy_set_id.as_deref(), Some("ps_2"));
+        instances.set_proxy_set_id("ins_1", None).unwrap();
+        assert_eq!(instances.get("ins_1").unwrap().proxy_set_id, None, "None 置 NULL 解绑");
+        assert_eq!(instances.list_by_env("env_a").unwrap()[0].proxy_set_id, None, "list 路径同样读到 NULL");
+        let err = instances.set_proxy_set_id("ins_gone", None).unwrap_err();
+        assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
+        assert_eq!(err.status(), 404);
     }
 
     #[test]

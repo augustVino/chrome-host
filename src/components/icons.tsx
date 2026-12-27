@@ -71,6 +71,17 @@ const IC = {
     </>
   ),
   pulse: <path d="M3 12h4l2.5-6 4 12L16 12h5" />,
+  // 代理：入向箭头分叉到两个目标（映射 / 改写）
+  proxy: (
+    <>
+      <path d="M3 12h6" />
+      <path d="M9 12l4-5h5" />
+      <path d="M9 12l4 5h5" />
+      <circle cx="20" cy="7" r="1.6" />
+      <circle cx="20" cy="17" r="1.6" />
+      <circle cx="3.5" cy="12" r="1.6" />
+    </>
+  ),
   // GitHub mark（官方轮廓，fill 型——与线性图标不同，仅此处填充）
   github: (
     <path

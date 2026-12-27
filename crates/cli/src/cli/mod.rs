@@ -1,7 +1,7 @@
 //! clap 命令树根 + 全局参数 + 危险操作确认流。
 //!
-//! 子命令树：env / instance / page / extension / login-profile / settings / runtime
-//! 七组，外加 status / doctor（实现分布见 cli/ 各文件）。
+//! 子命令树：env / instance / page / extension / proxy-set / login-profile / settings /
+//! runtime 八组，外加 status / doctor（实现分布见 cli/ 各文件）。
 //! 全局参数封装在 [`GlobalArgs`]，子命令经 `#[command(flatten)]` 复用同一结构，
 //! 保证 `--json` / `--quiet` / `--verbose` 等语义在所有命令上只定义一次。
 
@@ -23,6 +23,7 @@ pub mod extension;
 pub mod instance;
 pub mod login_profile;
 pub mod page;
+pub mod proxy_set;
 pub mod runtime;
 pub mod settings;
 
@@ -86,6 +87,12 @@ pub enum Commands {
         /// extension 子命令（list/get/add/enable/disable/remove）
         #[command(subcommand)]
         command: extension::ExtensionCommands,
+    },
+    /// 代理套组（本地目录映射 / 远程 URL 改写 / 套组级上游；按实例绑定）
+    ProxySet {
+        /// proxy-set 子命令（list/save/delete）
+        #[command(subcommand)]
+        command: proxy_set::ProxySetCommands,
     },
     /// 登录态生命周期管理（人工登录 → capture 捕获快照 → create 的实例自动克隆）
     LoginProfile {
