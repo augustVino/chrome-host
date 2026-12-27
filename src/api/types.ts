@@ -249,7 +249,7 @@ export interface ProxyLogEntry {
   method: string;
   /** 归一化后的请求主机（与 hosts 查表同口径） */
   host: string;
-  /** 已脱敏 URL（敏感 query 值为 [redacted]） */
+  /** 归因 URL：只保留 scheme://host[:port]/path（去掉 query/fragment 防令牌泄漏） */
   url: string;
   /** 明文 HTTP 响应状态；CONNECT 隧道为 null */
   status: number | null;

@@ -117,6 +117,10 @@ struct ProxyStatsArgs {
     instance_id: String,
     #[schemars(description = "日志尾部条数（缺省 200，有效范围 1–1000，超出被钳制）")]
     limit: Option<usize>,
+    #[schemars(
+        description = "按 kind 过滤日志：逗号分隔列表（hosts/upstream/direct/error 的子集，如 \"hosts,error\"）；过滤后取尾部 limit，hostsHits 与 meta 仍反映全局；出现未知值 → 400 INVALID_REQUEST"
+    )]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -244,6 +248,9 @@ struct ExtensionConfigArgs {
 struct ConsoleArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = "级别过滤：error/warning/info/debug/log；省略全量")]
     level: Option<String>,
     #[schemars(
@@ -259,6 +266,9 @@ struct ConsoleArgs {
 struct MetricsArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "按标签页过滤（targetId，由 tabs 获得）；多页面实例不带 tab 返回全部页面的 tabs[]（不臆造当前页），带 tab 只看指定页"
     )]
@@ -267,9 +277,32 @@ struct MetricsArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+struct ScreenshotArgs {
+    #[schemars(description = "实例 id（ins_ 前缀）")]
+    instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct HarArgs {
+    #[schemars(description = "实例 id（ins_ 前缀）")]
+    instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct NetworkArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = "true = 只看失败请求或 HTTP≥400")]
     failed_only: Option<bool>,
     #[schemars(
@@ -285,6 +318,9 @@ struct NetworkArgs {
 struct NetworkBodyArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = "请求 id（network 工具的 entries[].requestId）")]
     request_id: String,
     #[schemars(description = "窗口起点，UTF-16 code unit（JS String 同构）；缺省 0")]
@@ -1263,7 +1299,8 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<ConsoleArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.diagnostics.console(
                 &a.instance_id,
                 a.level.as_deref(),
@@ -1271,6 +1308,7 @@ impl ChromeHostMcp {
                 a.limit,
             )
         })
+        .await
     }
 
     #[tool(
@@ -1280,7 +1318,8 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<NetworkArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.diagnostics.network(
                 &a.instance_id,
                 a.failed_only.unwrap_or(false),
@@ -1288,6 +1327,7 @@ impl ChromeHostMcp {
                 a.limit,
             )
         })
+        .await
     }
 
     #[tool(
@@ -1297,11 +1337,13 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<NetworkBodyArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .diagnostics
                 .network_body(&a.instance_id, &a.request_id, a.offset, a.limit)
         })
+        .await
     }
 
     #[tool(
@@ -1309,9 +1351,13 @@ impl ChromeHostMcp {
     )]
     async fn get_screenshot(
         &self,
-        Parameters(a): Parameters<InstanceArgs>,
+        Parameters(a): Parameters<ScreenshotArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| self.state.diagnostics.screenshot(&a.instance_id)).await
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            self.state.diagnostics.screenshot(&a.instance_id).await
+        })
+        .await
     }
 
     #[tool(
@@ -1319,9 +1365,13 @@ impl ChromeHostMcp {
     )]
     async fn get_har(
         &self,
-        Parameters(a): Parameters<InstanceArgs>,
+        Parameters(a): Parameters<HarArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run_sync(|| self.state.diagnostics.har(&a.instance_id))
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            self.state.diagnostics.har(&a.instance_id)
+        })
+        .await
     }
 
     #[tool(
@@ -1331,17 +1381,31 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<MetricsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| self.state.diagnostics.metrics(&a.instance_id, a.tab.as_deref())).await
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            self.state
+                .diagnostics
+                .metrics(&a.instance_id, a.tab.as_deref())
+                .await
+        })
+        .await
     }
 
     #[tool(
-        description = "实例本地代理的归因观测：hosts 命中统计（host/configuredIp/lastPeerAddr/hits/lastHitAt，仅命中 hosts 映射 IP 的成功转发计数）+ 请求日志尾部（ts/kind/method/host/url/status/durationMs/upstream/error；kind 为 hosts/upstream/direct/error；url 已脱敏）+ 证据边界 meta（dropped/capacity/persisted/persistedLines/truncatedLines）。可选 limit（缺省 200，范围 1–1000）；实例存在但代理未运行 → running=false，并从落盘 JSONL 回读尾部日志（hostsHits 为空、dropped=0、persistedLines=文件总行数；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND。完整证据面请配合 get_network/get_har 使用"
+        description = "实例本地代理的归因观测：hosts 命中统计（host/configuredIp/lastPeerAddr/hits/lastHitAt，仅命中 hosts 映射 IP 的成功转发计数）+ 请求日志尾部（ts/kind/method/host/url/status/durationMs/upstream/error；kind 为 hosts/upstream/direct/error；url 只保留 scheme://host[:port]/path，去掉 query/fragment 防令牌泄漏）+ 证据边界 meta（dropped/capacity/persisted/persistedLines/truncatedLines）。可选 limit（缺省 200，范围 1–1000）与 kind（逗号分隔 hosts/upstream/direct/error 子集，过滤后取尾部 limit；hostsHits 与 meta 仍反映全局）；实例存在但代理未运行 → running=false，并从落盘 JSONL 回读尾部日志（hostsHits 为空、dropped=0、persistedLines=文件总行数；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND。完整证据面请配合 get_network/get_har 使用"
     )]
     async fn get_proxy_stats(
         &self,
         Parameters(a): Parameters<ProxyStatsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| self.state.instance_service.proxy_stats(&a.instance_id, a.limit)).await
+        run(|| async {
+            let kinds = crate::api::instances::parse_proxy_kind_filter(a.kind.as_deref())?;
+            self.state
+                .instance_service
+                .proxy_stats(&a.instance_id, a.limit, kinds.as_deref())
+                .await
+        })
+        .await
     }
 
     #[tool(
@@ -2249,10 +2313,49 @@ mod tests {
             .is_err(),
             "非 bool 值必须被拒绝而不是静默 false"
         );
+
+        // 诊断工具 auto_start 参数：snake/camel 都接受，缺省默认关闭
+        let c: ConsoleArgs = serde_json::from_value(
+            serde_json::json!({"instanceId": "ins_1", "auto_start": true}),
+        )
+        .unwrap();
+        assert_eq!(c.auto_start, Some(true));
+        let n: NetworkArgs = serde_json::from_value(
+            serde_json::json!({"instanceId": "ins_1", "autoStart": true}),
+        )
+        .unwrap();
+        assert_eq!(n.auto_start, Some(true));
+        let b: NetworkBodyArgs = serde_json::from_value(
+            serde_json::json!({"instanceId": "ins_1", "requestId": "r1", "auto_start": false}),
+        )
+        .unwrap();
+        assert_eq!(b.auto_start, Some(false));
+        let sc: ScreenshotArgs =
+            serde_json::from_value(serde_json::json!({"instanceId": "ins_1"})).unwrap();
+        assert_eq!(sc.auto_start, None, "诊断工具缺省不自动拉起");
+        let h: HarArgs = serde_json::from_value(
+            serde_json::json!({"instanceId": "ins_1", "autoStart": true}),
+        )
+        .unwrap();
+        assert_eq!(h.auto_start, Some(true));
+        let m: MetricsArgs =
+            serde_json::from_value(serde_json::json!({"instanceId": "ins_1"})).unwrap();
+        assert_eq!(m.auto_start, None);
+
+        // proxy stats kind 可选参数反序列化
+        let p_default: ProxyStatsArgs =
+            serde_json::from_value(serde_json::json!({"instanceId": "ins_1"})).unwrap();
+        assert_eq!(p_default.kind, None);
+        let p_kind: ProxyStatsArgs = serde_json::from_value(
+            serde_json::json!({"instanceId": "ins_1", "kind": "hosts,error"}),
+        )
+        .unwrap();
+        assert_eq!(p_kind.kind.as_deref(), Some("hosts,error"));
     }
 
-    /// 接线守卫：35 个 page 工具 + list_tabs/open_tab/navigate 都必须在执行原操作前
-    /// 调用 ensure_running_if；工具总数为 74（代理观测与实例扩展工具不涉及 autoStart）。
+    /// 接线守卫：35 个 page 工具 + list_tabs/open_tab/navigate + 6 个诊断工具都必须
+    /// 在执行原操作前调用 ensure_running_if；工具总数为 74（代理观测与实例扩展工具
+    /// 不涉及 autoStart）。
     #[test]
     fn auto_start_is_wired_into_all_page_and_tab_tools() {
         let src = include_str!("mcp.rs");
@@ -2270,6 +2373,8 @@ mod tests {
             "page_profiler_stop", "page_record_start", "page_record_stop", "page_emulate",
             "page_extract", "page_download_wait", "page_downloads", "page_upload",
             "list_tabs", "open_tab", "navigate",
+            "get_console", "get_network", "get_network_body", "get_screenshot", "get_har",
+            "get_metrics",
         ];
         for tool in tools {
             let sig = format!("async fn {tool}(");

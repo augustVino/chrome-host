@@ -166,7 +166,7 @@ chrome-host instance network-body <insId> <requestId> [--offset N]  # 读响应�
 chrome-host instance screenshot <insId> --out /tmp/now.png # 不动页面看当前现场（png）
 chrome-host instance har      <insId> --out /tmp/trace.har # 完整时序导出（HAR 1.2，可直接给 LLM 分析）
 chrome-host instance metrics <insId>                       # Performance 水位：LCP/FCP/DCL/Load（ms），按标签页分组
-chrome-host instance proxy-stats <insId>                   # 代理侧归因：hosts 命中统计 + 请求日志（kind=hosts/upstream/direct/error，URL 已脱敏）
+chrome-host instance proxy-stats <insId>                   # 代理侧归因：hosts 命中统计 + 请求日志（kind=hosts/upstream/direct/error，URL 去 query/fragment；--kind 可按类别过滤）
 ```
 
 选择顺序：console/network 先定位直接证据 → 怀疑 hosts 映射/上游出口/代理建连失败时看 `proxy-stats`（hosts 命中次数、实际出口 upstream、error 摘要；代理未运行返回空统计）→ 需要看接口返回内容时 `network-body`（requestId 从 network 输出拿；仅 bodyState=available/partial 可读，响应已自动脱敏——敏感字段值变 [redacted] 是安全特性不是 bug）→ screenshot 看视觉现场 → metrics 拿绘制里程碑（FCP/LCP/DCL/Load）→ har 导出做完整时序分析。

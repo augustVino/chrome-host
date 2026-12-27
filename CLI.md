@@ -87,7 +87,7 @@ chrome-host env delete <env_id> --yes
 | `--quiet` | 安静模式：变更类命令仅输出主实体 id（每行一个），供 `$(...)` 捕获 |
 | `--verbose` | 向 stderr 追加请求诊断行（`→ GET /api/v1/... (23ms)`）。不含 query 与 body，不落任何敏感数据 |
 | `--no-color` | 禁用 ANSI 颜色。当前版本本就不输出颜色（纯文本 + 表格），管道/重定向下天然无转义符 |
-| `--auto-start` | 自动拉起实例（默认 false）。**适用范围**：`page` 全族命令与 `instance tabs/navigate/open`；实例未运行（含启动中等待）时先自动 start 并等 CDP 就绪（上限 30s），再执行原命令；其它命令忽略。开启时仅在上述命令请求 URL 附加 query `autoStart=true`，不传时请求形状不变。失败复用既有错误码（如 `500 INSTANCE_START_FAILED` → exit 5） |
+| `--auto-start` | 自动拉起实例（默认 false）。**适用范围**：`page` 全族命令、`instance tabs/navigate/open` 与诊断命令（`instance console/network/network-body/screenshot/har/metrics`）；实例未运行（含启动中等待）时先自动 start 并等 CDP 就绪（上限 30s），再执行原命令；其它命令忽略。开启时仅在上述命令请求 URL 附加 query `autoStart=true`，不传时请求形状不变。失败复用既有错误码（如 `500 INSTANCE_START_FAILED` → exit 5） |
 | `--yes` | 跳过危险操作确认。适用范围：`env/instance/extension delete(remove)`、`login-profile capture/reset`（覆盖已有快照/不可逆）等危险或覆盖性操作；非 TTY 环境（CI/脚本）执行此类操作时缺失则 exit 2，绝不静默执行。子命令级 `--yes` 与全局 `--yes` 等效，任一放行即跳过确认流 |
 | `--api-url <URL>` | Agent API 基地址（隐藏参数）；环境变量 `CHROME_HOST_API_URL` 是其回退，优先级低于 flag |
 | `--token <TOKEN>` | 远程访问令牌（隐藏参数）：经 SSH 隧道接入（目标机 127.0.0.1:17890 → 本机 17891 鉴权监听器）时必需；环境变量 `CHROME_HOST_TOKEN` 是其回退，两者皆无时读 `~/.config/chrome-host/token`（桌面应用「远程接入 → 云桌面 CLI」一键写入）。本地直连无需 |
@@ -196,7 +196,7 @@ chrome-host env delete <id> --yes
 | `instance metrics <ID\|NAME> [--tab <TAB_ID>]` | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，未发生的键不出现），按标签页分组（多页面每行 `[tabId]` 前缀）；`--json` 含 `tabs[]` 与 meta.since/live/unreadable。`tabs: []` 按 live 区分「尚无 page 会话」与「诊断未就绪」；已停止/错误 → 409 exit 5 |
 | `instance console <ID\|NAME> [--level error] [--tab T] [--limit 50]` | 常驻 console 环（500 条，进程内态）：console API + 未捕获异常/unhandledrejection（SOURCE 列 `exception`）+ 页面日志；table 列 LEVEL/SOURCE/TEXT。`--tab` 按 targetId 过滤，**只匹配该 target 自身**——跨域 iframe（OOPIF）是独立子 target，其 console/network 需不带 `--tab` 全量查。`--json` 输出服务端完整响应对象 `{instanceId, entries[], meta}`（meta 含 dropped/capacity/since/live 证据边界） |
 | `instance network <ID\|NAME> [--failed-only] [--tab T] [--limit 50]` | 常驻请求环（1000 条，完成/失败才入环，进行中不可见）；`--failed-only` 只看失败/HTTP≥400；`--tab` 同 console（只匹配该 target 自身，OOPIF 子 target 需不带 `--tab` 全量查）；`--json` 输出服务端完整响应对象 `{instanceId, entries[], meta}`（meta 另含 `scope:"completed"`）。table 列 METHOD/STATUS/URL/BODY（BODY = bodyState，unavailable 附归因）；`--quiet` 每行 `status\turl\trequestId`（requestId 供 network-body；重定向链各跳同 requestId，逐跳独立成行） |
-| `instance proxy-stats <ID\|NAME> [--limit N]` | 代理归因观测（本地 hosts 代理侧）：hosts 命中统计（HOST/CONFIGURED_IP/PEER_ADDR/HITS/LAST_HIT）+ 请求日志（TS/KIND/METHOD/STATUS/HOST/URL/MS/ERROR）；`KIND` = `hosts`/`upstream`/`direct`/`error`，URL 已脱敏；`--limit` 缺省 200（范围 1–1000）。`--json` 输出服务端完整响应 `{instanceId, running, proxyPort, hostsHits[], logs[], meta}`（meta 含 dropped/capacity/persisted/persistedLines/truncatedLines 证据边界）；`--quiet` 每行 `ts\tkind\tmethod\tstatus\thost\turl`；实例未运行 → `running: false` + 回读落盘 JSONL 尾部日志（hostsHits 为空、persistedLines=文件总行数，文件不存在为空；不报错）；实例不存在 → 404 exit 3 |
+| `instance proxy-stats <ID\|NAME> [--limit N] [--kind <KINDS>]` | 代理归因观测（本地 hosts 代理侧）：hosts 命中统计（HOST/CONFIGURED_IP/PEER_ADDR/HITS/LAST_HIT）+ 请求日志（TS/KIND/METHOD/STATUS/HOST/URL/MS/ERROR）；`KIND` = `hosts`/`upstream`/`direct`/`error`；URL 只保留 `scheme://host[:port]/path`（去掉 query/fragment，防令牌泄漏）；`--limit` 缺省 200（范围 1–1000）；`--kind` 可选逗号分隔列表（`hosts,upstream,direct,error` 子集，如 `--kind hosts,error`），原样透传服务端（不本地校验，未知值 400 → exit 7），过滤后再取尾部 limit，`--json` 的 hostsHits/meta 仍反映全局。日志环容量 2000、落盘文件上限 10000 行。`--json` 输出服务端完整响应 `{instanceId, running, proxyPort, hostsHits[], logs[], meta}`（meta 含 dropped/capacity/persisted/persistedLines/truncatedLines 证据边界）；`--quiet` 每行 `ts\tkind\tmethod\tstatus\thost\turl`；实例未运行 → `running: false` + 回读落盘 JSONL 尾部日志（hostsHits 为空、persistedLines=文件总行数，文件不存在为空；不报错）；实例不存在 → 404 exit 3 |
 | `instance proxy-logs clear <ID\|NAME> [--yes]` | 清空实例代理日志（内存环 + 落盘 JSONL 文件，计数归零）。清日志为破坏性证据操作：非交互环境需 `--yes`（动作前确认，先按 NAME 解析再确认）；`--json` 输出 `{"ok":true}`，`--quiet` 输出实例 id |
 | `instance network-body <ID\|NAME> <REQUEST_ID> [--offset N] [--limit N]` | 分页读响应体（脱敏后；UTF-16 单位计量，不劈代理对；缺省 8192/上限 65536）。仅 bodyState available/partial 可读：404（不在环）exit 3、409（不可读，message 含 bodyState/bodyReason）exit 5；`--quiet` 输出 body 原文；`truncated=true` 时续读 `--offset += returned` |
 | `instance screenshot <ID\|NAME> [--out <path>]` | 当前页面 png（base64 解码 + PNG 魔数校验后写文件，缺省 `<id>.png`；`--json` 输出响应原样）；目标 = attach 序最先的 http(s) page（跳过 SW/iframe）；后台/隐藏页 5s 未渲染 → 409 exit 5 |
@@ -218,7 +218,7 @@ chrome-host env delete <id> --yes
 
 ### page 页面控制
 
-页面操作面（默认仅运行中实例，否则 409 exit 5；全局 `--auto-start` 开启后先自动拉起/等待就绪，适用全部 `page` 命令与 `instance tabs/navigate/open`）。**page 族 `<ID>` 仅接受实例 id**（`ins_` 前缀；name 引用仅 instance 族支持，传 name → 404 exit 3）。操作循环：`page snap` 拿
+页面操作面（默认仅运行中实例，否则 409 exit 5；全局 `--auto-start` 开启后先自动拉起/等待就绪，适用全部 `page` 命令、`instance tabs/navigate/open` 与诊断命令 `instance console/network/network-body/screenshot/har/metrics`）。**page 族 `<ID>` 仅接受实例 id**（`ins_` 前缀；name 引用仅 instance 族支持，传 name → 404 exit 3）。操作循环：`page snap` 拿
 @eN 引用 → `page click/fill/press --target` 用引用操作 → 页面变化后重新 `snap`。
 引用是 **durable** 的（v0.7+）：SPA 同文档更新（局部刷新/pushState）后旧
 @eN 仍可用（同节点直接命中，节点失联时按 role/name 唯一匹配恢复）；只有解析
