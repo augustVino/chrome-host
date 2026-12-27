@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS instances (
     proxy_port       INTEGER,
     extension_ids    TEXT,
     installed_chrome_ids TEXT,
-    color            TEXT
+    color            TEXT,
+    proxy_set_id     TEXT
 );
 
 -- 注意：instances 的同环境 name 唯一索引（partial，NULL 不参与）不在本 batch 内
@@ -111,6 +112,20 @@ CREATE TABLE IF NOT EXISTS app_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_app_events_env ON app_events(environment_id, ts DESC);
+
+-- 代理套组（本地目录映射 / 远程 URL 改写 / 套组级上游）。JSON 列在仓储边界原样存
+-- 规范化后的字符串（解析/校验在 domain::proxy_rules，落库前已完成）。
+-- 不建外键：实例经 instances.proxy_set_id 引用，删除保护在服务层（被引用 → 409），
+-- 与 extension_ids / host_rules 同风格
+CREATE TABLE IF NOT EXISTS proxy_sets (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    local_maps_json  TEXT NOT NULL DEFAULT '[]',
+    remote_maps_json TEXT NOT NULL DEFAULT '[]',
+    upstream_json    TEXT,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
 "#;
 
 /// 建库（幂等）。已有库表结构一致时为 no-op；历史遗留列随后清理。
@@ -126,6 +141,8 @@ pub fn init_schema(pool: &DbPool) -> Result<(), AppError> {
     ensure_instances_proxy_port(&conn)?;
     ensure_instances_extension_columns(&conn)?;
     ensure_instances_color_column(&conn)?;
+    ensure_instances_proxy_set_column(&conn)?;
+    ensure_proxy_sets_name_index(&conn);
     ensure_extensions_source_path_unique(&conn);
     Ok(())
 }
@@ -205,6 +222,37 @@ fn drop_legacy_columns(conn: &PooledConnection<SqliteConnectionManager>) -> Resu
         }
     }
     Ok(())
+}
+
+/// 迁移：为旧库的 instances 补 proxy_set_id 列（绑定的代理套组 id；NULL = 未绑定）。
+/// 与 ensure_instances_color_column 同款 pragma 检查 + 幂等；列固定追加在末尾
+/// （color 之后），保证新库（CREATE 内联）与旧库（ALTER 追加）列序一致。
+/// 存量行 NULL = 未绑定套组，启动链路按「无套组」处理，无需回填
+fn ensure_instances_proxy_set_column(
+    conn: &PooledConnection<SqliteConnectionManager>,
+) -> Result<(), AppError> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('instances') WHERE name = 'proxy_set_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        conn.execute("ALTER TABLE instances ADD COLUMN proxy_set_id TEXT", [])?;
+        tracing::info!("[schema] 已为 instances 增加 proxy_set_id 列（可空，NULL=未绑定代理套组）");
+    }
+    Ok(())
+}
+
+/// 代理套组名唯一索引。不在 SCHEMA batch 内创建、而是在独立 ensure 函数里建：
+/// 与 instances 的 name 唯一索引同一考量——索引创建失败（存量库已有重名）不应
+/// 阻断启动，只 warn；服务层保存前的查重是主防线，索引是并发兜底
+fn ensure_proxy_sets_name_index(conn: &PooledConnection<SqliteConnectionManager>) {
+    if let Err(e) = conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_proxy_sets_name ON proxy_sets(name)",
+        [],
+    ) {
+        tracing::warn!("[schema] proxy_sets.name 唯一索引创建失败（存在重名套组，请在代理套组页合并）: {e}");
+    }
 }
 
 /// 迁移：删除 login_profiles.cdp_port（0.3.0 移除登录浏览器 launch 子系统后，
@@ -732,10 +780,14 @@ mod tests {
         let cols = column_names(&conn, "instances");
         assert!(cols.contains(&"proxy_port".to_string()), "旧库自动补 proxy_port 列: {cols:?}");
         assert_eq!(
-            &cols[cols.len() - 4..],
-            ["proxy_port", "extension_ids", "installed_chrome_ids", "color"],
-            "列固定按序加在末尾（proxy_port → extension_ids → installed_chrome_ids → color）: {cols:?}"
+            &cols[cols.len() - 5..],
+            ["proxy_port", "extension_ids", "installed_chrome_ids", "color", "proxy_set_id"],
+            "列固定按序加在末尾（proxy_port → extension_ids → installed_chrome_ids → color → proxy_set_id）: {cols:?}"
         );
+        let ps: Option<String> = conn
+            .query_row("SELECT proxy_set_id FROM instances WHERE id = 'ins_old'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ps, None, "存量行 proxy_set_id 为 NULL（未绑定）");
         let color: Option<String> = conn
             .query_row("SELECT color FROM instances WHERE id = 'ins_old'", [], |r| r.get(0))
             .unwrap();
@@ -759,5 +811,52 @@ mod tests {
         init_schema(&fresh).unwrap();
         let fresh_cols = column_names(&fresh.get().unwrap(), "instances");
         assert_eq!(cols, fresh_cols, "新旧库 instances 列序一致");
+    }
+
+    /// 迁移：旧库（无 proxy_sets 表、无 instances.proxy_set_id 列）→ init_schema 后表与列都在、
+    /// 再跑一次幂等；proxy_sets.name 唯一索引在旧库上立即生效。表达的是「升级后能直接
+    /// 保存套组、存量实例不被误判为绑定了套组」
+    #[test]
+    fn legacy_db_gets_proxy_sets_table_and_column() {
+        let dir = std::env::temp_dir().join(format!("cem-mig-ps-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::infrastructure::db::client::init_pool(&dir.join("test.db")).unwrap();
+        let conn = pool.get().unwrap();
+        conn.execute_batch(LEGACY_INSTANCES_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO environments (id, name, created_at, updated_at) VALUES ('env_a', 'A', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO instances (id, environment_id, profile_dir, status, created_at, updated_at)
+             VALUES ('ins_old', 'env_a', '/tmp/ins_old', 'stopped', 1, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        init_schema(&pool).unwrap();
+        init_schema(&pool).unwrap(); // 幂等
+
+        let conn = pool.get().unwrap();
+        assert!(column_names(&conn, "instances").contains(&"proxy_set_id".to_string()));
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'proxy_sets'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(tables, vec!["proxy_sets".to_string()], "proxy_sets 表已创建");
+        let ins = |id: &str, name: &str| {
+            format!("INSERT INTO proxy_sets (id, name, created_at, updated_at) VALUES ('{id}', '{name}', 1, 1)")
+        };
+        assert!(conn.execute(&ins("ps_a", "离线包"), []).is_ok());
+        assert!(
+            conn.execute(&ins("ps_b", "离线包"), []).is_err(),
+            "套组名唯一索引在旧库上立即生效"
+        );
+        assert!(conn.execute(&ins("ps_c", "另一套组"), []).is_ok());
     }
 }

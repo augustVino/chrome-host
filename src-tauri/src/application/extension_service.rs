@@ -701,6 +701,7 @@ mod tests {
             cdp_port: Some(9333),
             proxy_port: None,
             color: None,
+            proxy_set_id: None,
             status: InstanceStatus::Starting,
             host_rules: None,
             browser_version: None,

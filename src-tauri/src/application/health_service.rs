@@ -343,6 +343,7 @@ mod tests {
             cdp_port: Some(port),
             proxy_port: None,
             color: None,
+            proxy_set_id: None,
             status,
             host_rules: None,
             browser_version: None,

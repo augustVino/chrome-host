@@ -42,6 +42,7 @@ fn setup_running_with_profile(profile_dir: &str) -> Arc<InstanceRepository> {
         cdp_port: Some(PORT),
         proxy_port: None,
         color: None,
+        proxy_set_id: None,
         status: InstanceStatus::Running,
         host_rules: None,
         browser_version: None,

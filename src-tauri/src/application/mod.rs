@@ -10,6 +10,7 @@ pub mod instance_service;
 pub mod keep_alive;
 pub mod page_service;
 pub mod profile_service;
+pub mod proxy_set_service;
 pub mod reconciler;
 pub mod remote_cli;
 pub mod session_service;

@@ -90,6 +90,8 @@ pub struct Instance {
     pub proxy_port: Option<u16>,
     /// 实例覆盖色（g1..g8）；NULL = 继承环境身份色（同环境多实例并行区分用）
     pub color: Option<String>,
+    /// 绑定的代理套组 id；NULL = 未绑定（实例只走 hosts + 全局上游）
+    pub proxy_set_id: Option<String>,
     pub status: InstanceStatus,
     /// 启动时固化的 hosts 映射快照 JSON
     pub host_rules: Option<String>,
