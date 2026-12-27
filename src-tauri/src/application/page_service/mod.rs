@@ -1271,10 +1271,8 @@ impl PageService {
     /// 单个 session 下发失败不中断其余 session（已死 session 不应拖累活着的），
     /// 全部尝试完后把首个错误返回给调用方（状态已登记：后续 attach 仍会补发）。
     ///
-    /// 生产调用方是 instance_service 的代理策略推送（套组绑定 / 解绑 / hosts 热更新
-    /// 对存活实例重推）；调用方与 page 服务分属不同窗口改动，逐项 allow 过
-    /// dead_code（本文件纪律：不整模块豁免，防新死代码静默滑入）。
-    #[allow(dead_code)]
+    /// 调用方是 instance_service 的代理策略推送（套组绑定 / 解绑 / 启动 / hosts 热更新
+    /// 对存活实例下发）。
     pub async fn set_proxy_maps(&self, ins_id: &str, state: MapState) -> Result<(), AppError> {
         if state.is_empty() {
             return self.clear_proxy_maps(ins_id).await;
@@ -1290,8 +1288,7 @@ impl PageService {
 
     /// 清除实例的页面层代理套组：对已 attach 的 session 以「仅 agent 规则」重下发
     /// （agent 规则也为空 → Fetch.disable），状态清空；从未下发过则直接返回（不为
-    /// 一次空操作建连）。调用方与 allow 理由同 [`Self::set_proxy_maps`]。
-    #[allow(dead_code)]
+    /// 一次空操作建连）。调用方同 [`Self::set_proxy_maps`]。
     pub async fn clear_proxy_maps(&self, ins_id: &str) -> Result<(), AppError> {
         if self.proxy_maps.lock().unwrap().remove(ins_id).is_none() {
             return Ok(());

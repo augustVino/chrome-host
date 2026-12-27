@@ -281,11 +281,14 @@ pub async fn patch_color(
 /// PATCH /api/v1/instances/{id}：部分更新实例（当前仅 `proxySetId`）。
 /// body `{"proxySetId": "ps_…" | null}`；缺失/空串/非字符串 → 400 INVALID_REQUEST；
 /// null = 解绑；套组不存在 → 404 PROXY_SET_NOT_FOUND；实例不存在 → 404 INSTANCE_NOT_FOUND。
-/// 绑定/解绑**立即热更新**到运行中实例（maps + 实例级上游；新连接生效，已在传输中的
-/// 连接不重连）。响应 `{ instance, proxySetApplied }`：`instance` = 更新后的完整 Instance；
-/// `proxySetApplied` 三态披露本次是否真的生效——`applied`（代理在跑，已热推）/
-/// `needs-restart`（实例运行中但未经代理，Chrome 不带 --proxy-server，restart 后生效；
-/// 同时记 Activity `proxy-set-needs-restart`）/ `not-running`（下次 start 生效）
+/// 绑定/解绑**立即热更新**到运行中实例（代理层：明文 HTTP 的 maps + 实例级上游；页面层：
+/// HTTPS 的 maps 经 CDP Fetch 下发，对已开的 page/iframe 会话整表重下发，之后新开的 tab
+/// 自动生效；已在传输中的连接不重连）。响应 `{ instance, proxySetApplied }`：`instance` =
+/// 更新后的完整 Instance；`proxySetApplied` 四态披露本次是否真的生效——`applied`（代理在跑，
+/// 两层都已推）/ `https-only`（实例运行中但未经代理，Chrome 不带 --proxy-server：HTTPS 的
+/// maps 已生效，明文 HTTP 的 maps 与套组级上游 restart 后生效；记 Activity
+/// `proxy-set-https-only`）/ `needs-restart`（代理未运行且页面层无可下发或下发失败，
+/// restart 后生效；记 Activity `proxy-set-needs-restart`）/ `not-running`（下次 start 生效）
 pub async fn patch_proxy_set(
     State(state): State<ApiState>,
     Path(id): Path<String>,

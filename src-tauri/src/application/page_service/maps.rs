@@ -71,9 +71,7 @@ pub struct MapState {
 
 impl MapState {
     /// 规则表在这里再排一次（幂等）：`first_*_map` 要求最长前缀序，调用方传编译
-    /// 形态即可、不必关心顺序。生产构造点是 instance_service 的代理策略推送
-    /// （与 `PageService::set_proxy_maps` 同理逐项 allow 过 dead_code）。
-    #[allow(dead_code)]
+    /// 形态即可、不必关心顺序。生产构造点是 instance_service 的代理策略推送。
     pub fn new(mut local: Vec<LocalMapRule>, mut remote: Vec<RemoteMapRule>, hosts: HostRules) -> Self {
         local.sort_by_key(|r| std::cmp::Reverse(prefix_len(&r.path)));
         remote.sort_by_key(|r| std::cmp::Reverse(prefix_len(&r.path)));
