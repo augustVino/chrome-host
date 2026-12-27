@@ -63,6 +63,7 @@ chrome-host env hosts refresh <envId>           重拉 remote hosts 并热更新
 chrome-host instance delete <id> --yes      删除（运行中自动 stop→delete）
 chrome-host instance extensions <id>        实例级扩展选择（configured/extensionIds + 每项 selected/locked；quiet：extensionIds 每行或 all）
 chrome-host instance extensions set <id> (--extension-id EXT... | --reset | --none)  设置实例级用户扩展选择（互斥三选一，至少一个；下一次 start/restart 生效；system 恒加载）
+chrome-host instance set-color <id> --color <g1..g8|auto>  设置实例覆盖色（auto=继承环境色；驱动主题色/头像/系统色标/页面角标；下次 start/restart 生效）
 ```
 
 ### 页面操控（page 命令族）
@@ -153,7 +154,7 @@ chrome-host extension add <path>            注册本地目录（绝对路径，
 chrome-host extension enable|disable <id>   启停（system 扩展锁定 → exit 6）
 chrome-host extension remove <id> --yes     移除注册项（不删源文件）
 chrome-host settings get                    应用设置
-chrome-host settings update [--developer-mode BOOL] [--env-label-position P] [--env-label-color C] [--start-url URL] [--chrome-path PATH] [--upstream-proxy URL]   # upstream-proxy: 未命中 hosts 的流量/hosts 拉取的上游（http/socks5），空=直连
+chrome-host settings update [--developer-mode BOOL] [--env-label-position P] [--start-url URL] [--chrome-path PATH] [--upstream-proxy URL]   # upstream-proxy: 未命中 hosts 的流量/hosts 拉取的上游（http/socks5），空=直连
 chrome-host runtime version                 内核定位结果（found/version/path/source；系统 Google Chrome，无需下载）
 chrome-host runtime list                    同上列表渲染
 ```
@@ -247,7 +248,7 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 
 ## MCP 入口
 
-应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，74 个 tools，能力为 CLI 子集——无 settings、无 intercept）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
+应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，75 个 tools，能力为 CLI 子集——无 settings、无 intercept）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
 
 ## 安全与边界
 

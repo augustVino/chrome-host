@@ -112,6 +112,17 @@ struct SetInstanceExtensionsArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+struct SetInstanceColorArgs {
+    #[schemars(description = "实例 id（ins_ 前缀）")]
+    instance_id: String,
+    #[schemars(
+        description = "实例覆盖色：g1 / g2 / g3 / g4 / g5 / g6 / g7 / g8；省略或 null = 清空覆盖、继承环境身份色。其它值（含空串）→ 400 INVALID_REQUEST"
+    )]
+    color: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct ProxyStatsArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
@@ -1195,6 +1206,21 @@ impl ChromeHostMcp {
         .await
     }
 
+    #[tool(
+        description = "设置实例覆盖色（PATCH /instances/{id}/color）：color = g1..g8（覆盖环境身份色，用于同环境多实例并行区分；同时驱动 Chrome 主题色/头像/系统色标与页面角标）；省略或 null = 清空覆盖、继承环境身份色。非法值（含空串/未知 key）→ 400 INVALID_REQUEST 列出 g1..g8；运行中实例不即时生效，下一次 start/restart 生效"
+    )]
+    async fn set_instance_color(
+        &self,
+        Parameters(a): Parameters<SetInstanceColorArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| {
+            self.state
+                .instance_service
+                .set_instance_color(&a.instance_id, a.color.as_deref())
+        })
+        .await
+    }
+
     #[tool(description = "启动已停止的实例（重复 start → 409 INSTANCE_ALREADY_RUNNING）")]
     async fn start_instance(
         &self,
@@ -2259,15 +2285,26 @@ impl ServerHandler for ChromeHostMcp {
 mod tests {
     use super::*;
 
-    /// 工具清单与参数默认：新增实例扩展读写两个工具；extensionIds 省略/null 均
+    /// 工具清单与参数默认：内含实例扩展读写两个工具与实例覆盖色工具；extensionIds 省略/null 均
     /// 反序列化为 None（重置为未配置），数组（含 []）原样保留。
     #[test]
     fn tool_router_includes_instance_extensions_and_args_default() {
         let tools = ChromeHostMcp::tool_router().list_all();
-        assert_eq!(tools.len(), 74, "MCP 工具总数须与 MCP.md / skill 计数一致");
+        assert_eq!(tools.len(), 75, "MCP 工具总数须与 MCP.md / skill 计数一致");
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert!(names.contains(&"get_instance_extensions"), "{names:?}");
         assert!(names.contains(&"set_instance_extensions"), "{names:?}");
+        assert!(names.contains(&"set_instance_color"), "{names:?}");
+
+        let color_missing: SetInstanceColorArgs =
+            serde_json::from_value(json!({ "instanceId": "ins_1" })).unwrap();
+        assert_eq!(color_missing.color, None, "省略 color = 继承环境身份色");
+        let color_null: SetInstanceColorArgs =
+            serde_json::from_value(json!({ "instanceId": "ins_1", "color": null })).unwrap();
+        assert_eq!(color_null.color, None, "null = 继承环境身份色");
+        let color_set: SetInstanceColorArgs =
+            serde_json::from_value(json!({ "instanceId": "ins_1", "color": "g5" })).unwrap();
+        assert_eq!(color_set.color.as_deref(), Some("g5"));
 
         let missing: SetInstanceExtensionsArgs =
             serde_json::from_value(json!({ "instanceId": "ins_1" })).unwrap();
@@ -2366,8 +2403,8 @@ mod tests {
         let src = include_str!("mcp.rs");
         assert_eq!(
             src.matches("\n    #[tool(").count(),
-            74,
-            "MCP 工具总数：72 个既有工具 + 代理归因观测 get_proxy_stats/clear_proxy_logs + 实例扩展 get_instance_extensions/set_instance_extensions"
+            75,
+            "MCP 工具总数：72 个既有工具 + 代理归因观测 get_proxy_stats/clear_proxy_logs + 实例扩展 get_instance_extensions/set_instance_extensions + 实例覆盖色 set_instance_color"
         );
         let tools = [
             "page_snap", "page_click", "page_fill", "page_press", "page_hover", "page_scroll",

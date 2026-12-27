@@ -55,6 +55,32 @@ pub fn parse_extensions_patch_body(body: &[u8]) -> Result<Option<Vec<String>>, A
     }
 }
 
+/// PATCH /api/v1/instances/{id}/color body 解析（纯函数，单测覆盖）：
+/// 必须为 JSON 对象且含 `color` 字段——缺失 → 400 INVALID_REQUEST；
+/// `null` → `Ok(None)`（清空覆盖、继承环境身份色）；字符串原样透传（白名单校验在服务层，
+/// 非法值/空串 → 400 列出 g1..g8）；非字符串/非 null → 400。
+pub fn parse_color_patch_body(body: &[u8]) -> Result<Option<String>, AppError> {
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| AppError::invalid_request(format!("请求 body 不是合法 JSON: {e}")))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| AppError::invalid_request("请求 body 必须是 JSON 对象"))?;
+    let field = obj.get("color").ok_or_else(|| {
+        AppError::invalid_request(format!(
+            "缺少 color 字段（{} 或 null；null = 继承环境色）",
+            crate::domain::env_color::COLOR_KEYS.join(" / ")
+        ))
+    })?;
+    match field {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(AppError::invalid_request(format!(
+            "color 必须为 {} 之一或 null",
+            crate::domain::env_color::COLOR_KEYS.join(" / ")
+        ))),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct NavigateBody {
     #[serde(rename = "tabId")]
@@ -142,6 +168,7 @@ pub async fn status(
         "pid": ins.pid,
         "cdpPort": ins.cdp_port,
         "browserVersion": ins.browser_version,
+        "color": ins.color,
     })))
 }
 
@@ -204,6 +231,25 @@ pub async fn patch_extensions(
         state
             .instance_service
             .set_instance_extensions(&id, selection)
+            .await?
+    )))
+}
+
+/// PATCH /api/v1/instances/{id}/color：设置实例覆盖色。
+/// body `{"color": "g5" | null}`；缺失字段/非法值/空串 → 400 INVALID_REQUEST（列出 g1..g8）；
+/// null = 清空覆盖回继承环境身份色；实例不存在 → 404 INSTANCE_NOT_FOUND。
+/// 返回更新后的完整 `Instance`（与 start/stop/focus 同形状）。运行中实例不即时生效，
+/// 下一次 start/restart 生效。
+pub async fn patch_color(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let color = parse_color_patch_body(&body)?;
+    Ok(Json(json!(
+        state
+            .instance_service
+            .set_instance_color(&id, color.as_deref())
             .await?
     )))
 }
@@ -443,7 +489,7 @@ pub async fn create_cdp_session(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_extensions_patch_body, parse_proxy_kind_filter};
+    use super::{parse_color_patch_body, parse_extensions_patch_body, parse_proxy_kind_filter};
     use crate::domain::proxy_log::ProxyKind;
 
     #[test]
@@ -481,6 +527,34 @@ mod tests {
             parse_extensions_patch_body(b"{\"extensionIds\":[\"ext_a\",\"ext_b\"]}").unwrap(),
             Some(vec!["ext_a".to_string(), "ext_b".to_string()])
         );
+    }
+
+    #[test]
+    fn color_patch_body_missing_null_and_string() {
+        assert_eq!(
+            parse_color_patch_body(br#"{"color":null}"#).unwrap(),
+            None,
+            "null = 清空覆盖回继承环境色"
+        );
+        assert_eq!(
+            parse_color_patch_body(br#"{"color":"g5"}"#).unwrap(),
+            Some("g5".to_string())
+        );
+        // 非法值/空串透传到服务层校验（保持校验单源）
+        assert_eq!(
+            parse_color_patch_body(br#"{"color":""}"#).unwrap(),
+            Some(String::new())
+        );
+
+        for bad in [&b"{}"[..], b"", b"not-json", b"[]", br#"{"color":5}"#] {
+            let err = parse_color_patch_body(bad).unwrap_err();
+            assert_eq!(err.status(), 400, "{bad:?}");
+            assert_eq!(err.code(), "INVALID_REQUEST", "{bad:?}");
+        }
+        let err = parse_color_patch_body(br#"{"color":5}"#).unwrap_err();
+        assert!(err.to_string().contains("g1"), "message 列出白名单: {err}");
+        let err = parse_color_patch_body(b"{}").unwrap_err();
+        assert!(err.to_string().contains("g1"), "缺失字段 message 说明允许值: {err}");
     }
 
     #[test]

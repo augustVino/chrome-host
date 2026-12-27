@@ -10,7 +10,8 @@ use crate::infrastructure::db::client::DbPool;
 
 const KEY_DEVELOPER_MODE: &str = "developer_mode";
 const KEY_ENV_LABEL_POSITION: &str = "env_label_position";
-const KEY_ENV_LABEL_COLOR: &str = "env_label_color";
+// 旧版本存过 env_label_color（全局角标色）——现已统一为环境/实例身份色，
+// 按「不读不写」保留残留行即可（无害，无需迁移删除）。
 const KEY_DEFAULT_START_URL: &str = "default_start_url";
 const KEY_REMOTE_ACCESS_ENABLED: &str = "remote_access_enabled";
 const KEY_REMOTE_ACCESS_SSH_TARGET: &str = "remote_access_ssh_target";
@@ -60,9 +61,9 @@ const SSH_TARGET_MAX_LEN: usize = 255;
 /// 全局默认起始页均未配置时实例/登录浏览器打开的页面
 pub const FALLBACK_START_PAGE: &str = "about:blank";
 
-/// 环境标识标签允许的位置/颜色（与扩展 content.js 的映射表一致）
+/// 环境标识标签允许的位置（与扩展 content.js 的位置映射表一致）；
+/// 标签颜色不再有独立全局设置——跟随环境/实例身份色（g1..g8）
 pub const ENV_LABEL_POSITIONS: &[&str] = &["top-left", "top-right", "bottom-left", "bottom-right"];
-pub const ENV_LABEL_COLORS: &[&str] = &["red", "blue", "green", "purple"];
 /// 实例主题色开关（off = 不追加强制主题参数/不写 theme prefs，其它辨识照旧）
 pub const INSTANCE_THEME_COLOR_VALUES: &[&str] = &["on", "off"];
 
@@ -71,7 +72,6 @@ pub const INSTANCE_THEME_COLOR_VALUES: &[&str] = &["on", "off"];
 pub struct AppSettingsView {
     pub developer_mode: bool,
     pub env_label_position: String,
-    pub env_label_color: String,
     /// 全局默认起始页（空 = 打开 about:blank）
     pub default_start_url: String,
     /// 远程接入开关（开启 = 应用守护一条 SSH 反向隧道，仅转发 17890）
@@ -159,7 +159,6 @@ impl SettingsService {
             developer_mode: self.get_bool(KEY_DEVELOPER_MODE)?,
             env_label_position: self
                 .get_str_with_default(KEY_ENV_LABEL_POSITION, "bottom-left")?,
-            env_label_color: self.get_str_with_default(KEY_ENV_LABEL_COLOR, "red")?,
             default_start_url: self.get_str_with_default(KEY_DEFAULT_START_URL, "")?,
             remote_access_enabled: self.get_bool(KEY_REMOTE_ACCESS_ENABLED)?,
             remote_access_ssh_target: self
@@ -202,7 +201,6 @@ impl SettingsService {
         &self,
         developer_mode: Option<bool>,
         env_label_position: Option<String>,
-        env_label_color: Option<String>,
         default_start_url: Option<String>,
         remote_access_enabled: Option<bool>,
         remote_access_ssh_target: Option<String>,
@@ -216,13 +214,6 @@ impl SettingsService {
             if !ENV_LABEL_POSITIONS.contains(&pos.as_str()) {
                 return Err(AppError::invalid_request(format!(
                     "envLabelPosition 非法: {pos}（允许 {ENV_LABEL_POSITIONS:?}）"
-                )));
-            }
-        }
-        if let Some(color) = &env_label_color {
-            if !ENV_LABEL_COLORS.contains(&color.as_str()) {
-                return Err(AppError::invalid_request(format!(
-                    "envLabelColor 非法: {color}（允许 {ENV_LABEL_COLORS:?}）"
                 )));
             }
         }
@@ -288,9 +279,6 @@ impl SettingsService {
         }
         if let Some(pos) = env_label_position {
             self.set_str(KEY_ENV_LABEL_POSITION, &pos)?;
-        }
-        if let Some(color) = env_label_color {
-            self.set_str(KEY_ENV_LABEL_COLOR, &color)?;
         }
         if let Some(url) = default_start_url {
             self.set_str(KEY_DEFAULT_START_URL, &url)?;
@@ -429,29 +417,26 @@ mod tests {
     fn developer_mode_roundtrip() {
         let s = setup();
         assert!(!s.get().unwrap().developer_mode, "默认关闭");
-        s.update(Some(true), None, None, None, None, None, None, None, None, None).unwrap();
+        s.update(Some(true), None, None, None, None, None, None, None, None).unwrap();
         assert!(s.get().unwrap().developer_mode);
-        s.update(Some(false), None, None, None, None, None, None, None, None, None).unwrap();
+        s.update(Some(false), None, None, None, None, None, None, None, None).unwrap();
         assert!(!s.get().unwrap().developer_mode);
     }
 
-    /// 环境标签位置/颜色：默认值 + 合法值写入 + 白名单拒绝
+    /// 环境标签位置：默认值 + 合法值写入 + 白名单拒绝（颜色已并入环境/实例身份色，
+    /// 不再有独立全局设置；旧库残留的 env_label_color 键不读不写）
     #[test]
-    fn env_label_position_and_color() {
+    fn env_label_position_validation_and_roundtrip() {
         let s = setup();
         let view = s.get().unwrap();
         assert_eq!(view.env_label_position, "bottom-left", "默认位置");
-        assert_eq!(view.env_label_color, "red", "默认颜色");
 
-        s.update(None, Some("top-right".into()), Some("purple".into()), None, None, None, None, None, None, None).unwrap();
+        s.update(None, Some("top-right".into()), None, None, None, None, None, None, None).unwrap();
         let view = s.get().unwrap();
         assert_eq!(view.env_label_position, "top-right");
-        assert_eq!(view.env_label_color, "purple");
 
-        let err = s.update(None, Some("middle".into()), None, None, None, None, None, None, None, None).unwrap_err();
+        let err = s.update(None, Some("middle".into()), None, None, None, None, None, None, None).unwrap_err();
         assert_eq!(err.status(), 400, "非法位置 → 400");
-        let err = s.update(None, None, Some("pink".into()), None, None, None, None, None, None, None).unwrap_err();
-        assert_eq!(err.status(), 400, "非法颜色 → 400");
     }
 
     /// 默认起始页：默认空 + 写入/清除 roundtrip + URL 校验 + 启动页解析
@@ -461,15 +446,15 @@ mod tests {
         assert_eq!(s.get().unwrap().default_start_url, "", "默认为空");
         assert_eq!(s.resolve_start_url().unwrap(), FALLBACK_START_PAGE, "未配置 → about:blank");
 
-        s.update(None, None, None, Some("https://home.example.com".into()), None, None, None, None, None, None).unwrap();
+        s.update(None, None, Some("https://home.example.com".into()), None, None, None, None, None, None).unwrap();
         assert_eq!(s.get().unwrap().default_start_url, "https://home.example.com");
         assert_eq!(s.resolve_start_url().unwrap(), "https://home.example.com");
 
         // 空串 = 清除（回退 about:blank）；非法 URL → 400；校验失败不清空已有配置
-        s.update(None, None, None, Some("".into()), None, None, None, None, None, None).unwrap();
+        s.update(None, None, Some("".into()), None, None, None, None, None, None).unwrap();
         assert_eq!(s.get().unwrap().default_start_url, "");
-        s.update(None, None, None, Some("https://a.example.com".into()), None, None, None, None, None, None).unwrap();
-        let err = s.update(None, None, None, Some("not-a-url".into()), None, None, None, None, None, None).unwrap_err();
+        s.update(None, None, Some("https://a.example.com".into()), None, None, None, None, None, None).unwrap();
+        let err = s.update(None, None, Some("not-a-url".into()), None, None, None, None, None, None).unwrap_err();
         assert_eq!(err.status(), 400);
         assert_eq!(s.get().unwrap().default_start_url, "https://a.example.com");
     }
@@ -484,39 +469,39 @@ mod tests {
         assert_eq!(view.remote_access_token, "");
 
         // 未配目标直接开启 → 400，且 enabled 不落库
-        let err = s.update(None, None, None, None, Some(true), None, None, None, None, None).unwrap_err();
+        let err = s.update(None, None, None, Some(true), None, None, None, None, None).unwrap_err();
         assert_eq!(err.status(), 400);
         assert_eq!(err.code(), "REMOTE_ACCESS_TARGET_INVALID");
         assert!(!s.get().unwrap().remote_access_enabled, "失败不落任何状态");
 
         // 非法目标（空白 / - 开头 / 超长）→ 400
         for bad in ["a b".to_string(), "-x".to_string(), "a".repeat(256)] {
-            let err = s.update(None, None, None, None, None, Some(bad), None, None, None, None).unwrap_err();
+            let err = s.update(None, None, None, None, Some(bad), None, None, None, None).unwrap_err();
             assert_eq!(err.status(), 400, "非法目标应被拒绝");
         }
 
         // 先配目标（未开启）再开启：令牌自动生成
-        s.update(None, None, None, None, None, Some("user@example.com".into()), None, None, None, None).unwrap();
-        s.update(None, None, None, None, Some(true), None, None, None, None, None).unwrap();
+        s.update(None, None, None, None, Some("user@example.com".into()), None, None, None, None).unwrap();
+        s.update(None, None, None, Some(true), None, None, None, None, None).unwrap();
         let view = s.get().unwrap();
         assert!(view.remote_access_enabled);
         assert_eq!(view.remote_access_ssh_target, "user@example.com");
         assert!(!view.remote_access_token.is_empty(), "开启时自动生成令牌");
 
         // 已开启时置空目标 → 拒绝（不变量保护）
-        let err = s.update(None, None, None, None, None, Some("".into()), None, None, None, None).unwrap_err();
+        let err = s.update(None, None, None, None, Some("".into()), None, None, None, None).unwrap_err();
         assert_eq!(err.status(), 400);
 
         // 同一次调用内 target + enable：合法（先校验终值再写入）
-        s.update(None, None, None, None, Some(true), Some("other@host".into()), None, None, None, None).unwrap();
+        s.update(None, None, None, Some(true), Some("other@host".into()), None, None, None, None).unwrap();
         assert_eq!(s.get().unwrap().remote_access_ssh_target, "other@host");
 
         // 关闭后允许清空目标；令牌保留，再次开启不换发
-        s.update(None, None, None, None, Some(false), None, None, None, None, None).unwrap();
-        s.update(None, None, None, None, None, Some("".into()), None, None, None, None).unwrap();
+        s.update(None, None, None, Some(false), None, None, None, None, None).unwrap();
+        s.update(None, None, None, None, Some("".into()), None, None, None, None).unwrap();
         let token_before = s.get().unwrap().remote_access_token;
         assert!(!token_before.is_empty(), "关闭不清令牌");
-        s.update(None, None, None, None, Some(true), Some("user@example.com".into()), None, None, None, None).unwrap();
+        s.update(None, None, None, Some(true), Some("user@example.com".into()), None, None, None, None).unwrap();
         assert_eq!(s.get().unwrap().remote_access_token, token_before, "再次开启不换发");
 
         // 轮换换发，remote_token 同步
@@ -530,18 +515,18 @@ mod tests {
     fn upstream_proxy_validation_and_roundtrip() {
         let s = setup();
         assert_eq!(s.get().unwrap().upstream_proxy, "", "默认空 = 直连");
-        s.update(None, None, None, None, None, None, None, Some("  http://127.0.0.1:8899 ".into()), None, None)
+        s.update(None, None, None, None, None, None, Some("  http://127.0.0.1:8899 ".into()), None, None)
             .unwrap();
         assert_eq!(s.get().unwrap().upstream_proxy, "http://127.0.0.1:8899", "去首尾空白后存原文");
-        s.update(None, None, None, None, None, None, None, Some("socks5://127.0.0.1:1080".into()), None, None)
+        s.update(None, None, None, None, None, None, Some("socks5://127.0.0.1:1080".into()), None, None)
             .unwrap();
         assert_eq!(s.get().unwrap().upstream_proxy, "socks5://127.0.0.1:1080");
         for bad in ["127.0.0.1:8899", "https://127.0.0.1:8899", "http://u:p@127.0.0.1:8899"] {
-            let err = s.update(None, None, None, None, None, None, None, Some(bad.into()), None, None).unwrap_err();
+            let err = s.update(None, None, None, None, None, None, Some(bad.into()), None, None).unwrap_err();
             assert_eq!((err.status(), err.code()), (400, "UPSTREAM_PROXY_INVALID"), "{bad}: {err}");
             assert_eq!(s.get().unwrap().upstream_proxy, "socks5://127.0.0.1:1080", "失败不落库");
         }
-        s.update(None, None, None, None, None, None, None, Some("".into()), None, None).unwrap();
+        s.update(None, None, None, None, None, None, Some("".into()), None, None).unwrap();
         assert_eq!(s.get().unwrap().upstream_proxy, "", "空串 = 清除回直连");
     }
 
@@ -550,19 +535,19 @@ mod tests {
     fn hosts_startup_policy_validation_and_roundtrip() {
         let s = setup();
         assert_eq!(s.get().unwrap().hosts_startup_policy, "strict", "默认 strict");
-        s.update(None, None, None, None, None, None, None, None, None, Some("fallback-cache".into()))
+        s.update(None, None, None, None, None, None, None, None, Some("fallback-cache".into()))
             .unwrap();
         assert_eq!(s.get().unwrap().hosts_startup_policy, "fallback-cache");
 
         // 非法值 400，且同一次请求的其他字段不得先落库
         let err = s
-            .update(Some(true), None, None, None, None, None, None, None, None, Some("sometimes".into()))
+            .update(Some(true), None, None, None, None, None, None, None, Some("sometimes".into()))
             .unwrap_err();
         assert_eq!(err.status(), 400);
         assert_eq!(s.get().unwrap().hosts_startup_policy, "fallback-cache", "失败不落库");
         assert!(!s.get().unwrap().developer_mode, "前置字段也不得先落库");
 
-        s.update(None, None, None, None, None, None, None, None, None, Some("strict".into())).unwrap();
+        s.update(None, None, None, None, None, None, None, None, Some("strict".into())).unwrap();
         assert_eq!(s.get().unwrap().hosts_startup_policy, "strict");
     }
 
@@ -572,15 +557,14 @@ mod tests {
     #[test]
     fn validation_failure_leaves_no_partial_state() {
         let s = setup();
-        s.update(Some(false), None, None, None, None, None, None, None, None, None).unwrap();
-        s.update(None, None, None, None, None, None, None, Some("http://127.0.0.1:8899".into()), None, None)
+        s.update(Some(false), None, None, None, None, None, None, None, None).unwrap();
+        s.update(None, None, None, None, None, None, Some("http://127.0.0.1:8899".into()), None, None)
             .unwrap();
         let before = s.get().unwrap();
 
         // 同一次请求：developerMode + upstreamProxy + 开启远程接入但未配 sshTarget
         let err = s.update(
             Some(true),
-            None,
             None,
             None,
             Some(true),
@@ -598,13 +582,12 @@ mod tests {
         assert_eq!(after, before, "整份设置与请求前一致");
 
         // 已开启远程接入时置空目标（唯一后置 400 点）同样不得动其他字段
-        s.update(None, None, None, None, Some(true), Some("user@example.com".into()), None, None, None, None)
+        s.update(None, None, None, Some(true), Some("user@example.com".into()), None, None, None, None)
             .unwrap();
         let before = s.get().unwrap();
         let err = s.update(
             Some(false),
             Some("top-right".into()),
-            None,
             None,
             None,
             Some("".into()),
@@ -630,13 +613,13 @@ mod tests {
         let bin = dir.join("chrome");
         std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
 
-        s.update(None, None, None, None, None, None, Some(format!("  {}  ", bin.display())), None, None, None)
+        s.update(None, None, None, None, None, Some(format!("  {}  ", bin.display())), None, None, None)
             .unwrap();
         assert_eq!(s.get().unwrap().chrome_path, bin.display().to_string(), "去首尾空白后存原文");
 
         // 不存在的路径：拒绝且不覆盖已存值
         let ghost = dir.join("ghost");
-        let err = s.update(None, None, None, None, None, None, Some(ghost.display().to_string()), None, None, None)
+        let err = s.update(None, None, None, None, None, Some(ghost.display().to_string()), None, None, None)
             .unwrap_err();
         assert_eq!(err.status(), 400);
         assert_eq!(err.code(), "CHROME_PATH_INVALID");
@@ -644,12 +627,12 @@ mod tests {
         assert_eq!(s.get().unwrap().chrome_path, bin.display().to_string(), "失败不落库");
 
         // 目录不是可执行文件
-        let err = s.update(None, None, None, None, None, None, Some(dir.display().to_string()), None, None, None)
+        let err = s.update(None, None, None, None, None, Some(dir.display().to_string()), None, None, None)
             .unwrap_err();
         assert_eq!(err.code(), "CHROME_PATH_INVALID");
 
         // 空串 / 纯空白 = 清除，回自动探测
-        s.update(None, None, None, None, None, None, Some("   ".into()), None, None, None).unwrap();
+        s.update(None, None, None, None, None, Some("   ".into()), None, None, None).unwrap();
         assert_eq!(s.get().unwrap().chrome_path, "");
     }
 
@@ -660,17 +643,17 @@ mod tests {
         assert_eq!(s.get().unwrap().instance_theme_color, "on", "默认 on");
         assert!(s.instance_theme_color_enabled().unwrap());
 
-        s.update(None, None, None, None, None, None, None, None, Some("off".into()), None).unwrap();
+        s.update(None, None, None, None, None, None, None, Some("off".into()), None).unwrap();
         assert_eq!(s.get().unwrap().instance_theme_color, "off");
         assert!(!s.instance_theme_color_enabled().unwrap());
 
         let err = s
-            .update(None, None, None, None, None, None, None, None, Some("auto".into()), None)
+            .update(None, None, None, None, None, None, None, Some("auto".into()), None)
             .unwrap_err();
         assert_eq!(err.status(), 400, "非 on/off 白名单 → 400");
         assert_eq!(s.get().unwrap().instance_theme_color, "off", "失败不落库");
 
-        s.update(None, None, None, None, None, None, None, None, Some("on".into()), None).unwrap();
+        s.update(None, None, None, None, None, None, None, Some("on".into()), None).unwrap();
         assert!(s.instance_theme_color_enabled().unwrap());
     }
 

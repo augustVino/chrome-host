@@ -413,7 +413,7 @@ impl ExtensionService {
                             .join(&leaf);
                     let config_file = meta.config_file.as_deref().unwrap_or(extension::DEFAULT_CONFIG_FILE);
                     let result = self
-                        .assemble_config(&leaf, &row.id, env, chrome_index, configs)
+                        .assemble_config(&leaf, &row.id, env, ins, chrome_index, configs)
                         .and_then(|config| {
                             extension::materialize_with_config(&dir, &out, config_file, &config)
                         });
@@ -431,9 +431,11 @@ impl ExtensionService {
     }
 
     /// 物化管道唯一的 per-consumer 分派（配置组装；物化器本身是哑管道）：
-    /// - environment-label：文本 = `<环境名> · Chrome #N`，位置/颜色来自全局设置，
-    ///   `titlePrefix` = `[<环境名> #N] `（标签页标题前缀——标签栏/窗口菜单/Mission
-    ///   Control/Dock 窗口列表里直接看到环境名，多实例并行时按颜色分不出来时的窗口级区分）
+    /// - environment-label：文本 = `<环境名> · Chrome #N`，位置来自全局设置，
+    ///   颜色 = 实例有效身份色 key（g1..g8：实例覆盖 > 环境色 > 环境 id 哈希，
+    ///   与环境主题色/头像/系统色标同源）；`titlePrefix` = `[<环境名> #N] `
+    ///   （标签页标题前缀——标签栏/窗口菜单/Mission Control/Dock 窗口列表里直接
+    ///   看到环境名，多实例并行时按颜色分不出来时的窗口级区分）
     ///   （未声明 configFile → 不读配置表，也不可经 config API 写入）
     /// - 其他声明了 configFile 的物化扩展：表内原始配置原样透传
     ///   （net-rules 已退役：曾在此把表配置编译为 DNR 规则）
@@ -442,17 +444,23 @@ impl ExtensionService {
         leaf: &str,
         extension_id: &str,
         env: &Environment,
+        ins: &Instance,
         chrome_index: usize,
         configs: &HashMap<String, String>,
     ) -> Result<serde_json::Value, AppError> {
         match leaf {
             "environment-label" => {
                 let settings = self.settings.get()?;
+                let color_index = crate::domain::env_color::effective_index(
+                    &env.id,
+                    env.color.as_deref(),
+                    ins.color.as_deref(),
+                );
                 Ok(serde_json::json!({
                     "text": format!("{} · Chrome #{}", env.name, chrome_index),
                     "titlePrefix": format!("[{} #{}] ", env.name, chrome_index),
                     "position": settings.env_label_position,
-                    "color": settings.env_label_color,
+                    "color": format!("g{color_index}"),
                 }))
             }
             other => {
@@ -692,6 +700,7 @@ mod tests {
             pid: None,
             cdp_port: Some(9333),
             proxy_port: None,
+            color: None,
             status: InstanceStatus::Starting,
             host_rules: None,
             browser_version: None,
@@ -955,12 +964,62 @@ mod tests {
         assert!(js.contains("staging · Chrome #1"), "标签文本烘焙: {js}");
         assert!(js.contains("bottom-left"), "位置取全局设置默认: {js}");
         assert!(js.contains("\"[staging #1] \""), "标题前缀与角标文本同源: {js}");
+        let expected_color = crate::domain::env_color::effective_index("env_test", None, None);
+        assert!(
+            js.contains(&format!("\"color\":\"g{expected_color}\"")),
+            "角标颜色取实例有效身份色: {js}"
+        );
 
         // 统一管道：无专门组装逻辑的物化目录 → 表内原始配置透传（per-env 覆盖全局）
         let js = std::fs::read_to_string(copy.join("config.js")).unwrap();
         assert!(js.contains("\"k\":\"v\""), "per-env 配置透传: {js}");
         assert!(!js.contains("global"), "全局默认被 per-env 覆盖: {js}");
         assert!(copy.join("content.js").exists(), "模板文件随目录拷贝");
+    }
+
+    /// 角标颜色 = 实例有效身份色：环境色覆盖生效；实例覆盖色压过环境色；
+    /// 与 Settings 的 env_label_color 无关（该全局色已移除）。
+    #[test]
+    fn environment_label_color_follows_effective_identity_color() {
+        let ctx = setup();
+        ctx.svc.sync_system_extensions_with(TPL_LIST).unwrap();
+        let configs = HashMap::new();
+
+        let render_color = |env: &Environment, ins: &Instance| -> String {
+            let resolved = ctx.svc.resolve_for_runtime(env, ins, None, 1, &configs);
+            let label = resolved
+                .iter()
+                .find(|r| r.path.to_string_lossy().contains("environment-label"))
+                .expect("environment-label 应被物化");
+            let js = std::fs::read_to_string(label.path.join("config.js")).unwrap();
+            let start = js.find("\"color\":\"").expect("config.js 应含 color 字段") + 9;
+            js[start..start + 2].to_string()
+        };
+
+        let mut env = sample_env();
+        let ins = sample_ins(&env.id);
+        env.color = Some("g2".into());
+        assert_eq!(render_color(&env, &ins), "g2", "仅环境色时角标取环境色");
+
+        let mut overridden = sample_ins(&env.id);
+        overridden.color = Some("g5".into());
+        assert_eq!(render_color(&env, &overridden), "g5", "实例覆盖色优先于环境色");
+
+        env.color = None;
+        assert_eq!(
+            render_color(&env, &overridden),
+            "g5",
+            "无环境色时实例覆盖色仍生效"
+        );
+        let hash_color = format!(
+            "g{}",
+            crate::domain::env_color::gradient_index(&env.id)
+        );
+        assert_eq!(
+            render_color(&env, &ins),
+            hash_color,
+            "都未显式指定时角标颜色回退环境 id 哈希"
+        );
     }
 
     /// config API 面：get/set 往返、可配置标记、校验拒绝矩阵

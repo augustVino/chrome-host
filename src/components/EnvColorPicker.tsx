@@ -1,12 +1,14 @@
 import { ENV_COLOR_SWATCHES, envGradient, envInitial } from '../lib/envColor';
 
-/** 环境身份色选择器：8 个色块 + 「自动（按名称派生）」；选中即预览 */
+/** 身份色选择器：8 个色块 + 自动项（环境为「按名称派生」；实例为「继承环境色」）；选中即预览 */
 export function EnvColorPicker({
   id,
   name,
   value,
   onChange,
   disabled,
+  autoLabel = '自动（按名称派生）',
+  autoIndex,
 }: {
   /** 自动派生预览用的 key（创建表单用名称占位，详情页用 env.id） */
   id: string;
@@ -14,8 +16,15 @@ export function EnvColorPicker({
   value: string | null;
   onChange: (next: string | null) => void;
   disabled?: boolean;
+  /** 自动项文案（实例覆盖色场景传「继承环境色」） */
+  autoLabel?: string;
+  /** 自动项预览用色板序号（实例继承场景传环境有效色；缺省按 id 哈希） */
+  autoIndex?: number;
 }) {
-  const gi = envGradient(id, value);
+  const selectedIndex = value
+    ? ENV_COLOR_SWATCHES.findIndex((c) => c.key === value) + 1
+    : 0;
+  const gi = selectedIndex > 0 ? selectedIndex : (autoIndex ?? envGradient(id, null));
   return (
     <div className="flex flex-wrap items-center gap-3">
       <span className={`tile g${gi}`} style={{ width: 36, height: 36, fontSize: 15 }}>
@@ -33,7 +42,7 @@ export function EnvColorPicker({
               : 'bg-surface-inset text-ink-2 ring-hairline hover:text-ink'
           }`}
         >
-          自动（按名称派生）
+          {autoLabel}
         </button>
         {ENV_COLOR_SWATCHES.map(({ key, color }) => (
           <button

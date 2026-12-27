@@ -825,6 +825,7 @@ mod tests {
             pid: None,
             cdp_port: Some(9333),
             proxy_port: None,
+            color: None,
             status: InstanceStatus::Running,
             host_rules: None,
             browser_version: None,

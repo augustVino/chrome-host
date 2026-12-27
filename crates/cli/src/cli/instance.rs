@@ -242,6 +242,18 @@ pub enum InstanceCommands {
         yes: bool,
     },
 
+    /// 设置实例覆盖色（g1..g8；auto = 继承环境身份色；下次启动/重启生效）
+    #[command(
+        about = "设置实例覆盖色：--color <g1..g8|auto>（auto = 清空覆盖、继承环境身份色；下次启动/重启生效）"
+    )]
+    SetColor {
+        /// 实例 id 或 name（name 全局唯一命中时自动解析）
+        id: String,
+        /// 覆盖色 g1..g8，或 auto（继承环境身份色；其它值透传服务端校验，非法 → exit 7）
+        #[arg(long, value_name = "COLOR")]
+        color: String,
+    },
+
     /// 读写实例级扩展选择（system 扩展恒加载；user 扩展按实例选择，下一次 start/restart 生效）
     #[command(
         about = "读写实例级扩展选择：`instance extensions <ID|NAME>` 读；`instance extensions set <ID|NAME> (--extension-id EXT_ID... | --reset | --none)` 写",
@@ -356,8 +368,32 @@ pub fn run(
         InstanceCommands::Cdp { id } => cdp(globals, client, id),
         InstanceCommands::CdpSession { id } => cdp_session(globals, client, id),
         InstanceCommands::Delete { id, yes } => delete(globals, client, id, *yes),
+        InstanceCommands::SetColor { id, color } => set_color(globals, client, id, color),
         InstanceCommands::Extensions { cmd, read } => extensions(globals, client, cmd.as_ref(), read.id.as_deref()),
     }
+}
+
+/// `--color <g1..g8|auto>` → REST body 值（纯函数）：`auto` 映射 `None`（显式清空覆盖
+/// 回继承环境色）；其它值原样透传，由服务端 g1..g8 白名单校验（非法 → 400 exit 7）。
+fn color_arg_to_api(raw: &str) -> Option<&str> {
+    if raw.trim() == "auto" {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+/// `instance set-color <ID|NAME> --color <g1..g8|auto>`：写实例覆盖色。
+/// quiet 输出实例 id；table/json 输出更新后的完整 Instance（与 start/stop 同形状）。
+fn set_color(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    id: &str,
+    color: &str,
+) -> Result<(), CliError> {
+    let id = resolve_instance_ref(client, id)?;
+    let instance = client.instance_set_color(&id, color_arg_to_api(color))?;
+    render_mutated(globals, instance)
 }
 
 /// `instance extensions` 分发：有 set 子命令走写路径，否则读路径要求位置 id。
@@ -649,6 +685,10 @@ fn instance_kv_pairs(instance: &Instance) -> Vec<(String, String)> {
         ("pid".into(), option_cell(instance.pid)),
         ("cdpPort".into(), option_cell(instance.cdp_port)),
         ("proxyPort".into(), option_cell(instance.proxy_port)),
+        (
+            "color".into(),
+            instance.color.clone().unwrap_or_else(|| "-".into()),
+        ),
         (
             "browserVersion".into(),
             instance
@@ -1124,6 +1164,7 @@ mod tests {
                 pid: None,
                 cdp_port: None,
                 proxy_port: None,
+                color: None,
                 status: crate::model::InstanceStatus::Stopped,
                 host_rules: None,
                 browser_version: None,
@@ -1649,6 +1690,39 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+
+    /// `instance set-color <ID|NAME> --color <g1..g8|auto>`：auto 映射 null 回继承，
+    /// 其它值原样透传服务端校验；--color 必填。
+    #[test]
+    fn set_color_arg_maps_auto_to_null_and_passes_through_others() {
+        use clap::Parser;
+        assert_eq!(color_arg_to_api("auto"), None);
+        assert_eq!(color_arg_to_api(" auto "), None);
+        assert_eq!(color_arg_to_api("g5"), Some("g5"));
+        assert_eq!(color_arg_to_api("g9"), Some("g9"), "非法值透传服务端 400 exit 7");
+        assert_eq!(color_arg_to_api(""), Some(""), "空串透传服务端 400");
+
+        let cli = crate::cli::Cli::try_parse_from([
+            "chrome-host", "instance", "set-color", "ins_x", "--color", "g5",
+        ])
+        .expect("set-color 应可解析");
+        match cli.command {
+            Some(crate::cli::Commands::Instance {
+                command: InstanceCommands::SetColor { id, color },
+            }) => {
+                assert_eq!(id, "ins_x");
+                assert_eq!(color, "g5");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            crate::cli::Cli::try_parse_from([
+                "chrome-host", "instance", "set-color", "ins_x",
+            ])
+            .is_err(),
+            "--color 必填"
+        );
+    }
 }
 
 /// status 的单对象 kv：键名与 `InstanceStatusView` JSON 字段一致（两模式无信息差）。
@@ -1663,6 +1737,10 @@ fn status_kv_pairs(view: &InstanceStatusView) -> Vec<(String, String)> {
         (
             "browserVersion".into(),
             view.browser_version.clone().unwrap_or_else(|| "-".into()),
+        ),
+        (
+            "color".into(),
+            view.color.clone().unwrap_or_else(|| "-".into()),
         ),
     ]
 }

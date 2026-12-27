@@ -193,8 +193,9 @@ chrome-host env delete <id> --yes
 | 命令 | 说明 |
 |---|---|
 | `instance list [--env <ENV_ID>]` | 实例列表。缺省全量（含 `environmentName` 列，需 v0.1.5+ 应用）；`--env` 只看指定环境。列：ID NAME ENVIRONMENT STATUS PID CDP（NAME 列需 v0.6+ 应用，未命名显示 `-`）。`--json` 注意：缺省与 `--env` 走不同端点，行 JSON 分别为 `InstanceView`（含 `environmentName`）与 `Instance`（无该字段），jq 按 `.[].environmentName` 解析时对 `--env` 输出会得 null |
-| `instance get <ID\|NAME>` | 实例详情（name/status/pid/cdpPort/proxyPort/browserVersion/profileDir；`proxyPort` 无代理时为 `-`/null） |
-| `instance status <ID\|NAME>` | 轻量轮询视图（id/status/pid/cdpPort/browserVersion）；全量详情（含 proxyPort/profileDir）用 `get` |
+| `instance get <ID\|NAME>` | 实例详情（name/status/pid/cdpPort/proxyPort/color/browserVersion/profileDir；`proxyPort` 无代理时为 `-`/null；`color` 为实例覆盖色，继承环境色时显示 `-`/null） |
+| `instance status <ID\|NAME>` | 轻量轮询视图（id/status/pid/cdpPort/browserVersion/color）；全量详情（含 proxyPort/profileDir）用 `get` |
+| `instance set-color <ID\|NAME> --color <g1..g8\|auto>` | 设置实例覆盖色（用于同环境多实例并行区分；同时驱动 Chrome 主题色/头像/系统色标与页面角标）。`auto` = 显式清空覆盖、继承环境身份色（body 发 `{"color":null}`）；`g1`..`g8` 覆盖；其它值（含空串）原样透传服务端校验，非法 → 400 `INVALID_REQUEST` exit 7；实例不存在 → 404 exit 3。`--quiet` 输出实例 id；`--json` 输出更新后的完整 `Instance`。下次启动/重启生效 |
 | `instance metrics <ID\|NAME> [--tab <TAB_ID>]` | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，未发生的键不出现），按标签页分组（多页面每行 `[tabId]` 前缀）；`--json` 含 `tabs[]` 与 meta.since/live/unreadable。`tabs: []` 按 live 区分「尚无 page 会话」与「诊断未就绪」；已停止/错误 → 409 exit 5 |
 | `instance console <ID\|NAME> [--level error] [--tab T] [--limit 50]` | 常驻 console 环（500 条，进程内态）：console API + 未捕获异常/unhandledrejection（SOURCE 列 `exception`）+ 页面日志；table 列 LEVEL/SOURCE/TEXT。`--tab` 按 targetId 过滤，**只匹配该 target 自身**——跨域 iframe（OOPIF）是独立子 target，其 console/network 需不带 `--tab` 全量查。`--json` 输出服务端完整响应对象 `{instanceId, entries[], meta}`（meta 含 dropped/capacity/since/live 证据边界） |
 | `instance network <ID\|NAME> [--failed-only] [--tab T] [--limit 50]` | 常驻请求环（1000 条，完成/失败才入环，进行中不可见）；`--failed-only` 只看失败/HTTP≥400；`--tab` 同 console（只匹配该 target 自身，OOPIF 子 target 需不带 `--tab` 全量查）；`--json` 输出服务端完整响应对象 `{instanceId, entries[], meta}`（meta 另含 `scope:"completed"`）。table 列 METHOD/STATUS/URL/BODY（BODY = bodyState，unavailable 附归因）；`--quiet` 每行 `status\turl\trequestId`（requestId 供 network-body；重定向链各跳同 requestId，逐跳独立成行） |
@@ -364,8 +365,8 @@ chrome-host extension disable <ext_id>     # 只影响之后启动的实例
 
 | 命令 | 说明 |
 |---|---|
-| `settings get` | 查看全局设置（developerMode / envLabelPosition / envLabelColor / defaultStartUrl / remoteAccessEnabled / remoteAccessSshTarget / remoteAccessToken / chromePath / upstreamProxy / instanceThemeColor / hostsStartupPolicy）。table 模式 `remoteAccessToken` 脱敏为 `***（已配置…）`；**`--json` 含令牌明文**（agent 配 SSH 隧道取值用） |
-| `settings update [--developer-mode <BOOL>] [--env-label-position <POSITION>] [--env-label-color <COLOR>] [--start-url <URL>] [--chrome-path <PATH>] [--upstream-proxy <URL>] [--instance-theme-color <on\|off>] [--hosts-startup-policy <strict\|fallback-cache>]` | 部分更新：只更新传入的 flag（至少传一个）。`--upstream-proxy`：实例内未命中 hosts 的流量与 hosts 源拉取经该上游（`http://host[:port]` / `socks5://host[:port]`），命中 hosts 的永远直连映射 IP；空串 = 直连；保存即生效（非法 → 400 `UPSTREAM_PROXY_INVALID` exit 7）。`--instance-theme-color`：实例主题色开关（默认 `on`；`off` 时不追加强制主题参数/不写 theme prefs，Profile 名/头像/系统色标照旧），非法 → 400 exit 7。`--hosts-startup-policy`：远程 hosts 启动失败策略（默认 `strict` 失败即失败；`fallback-cache` 用实例规则快照降级），非法 → 400 exit 7 |
+| `settings get` | 查看全局设置（developerMode / envLabelPosition / defaultStartUrl / remoteAccessEnabled / remoteAccessSshTarget / remoteAccessToken / chromePath / upstreamProxy / instanceThemeColor / hostsStartupPolicy）。table 模式 `remoteAccessToken` 脱敏为 `***（已配置…）`；**`--json` 含令牌明文**（agent 配 SSH 隧道取值用） |
+| `settings update [--developer-mode <BOOL>] [--env-label-position <POSITION>] [--start-url <URL>] [--chrome-path <PATH>] [--upstream-proxy <URL>] [--instance-theme-color <on\|off>] [--hosts-startup-policy <strict\|fallback-cache>]` | 部分更新：只更新传入的 flag（至少传一个）。`--upstream-proxy`：实例内未命中 hosts 的流量与 hosts 源拉取经该上游（`http://host[:port]` / `socks5://host[:port]`），命中 hosts 的永远直连映射 IP；空串 = 直连；保存即生效（非法 → 400 `UPSTREAM_PROXY_INVALID` exit 7）。`--instance-theme-color`：实例主题色开关（默认 `on`；`off` 时不追加强制主题参数/不写 theme prefs，Profile 名/头像/系统色标照旧），非法 → 400 exit 7。`--hosts-startup-policy`：远程 hosts 启动失败策略（默认 `strict` 失败即失败；`fallback-cache` 用实例规则快照降级），非法 → 400 exit 7。环境标签颜色已并入环境/实例身份色，不再有 `--env-label-color` flag（旧客户端传参由 clap 拒绝 exit 2）；旧数据库残留的 `env_label_color` 键不读不写、无害 |
 
 ### runtime 内核定位
 

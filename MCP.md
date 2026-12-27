@@ -8,7 +8,7 @@
 
 - [连接配置](#连接配置)
 - [通用行为约定](#通用行为约定)
-- [工具总览（74 个）](#工具总览-74-个)
+- [工具总览（75 个）](#工具总览-75-个)
 - [内核](#内核)
 - [环境](#环境)
 - [实例](#实例)
@@ -68,13 +68,13 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 5. 扩展库级 `enabled` 为「默认启用」（`set_extension_enabled`，仅影响未按实例配置的实例与新建实例）；实例级选择是唯一生效权威（`set_instance_extensions` 列入即生效，不受库默认启用影响）；两者与实例级选择均只影响**之后启动的实例**；实例创建非幂等（每次新增一个）。可选 `name` 在同环境内唯一——重名创建会得到 409，可先 `list_instances` 查名再建。
 6. **MCP 不暴露 Settings**（`upstreamProxy` / `chromePath` 等）：改上游代理请走 REST `PUT /api/v1/settings`、CLI `settings update` 或 GUI。hosts 文本的修改也只有 REST `PATCH /environments/{id}` / CLI `env update`（`refresh_hosts` 只重拉不改文本）。MCP 亦不暴露会话级 Fetch 拦截（REST `page/intercept` / CLI `page intercept-set/get`）：需要 mock / block / setHeaders 走 REST 或 CLI。
 
-## 工具总览（74 个）
+## 工具总览（75 个）
 
 | 分组 | 工具 |
 |---|---|
 | 内核（1） | `kernel_status` |
 | 环境（7） | `list_environments` · `create_environment` · `delete_environment` · `set_keep_alive` · `stop_all_for_environment` · `refresh_hosts` · `activity` |
-| 实例（11） | `create_instance` · `list_instances` · `get_instance` · `start_instance` · `stop_instance` · `restart_instance` · `delete_instance` · `get_cdp` · `create_cdp_session` · `get_instance_extensions` · `set_instance_extensions` |
+| 实例（12） | `create_instance` · `list_instances` · `get_instance` · `start_instance` · `stop_instance` · `restart_instance` · `delete_instance` · `get_cdp` · `create_cdp_session` · `get_instance_extensions` · `set_instance_extensions` · `set_instance_color` |
 | 常驻诊断（8） | `get_console` · `get_network` · `get_network_body` · `get_metrics` · `get_screenshot` · `get_har` · `get_proxy_stats` · `clear_proxy_logs` |
 | 标签页（3） | `list_tabs` · `open_tab` · `navigate` |
 | 页面控制（35） | `page_snap` · `page_click` · `page_fill` · `page_press` · `page_hover` · `page_scroll` · `page_drag` · `page_select` · `page_check` · `page_tap` · `page_wait` · `page_dialogs` · `page_eval` · `page_raw` · `page_html` · `page_clickxy` · `page_loadall` · `page_type` · `page_navigate` · `page_back` · `page_forward` · `page_reload` · `page_screenshot` · `page_pdf` · `page_diff` · `page_diff_shot` · `page_profiler_start` · `page_profiler_stop` · `page_record_start` · `page_record_stop` · `page_emulate` · `page_extract` · `page_download_wait` · `page_downloads` · `page_upload` |
@@ -111,6 +111,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `get_instance` | `instanceId` | 单实例详情（name/状态/pid/CDP 端口/profile 目录） |
 | `get_instance_extensions` | `instanceId` | 实例级扩展选择视图：`{ instanceId, configured, extensionIds, extensions[] }`。`configured=false`（`extensionIds=null`）= 未按实例配置、沿用库默认启用（`enabled=true`）的用户扩展；`configured=true` 时仅 `extensionIds` 列入的生效（不受库级 `enabled` 影响）；`extensionIds=[]` = 明确不装任何用户扩展；`extensions[]` 每项含 id/name/version/type/enabled/status/configurable/selected/locked（`enabled` = 库默认启用状态；`selected` = 下一次启动是否生效；system 恒 selected+locked）。未知实例 → 404 |
 | `set_instance_extensions` | `instanceId`；可选 `extensionIds`（字符串数组，列入即生效，含 `[]` = 明确不装任何用户扩展） | 设置实例级扩展选择（唯一生效权威）：列入的用户扩展即生效，**不受库级 `enabled`/默认启用影响**（库级禁用也可通过显式列入启用）；**省略或 `null` = 重置为未配置（沿用库默认启用的用户扩展）**。system 扩展锁定始终加载（id 可传入但恒生效）；未知 id → 400 `INVALID_REQUEST` 列出缺失 id；重复 id 去重保序。运行中实例不即时生效，下一次 `start_instance` / `restart_instance` 生效 |
+| `set_instance_color` | `instanceId`；可选 `color`（`g1`..`g8` 覆盖色；省略或 `null` = 清空覆盖、继承环境身份色） | 设置实例覆盖色（用于同环境多实例并行区分；有效色优先级：实例覆盖色 > 环境色 > 环境 id 哈希，驱动该实例的 Chrome 主题色/头像/系统色标与页面角标）。非法值（含空串/未知 key）→ 400 `INVALID_REQUEST` 列出 `g1..g8`；实例不存在 → 404 `INSTANCE_NOT_FOUND`；运行中实例不即时生效，下一次 `start_instance` / `restart_instance` 生效 |
 | `start_instance` | `instanceId` | 启动已停止实例（重复 start → 409 INSTANCE_ALREADY_RUNNING） |
 | `stop_instance` | `instanceId` | 优雅终止 Chrome 进程 |
 | `restart_instance` | `instanceId` | stop + start，hosts 重新拉取 |

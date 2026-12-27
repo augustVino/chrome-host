@@ -13,14 +13,14 @@ pub async fn get(State(state): State<ApiState>) -> Result<Json<serde_json::Value
     Ok(Json(json!(view)))
 }
 
+/// PUT /api/v1/settings 部分更新 body。未知字段按 serde 默认忽略——旧客户端仍传
+/// `envLabelColor`（已随颜色语义统一移除）时不会 400，只是该字段不再生效。
 #[derive(Deserialize)]
 pub struct UpdateSettingsBody {
     #[serde(rename = "developerMode")]
     pub developer_mode: Option<bool>,
     #[serde(rename = "envLabelPosition")]
     pub env_label_position: Option<String>,
-    #[serde(rename = "envLabelColor")]
-    pub env_label_color: Option<String>,
     #[serde(rename = "defaultStartUrl")]
     pub default_start_url: Option<String>,
     #[serde(rename = "remoteAccessEnabled")]
@@ -64,7 +64,6 @@ pub async fn put(
     let view = match state.settings_service.update(
         body.developer_mode,
         body.env_label_position,
-        body.env_label_color,
         body.default_start_url,
         body.remote_access_enabled,
         body.remote_access_ssh_target,
@@ -89,4 +88,21 @@ pub async fn put(
         .tunnel
         .apply(view.remote_access_enabled, &view.remote_access_ssh_target);
     Ok(Json(json!(view)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UpdateSettingsBody;
+
+    /// 旧客户端仍带 envLabelColor：未知字段被忽略、不拆掉其他字段、不报错
+    #[test]
+    fn legacy_env_label_color_field_is_ignored() {
+        let body: UpdateSettingsBody = serde_json::from_str(
+            r#"{"envLabelColor":"red","developerMode":true,"envLabelPosition":"top-right"}"#,
+        )
+        .expect("旧字段不应导致反序列化失败");
+        assert_eq!(body.developer_mode, Some(true));
+        assert_eq!(body.env_label_position.as_deref(), Some("top-right"));
+        assert!(body.default_start_url.is_none());
+    }
 }

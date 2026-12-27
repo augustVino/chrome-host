@@ -26,6 +26,20 @@ export function envGradient(id: string, colorOverride?: string | null): number {
   return (h % 8) + 1;
 }
 
+/** 实例有效色（1..8）：实例覆盖色 > 环境色 > 环境 id 哈希；与后端
+ *  `domain/env_color.rs::effective_index` 同源（覆盖主题色/头像/页面角标） */
+export function resolveInstanceGradient(
+  envId: string,
+  envColor?: string | null,
+  insColor?: string | null,
+): number {
+  if (insColor) {
+    const idx = ENV_COLOR_SWATCHES.findIndex((c) => c.key === insColor.trim());
+    if (idx >= 0) return idx + 1;
+  }
+  return envGradient(envId, envColor);
+}
+
 /** 环境首字母（支持中文/emoji） */
 export function envInitial(name: string): string {
   return (Array.from(name.trim())[0] ?? '?').toUpperCase();

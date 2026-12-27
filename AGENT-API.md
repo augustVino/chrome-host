@@ -100,7 +100,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 
 `sessionCapture`（可选，默认 `first-login`）：身份层回写策略——`off` 不保存；`first-login` 身份层为空时（**文件快照与 Cookie 保险库两层均无内容**）首个退出的实例自动保存，此后不再自动更新；`always` 每个实例退出都保存（详见下方 Login Profile 小节）。
 
-`color`（可选，`g1`..`g8`；缺省 / `null` = 自动按环境 id 哈希派生）：环境身份色覆盖，用于实例主题色（`instanceThemeColor=on` 时）、Chrome profile 头像索引与 Windows 色标 ICO/快捷方式。非法值（含空串 / 空白 / 未知 key）→ `400 INVALID_REQUEST`（message 列出允许值）；显式回自动请传 `null`，不能用空串。仅影响之后启动（或 `instance restart`）的实例。
+`color`（可选，`g1`..`g8`；缺省 / `null` = 自动按环境 id 哈希派生）：环境身份色覆盖，用于实例主题色（`instanceThemeColor=on` 时）、Chrome profile 头像索引、Windows 色标 ICO/快捷方式与页面角标；实例可另设覆盖色（`instances.color`，默认继承环境色）用于同环境多实例并行区分。非法值（含空串 / 空白 / 未知 key）→ `400 INVALID_REQUEST`（message 列出允许值）；显式回自动请传 `null`，不能用空串。仅影响之后启动（或 `instance restart`）的实例。
 
 ### `GET /api/v1/environments/{id}` — 详情
 
@@ -195,6 +195,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 | `POST /api/v1/environments/{envId}/instances` + `GET` | 同路径 GET = 按环境列实例 |
 | `GET /api/v1/instances` | **全量实例列表**（v0.1.5+）：`Instance` 平铺 + `environmentName` |
 | `GET /api/v1/instances/{id}` | 详情 |
+| `PATCH /api/v1/instances/{id}/color` | 设置实例覆盖色。body `{ "color": "g5" | null }`：`g1`..`g8` 覆盖环境身份色（用于同环境多实例并行区分，同时驱动该实例的 Chrome 主题色/头像/系统色标与页面角标）；`null` = 清空覆盖、继承环境身份色。**字段缺失** / 空串 / 未知值 → `400 INVALID_REQUEST`（message 列出 `g1..g8`）；实例不存在 → `404 INSTANCE_NOT_FOUND`。返回更新后的完整 `Instance`。运行中实例不即时生效，下一次 `start` / `restart` 生效 |
 | `POST /api/v1/instances/{id}/start` | 启动已停止实例（重复 start → `409 INSTANCE_ALREADY_RUNNING`；hosts 重新拉取） |
 | `POST /api/v1/instances/{id}/stop` | 优雅停止（SIGTERM→等待→兜底）。**返回即代表登录态已按策略处理完毕**（terminate 前导出实例 Cookie，terminate 后按 `sessionCapture` 策略固化文件层 + 写保险库，含 profile 文件复制，大 IndexedDB 可达数十秒）；随后的 start / restart / delete 会等待进行中的保存，不会与它竞争。崩溃 / 导出失败路径按策略判定后跳过，不算错误 |
 | `POST /api/v1/instances/{id}/restart` | stop + start |
@@ -220,14 +221,15 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 ```json
 { "id": "ins_9b198afd-...", "name": "checkout-e2e", "environmentId": "env_...", "loginProfileId": null,
   "profileDir": "~/Library/.../instances/ins_...", "pid": 18231, "cdpPort": 9333,
-  "status": "running", "hostRules": "...", "proxyPort": 18222, "browserVersion": "158.0.8127.38",
+  "status": "running", "hostRules": "...", "proxyPort": 18222, "color": null,
+  "browserVersion": "158.0.8127.38",
   "startedAt": 1789298923396, "stoppedAt": null,
   "createdAt": 1789298923396, "updatedAt": 1789298923396 }
 ```
 
-（未命名实例 `name` 为 `null`；列表/详情响应均携带该字段。`proxyPort` 0.8.0 新增：实例本地代理端口，启动预检被占用时会自动换端口；旧版实例为 `null`，首次 `start` 时补分配。环境无 hosts 时端口也已分配但没有监听。）
+（未命名实例 `name` 为 `null`；列表/详情响应均携带该字段。`color` 为实例覆盖色（`g1`..`g8`），`null` = 继承环境身份色；有效色优先级：实例覆盖色 > 环境 `color` > 环境 id 哈希，驱动该实例的 Chrome 主题色/头像/系统色标/页面角标；修改仅对之后启动（或 `instance restart`）的实例生效。`proxyPort` 0.8.0 新增：实例本地代理端口，启动预检被占用时会自动换端口；旧版实例为 `null`，首次 `start` 时补分配。环境无 hosts 时端口也已分配但没有监听。）
 
-`GET /instances/{id}/status` 返回精简视图：`{ "id", "status", "pid", "cdpPort", "browserVersion" }`。
+`GET /instances/{id}/status` 返回精简视图：`{ "id", "status", "pid", "cdpPort", "browserVersion", "color" }`。
 
 ### CDP 与标签页自动化
 
@@ -603,7 +605,7 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 
 **加载方式（0.8.0）**：正式版 Chrome 已移除 `--load-extension`。实例带 `--enable-unsafe-extension-debugging` 启动，CDP 就绪后经 `Extensions.loadUnpacked` 逐个加载已启用扩展，再经 `Target.createTarget` 打开启动页（content script 对首屏生效）。单扩展失败仅 Activity `extension-load-failed` 告警，不阻断启动。
 
-**实例级扩展选择与卸载闭环**：`system` 扩展始终加载（锁定语义不变，不受实例选择/库级 `enabled` 影响）；`user` 扩展按实例 `extension_ids` 解析——`NULL`（未配置）= 库默认启用（`enabled=true`）的全部用户扩展，`[]` = 不装任何用户扩展，`["ext_..."]` = 仅列入的子集（列入即生效，**不受库级 `enabled` 影响**，即使库级禁用也加载）。实例显式选择是唯一生效权威；库级 `enabled` 收窄为「默认启用」语义，仅作用于未配置实例与新建实例。实例启动时先读上一轮记录的 `installed_chrome_ids` 映射 `{ registryId: chromeId }`，对本轮不再生效的扩展按 chrome id 调 CDP `Extensions.uninstall`（browser 级）：成功记 Activity `extension-uninstalled`（info，摘要数量）；扩展本就不存在（Chrome 不跨进程持久化 unpacked 扩展，重启后对新进程卸载上一轮 chrome id 返回 `could not find extension` / `not found` / `not installed`）视为成功移除，不记失败；其它单条失败记 `extension-uninstall-failed`（warn）；Chrome 不支持该方法（-32601 等）记 `extension-uninstall-unsupported`（warn）并跳过卸载；均不阻断启动。随后加载本轮生效扩展并写回新映射（加载成功记录返回的 chrome id；`already loaded` 仅在上一轮已有同 registry 映射时沿用，否则不猜 id 省略；加载失败不写入）。映射写回失败仅告警，不影响已启动实例。扩展删除时同步清理各实例 `extension_ids` 中的该 id 引用（保留子集顺序与明确 `[]` 配置态，幂等）。**冲突告警**：扩展 manifest 声明了 `proxy` 权限（ZeroOmega / SwitchyOmega 等）时记 Activity `warn` 级 `extension-proxy-conflict`——这类扩展经 `chrome.proxy.settings` 接管实例代理，优先级高于 `--proxy-server`，实例的 hosts 注入对它失效、流量按扩展自己的代理设置走（旧 profile 还会保留 0.7.x 时期在实例内配好的代理模式）；只告警不拦。内置扩展现仅 `environment-label`（页面角标 + 标签页标题前缀 `[环境名 #N] `，窗口级直接看到环境名；`net-rules` / `page-diagnostics` 已退役；需要跨任务持久的 block/redirect/headers 可经 `startupArgs` 自行加载扩展）。
+**实例级扩展选择与卸载闭环**：`system` 扩展始终加载（锁定语义不变，不受实例选择/库级 `enabled` 影响）；`user` 扩展按实例 `extension_ids` 解析——`NULL`（未配置）= 库默认启用（`enabled=true`）的全部用户扩展，`[]` = 不装任何用户扩展，`["ext_..."]` = 仅列入的子集（列入即生效，**不受库级 `enabled` 影响**，即使库级禁用也加载）。实例显式选择是唯一生效权威；库级 `enabled` 收窄为「默认启用」语义，仅作用于未配置实例与新建实例。实例启动时先读上一轮记录的 `installed_chrome_ids` 映射 `{ registryId: chromeId }`，对本轮不再生效的扩展按 chrome id 调 CDP `Extensions.uninstall`（browser 级）：成功记 Activity `extension-uninstalled`（info，摘要数量）；扩展本就不存在（Chrome 不跨进程持久化 unpacked 扩展，重启后对新进程卸载上一轮 chrome id 返回 `could not find extension` / `not found` / `not installed`）视为成功移除，不记失败；其它单条失败记 `extension-uninstall-failed`（warn）；Chrome 不支持该方法（-32601 等）记 `extension-uninstall-unsupported`（warn）并跳过卸载；均不阻断启动。随后加载本轮生效扩展并写回新映射（加载成功记录返回的 chrome id；`already loaded` 仅在上一轮已有同 registry 映射时沿用，否则不猜 id 省略；加载失败不写入）。映射写回失败仅告警，不影响已启动实例。扩展删除时同步清理各实例 `extension_ids` 中的该 id 引用（保留子集顺序与明确 `[]` 配置态，幂等）。**冲突告警**：扩展 manifest 声明了 `proxy` 权限（ZeroOmega / SwitchyOmega 等）时记 Activity `warn` 级 `extension-proxy-conflict`——这类扩展经 `chrome.proxy.settings` 接管实例代理，优先级高于 `--proxy-server`，实例的 hosts 注入对它失效、流量按扩展自己的代理设置走（旧 profile 还会保留 0.7.x 时期在实例内配好的代理模式）；只告警不拦。内置扩展现仅 `environment-label`（页面角标 + 标签页标题前缀 `[环境名 #N] `，窗口级直接看到环境名；角标颜色 = 实例有效身份色（`g1..g8`：实例覆盖色 > 环境色 > 环境 id 哈希，与主题色/头像/系统色标同源；不再有独立全局角标颜色设置），位置仍由 Settings `envLabelPosition` 控制；`net-rules` / `page-diagnostics` 已退役；需要跨任务持久的 block/redirect/headers 可经 `startupArgs` 自行加载扩展）。
 
 全局资源，不属于环境/实例。扩展库 = 全局资产（注册/删除/系统锁定）；**库级 `enabled` = 默认启用**（仅影响未按实例配置的实例与新建实例；实例工作台里可显式勾选覆盖，列入即生效）；**注册/启停只影响之后启动的实例**，不热加载。两类：`system`（内置，锁定）与 `user`（注册本地目录，Direct Mode 只引用路径）。
 
@@ -638,15 +640,17 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 
 ```json
 { "developerMode": true, "envLabelPosition": "top-right",
-  "envLabelColor": "red", "defaultStartUrl": "https://example.com",
+  "defaultStartUrl": "https://example.com",
   "remoteAccessEnabled": false, "remoteAccessSshTarget": "", "remoteAccessToken": "",
   "chromePath": "", "upstreamProxy": "http://127.0.0.1:8899",
   "instanceThemeColor": "on", "hostsStartupPolicy": "strict" }
 ```
 
+**环境标识（`environment-label`）**：位置由 `envLabelPosition` 控制；角标颜色不再有独立全局设置，跟随环境/实例身份色（见上方 `color` 与 `PATCH /instances/{id}/color`）。旧客户端仍传 `envLabelColor` 会被忽略（不报错）；旧版本数据库残留的 `env_label_color` 键不读不写、无害。
+
 **`upstreamProxy`（0.8.0，上游代理）**：实例带 hosts 规则启动时 Chrome 以 `--proxy-server` 接入实例本地代理，**未命中 hosts 的流量**与 **hosts 源拉取**经该上游出去（`http://host[:port]` / `socks5://host[:port]`，由上游解析域名）；**命中 hosts 的流量永远直连映射 IP，不经上游**。为空 = 直连（系统代理设置不自动跟随——带 hosts 的实例不再使用系统代理，这是与无 hosts 实例的行为差异；本机靠代理工具/VPN 分域 DNS 出网时配置此项）。PUT 保存即生效：运行中实例的新连接与之后的 hosts 拉取立即切换，无需重启。非法值 → `400 UPSTREAM_PROXY_INVALID`。
 
-**`instanceThemeColor`（`"on"` 默认 / `"off"`）**：实例级辨识主题色开关；`on` 时按环境身份色（显式 `color`，未指定时按环境 id 哈希派生）写入 Chrome 主题（`--install-autogenerated-theme` + profile `autogenerated.theme.color`），`off` 时不追加强制主题参数/不写 theme prefs（Profile 名、头像与系统色标照旧）。非法值 → 400。
+**`instanceThemeColor`（`"on"` 默认 / `"off"`）**：实例级辨识主题色开关；`on` 时按实例有效身份色（实例覆盖色 > 环境 `color` > 环境 id 哈希派生）写入 Chrome 主题（`--install-autogenerated-theme` + profile `autogenerated.theme.color`），`off` 时不追加强制主题参数/不写 theme prefs（Profile 名、头像与系统色标照旧）。非法值 → 400。
 
 **`hostsStartupPolicy`（远程 hosts 启动策略）**：`strict`（默认）| `fallback-cache`，白名单校验（非法 → `400 INVALID_REQUEST`）。`strict`：实例启动时 remote hosts 拉取/解析失败（`HOSTS_FETCH_FAILED` / `HOSTS_EMPTY` / `HOSTS_SOURCE_INVALID`）即启动失败（现状）；`fallback-cache`：改用该实例 DB 中上次成功解析的 `host_rules` 快照启动，Activity 记 warn 级 `hosts-fallback-used`（message 含原错误摘要，经脱敏不含凭据），若快照为空/损坏仍按原错误失败。修改对之后的启动生效。
 

@@ -960,6 +960,22 @@ impl AgentClient {
         ))
     }
 
+    /// PATCH /api/v1/instances/{id}/color —— body `{color: "gN" | null}`。
+    /// None = 清空覆盖回继承环境身份色；响应为更新后的完整 Instance。
+    pub fn instance_set_color(
+        &self,
+        id: &str,
+        color: Option<&str>,
+    ) -> Result<Instance, CliError> {
+        let body = serde_json::json!({ "color": color });
+        Self::decode(self.send(
+            Method::PATCH,
+            &format!("/api/v1/instances/{id}/color"),
+            Some(body),
+            false,
+        ))
+    }
+
     /// GET /api/v1/environments/{id}/activity?limit=N —— **全 client 唯一带 query 的
     /// path**：limit 是分页数字非敏感，但「verbose 不含 query」纪律不开口子，
     /// verbose 行由 [`verbose_line`] 剥离 query。
