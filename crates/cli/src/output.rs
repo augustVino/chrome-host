@@ -191,16 +191,16 @@ pub(crate) fn sanitize_cell(s: &str) -> String {
         .collect()
 }
 
-/// 单行文本清洗（P2 清洗出口修复）：quiet 通道（print_id/print_out Quiet）与
+/// 单行文本清洗：quiet 通道（print_id/print_out Quiet）与
 /// `$(...)` 捕获、`level\ttext` 类两列契约都是单行形态——`\n` 转义为字面两字符
 /// `\\n`（不丢信息且不破坏单行契约）、`\t`→空格，其余与 [`sanitize_cell`] 同矩阵
 /// （剥 C0/C1/ESC）。与 sanitize_cell 的唯一差异就在 \n 的处理
-/// 单字段清洗（P2 修复，字段级口径）：quiet/table 组装点对**页面可控字段**
+/// 单字段清洗（字段级口径）：quiet/table 组装点对**页面可控字段**
 ///（console 文本、network url、dialog message、文件名、页面元素名）逐字段调用——
 /// `\n` 转义为字面两字符 `\\n`、`\t`→空格、剥 C0/C1/ESC：字段内不再含裸控制符，
 /// 多行/分列结构由组装点的 join 分隔符控制。**不能**在整行/整段出口调用：
-/// 分隔符会被当内容清洗（P1 回归教训：pretty JSON 被单行化、`level\ttext`
-/// 分列被破坏，见 review R3）
+/// 分隔符会被当内容清洗（回归教训：pretty JSON 被单行化、`level\ttext`
+/// 分列被破坏）
 pub(crate) fn sanitize_line(s: &str) -> String {
     s.chars()
         .flat_map(|c| match c {
@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(sanitize_cell(""), "");
     }
 
-    /// P2 清洗出口修复：quiet 单行契约——\n 转义为字面两字符（不破坏 $(...) 捕获与
+    /// quiet 单行契约——\n 转义为字面两字符（不破坏 $(...) 捕获与
     /// 两列制表契约）、\t→空格、ESC/C0/C1 剥除；与 sanitize_cell 的差异只在 \n
     #[test]
     fn sanitize_line_escapes_newline_for_quiet_contract() {

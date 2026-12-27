@@ -2398,7 +2398,7 @@ fn dialogs_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
             rows.iter()
                 .map(|r| {
                     // 逐列清洗（message 列页面可控）：分隔符 \t/\n 由 join 控制，
-                    // 字段内控制符被中和——整行清洗会把分隔符当内容（P1 回归）
+                    // 字段内控制符被中和——整行清洗会把分隔符当内容、破坏分列契约
                     r.cells
                         .iter()
                         .map(|c| crate::cli::output::sanitize_line(c))
