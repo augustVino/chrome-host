@@ -96,25 +96,6 @@ pub struct ProxyStatsView {
     pub meta: ProxyLogMeta,
 }
 
-impl ProxyStatsView {
-    /// 无运行中代理时的空统计（显式字段，不编造数据）
-    pub fn empty() -> Self {
-        ProxyStatsView {
-            running: false,
-            proxy_port: None,
-            hosts_hits: Vec::new(),
-            logs: Vec::new(),
-            meta: ProxyLogMeta {
-                dropped: 0,
-                capacity: PROXY_LOG_CAPACITY,
-                persisted: false,
-                persisted_lines: 0,
-                truncated_lines: 0,
-            },
-        }
-    }
-}
-
 struct ProxyHandle {
     port: u16,
     rules: Arc<RwLock<HostRules>>,
@@ -329,7 +310,25 @@ impl ProxyManager for ProxyRegistry {
 
     fn instance_stats(&self, ins_id: &str, limit: usize) -> ProxyStatsView {
         let Some(handle) = self.handle(ins_id) else {
-            return ProxyStatsView::empty();
+            // 代理未运行（或无 handle）：回读落盘 JSONL 尾部（持久化的意义所在），
+            // 顺序与对外响应形状与运行态一致；文件不存在 → 空且 persistedLines=0。
+            let (logs, persisted_lines) = match self.log_file(ins_id) {
+                Some(path) => super::log::read_log_tail(&path, limit),
+                None => (Vec::new(), 0),
+            };
+            return ProxyStatsView {
+                running: false,
+                proxy_port: None,
+                hosts_hits: Vec::new(),
+                logs,
+                meta: ProxyLogMeta {
+                    dropped: 0,
+                    capacity: PROXY_LOG_CAPACITY,
+                    persisted: self.log_dir.is_some(),
+                    persisted_lines,
+                    truncated_lines: 0,
+                },
+            };
         };
         let mut hosts_hits: Vec<HostHitView> = handle
             .hits
@@ -1311,7 +1310,7 @@ mod tests {
 
     // ---------- 归因观测（hosts 命中 / 请求日志 / 落盘 / 清空） ----------
 
-    use crate::domain::proxy_log::ProxyKind;
+    use crate::domain::proxy_log::{ProxyKind, ProxyLogEntry};
 
     async fn wait_logs(proxy: &ProxyRegistry, ins: &str, n: usize) -> ProxyStatsView {
         for _ in 0..100 {
@@ -1529,7 +1528,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 无运行中代理 → 空统计（running=false、不报错）
+    fn file_entry(host: &str, ts: &str) -> ProxyLogEntry {
+        ProxyLogEntry {
+            ts: ts.into(),
+            kind: ProxyKind::Hosts,
+            method: "CONNECT".into(),
+            host: host.into(),
+            url: format!("https://{host}:443"),
+            status: None,
+            duration_ms: Some(3),
+            upstream: "127.0.0.1:443".into(),
+            error: None,
+        }
+    }
+
+    /// 代理未运行/无 handle：回读落盘尾部（时间正序、跳过损坏行、limit 截断），
+    /// meta 披露 persisted/persistedLines/dropped/capacity；clear 后为空
+    #[tokio::test]
+    async fn stopped_instance_reads_persisted_log_tail() {
+        let dir = std::env::temp_dir().join(format!("cem-proxy-tail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxy = ProxyRegistry::with_log_dir(dir.clone());
+        let path = dir.join("ins_off.jsonl");
+        let mut text = String::new();
+        for i in 0..5 {
+            text.push_str(
+                &serde_json::to_string(&file_entry(
+                    &format!("h{i}.example.com"),
+                    &format!("2024-03-09T16:00:0{i}.000Z"),
+                ))
+                .unwrap(),
+            );
+            text.push('\n');
+        }
+        text.push_str("{corrupt\n");
+        std::fs::write(&path, text).unwrap();
+
+        let v = proxy.instance_stats("ins_off", 2);
+        assert!(!v.running, "无运行中代理");
+        assert_eq!(v.proxy_port, None);
+        assert!(v.hosts_hits.is_empty(), "内存命中统计不保留");
+        assert_eq!(v.logs.len(), 2, "limit 截断尾部");
+        assert_eq!(v.logs[0].host, "h3.example.com");
+        assert_eq!(v.logs[1].host, "h4.example.com");
+        assert_eq!(v.logs[0].ts, "2024-03-09T16:00:03.000Z", "时间正序");
+        assert!(v.meta.persisted);
+        assert_eq!(v.meta.persisted_lines, 6, "文件总行数含损坏行");
+        assert_eq!(v.meta.dropped, 0);
+        assert_eq!(v.meta.capacity, 1000);
+        assert_eq!(v.meta.truncated_lines, 0);
+
+        let all = proxy.instance_stats("ins_off", 100);
+        assert_eq!(all.logs.len(), 5, "损坏行跳过、其余全读");
+        assert_eq!(all.logs[4].host, "h4.example.com");
+
+        // 未知实例但存在日志文件：同样回读（分层：manager 不要求 handle）
+        std::fs::copy(&path, dir.join("ins_orphan.jsonl")).unwrap();
+        let orphan = proxy.instance_stats("ins_orphan", 100);
+        assert!(!orphan.running);
+        assert_eq!(orphan.logs.len(), 5);
+        assert!(orphan.meta.persisted);
+        assert_eq!(orphan.meta.persisted_lines, 6);
+
+        // 文件不存在 → 空、persistedLines=0、persisted 仍披露落盘已配置
+        let missing = proxy.instance_stats("ins_missing", 10);
+        assert!(missing.logs.is_empty());
+        assert_eq!(missing.meta.persisted_lines, 0);
+        assert!(missing.meta.persisted);
+
+        // clear 后为空
+        proxy.clear_logs("ins_off").await.unwrap();
+        let cleared = proxy.instance_stats("ins_off", 10);
+        assert!(cleared.logs.is_empty());
+        assert_eq!(cleared.meta.persisted_lines, 0);
+        assert!(cleared.meta.persisted);
+
+        // 真实运行 → stop 后仍可回读
+        let (up_port, up) = upstream_echo().await;
+        let port = free_port().await;
+        proxy
+            .start("ins_off2", port, rules("api.test", "127.0.0.1"))
+            .await
+            .unwrap();
+        assert!(connect_through(port, "api.test", up_port, b"z\n").await);
+        let _ = up.await.unwrap();
+        wait_logs(&proxy, "ins_off2", 1).await;
+        proxy.shutdown("ins_off2").await;
+        let stopped = proxy.instance_stats("ins_off2", 10);
+        assert!(!stopped.running);
+        assert_eq!(stopped.logs.len(), 1, "shutdown 刷盘后可回读");
+        assert_eq!(stopped.logs[0].kind, ProxyKind::Hosts);
+        assert_eq!(stopped.logs[0].host, "api.test");
+        assert!(stopped.meta.persisted);
+        assert_eq!(stopped.meta.persisted_lines, 1);
+        assert!(stopped.hosts_hits.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 无运行中代理且无落盘目录 → 空统计（running=false、不报错）
     #[tokio::test]
     async fn stats_for_unknown_instance_returns_empty_view() {
         let proxy = ProxyRegistry::new();

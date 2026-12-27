@@ -1155,7 +1155,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "实例本地代理的归因观测：hosts 命中统计（host/configuredIp/lastPeerAddr/hits/lastHitAt，仅命中 hosts 映射 IP 的成功转发计数）+ 请求日志尾部（ts/kind/method/host/url/status/durationMs/upstream/error；kind 为 hosts/upstream/direct/error；url 已脱敏）+ 证据边界 meta（dropped/capacity/persisted/persistedLines/truncatedLines）。可选 limit（缺省 200，范围 1–1000）；实例存在但代理未运行 → running=false 与空统计（不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND。完整证据面请配合 get_network/get_har 使用"
+        description = "实例本地代理的归因观测：hosts 命中统计（host/configuredIp/lastPeerAddr/hits/lastHitAt，仅命中 hosts 映射 IP 的成功转发计数）+ 请求日志尾部（ts/kind/method/host/url/status/durationMs/upstream/error；kind 为 hosts/upstream/direct/error；url 已脱敏）+ 证据边界 meta（dropped/capacity/persisted/persistedLines/truncatedLines）。可选 limit（缺省 200，范围 1–1000）；实例存在但代理未运行 → running=false，并从落盘 JSONL 回读尾部日志（hostsHits 为空、dropped=0、persistedLines=文件总行数；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND。完整证据面请配合 get_network/get_har 使用"
     )]
     async fn get_proxy_stats(
         &self,

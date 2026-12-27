@@ -1049,7 +1049,8 @@ impl InstanceService {
     }
 
     /// 代理归因观测：先对账（读端点统一纪律），实例不存在 → 404；
-    /// 实例存在但代理未运行/无代理 → 空统计 + running=false（不报错）。
+    /// 实例存在但代理未运行/无代理 → running=false + 从落盘 JSONL 回读尾部日志
+    /// （文件不存在为空），hostsHits 为空（内存态），不报错。
     pub async fn proxy_stats(
         &self,
         id: &str,

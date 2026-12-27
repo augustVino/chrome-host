@@ -7,6 +7,7 @@
 //! 披露（不静默）：溢出丢最旧累计 `dropped`；文件超 `PROXY_LOG_FILE_MAX_LINES`
 //! 裁剪最旧行累计 `truncatedLines`；`persistedLines` 报告当前文件行数。
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -34,11 +35,11 @@ pub struct ProxyLogMeta {
     pub dropped: u64,
     /// 环固定容量
     pub capacity: usize,
-    /// 是否配置了落盘（未运行/测试替身为 false）
+    /// 是否配置了落盘（无数据目录的测试替身为 false）；未运行回读时同样为 true
     pub persisted: bool,
-    /// 当前落盘文件行数
+    /// 当前落盘文件行数（未运行回读时为文件总行数，含损坏行；清日志归零）
     pub persisted_lines: u64,
-    /// 因文件超过上限被裁剪掉的旧行数累计（清日志归零）
+    /// 因文件超过上限被裁剪掉的旧行数累计（清日志归零；回读历史文件无法还原 → 0）
     pub truncated_lines: u64,
 }
 
@@ -365,6 +366,43 @@ where
     }
 }
 
+/// 读取落盘 JSONL 的尾部 `limit` 条合法条目（时间正序，跳过损坏/空行）并返回
+/// 文件总行数（含损坏行，与 [`count_lines`] 同口径）。文件不存在 → `(空, 0)`。
+/// 供「代理未运行/无 handle」时回读持久化日志（分层：格式解析只在本模块）。
+pub fn read_log_tail(path: &Path, limit: usize) -> (Vec<ProxyLogEntry>, u64) {
+    let Ok(file) = File::open(path) else {
+        return (Vec::new(), 0);
+    };
+    let mut total: u64 = 0;
+    let mut tail: VecDeque<ProxyLogEntry> = VecDeque::new();
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            // 运行中文件被截断/编码异常：保留已解析的尾部，不 panic
+            break;
+        };
+        total += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<ProxyLogEntry>(trimmed) {
+            Ok(entry) => {
+                if limit == 0 {
+                    continue;
+                }
+                if tail.len() >= limit {
+                    tail.pop_front();
+                }
+                tail.push_back(entry);
+            }
+            Err(e) => {
+                tracing::debug!("[proxy] 跳过损坏日志行（继续读取）: {e}");
+            }
+        }
+    }
+    (tail.into_iter().collect(), total)
+}
+
 /// 无运行中代理时清空指定实例的日志文件（不存在视为成功）
 pub async fn truncate_log_file(path: PathBuf) -> std::io::Result<()> {
     if !path.exists() {
@@ -535,6 +573,51 @@ mod tests {
         store.record(entry("b.example.com"));
         store.flush().await.unwrap();
         assert_eq!(file_lines(&path).len(), 1, "close 后不再接收");
+    }
+
+    /// 回读落盘尾部：跳过损坏行、保持时间正序、limit 只取最新合法条目、total 计全部行
+    #[test]
+    fn read_log_tail_skips_corrupt_lines_and_limits() {
+        let dir = temp_dir("read-tail");
+        let missing = dir.join("missing.jsonl");
+        let (entries, total) = read_log_tail(&missing, 10);
+        assert!(entries.is_empty() && total == 0, "文件不存在 → 空且 0 行");
+
+        let path = dir.join("ins_tail.jsonl");
+        let make = |host: &str, ts: &str| ProxyLogEntry {
+            ts: ts.to_string(),
+            kind: ProxyKind::Hosts,
+            method: "CONNECT".into(),
+            host: host.to_string(),
+            url: format!("https://{host}:443"),
+            status: None,
+            duration_ms: Some(1),
+            upstream: "127.0.0.1:443".into(),
+            error: None,
+        };
+        let mut text = String::new();
+        for i in 0..5 {
+            text.push_str(&serde_json::to_string(&make(&format!("h{i}.example.com"), &format!("2024-03-09T16:00:0{i}.000Z"))).unwrap());
+            text.push('\n');
+        }
+        // 在 h2 行之前整行插入损坏行，末尾追加空行（两者计入总行数、不进入结果）
+        let h2 = text.find("h2.example.com").unwrap();
+        let line_start = text[..h2].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        text.insert_str(line_start, "not-json\n");
+        text.push_str("\n");
+        std::fs::write(&path, &text).unwrap();
+
+        let (entries, total) = read_log_tail(&path, 2);
+        assert_eq!(total, 7, "5 条合法 + 1 损坏 + 1 空行 的物理行数");
+        let hosts: Vec<&str> = entries.iter().map(|e| e.host.as_str()).collect();
+        assert_eq!(hosts, vec!["h3.example.com", "h4.example.com"], "尾部 2 条合法，时间正序");
+        let (all, _) = read_log_tail(&path, 100);
+        assert_eq!(all.len(), 5, "损坏行被跳过但其余全部可读");
+        assert_eq!(all[0].host, "h0.example.com");
+        assert_eq!(all[4].ts, "2024-03-09T16:00:04.000Z");
+        let (none, total) = read_log_tail(&path, 0);
+        assert!(none.is_empty());
+        assert_eq!(total, 7, "limit=0 仍披露文件总行数");
     }
 
     /// 无代理时清空日志文件；文件不存在也成功

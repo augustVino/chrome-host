@@ -133,7 +133,7 @@ pub enum InstanceCommands {
 
     /// 代理归因观测（hosts 命中统计 + 请求日志尾部）
     #[command(
-        about = "代理归因观测：hosts 命中统计 + 请求日志尾部（kind/method/host/url/status/durationMs/upstream）；--limit 默认 200"
+        about = "代理归因观测：hosts 命中统计 + 请求日志尾部（kind/method/host/url/status/durationMs/upstream）；未运行时回读落盘日志；--limit 默认 200"
     )]
     ProxyStats {
         /// 实例 id 或 name（name 全局唯一命中时自动解析）

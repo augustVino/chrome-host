@@ -169,7 +169,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/instances/:id/proxy/stats',
         desc: '代理归因观测（?limit=，缺省 200 / 范围 1–1000）',
-        note: '响应 { instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, truncatedLines} }；kind = hosts/upstream/direct/error；url 已脱敏（敏感 query 值为 [redacted]）；仅命中 hosts 映射 IP 的成功转发计入 hostsHits；实例未运行 → running=false + 空统计（不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND',
+        note: '响应 { instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, truncatedLines} }；kind = hosts/upstream/direct/error；url 已脱敏（敏感 query 值为 [redacted]）；仅命中 hosts 映射 IP 的成功转发计入 hostsHits；实例未运行 → running=false 并从落盘 JSONL 回读尾部日志（hostsHits 为空、persistedLines=文件总行数、跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND',
       },
       {
         method: 'POST',
