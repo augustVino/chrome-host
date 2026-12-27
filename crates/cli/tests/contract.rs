@@ -3320,14 +3320,8 @@ fn proxy_set_delete_exit_codes() {
     )
     .unwrap_err();
     assert_eq!(exit::from_cli_error(&err), exit::ExitCode::RUNTIME);
-    // 缺 --yes 且非 TTY（测试进程）→ Local（exit 2），请求不发
-    let err = cli::proxy_set::run(
-        &cli::proxy_set::ProxySetCommands::Delete { id: "ps_1".into(), yes: false },
-        &test_globals(false, false, false),
-        &client,
-    )
-    .unwrap_err();
-    assert!(matches!(err, CliError::Local(_)), "危险操作缺 --yes 不静默执行: {err:?}");
+    // 缺 --yes 的拒绝路径不在此断言：confirm_or_yes 按进程 stdin 判 TTY，真实终端下会阻塞等输入
+    // （整套契约测试挂起）；非交互拒绝与交互 y/N 由 confirm_with_reader 单测（注入 BufRead）覆盖
 }
 
 /// `instance proxy-set <ID> none` → body `{"proxySetId":null}`；ps_ id → 原样；响应为完整 Instance；
