@@ -15,11 +15,6 @@ impl InstanceRepository {
         InstanceRepository { pool }
     }
 
-    /// 只读连接池访问（keepAlive 扫描等 JOIN 查询使用）
-    pub fn pool(&self) -> &DbPool {
-        &self.pool
-    }
-
     pub fn insert(&self, ins: &Instance) -> Result<(), AppError> {
         let conn = self.pool.get()?;
         conn.execute(
@@ -159,7 +154,7 @@ impl InstanceRepository {
         Ok(n > 0)
     }
 
-    /// 停止置位 CAS（P1）：仅当行仍处存活态时置 stopped，返回是否本调用方
+    /// 停止置位 CAS：仅当行仍处存活态时置 stopped，返回是否本调用方
     /// 抢到置位权。停止有多条并发到达路径（stop 主路径 / 进程退出 watcher /
     /// reconciler 关窗），恰好一方成功——成功方持有 instance-stopped 事件与
     /// 身份层 promote 的唯一执行权，防双 promote 同一 Cookie 连升两代
@@ -173,7 +168,7 @@ impl InstanceRepository {
         Ok(n > 0)
     }
 
-    /// 熔断置 error 的 CAS（P2-9）：仅当行仍处非存活态时置 error。keepAlive 熔断与
+    /// 熔断置 error 的 CAS：仅当行仍处非存活态时置 error。keepAlive 熔断与
     /// 用户/其它路径 start 并发时，starting/running 不被硬覆盖成 error（UI 闪异常、
     /// 误导删除预检）；false = 已被抢先拉起，monitor 本轮放弃熔断置位
     pub fn mark_error_if_not_alive(&self, id: &str) -> Result<bool, AppError> {
@@ -354,19 +349,36 @@ impl InstanceRepository {
         Ok(updated)
     }
 
-    pub fn delete(&self, id: &str) -> Result<(), AppError> {
+    /// keepAlive 启动扫描：keepAlive 环境 + 处于 running/starting 的实例 id
+    /// （应用重启后据此恢复监控；已停止/失败的实例不在列，不会被拉起）
+    pub fn keep_alive_candidates(&self) -> Result<Vec<String>, AppError> {
         let conn = self.pool.get()?;
-        conn.execute("DELETE FROM instances WHERE id = ?1", params![id])?;
-        Ok(())
+        let mut stmt = conn.prepare(
+            "SELECT i.id FROM instances i JOIN environments e ON i.environment_id = e.id
+             WHERE e.keep_alive = 1 AND i.status IN ('running', 'starting')",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
     }
 
-    pub fn delete_by_env(&self, env_id: &str) -> Result<(), AppError> {
+    /// 实例所属环境 id；实例不存在 → `Ok(None)`
+    pub fn environment_id_of(&self, id: &str) -> Result<Option<String>, AppError> {
         let conn = self.pool.get()?;
-        conn.execute("DELETE FROM instances WHERE environment_id = ?1", params![env_id])?;
-        Ok(())
+        let env_id = conn
+            .query_row(
+                "SELECT environment_id FROM instances WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(env_id)
     }
 
-    /// 条件删行（P1-1 竞态修复）：与 keepAlive 自动重启的 `mark_starting` CAS 互斥。
+    /// 条件删行：与 keepAlive 自动重启的 `mark_starting` CAS 互斥。
     /// delete 复查存活后、删行前的窗口内 monitor 可把 stopped 抢成 starting 并 spawn
     /// Chrome——无条件 DELETE 会把 starting 行删掉，进程 spawn 后 update_runtime 匹配
     /// 0 行、watcher get 失败 return，产生无主 Chrome（占 CDP/代理端口与 profile）。
@@ -381,7 +393,7 @@ impl InstanceRepository {
         Ok(n > 0)
     }
 
-    /// 按 env 条件删行（P1-1 竞态修复）：返回实际删除行数，供 environment_service::delete
+    /// 按 env 条件删行：返回实际删除行数，供 environment_service::delete
     /// 与预检列表长度比对。无条件按 env 删会把窗口内被 keepAlive 拉起（starting）或并发
     /// create 的新行一并删掉——注释声称的 FK 防线（envs.delete 被instances 行挡住）会被
     /// 本删除自身绕过，只能靠行数比对响亮失败
@@ -575,7 +587,7 @@ mod tests {
     }
 
     /// delete_if_not_alive：非存活态可删；starting/running 被 CAS 拒绝且行保留
-    /// （P1-1：与 keepAlive mark_starting 互斥，删不掉必须让调用方响亮 409）
+    /// （与 keepAlive mark_starting 互斥，删不掉必须让调用方响亮 409）
     #[test]
     fn delete_if_not_alive_rejects_alive_rows() {
         let (_pool, envs, instances) = setup();

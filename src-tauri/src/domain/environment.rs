@@ -232,13 +232,13 @@ mod tests {
         assert_eq!(env(HostsSourceType::Remote, Some("  "), None).hosts_source(), HostsSource::None);
         // remote 类型下残留的本地文本不参与（切类型后旧文本不污染）
         assert_eq!(
-            env(HostsSourceType::Remote, None, Some("10.0.0.1 a.com")).hosts_source(),
+            env(HostsSourceType::Remote, None, Some("192.0.2.1 a.com")).hosts_source(),
             HostsSource::None
         );
 
         assert_eq!(
-            env(HostsSourceType::Local, None, Some("10.0.0.1 a.com")).hosts_source(),
-            HostsSource::Local("10.0.0.1 a.com".into())
+            env(HostsSourceType::Local, None, Some("192.0.2.1 a.com")).hosts_source(),
+            HostsSource::Local("192.0.2.1 a.com".into())
         );
         assert_eq!(env(HostsSourceType::Local, None, None).hosts_source(), HostsSource::None);
         assert_eq!(env(HostsSourceType::Local, None, Some(" \n")).hosts_source(), HostsSource::None);
@@ -259,10 +259,10 @@ mod tests {
         assert!(legacy_bare.hosts_local_text.is_none());
 
         let explicit: CreateEnvironmentInput =
-            serde_json::from_str(r#"{"name":"a","hostsSourceType":"local","hostsLocalText":"10.0.0.1 a.com"}"#)
+            serde_json::from_str(r#"{"name":"a","hostsSourceType":"local","hostsLocalText":"192.0.2.1 a.com"}"#)
                 .unwrap();
         assert_eq!(explicit.hosts_source_type.as_deref(), Some("local"));
-        assert_eq!(explicit.hosts_local_text.as_deref(), Some("10.0.0.1 a.com"));
+        assert_eq!(explicit.hosts_local_text.as_deref(), Some("192.0.2.1 a.com"));
     }
 
     /// PATCH 三字段语义：缺省不动 / null 显式置空 / 值原样。
@@ -280,13 +280,13 @@ mod tests {
         assert_eq!(cleared.hosts_local_text, Some(None));
 
         let set: UpdateEnvironmentInput = serde_json::from_str(
-            r#"{"hostsSourceType":"remote","hostsLocalText":"  10.0.0.1 a.com\n"}"#,
+            r#"{"hostsSourceType":"remote","hostsLocalText":"  192.0.2.1 a.com\n"}"#,
         )
         .unwrap();
         assert_eq!(set.hosts_source_type, Some(Some("remote".into())));
         assert_eq!(
             set.hosts_local_text,
-            Some(Some("  10.0.0.1 a.com\n".into())),
+            Some(Some("  192.0.2.1 a.com\n".into())),
             "本地文本原样保留，不 trim"
         );
     }

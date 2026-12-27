@@ -41,6 +41,9 @@ pub enum ProxyKind {
 }
 
 impl ProxyKind {
+    /// 字面量形态（与 serde rename 一致）。生产路径经 serde 序列化落盘，本方法只给
+    /// 单测做 parse/as_str 互逆断言用
+    #[cfg(test)]
     pub fn as_str(self) -> &'static str {
         match self {
             ProxyKind::Hosts => "hosts",
@@ -163,14 +166,6 @@ impl ProxyLogRing {
         self.dropped
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// 入环：容量满时丢最旧一条并累计 dropped
     pub fn push(&mut self, entry: ProxyLogEntry) {
         if self.entries.len() >= self.capacity {
@@ -240,7 +235,7 @@ mod tests {
             e.error = Some(format!("{i}"));
             ring.push(e);
         }
-        assert_eq!(ring.len(), 3, "容量固定");
+        assert_eq!(ring.snapshot(usize::MAX, None).len(), 3, "容量固定");
         let snap = ring.snapshot(10, None);
         let hosts: Vec<&str> = snap.iter().map(|e| e.host.as_str()).collect();
         assert_eq!(hosts, vec!["h2.test", "h3.test", "h4.test"], "丢最旧保留最新，时间正序");
@@ -310,7 +305,7 @@ mod tests {
         ring.push(entry("b.test"));
         assert_eq!(ring.dropped(), 1);
         ring.clear();
-        assert!(ring.is_empty());
+        assert!(ring.snapshot(usize::MAX, None).is_empty());
         assert_eq!(ring.dropped(), 0);
         assert_eq!(ring.capacity(), 1, "容量不因 clear 变化");
     }

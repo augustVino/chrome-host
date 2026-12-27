@@ -1,46 +1,49 @@
 //! Activity 流：应用内事件日志。
 //!
 //! 铁律：emit 与落库走同一入口（防双写遗漏）——服务层禁止直接调 app.emit，
-//! 统一经 `Activity::record`。target 为实例时 environment_id 自动回填（查 instances 表）。
+//! 统一经 `Activity::record`。target 为实例时 environment_id 自动回填（查实例所属环境）。
 //! record 同点旁挂 SSE broadcast（[`SSE_CHANNEL_CAP`]）：REST `/api/v1/events`
 //! 订阅者收到落库行同款富事件；无订阅者时 send 为 no-op，满 256 滞后仅丢该订阅者
 //!（SSE 语义可接受，订阅侧以 lagged 注释行感知）。
+//!
+//! 落库失败（连接池不可用 / 写失败）只告警、不阻断 emit 与广播：Activity 是留痕面，
+//! 不该让日志表的问题挡住业务事件通知。SQL 在 ActivityRepository。
 
-use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::broadcast::{self, Receiver, Sender};
 
+use tauri::{AppHandle, Emitter};
+
+pub use crate::domain::activity::AppEvent;
 use crate::error::AppError;
 use crate::infrastructure::db::client::DbPool;
-use tauri::{AppHandle, Emitter};
+use crate::infrastructure::db::repositories::activity_repository::ActivityRepository;
+use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
 
 /// 超过该条数时启动清理旧行
 const MAX_EVENTS: i64 = 5000;
+/// 单次按环境查询的条数上限（调用方传更大值也只给这么多）
+const MAX_LIST_LIMIT: i64 = 200;
 /// SSE 旁挂通道容量：覆盖订阅者短暂停顿（如终端渲染）的突发；
 /// 满则该订阅者滞后丢事件（不阻断 record 主路径）
 const SSE_CHANNEL_CAP: usize = 256;
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppEvent {
-    pub ts: i64,
-    pub level: String,
-    pub event: String,
-    pub environment_id: Option<String>,
-    pub target_id: Option<String>,
-    pub message: String,
-}
-
 pub struct Activity {
     app: AppHandle,
-    pool: DbPool,
+    events: ActivityRepository,
+    instances: InstanceRepository,
     sse: Arc<Sender<AppEvent>>,
 }
 
 impl Activity {
     pub fn new(app: AppHandle, pool: DbPool) -> Self {
         let (sse, _) = broadcast::channel(SSE_CHANNEL_CAP);
-        Activity { app, pool, sse: Arc::new(sse) }
+        Activity {
+            app,
+            events: ActivityRepository::new(pool.clone()),
+            instances: InstanceRepository::new(pool),
+            sse: Arc::new(sse),
+        }
     }
 
     /// SSE 订阅入口：每次调用返回独立 Receiver（/api/v1/events 每连接一个；
@@ -62,7 +65,8 @@ impl Activity {
         let ts = chrono::Utc::now().timestamp_millis();
         let environment_id = match environment_id {
             Some(e) => Some(e.to_string()),
-            None => target_id.and_then(|t| self.resolve_environment_id(t)),
+            // 回填失败（实例已删 / DB 瞬时错误）按「无环境」记，不阻断事件
+            None => target_id.and_then(|t| self.resolve_environment_id(t).ok().flatten()),
         };
         let evt = AppEvent {
             ts,
@@ -72,13 +76,8 @@ impl Activity {
             target_id: target_id.map(str::to_string),
             message: message.to_string(),
         };
-        if let Ok(conn) = self.pool.get() {
-            let _ = conn.execute(
-                "INSERT INTO app_events (ts, level, event, environment_id, target_id, message) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![evt.ts, evt.level, evt.event, evt.environment_id, evt.target_id, evt.message],
-            );
-        } else {
-            tracing::warn!("activity 落库失败（连接池不可用）: event={}", evt.event);
+        if let Err(e) = self.events.insert(&evt) {
+            tracing::warn!("activity 落库失败（事件照常 emit/广播）: event={} {e}", evt.event);
         }
         // 无订阅者 = no-op；某订阅者滞后仅丢具（其 stream 会收到 lagged 标记）
         let _ = self.sse.send(evt.clone());
@@ -90,50 +89,19 @@ impl Activity {
         }
     }
 
-    fn resolve_environment_id(&self, target_id: &str) -> Option<String> {
-        let conn = self.pool.get().ok()?;
-        conn.query_row(
-            "SELECT environment_id FROM instances WHERE id = ?1",
-            rusqlite::params![target_id],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
+    fn resolve_environment_id(&self, target_id: &str) -> Result<Option<String>, AppError> {
+        self.instances.environment_id_of(target_id)
     }
 
     /// 启动清理：仅保留最近 5000 条
     pub fn cleanup(&self) {
-        if let Ok(conn) = self.pool.get() {
-            let _ = conn.execute(
-                "DELETE FROM app_events WHERE id NOT IN (SELECT id FROM app_events ORDER BY ts DESC LIMIT ?1)",
-                rusqlite::params![MAX_EVENTS],
-            );
+        if let Err(e) = self.events.prune_keep_latest(MAX_EVENTS) {
+            tracing::warn!("activity 启动清理失败（忽略，下次启动再试）: {e}");
         }
     }
 
     pub fn list_by_env(&self, environment_id: &str, limit: i64) -> Result<Vec<AppEvent>, AppError> {
-        let conn = self.pool.get()?;
-        let mut stmt = conn.prepare(
-            "SELECT ts, level, event, environment_id, target_id, message
-             FROM app_events WHERE environment_id = ?1
-             ORDER BY ts DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(
-            rusqlite::params![environment_id, limit.clamp(1, 200)],
-            |row| {
-                Ok(AppEvent {
-                    ts: row.get(0)?,
-                    level: row.get(1)?,
-                    event: row.get(2)?,
-                    environment_id: row.get(3)?,
-                    target_id: row.get(4)?,
-                    message: row.get(5)?,
-                })
-            },
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.events
+            .list_by_env(environment_id, limit.clamp(1, MAX_LIST_LIMIT))
     }
 }

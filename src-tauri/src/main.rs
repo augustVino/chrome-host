@@ -271,7 +271,6 @@ fn main() {
             // reconciler 原先先于 profile 构造；身份层落地后关窗路径需要 session，顺序调整无循环依赖
             let profile_service = Arc::new(ProfileService::new(
                 env_repo.clone(),
-                ins_repo.clone(),
                 lp_repo,
                 process.clone(),
                 paths.clone(),
@@ -319,7 +318,7 @@ fn main() {
                 ins_repo.clone(),
                 app_version.clone(),
             ));
-            // page 控制（P2-C）：实例级常驻 CDP 连接 + per-tab ref/对话框状态。
+            // page 控制：实例级常驻 CDP 连接 + per-tab ref/对话框状态。
             // 连接惰性建立（首次 page 命令时），无构造期副作用
             let page = Arc::new(PageService::new(ins_repo.clone()));
             let health = Arc::new(HealthService::new(
@@ -492,7 +491,6 @@ fn main() {
                 chrome,
                 tunnel: tunnel.clone(),
                 sessions: sessions.clone(),
-                app: handle.clone(),
             };
             tauri::async_runtime::spawn({
                 let state = api_state.clone();

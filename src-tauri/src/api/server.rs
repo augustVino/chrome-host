@@ -11,10 +11,9 @@ use std::sync::Arc;
 
 use axum::routing::{get, patch, post};
 use axum::Router;
-use tauri::AppHandle;
 use tower_http::cors::CorsLayer;
 
-/// CORS 白名单（P0 收敛）：仅 GUI webview 与本地 dev vite 源。
+/// CORS 白名单：仅 GUI webview 与本地 dev vite 源。
 /// 无 Origin 头的客户端（curl/CLI/agent/MCP）不进 CORS 评定，不受影响；
 /// 本机任意网页（恶意 Origin）不再拿到 allow-origin 回包，浏览器端拦截成立。
 /// （此前 AGENT-API 接入注意事项第 5 条的「CORS 放行任意 Origin」风险面就此收敛）
@@ -30,7 +29,7 @@ use crate::application::activity::Activity;
 use crate::application::cdp_session::CdpSessionService;
 use crate::application::diagnostics_service::DiagnosticsService;
 use crate::application::environment_service::EnvironmentService;
-use crate::application::extension_service::ExtensionService;
+use crate::application::extension_service::{ExtensionService, CONFIG_MAX_BYTES};
 use crate::application::health_service::HealthService;
 use crate::application::instance_service::InstanceService;
 use crate::application::page_service::PageService;
@@ -66,7 +65,6 @@ pub struct ApiState {
     pub chrome: Arc<ChromeLocator>,
     pub tunnel: Arc<TunnelService>,
     pub sessions: Arc<CdpSessionService>,
-    pub app: AppHandle,
 }
 
 fn cors() -> CorsLayer {
@@ -418,15 +416,16 @@ fn routes(state: ApiState) -> Router {
                 .patch(crate::api::extensions::patch)
                 .delete(crate::api::extensions::delete),
         )
-        // config PUT：路由级 body 上限 = 64KB + 1（配合 handler 的 Bytes 判长，让
-        // 「恰好超限」的 body 也能进 handler 返回统一形状的 400 EXTENSION_CONFIG_INVALID，
-        // 而不是 axum 默认 2MB 的 413 纯文本；再大的 body 由本层拦下，不读入内存）。
+        // config PUT：路由级 body 上限 = CONFIG_MAX_BYTES + 1（配合 handler 的 Bytes
+        // 判长，让「恰好超限」的 body 也能进 handler 返回统一形状的 400
+        // EXTENSION_CONFIG_INVALID，而不是 axum 默认 2MB 的 413 纯文本；再大的 body
+        // 由本层拦下，不读入内存）。
         // layer 挂在 MethodRouter 上，只作用于本 route 的两个方法（GET 无 body 不受影响）
         .route(
             "/api/v1/extensions/{id}/config",
             get(crate::api::extensions::get_config)
                 .put(crate::api::extensions::put_config)
-                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 + 1)),
+                .layer(axum::extract::DefaultBodyLimit::max(CONFIG_MAX_BYTES + 1)),
         )
         .route(
             "/api/v1/environments/{id}/activity",

@@ -1,5 +1,4 @@
 use rusqlite::params;
-use std::collections::BTreeSet;
 
 use crate::domain::login_profile::{LoginProfile, LoginProfileStatus};
 use crate::error::AppError;
@@ -95,7 +94,7 @@ impl LoginProfileRepository {
         Ok(())
     }
 
-    /// 启动对账恢复（P1）：应用在 mark_capturing 与 mark_ready 之间崩溃会留下
+    /// 启动对账恢复：应用在 mark_capturing 与 mark_ready 之间崩溃会留下
     /// 永久 Capturing（一切变更操作被 409 拒）。恢复为 ready（snapshot_version
     /// 未动，即「按旧版本号」；文件层 consolidate 原子换名，无半成品状态）。
     /// 返回恢复的行数（仅日志用）
@@ -255,7 +254,7 @@ mod tests {
         assert_eq!(row.snapshot_version, 0);
     }
 
-    /// 启动恢复（P1）：v>0 的 Capturing 卡死（再次捕获中途崩溃）→ ready，
+    /// 启动恢复：v>0 的 Capturing 卡死（再次捕获中途崩溃）→ ready，
     /// snapshot_version 保持旧值（mark_ready 未执行即未 +1）
     #[test]
     fn recover_stale_capturing_restores_ready_with_old_version() {

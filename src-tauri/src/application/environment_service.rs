@@ -218,7 +218,7 @@ impl EnvironmentService {
                 ));
             }
         }
-        // 条件删行 + 行数比对（P1-1 竞态修复）**先于文件删除**（R3 二次修复，与
+        // 条件删行 + 行数比对**先于文件删除**（与
         // instance delete 同因）：CAS 先落定输赢，输 = 409 且文件未动；赢 = 行已删、
         // keepAlive monitor 后续 mark_starting 匹配 0 行不 spawn。keepAlive 环境
         // 的 stopped 实例在删文件窗口内可被 monitor 抢先拉起——本服务不在此处
@@ -248,7 +248,7 @@ impl EnvironmentService {
 
         // 并发 create 的新行落在条件删行之后（create 含秒级端口探测，落点随机）：
         // 新 starting 行不被命中 → envs.delete 撞 FK——裸 Db 500 改为语义 409
-        //（与 P3-17 的 UNIQUE 映射同手法），用户重试得正确预检结果
+        //（与 create 的同名 UNIQUE → 409 映射同手法），用户重试得正确预检结果
         if let Err(e) = self.envs.delete(id) {
             if matches!(
                 &e,
@@ -512,11 +512,11 @@ mod tests {
         assert_eq!(source, HostsSource::None, "local 且文本为空 → 不注入");
 
         let (env, source) = build_create(create_input(
-            r#"{"name":"a","hostsSourceType":"local","hostsLocalText":"10.0.0.1 a.com"}"#,
+            r#"{"name":"a","hostsSourceType":"local","hostsLocalText":"192.0.2.1 a.com"}"#,
         ))
         .unwrap();
         assert_eq!(env.hosts_source_type, HostsSourceType::Local);
-        assert_eq!(source, HostsSource::Local("10.0.0.1 a.com".into()));
+        assert_eq!(source, HostsSource::Local("192.0.2.1 a.com".into()));
     }
 
     /// 校验顺序（任务书冻结）：name → hostsSourceType → url 合法性 → 其余。
@@ -549,19 +549,19 @@ mod tests {
     #[test]
     fn create_local_type_still_validates_provided_url() {
         let e = build_create(create_input(
-            r#"{"name":"a","hostsSourceType":"local","hostsSourceUrl":"ftp://ignored","hostsLocalText":"10.0.0.1 a.com"}"#,
+            r#"{"name":"a","hostsSourceType":"local","hostsSourceUrl":"ftp://ignored","hostsLocalText":"192.0.2.1 a.com"}"#,
         ))
         .unwrap_err();
         assert_eq!((e.status(), e.code()), (400, "HOSTS_SOURCE_INVALID"), "{e}");
         assert!(e.to_string().contains("ftp://ignored"), "message 点名非法值: {e}");
 
         let (env, source) = build_create(create_input(
-            r#"{"name":"a","hostsSourceType":"local","hostsSourceUrl":"https://h/hosts","hostsLocalText":"10.0.0.1 a.com"}"#,
+            r#"{"name":"a","hostsSourceType":"local","hostsSourceUrl":"https://h/hosts","hostsLocalText":"192.0.2.1 a.com"}"#,
         ))
         .unwrap();
         assert_eq!(env.hosts_source_type, HostsSourceType::Local);
         assert_eq!(env.hosts_source_url.as_deref(), Some("https://h/hosts"), "合法 url 原样保留");
-        assert_eq!(source, HostsSource::Local("10.0.0.1 a.com".into()), "local 下 url 仍不参与解析");
+        assert_eq!(source, HostsSource::Local("192.0.2.1 a.com".into()), "local 下 url 仍不参与解析");
 
         // 空串 / 空白 = 未配置，不校验（normalize 后为 None）
         let (env, _) = build_create(create_input(
@@ -642,12 +642,12 @@ mod tests {
 
         let (env, changed) = apply_patch(
             base_env(),
-            patch_input(r#"{"hostsSourceType":"local","hostsLocalText":"10.0.0.1 a.com"}"#),
+            patch_input(r#"{"hostsSourceType":"local","hostsLocalText":"192.0.2.1 a.com"}"#),
         )
         .unwrap();
         assert!(changed, "type 变 → 热");
         assert_eq!(env.hosts_source_type, HostsSourceType::Local);
-        assert_eq!(env.hosts_source(), HostsSource::Local("10.0.0.1 a.com".into()));
+        assert_eq!(env.hosts_source(), HostsSource::Local("192.0.2.1 a.com".into()));
         assert_eq!(env.hosts_source_url.as_deref(), Some("https://h/hosts"), "残留 url 不删，只是不参与");
     }
 
@@ -660,10 +660,10 @@ mod tests {
 
         let mut env = base_env();
         env.hosts_source_url = Some("ftp://bad".into());
-        let (env, changed) = apply_patch(env, patch_input(r#"{"hostsSourceType":"local","hostsLocalText":"10.0.0.1 a.com"}"#))
+        let (env, changed) = apply_patch(env, patch_input(r#"{"hostsSourceType":"local","hostsLocalText":"192.0.2.1 a.com"}"#))
             .unwrap();
         assert!(changed);
-        assert_eq!(env.hosts_source(), HostsSource::Local("10.0.0.1 a.com".into()));
+        assert_eq!(env.hosts_source(), HostsSource::Local("192.0.2.1 a.com".into()));
     }
 
     /// 本次提供的非空 hostsSourceUrl 无论 type 都校验（F-B-11）：local 环境 PATCH 非法 url → 400，
@@ -717,12 +717,12 @@ mod tests {
         assert!(!changed, "url 原样重传不触发热更新");
 
         let (local, _) = build_create(create_input(
-            r#"{"name":"l","hostsSourceType":"local","hostsLocalText":"10.0.0.1 a.com"}"#,
+            r#"{"name":"l","hostsSourceType":"local","hostsLocalText":"192.0.2.1 a.com"}"#,
         ))
         .unwrap();
         let (_, changed) = apply_patch(
             local,
-            patch_input(r#"{"hostsLocalText":"10.0.0.1 a.com"}"#),
+            patch_input(r#"{"hostsLocalText":"192.0.2.1 a.com"}"#),
         )
         .unwrap();
         assert!(!changed, "文本原样重传不触发热更新");

@@ -1,4 +1,4 @@
-//! Query 提取器的 ErrorBody 包装（P3 契约修复）：axum 内建 `Query<T>` 在 query 参数
+//! Query 提取器的 ErrorBody 包装：axum 内建 `Query<T>` 在 query 参数
 //! 非法（limit=abc、offset=-1 等）时由 QueryRejection 直接回 400 **纯文本**，偏离
 //! 「所有业务错误返回 `{error:{code,message}}`」的契约口径（CLI/agent 按 code 分流，
 //! 纯文本会被归为 Protocol 处理）。委托内建提取器、rejection 映射为 400

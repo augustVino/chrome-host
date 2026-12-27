@@ -50,3 +50,9 @@ AGENTS.md
 
 evals
 .DS_Store
+# owner 内部文档（AGENTS.md：docs/ 变更未经要求不提交；设计稿/进度只存本地）
+PROGRESS.md
+DESIGN-P11-FLOW.md
+DESIGN-P14-PROXY-SET.md
+DESIGN-*.md
+docs/competitive-catchup-roadmap.md

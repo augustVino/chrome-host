@@ -353,5 +353,7 @@ export interface ProxyStatsView {
     persisted: boolean;
     persistedLines: number;
     truncatedLines: number;
+    /** 落盘失败的累计行数（磁盘满 / 权限变更等）；非零 = 文件里缺行且无标记，证据不完整。旧版应用无此字段 */
+    persistedFailedLines?: number;
   };
 }

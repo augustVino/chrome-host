@@ -2,8 +2,11 @@ name: CI
 
 # 契约守护（零 Rust 依赖，秒级）：push 到 main 与全部 PR 触发。
 #   1. pnpm check:api    —— server.rs 路由 ↔ src/api/catalog.ts 目录一致（GUI Agent API 目录不漂移）
-#   2. pnpm check:mcp    —— mcp.rs #[tool] ↔ MCP.md 总览一致（MCP 工具清单不漂移）
-#   3. tsc --noEmit      —— 前端类型检查（catalog.ts 等纯 TS 改动不被 vite build 的宽松性掩盖）
+#   2. pnpm check:mcp    —— mcp.rs #[tool] ↔ MCP.md 总览一致 + 入参名代码→文档单向一致（MCP 工具清单不漂移）
+#   3. pnpm check:colors —— 环境身份色 g1..g8 三方同源（main.css / envColor.ts / env_color.rs）
+#   4. tsc --noEmit      —— 前端类型检查（catalog.ts 等纯 TS 改动不被 vite build 的宽松性掩盖）
+#   5. pnpm check:open-source —— 开源 denylist（非占位用户名路径 / 文档面私网 IP / 非占位邮箱），
+#      与文档站构建、本地 .githooks/pre-commit 共用同一脚本；本机专属规则（公司域等）不在仓库内
 # 不跑 cargo：Rust 测试由本地/lead 统一跑（target 共享、构建慢），避免 CI 排队。
 on:
   push:
@@ -28,7 +31,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:api
       - run: pnpm check:mcp
+      - run: pnpm check:colors
       - run: pnpm exec tsc --noEmit
+      - run: pnpm check:open-source
       # 开源泄漏扫描（pre-commit denylist 的远程兜底）：密钥/令牌/凭据模式库 + 本仓 denylist
       - name: gitleaks
         uses: gitleaks/gitleaks-action@v2

@@ -109,7 +109,7 @@ function HostsMappingCard({ env, hostsCount, onSaved }: { env: Environment; host
             className={`${inputCls} h-32 resize-y font-mono text-xs`}
             value={text}
             onChange={(e) => setText(e.target.value)}
-            placeholder={'10.0.0.1  api.example.com\n10.0.0.2  web.example.com'}
+            placeholder={'192.0.2.1  api.example.com\n192.0.2.2  web.example.com'}
             spellCheck={false}
           />
           <div className="flex items-center gap-1.5">
@@ -586,7 +586,7 @@ export default function EnvironmentDetailPage() {
           当前：
           {env.color
             ? `指定 ${env.color}`
-            : `自动（按名称派生，当前 g${envGradient(env.id, null)}）`}
+            : `自动（按环境派生，当前 g${envGradient(env.id, null)}）`}
           {' · '}实例下次启动生效
         </p>
         <div className="mt-3">

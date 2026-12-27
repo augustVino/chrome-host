@@ -5,7 +5,7 @@
 //! **原样存取字符串**：落库前已由 domain::proxy_rules 规范化，仓储不二次解析
 //! （与 environments.hosts_local_text 同风格——避免仓储层复制一份校验逻辑）。
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 
 use crate::error::AppError;
 
@@ -130,21 +130,6 @@ impl ProxySetRepository {
         Ok(out)
     }
 
-    /// 读某实例当前绑定的套组 id（NULL → None）。实例不存在 → 404
-    pub fn instance_binding(&self, instance_id: &str) -> Result<Option<String>, AppError> {
-        let conn = self.pool.get()?;
-        let raw: Option<Option<String>> = conn
-            .query_row(
-                "SELECT proxy_set_id FROM instances WHERE id = ?1",
-                params![instance_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        raw.ok_or_else(|| {
-            AppError::not_found("INSTANCE_NOT_FOUND", format!("实例不存在: {instance_id}"))
-        })
-    }
-
     fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProxySetRow> {
         Ok(ProxySetRow {
             id: row.get(0)?,
@@ -260,9 +245,9 @@ mod tests {
         assert!(is_unique_violation(&err), "{err:?}");
     }
 
-    /// 实例引用：instance_ids_bound_to 列出绑定者；instance_binding 读单实例绑定
+    /// 实例引用：instance_ids_bound_to 列出绑定者（单实例绑定经 InstanceRepository::get 的 proxy_set_id 读，不另设查询）
     #[test]
-    fn instance_binding_queries() {
+    fn instance_ids_bound_to_lists_bound_instances() {
         let pool = test_pool();
         let repo = ProxySetRepository::new(pool.clone());
         repo.upsert(&row("ps_1", "S1")).unwrap();
@@ -274,9 +259,5 @@ mod tests {
         }
         assert_eq!(repo.instance_ids_bound_to("ps_1").unwrap(), vec!["ins_x".to_string(), "ins_z".to_string()]);
         assert!(repo.instance_ids_bound_to("ps_none").unwrap().is_empty());
-        assert_eq!(repo.instance_binding("ins_x").unwrap().as_deref(), Some("ps_1"));
-        assert_eq!(repo.instance_binding("ins_y").unwrap(), None);
-        let err = repo.instance_binding("ins_gone").unwrap_err();
-        assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
     }
 }

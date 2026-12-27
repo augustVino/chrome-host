@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::application::proxy_set_service::{ProxySetService, SaveProxySetInput};
+use crate::application::proxy_set_service::SaveProxySetInput;
 use crate::error::AppError;
 
 use super::server::ApiState;

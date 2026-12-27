@@ -34,7 +34,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'PATCH',
         path: '/environments/:id',
         desc: '部分更新环境（hostsSourceType / hostsLocalText / hostsSourceUrl 变化时对终值前移校验；null 为显式置空；color 设 g1..g8 或 null 回自动，空串 → 400 INVALID_REQUEST）',
-        body: '{ "name": "新名称", "hostsSourceType": "local", "hostsLocalText": "10.0.0.1  api.example.com", "color": "g3", "keepAlive": true }',
+        body: '{ "name": "新名称", "hostsSourceType": "local", "hostsLocalText": "192.0.2.1  api.example.com", "color": "g3", "keepAlive": true }',
       },
       { method: 'DELETE', path: '/environments/:id', desc: '删除环境（运行中 → 409）' },
       { method: 'GET', path: '/environments/:id/status', desc: '运行时摘要' },
@@ -196,7 +196,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/instances/:id/proxy/stats',
         desc: '代理归因观测（?limit=，缺省 200 / 范围 1–1000；?kind= 逗号分隔 hosts,local-map,remote-map,upstream,direct,error 过滤，过滤后取尾部 limit）',
-        note: '响应 { instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, truncatedLines} }；kind = hosts/local-map/remote-map/upstream/direct/error（local-map = 命中代理套组本地目录映射由本机文件响应，remote-map = 命中套组远程 URL 改写）；url 只保留 scheme://host[:port]/path（去掉 query/fragment，防令牌泄漏）；未知 kind → 400 INVALID_REQUEST；仅命中 hosts 映射 IP 的成功转发计入 hostsHits；实例未运行 → running=false 并从落盘 JSONL 回读尾部日志（hostsHits 为空、persistedLines=文件总行数、跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND',
+        note: '响应 { instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, persistedFailedLines, truncatedLines} }；persistedFailedLines = 累计落盘失败行数（非零 = 文件比内存环缺行、落盘证据不完整；persistedLines 只计成功写入的行；清日志归零；代理未运行回读路径恒为 0）；kind = hosts/local-map/remote-map/upstream/direct/error（local-map = 命中代理套组本地目录映射由本机文件响应，remote-map = 命中套组远程 URL 改写）；url 只保留 scheme://host[:port]/path（去掉 query/fragment，防令牌泄漏）；未知 kind → 400 INVALID_REQUEST；仅命中 hosts 映射 IP 的成功转发计入 hostsHits；实例未运行 → running=false 并从落盘 JSONL 回读尾部日志（hostsHits 为空、persistedLines=文件总行数、跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND',
       },
       {
         method: 'POST',

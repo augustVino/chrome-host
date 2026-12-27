@@ -253,10 +253,10 @@ mod tests {
             "Browser": "Chrome/131",
             "webSocketDebuggerUrl": "ws://127.0.0.1:29223/devtools/browser/uuid-1"
         });
-        rewrite_ws_urls(&mut version, 29223, "yun-host:17890", "/cdp/ins_x/sid_y");
+        rewrite_ws_urls(&mut version, 29223, "host-a:17890", "/cdp/ins_x/sid_y");
         assert_eq!(
             version["webSocketDebuggerUrl"],
-            "ws://yun-host:17890/cdp/ins_x/sid_y/devtools/browser/uuid-1"
+            "ws://host-a:17890/cdp/ins_x/sid_y/devtools/browser/uuid-1"
         );
 
         // 其他实例端口的 URL 不改写（多实例串扰防护）

@@ -1746,7 +1746,7 @@ impl AgentClient {
             Method::POST,
             &Self::page_path(id, "intercept"),
             Some(body),
-            // long = true（P3 契约修复）：服务端工具预算 30s，客户端时钟先启动（含连接
+            // long = true：服务端工具预算 30s，客户端时钟先启动（含连接
             // 建立）——30s 总超时会先到，把服务端 504 PAGE_TOOL_TIMEOUT（exit 5，正确
             // 语义）吞成 exit 8「应用未运行」（与 page 族其余命令的 long=true 同因）
             true,

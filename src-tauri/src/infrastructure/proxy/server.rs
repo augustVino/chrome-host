@@ -28,7 +28,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::domain::hosts::HostRules;
 use crate::domain::proxy_log::{
     normalize_log_host, now_iso, sanitize_url, summarize_error, HostHitStat, ProxyKind,
     ProxyLogEntry,
@@ -65,9 +64,6 @@ struct Head {
     host_header: String,
 }
 
-/// 规则表：std 同步锁——查表是微秒级且从不跨 await 持有（lookup 结果在 await 前
-/// 已 clone 成 String），同步锁避免 blocking_write 在 async 上下文的隐患
-pub(super) type Rules = Arc<RwLock<HostRules>>;
 /// 上游引用：全局一项，所有实例代理共享；建连时现读，set_upstream 即时生效
 pub(super) type UpstreamRef = Arc<RwLock<Option<Upstream>>>;
 /// hosts 命中统计：键为归一化 host；仅命中规则并成功建连的转发才更新

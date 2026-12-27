@@ -14,7 +14,10 @@ const PORT: u16 = 9333;
 // ---------------- fixture：内存库 + Running 实例（抄 diagnostics setup）--
 
 fn setup_running() -> Arc<InstanceRepository> {
-    setup_running_with_profile("/tmp/x")
+    // profile 目录每测唯一：establish 会在其下 create_dir_all(downloads)，共享固定路径
+    // 会被本机残留（如同名普通文件）拖垮整批用例
+    let profile_dir = std::env::temp_dir().join(format!("cem-page-profile-{}", uuid::Uuid::new_v4()));
+    setup_running_with_profile(&profile_dir.display().to_string())
 }
 
 /// setup_running 的 profile_dir 参数化变体（establish 下载目录路径用）
@@ -3992,7 +3995,7 @@ async fn page_eval_failed_with_timeout_wording_is_not_a_stall() {
     );
 }
 
-/// P2 误判修复负面用例：页面可控文本（fill 回读值「got …」/ select 选项列表经
+/// 连接停滞误判的负面用例：页面可控文本（fill 回读值「got …」/ select 选项列表经
 /// message 透传）恰含「超时（…ms）」形态时，不带「CDP 命令」前缀不得计入停滞——
 /// 此前单靠「超时（…ms）」判据，连续 3 次会静默整清连接（intercept 规则/下载
 /// 等待者/录制运行态全丢）
@@ -6767,7 +6770,13 @@ fn progress(guid: &str, state: &str, received: u64) -> Value {
 /// 目录 = profile/downloads）——连接重建时随 establish 重发
 #[tokio::test]
 async fn establish_sends_download_behavior_pointing_at_profile_downloads() {
-    let (svc, calls, _script, _tap) = fake_service();
+    // 自带唯一 profile 目录：断言要拿到确切路径（setup_running 的目录不外露）
+    let profile_dir = std::env::temp_dir().join(format!("cem-page-profile-{}", uuid::Uuid::new_v4()));
+    let (calls, _script, _tap, connector) = fake_connector();
+    let svc = PageService::with_connector(
+        setup_running_with_profile(&profile_dir.display().to_string()),
+        connector,
+    );
     let (_w, g) = svc.ensure(INS).await.unwrap();
     drop(g);
     let set = calls_of(&calls, "Browser.setDownloadBehavior");
@@ -6775,7 +6784,11 @@ async fn establish_sends_download_behavior_pointing_at_profile_downloads() {
     assert_eq!(set[0].session, None, "browser 级（无 session）");
     assert_eq!(set[0].param("behavior"), "allow");
     assert_eq!(set[0].param("eventsEnabled"), true);
-    assert_eq!(set[0].param("downloadPath"), "/tmp/x/downloads");
+    assert_eq!(
+        set[0].param("downloadPath"),
+        profile_dir.join("downloads").display().to_string(),
+        "下载目录 = 实例 profile 下的 downloads/"
+    );
 }
 
 /// establish 的 downloads 目录创建失败（profile_dir 指向普通文件路径 →

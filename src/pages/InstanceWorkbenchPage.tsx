@@ -203,15 +203,6 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   const [extDraft, setExtDraft] = useState<Set<string>>(new Set());
   const [extSaving, setExtSaving] = useState(false);
 
-  const effectiveExtIds = useCallback((v: InstanceExtensionsView): Set<string> => {
-    const userExts = v.extensions.filter((e) => e.type !== 'system' && !e.locked);
-    if (v.configured) {
-      const stored = new Set(v.extensionIds ?? []);
-      return new Set(userExts.filter((e) => stored.has(e.id)).map((e) => e.id));
-    }
-    return new Set(userExts.filter((e) => e.enabled).map((e) => e.id));
-  }, []);
-
   const loadExtensions = useCallback(async () => {
     setExtLoading(true);
     try {
@@ -229,18 +220,21 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
     void loadExtensions();
   }, [loadExtensions]);
 
-  useEffect(() => {
-    if (extView) setExtDraft(effectiveExtIds(extView));
-  }, [extView, effectiveExtIds]);
-
+  // 可勾选的扩展（系统 / 锁定项恒生效、不出现在草稿里）
   const extUserExts = useMemo(
     () => (extView?.extensions ?? []).filter((e) => e.type !== 'system' && !e.locked),
     [extView],
   );
-  const extBaseKey = useMemo(
-    () => (extView ? [...effectiveExtIds(extView)].sort().join(',') : ''),
-    [extView, effectiveExtIds],
+  // 基线直接取后端给出的 selected：选择规则（已配置按列入 / 未配置按库默认 enabled / system 恒生效）
+  // 只在服务层实现一次，前端复刻一份只会在规则变化时静默分叉
+  const extBaseIds = useMemo(
+    () => extUserExts.filter((e) => e.selected).map((e) => e.id),
+    [extUserExts],
   );
+  useEffect(() => {
+    if (extView) setExtDraft(new Set(extBaseIds));
+  }, [extView, extBaseIds]);
+  const extBaseKey = useMemo(() => [...extBaseIds].sort().join(','), [extBaseIds]);
   const extDraftIds = useMemo(
     () => extUserExts.filter((e) => extDraft.has(e.id)).map((e) => e.id),
     [extUserExts, extDraft],
@@ -910,7 +904,7 @@ function OverviewTab({
             {extView ? (
               <>
                 <p className="mt-1 text-xs text-ink-2">
-                  {extView.configured ? '已按实例配置' : '未按实例配置（跟随全局启用）'}
+                  {extView.configured ? '已按实例配置' : '未按实例配置（跟随默认启用）'}
                   {' · '}已选 {selectedExts.length} 个（用户 {userSelected.length} · 系统 {systemExts.length}）
                 </p>
                 <p className="mt-1 truncate text-[11px] text-ink-3" title={selectedExts.map((e) => e.name).join('、')}>
@@ -1067,8 +1061,21 @@ function NetworkTab({
     try {
       const har = await api.getInstanceHar(ins.id);
       const entries = Array.isArray(har?.log?.entries) ? har.log.entries : [];
-      await copyText(JSON.stringify(har, null, 2));
-      showToast('ok', `已复制 HAR（${entries.length} 条请求）`);
+      const text = JSON.stringify(har, null, 2);
+      const sizeMb = new Blob([text]).size / 1024 / 1024;
+      // 无剪贴板环境（headless / 权限被拒）copyText 三层降级后抛错：给出可走的替代路径而不是裸错误
+      try {
+        await copyText(text);
+      } catch (e) {
+        showToast('err', `HAR 已生成（${entries.length} 条请求）但复制失败：${errorText(e)}；请经 Agent API GET /instances/${ins.id}/har 获取`);
+        return;
+      }
+      showToast(
+        'ok',
+        `已复制 HAR（${entries.length} 条请求，约 ${sizeMb < 0.1 ? `${Math.max(1, Math.round(sizeMb * 1024))} KB` : `${sizeMb.toFixed(1)} MB`}${
+          sizeMb > 4 ? '；体积较大，剪贴板可能截断，建议经 Agent API 获取' : ''
+        }）`,
+      );
     } catch (e) {
       showToast('err', errorText(e));
     } finally {
@@ -1128,15 +1135,23 @@ function NetworkTab({
 
         {proxy && (
           <>
-            {proxy.meta.dropped > 0 || proxy.meta.truncatedLines > 0 ? (
+            {proxy.meta.dropped > 0 || proxy.meta.truncatedLines > 0 || (proxy.meta.persistedFailedLines ?? 0) > 0 ? (
               <p className="mt-2 text-[11px] leading-4 text-amber">
-                证据不完整：内存环溢出丢弃 {proxy.meta.dropped} 条
-                {proxy.meta.truncatedLines > 0 ? `；落盘文件裁剪 ${proxy.meta.truncatedLines} 条` : ''}
+                证据不完整：
+                {[
+                  proxy.meta.dropped > 0 ? `内存环溢出丢弃 ${proxy.meta.dropped} 条` : '',
+                  proxy.meta.truncatedLines > 0 ? `落盘文件裁剪 ${proxy.meta.truncatedLines} 条` : '',
+                  (proxy.meta.persistedFailedLines ?? 0) > 0
+                    ? `落盘失败 ${proxy.meta.persistedFailedLines} 行（磁盘满 / 权限变更，文件里缺这些行且无标记）`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join('；')}
                 （环形容量 {proxy.meta.capacity}）。仅展示已保留的尾部证据。
               </p>
             ) : (
               <p className="mt-2 text-[11px] leading-4 text-ink-3">
-                证据完整：无内存溢出丢弃、无落盘裁剪（环形容量 {proxy.meta.capacity}）。
+                证据完整：无内存溢出丢弃、无落盘裁剪、无落盘失败（环形容量 {proxy.meta.capacity}）。
               </p>
             )}
             {!proxy.running && (
@@ -1332,7 +1347,7 @@ function NetworkTab({
             {harBusy ? '读取中…' : '复制 HAR'}
           </button>
           <p className="text-[11px] text-ink-3">
-            也可经{' '}
+            复制走系统剪贴板（无剪贴板的环境会提示改走 API）；需要落成 .har 文件或 HAR 很大时经{' '}
             <Link to="/agent-api" className="text-brand hover:underline">
               Agent API
             </Link>{' '}

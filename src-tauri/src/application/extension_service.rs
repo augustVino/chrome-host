@@ -28,8 +28,19 @@ use crate::infrastructure::extension;
 
 use super::settings_service::SettingsService;
 
-/// 扩展配置体大小上限（防滥用；扩展运行时配置实际场景几 KB 足够）
-const CONFIG_MAX_BYTES: usize = 64 * 1024;
+/// 扩展配置体大小上限（防滥用；扩展运行时配置实际场景几 KB 足够）。
+/// 三处共用：service 校验、api handler 判长、路由级 DefaultBodyLimit（上限 + 1，
+/// 让「恰好超限」的 body 进 handler 拿到统一 400 而非 axum 413 纯文本）
+pub const CONFIG_MAX_BYTES: usize = 64 * 1024;
+
+/// 配置体超限的错误：api handler 与 service 校验同码同文案，改一处即全改
+pub fn config_too_large_error() -> AppError {
+    AppError::business(
+        400,
+        "EXTENSION_CONFIG_INVALID",
+        format!("配置体超过 {}KB 上限", CONFIG_MAX_BYTES / 1024),
+    )
+}
 
 /// 运行时解析出的单个扩展：注册表 id（供 Chrome id 映射/差集卸载）+ 实际加载目录
 /// （System 物化产物目录或 User 源目录）。
@@ -239,7 +250,7 @@ impl ExtensionService {
             created_at: now,
             updated_at: now,
         };
-        // 并发同路径 register 的竞态窗口（P3 契约修复）：查-插非原子，唯一索引兜底——
+        // 并发同路径 register 的竞态窗口：查-插非原子，唯一索引兜底——
         // 冲突时改抛 409 EXTENSION_ALREADY_EXISTS（重新查行填充文案，与上方预检同形），
         // 不让唯一索引错误走 AppError::Db → 500
         if let Err(e) = self.repo.insert(&ext) {
@@ -517,11 +528,7 @@ impl ExtensionService {
             self.envs.get(env)?; // 拼写错误立即 404，不静默落库永不生效
         }
         if body.len() > CONFIG_MAX_BYTES {
-            return Err(AppError::business(
-                400,
-                "EXTENSION_CONFIG_INVALID",
-                format!("配置体超过 {}KB 上限", CONFIG_MAX_BYTES / 1024),
-            ));
+            return Err(config_too_large_error());
         }
         let config: serde_json::Value = serde_json::from_str(body).map_err(|e| {
             AppError::business(400, "EXTENSION_CONFIG_INVALID", format!("配置非合法 JSON: {e}"))
@@ -593,7 +600,7 @@ impl ExtensionService {
     }
 }
 
-/// UNIQUE 约束冲突判定（P3 并发 register 修复）：查-插非原子，双请求同目录并发时
+/// UNIQUE 约束冲突判定：查-插非原子，双请求同目录并发时
 /// 双双查空、第二个撞 idx_extensions_source_path 唯一索引（此前 AppError::Db →
 /// 500 INTERNAL_ERROR 破坏错误码契约，CLI 按 code 映射 exit 4 失效）。extensions
 /// 表的唯一索引只有 source_path（id 为新 uuid 不会撞），ConstraintViolation 即它
@@ -696,7 +703,7 @@ mod tests {
             name: None,
             environment_id: env_id.into(),
             login_profile_id: None,
-            profile_dir: "/tmp/x".into(),
+            profile_dir: "/tmp/cem-extension-test-profile".into(),
             pid: None,
             cdp_port: Some(9333),
             proxy_port: None,

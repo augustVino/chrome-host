@@ -926,7 +926,7 @@ impl DiagBuffer {
         }
     }
 
-    /// 断线重连后的会话清账（P2 重连残留修复）：sessions/pending 按**连接私有**的
+    /// 断线重连后的会话清账：sessions/pending 按**连接私有**的
     /// sessionId 记账，连接死亡时收不到 Target.detachedFromTarget，旧 sessionId
     /// 永不清；重连后 Chrome 对存活页面以新 sessionId 再 attach，pick_page_session
     /// 按 attach 序恒选旧代死 session（截图/查看 500 直到重启）。在重连成功时调用：
@@ -2579,7 +2579,7 @@ mod tests {
         })
     }
 
-    /// P2 重连残留修复：reset_sessions 清死代 session/pending——断线重连后
+    /// 重连残留清账：reset_sessions 清死代 session/pending——断线重连后
     /// pick_page_session 不再恒选旧代死 session（截图 500 直到重启），泄漏
     /// pending 同步清（settle 拿不到自然丢弃，新请求恢复正常入环）
     #[test]
@@ -2607,7 +2607,7 @@ mod tests {
         assert_eq!(har[0].url, "https://app.example.com/api2");
     }
 
-    /// P2：pending 超限整体清空（注释即行为）而非丢弃新请求——丢弃行为下泄漏
+    /// pending 超限整体清空（注释即行为）而非丢弃新请求——丢弃行为下泄漏
     /// 累积到 500 后守卫恒真，network 环对新请求永久停摆（console 不受影响，
     /// 极具迷惑性）
     #[test]

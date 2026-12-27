@@ -6,7 +6,7 @@
 //! - JSON 包装（首字符 `{` 或 `[`，[`parse_source_body`] 先做去 BOM + trim 再判定）。
 //!
 //! JSON 包装形态（明确文档契约）：
-//! 1. 顶层条目数组：`[{"ip":"10.0.0.1","host":"a.example.com"}, ...]`
+//! 1. 顶层条目数组：`[{"ip":"192.0.2.1","host":"a.example.com"}, ...]`
 //! 2. `{ "content": "<hosts 文本>" }`
 //! 3. `{ "hosts": "<hosts 文本>" }` 或 `{ "hosts": [entries] }`
 //! 4. `{ "list": [entries] }`
@@ -213,10 +213,10 @@ mod tests {
     /// hosts 文本路径与 HostRules::parse 同构（含注释、多域名、坏 IP、同名后者覆盖）
     #[test]
     fn text_body_reuses_hosts_parse() {
-        let body = "# 注释\n10.0.0.1  a.example.com  b.example.com # 行内\n10.0.0.2  a.example.com\nbad_ip x.example.com\n";
+        let body = "# 注释\n192.0.2.1  a.example.com  b.example.com # 行内\n192.0.2.2  a.example.com\nbad_ip x.example.com\n";
         let rules = parse_source_body(body).unwrap();
-        assert_eq!(rules.lookup("a.example.com"), Some("10.0.0.2"), "同名后者覆盖");
-        assert_eq!(rules.lookup("b.example.com"), Some("10.0.0.1"));
+        assert_eq!(rules.lookup("a.example.com"), Some("192.0.2.2"), "同名后者覆盖");
+        assert_eq!(rules.lookup("b.example.com"), Some("192.0.2.1"));
         assert_eq!(rules.lookup("x.example.com"), None, "坏 IP 不入表");
     }
 
@@ -232,15 +232,15 @@ mod tests {
     /// BOM 开头 + JSON / hosts 文本均可解析（BOM 不得影响首字符判定）
     #[test]
     fn bom_is_stripped_before_shape_detection() {
-        let json = "\u{feff}  {\"hosts\": \"10.0.0.1 bom-json.example.com\"}";
+        let json = "\u{feff}  {\"hosts\": \"192.0.2.1 bom-json.example.com\"}";
         assert_eq!(
             parse_source_body(json).unwrap().lookup("bom-json.example.com"),
-            Some("10.0.0.1")
+            Some("192.0.2.1")
         );
-        let text = "\u{feff}10.0.0.2 bom-text.example.com";
+        let text = "\u{feff}192.0.2.2 bom-text.example.com";
         assert_eq!(
             parse_source_body(text).unwrap().lookup("bom-text.example.com"),
-            Some("10.0.0.2")
+            Some("192.0.2.2")
         );
     }
 
@@ -248,33 +248,33 @@ mod tests {
     #[test]
     fn json_wrappers_all_supported() {
         // 1. 顶层数组
-        let top_array = r#"[{"ip":"10.0.0.1","host":"a.example.com"}]"#;
-        assert_eq!(parse_source_body(top_array).unwrap().lookup("a.example.com"), Some("10.0.0.1"));
+        let top_array = r#"[{"ip":"192.0.2.1","host":"a.example.com"}]"#;
+        assert_eq!(parse_source_body(top_array).unwrap().lookup("a.example.com"), Some("192.0.2.1"));
 
         // 2. content 文本
-        let content = r#"{"content":"10.0.0.2 content.example.com"}"#;
-        assert_eq!(parse_source_body(content).unwrap().lookup("content.example.com"), Some("10.0.0.2"));
+        let content = r#"{"content":"192.0.2.2 content.example.com"}"#;
+        assert_eq!(parse_source_body(content).unwrap().lookup("content.example.com"), Some("192.0.2.2"));
 
         // 3a. hosts 文本
-        let hosts_text = r#"{"hosts":"10.0.0.3 hosts-text.example.com"}"#;
-        assert_eq!(parse_source_body(hosts_text).unwrap().lookup("hosts-text.example.com"), Some("10.0.0.3"));
+        let hosts_text = r#"{"hosts":"192.0.2.3 hosts-text.example.com"}"#;
+        assert_eq!(parse_source_body(hosts_text).unwrap().lookup("hosts-text.example.com"), Some("192.0.2.3"));
 
         // 3b. hosts 数组（含别名 address / domain / hostname）
-        let hosts_array = r#"{"hosts":[{"address":"10.0.0.4","domain":"hosts-array.example.com"},{"ip":"10.0.0.5","hostname":"alias3.example.com"}]}"#;
+        let hosts_array = r#"{"hosts":[{"address":"192.0.2.4","domain":"hosts-array.example.com"},{"ip":"192.0.2.5","hostname":"alias3.example.com"}]}"#;
         let rules = parse_source_body(hosts_array).unwrap();
-        assert_eq!(rules.lookup("hosts-array.example.com"), Some("10.0.0.4"));
-        assert_eq!(rules.lookup("alias3.example.com"), Some("10.0.0.5"));
+        assert_eq!(rules.lookup("hosts-array.example.com"), Some("192.0.2.4"));
+        assert_eq!(rules.lookup("alias3.example.com"), Some("192.0.2.5"));
 
         // 4. list 数组
-        let list = r#"{"list":[{"ip":"10.0.0.6","host":"list.example.com"}]}"#;
-        assert_eq!(parse_source_body(list).unwrap().lookup("list.example.com"), Some("10.0.0.6"));
+        let list = r#"{"list":[{"ip":"192.0.2.6","host":"list.example.com"}]}"#;
+        assert_eq!(parse_source_body(list).unwrap().lookup("list.example.com"), Some("192.0.2.6"));
 
         // 5. data 包装（content / hosts / list 三种内层）
-        let data = r#"{"data":{"content":"10.0.0.7 data-content.example.com","hosts":[{"ip":"10.0.0.8","host":"data-hosts.example.com"}],"list":[{"ip":"10.0.0.9","host":"data-list.example.com"}]}}"#;
+        let data = r#"{"data":{"content":"192.0.2.7 data-content.example.com","hosts":[{"ip":"192.0.2.8","host":"data-hosts.example.com"}],"list":[{"ip":"192.0.2.9","host":"data-list.example.com"}]}}"#;
         let rules = parse_source_body(data).unwrap();
-        assert_eq!(rules.lookup("data-content.example.com"), Some("10.0.0.7"));
-        assert_eq!(rules.lookup("data-hosts.example.com"), Some("10.0.0.8"));
-        assert_eq!(rules.lookup("data-list.example.com"), Some("10.0.0.9"));
+        assert_eq!(rules.lookup("data-content.example.com"), Some("192.0.2.7"));
+        assert_eq!(rules.lookup("data-hosts.example.com"), Some("192.0.2.8"));
+        assert_eq!(rules.lookup("data-list.example.com"), Some("192.0.2.9"));
     }
 
     /// enabled:false 跳过；缺省 / true / 非布尔形态按启用；未知字段忽略；
@@ -282,22 +282,22 @@ mod tests {
     #[test]
     fn json_entries_enabled_and_malformed_fields() {
         let body = r#"{"list":[
-            {"ip":"10.0.0.1","host":"on.example.com"},
-            {"ip":"10.0.0.2","host":"off.example.com","enabled":false},
-            {"ip":"10.0.0.3","host":"on2.example.com","enabled":true,"extra":123},
-            {"ip":"10.0.0.4","host":"str-enabled.example.com","enabled":"false"},
-            {"ip":"10.0.0.5"},
+            {"ip":"192.0.2.1","host":"on.example.com"},
+            {"ip":"192.0.2.2","host":"off.example.com","enabled":false},
+            {"ip":"192.0.2.3","host":"on2.example.com","enabled":true,"extra":123},
+            {"ip":"192.0.2.4","host":"str-enabled.example.com","enabled":"false"},
+            {"ip":"192.0.2.5"},
             {"host":"no-ip.example.com"},
             {"ip":123,"host":"non-string-ip.example.com"},
-            {"ip":"10.0.0.6","host":""},
+            {"ip":"192.0.2.6","host":""},
             "not-an-object",
             42
         ]}"#;
         let rules = parse_source_body(body).unwrap();
-        assert_eq!(rules.lookup("on.example.com"), Some("10.0.0.1"));
+        assert_eq!(rules.lookup("on.example.com"), Some("192.0.2.1"));
         assert_eq!(rules.lookup("off.example.com"), None, "enabled:false 跳过");
-        assert_eq!(rules.lookup("on2.example.com"), Some("10.0.0.3"));
-        assert_eq!(rules.lookup("str-enabled.example.com"), Some("10.0.0.4"), "非布尔 enabled 按缺省启用");
+        assert_eq!(rules.lookup("on2.example.com"), Some("192.0.2.3"));
+        assert_eq!(rules.lookup("str-enabled.example.com"), Some("192.0.2.4"), "非布尔 enabled 按缺省启用");
         assert_eq!(rules.lookup("no-ip.example.com"), None);
         assert_eq!(rules.lookup("non-string-ip.example.com"), None);
         assert_eq!(rules.len(), 3, "仅 3 条有效条目");
@@ -313,14 +313,14 @@ mod tests {
             {"ip":"0.0.0.0","host":"unspecified.example.com"},
             {"ip":"169.254.1.1","host":"linklocal.example.com"},
             {"ip":"fe80::1","host":"linklocal-v6.example.com"},
-            {"ip":"10.0.0.1","host":"localhost"},
-            {"ip":"10.0.0.2","host":"ip6-loopback"},
+            {"ip":"192.0.2.1","host":"localhost"},
+            {"ip":"192.0.2.2","host":"ip6-loopback"},
             {"ip":"not-an-ip","host":"badip.example.com"},
-            {"ip":"10.0.0.3","host":"ok.example.com"}
+            {"ip":"192.0.2.3","host":"ok.example.com"}
         ]}"#;
         let rules = parse_source_body(body).unwrap();
         assert_eq!(rules.len(), 1, "只有 ok.example.com 入表: {}", rules.to_snapshot_json());
-        assert_eq!(rules.lookup("ok.example.com"), Some("10.0.0.3"));
+        assert_eq!(rules.lookup("ok.example.com"), Some("192.0.2.3"));
         for filtered in [
             "loop-v4.example.com",
             "loop-v6.example.com",
@@ -339,11 +339,11 @@ mod tests {
     /// 同名覆盖：JSON 数组后者覆盖前者；对象多包装字段并存按 content→hosts→list→data 后者覆盖
     #[test]
     fn json_same_name_last_wins() {
-        let body = r#"[{"ip":"10.0.0.1","host":"dup.example.com"},{"ip":"10.0.0.2","host":"dup.example.com"}]"#;
-        assert_eq!(parse_source_body(body).unwrap().lookup("dup.example.com"), Some("10.0.0.2"));
+        let body = r#"[{"ip":"192.0.2.1","host":"dup.example.com"},{"ip":"192.0.2.2","host":"dup.example.com"}]"#;
+        assert_eq!(parse_source_body(body).unwrap().lookup("dup.example.com"), Some("192.0.2.2"));
 
-        let multi = r#"{"content":"10.0.0.1 multi.example.com","hosts":"10.0.0.2 multi.example.com","list":[{"ip":"10.0.0.3","host":"multi.example.com"}]}"#;
-        assert_eq!(parse_source_body(multi).unwrap().lookup("multi.example.com"), Some("10.0.0.3"));
+        let multi = r#"{"content":"192.0.2.1 multi.example.com","hosts":"192.0.2.2 multi.example.com","list":[{"ip":"192.0.2.3","host":"multi.example.com"}]}"#;
+        assert_eq!(parse_source_body(multi).unwrap().lookup("multi.example.com"), Some("192.0.2.3"));
     }
 
     /// JSON 合法但为空包装 / 全被过滤 → Ok 空表（由 resolver 映射 HOSTS_EMPTY）
@@ -379,7 +379,7 @@ mod tests {
 
         let err = parse_source_body(r#"{"hosts":123}"#).unwrap_err();
         assert!(matches!(err, HostsSourceParseError::UnsupportedShape(_)), "{err}");
-        let err = parse_source_body(r#"{"list":{"ip":"10.0.0.1"}}"#).unwrap_err();
+        let err = parse_source_body(r#"{"list":{"ip":"192.0.2.1"}}"#).unwrap_err();
         assert!(matches!(err, HostsSourceParseError::UnsupportedShape(_)), "{err}");
         let err = parse_source_body(r#"{"data":[]}"#).unwrap_err();
         assert!(matches!(err, HostsSourceParseError::UnsupportedShape(_)), "{err}");
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn entry_limit_is_enforced() {
         let entries: Vec<String> = (0..=MAX_SOURCE_ENTRIES)
-            .map(|i| format!(r#"{{"ip":"10.0.0.1","host":"h{i}.example.com"}}"#))
+            .map(|i| format!(r#"{{"ip":"192.0.2.1","host":"h{i}.example.com"}}"#))
             .collect();
         let at_limit = format!("[{}]", entries[..MAX_SOURCE_ENTRIES].join(","));
         assert_eq!(parse_source_body(&at_limit).unwrap().len(), MAX_SOURCE_ENTRIES, "恰好上限可过");
@@ -400,7 +400,7 @@ mod tests {
 
         // hosts 文本（本地 / content 内嵌）同口径
         let text: String = (0..=MAX_SOURCE_ENTRIES)
-            .map(|i| format!("10.0.0.1 h{i}.example.com\n"))
+            .map(|i| format!("192.0.2.1 h{i}.example.com\n"))
             .collect();
         assert_eq!(parse_source_body(&text).unwrap_err(), HostsSourceParseError::TooManyEntries);
         let content = serde_json::json!({ "content": text }).to_string();
@@ -411,10 +411,10 @@ mod tests {
     #[test]
     fn entry_limit_counts_across_wrappers() {
         let text: String = (0..MAX_SOURCE_ENTRIES / 2 + 1)
-            .map(|i| format!("10.0.0.1 t{i}.example.com\n"))
+            .map(|i| format!("192.0.2.1 t{i}.example.com\n"))
             .collect();
         let list: Vec<String> = (0..MAX_SOURCE_ENTRIES / 2)
-            .map(|i| format!(r#"{{"ip":"10.0.0.2","host":"l{i}.example.com"}}"#))
+            .map(|i| format!(r#"{{"ip":"192.0.2.2","host":"l{i}.example.com"}}"#))
             .collect();
         let body = serde_json::json!({ "content": text, "list": list }).to_string();
         assert_eq!(parse_source_body(&body).unwrap_err(), HostsSourceParseError::TooManyEntries);

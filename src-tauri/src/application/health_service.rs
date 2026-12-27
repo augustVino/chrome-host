@@ -88,7 +88,7 @@ impl HealthService {
 
     /// 产出健康快照。各项检查独立执行、不短路（doctor 要一次给出全部问题）
     pub fn snapshot(&self) -> HealthReport {
-        // 扩展扫描单次共享（P3 一致性修复）：check 与 counts 各自全量扫描是双倍 fs
+        // 扩展扫描单次共享：check 与 counts 各自全量扫描是双倍 fs
         // 成本，且两次调用间目录可被并发改动 → 「共 N 个、0 个非 ready」与
         // counts.extensions 互相矛盾。单次取行两处共用；失败降级语义不变
         //（Err → check ok=false / counts 0）

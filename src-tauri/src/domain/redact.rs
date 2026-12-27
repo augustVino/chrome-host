@@ -850,11 +850,11 @@ mod tests {
 
     #[test]
     fn json_redacts_sensitive_string_values_only() {
-        let src = r#"{"token":"abc.def","user":{"name":"vino","password":"p@ss"},"n":42}"#;
+        let src = r#"{"token":"abc.def","user":{"name":"user","password":"p@ss"},"n":42}"#;
         let out = redact_json_body(src).unwrap();
         assert_eq!(
             out,
-            r#"{"token":"[redacted]","user":{"name":"vino","password":"[redacted]"},"n":42}"#
+            r#"{"token":"[redacted]","user":{"name":"user","password":"[redacted]"},"n":42}"#
         );
     }
 

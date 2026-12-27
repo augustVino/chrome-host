@@ -174,10 +174,6 @@ impl ProxySetService {
         self.repo.list()?.iter().map(row_to_view).collect()
     }
 
-    pub fn get(&self, id: &str) -> Result<ProxySetView, AppError> {
-        row_to_view(&self.repo.get(id)?)
-    }
-
     /// 新建（id=None）或整组替换（id=Some）。校验失败 → 400 `INVALID_REQUEST` /
     /// `UPSTREAM_PROXY_INVALID`；带 id 但不存在 → 404 `PROXY_SET_NOT_FOUND`；重名 →
     /// 409 `PROXY_SET_NAME_CONFLICT`。替换时保留 created_at
@@ -314,10 +310,9 @@ mod tests {
         assert_eq!(r.set.local_maps[0].path, "/app/*");
         assert_eq!(r.set.upstream.as_ref().map(|u| u.port), Some(8899));
         assert!(r.bound_instance_ids.is_empty());
-        // 再读一致
-        let got = svc.get(&r.set.id).unwrap();
+        // 再读一致（无单条 GET 路由：契约是 list / PUT / DELETE）
+        let got = svc.list().unwrap().remove(0);
         assert_eq!(got, r.set);
-        assert_eq!(svc.list().unwrap().len(), 1);
     }
 
     /// 整组替换：保留 id 与 created_at；改名撞已有名 → 409；未绑定的套组可删

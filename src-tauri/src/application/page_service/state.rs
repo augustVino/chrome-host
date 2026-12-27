@@ -194,7 +194,7 @@ pub(crate) struct Watched {
     pub(crate) generation: AtomicU64,
     /// 连续超时计数（F-E-10 连接停滞自愈）：command() 骨架里每次工具失败
     /// 且 message 带 ws.rs 内建超时固定形态「CDP 命令 …超时（N ms）」——
-    /// 前缀 + 形态双条件（P2 误判修复：单看「超时（…ms）」可被页面可控
+    /// 前缀 + 形态双条件（单看「超时（…ms）」可被页面可控
     /// 文本误触发），且不是 PAGE_EVAL_FAILED（页面异常文案不是连接停滞）
     /// +1，成功归零；连续达
     /// TIMEOUT_STREAK_INVALIDATE 时把连接槽置 None + 代际 +1，下一条命令走

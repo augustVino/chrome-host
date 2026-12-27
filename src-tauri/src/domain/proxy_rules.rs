@@ -28,7 +28,6 @@ use serde_json::Value;
 
 use crate::error::AppError;
 
-use super::fetch_rules::collapse_wildcards;
 
 /// 单套组本地映射条数上限（与 `fetch_rules::MAX_RULES` 同值）
 pub const MAX_LOCAL_MAPS: usize = 32;
@@ -426,10 +425,6 @@ impl CompiledSet {
         self.local_maps.is_empty() && self.remote_maps.is_empty() && self.upstream_url.is_none()
     }
 
-    /// 是否有生效中的映射规则（决定代理层是否需要参与路由、页面层是否需要下发）
-    pub fn has_enabled_maps(&self) -> bool {
-        !self.local_maps.is_empty() || !self.remote_maps.is_empty()
-    }
 }
 
 /// 一次编译：解析两种输入形态 → 校验 → 剔除 disabled → 最长前缀优先排序 →
@@ -771,30 +766,6 @@ pub fn upstream_url_from_json(v: Option<&Value>) -> Result<Option<String>, AppEr
     }
 }
 
-// ---------------------------------------------------------------------------
-// CDP urlPattern 生成（页面层下发 Fetch.enable 用）
-// ---------------------------------------------------------------------------
-
-/// 把映射规则编译成 CDP `Fetch.enable` 的 urlPattern 列表（去重、`**` 折叠）：
-/// `{protocol or *}:{double_slash}{host}{path}`。协议空 → `*://`。
-pub fn cdp_url_patterns(local: &[LocalMapRule], remote: &[RemoteMapRule]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut push = |protocol: &str, host: &str, path: &str| {
-        let p = if protocol.is_empty() { "*" } else { protocol };
-        let pattern = collapse_wildcards(&format!("{p}://{host}{path}"));
-        if !out.contains(&pattern) {
-            out.push(pattern);
-        }
-    };
-    for r in local {
-        push(&r.protocol, &r.host, &r.path);
-    }
-    for r in remote {
-        push(&r.protocol, &r.host, &r.path);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1053,27 +1024,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(set.local_maps.len(), 1, "disabled 不进编译结果");
-        assert!(set.has_enabled_maps());
+        assert!(!set.local_maps.is_empty(), "enabled 规则进入编译结果");
         assert!(set.upstream_url.is_none());
         let empty = compile_set(None, None, None).unwrap();
-        assert!(empty.is_empty() && !empty.has_enabled_maps());
+        assert!(empty.is_empty());
         let only_upstream = compile_set(None, None, Some(&json!({"scheme": "http", "host": "127.0.0.1", "port": 1}))).unwrap();
-        assert!(!only_upstream.is_empty() && !only_upstream.has_enabled_maps(), "只有上游也算非空套组");
-    }
-
-    // 12. CDP urlPattern
-    #[test]
-    fn cdp_patterns_dedupe_and_collapse() {
-        let locals = parse_local_maps(&[
-            json!({"protocol": "http", "host": "a.com", "path": "/app/*", "localDir": "/d"}),
-            json!({"protocol": "", "host": "b.com", "path": "/*", "localDir": "/d"}),
-        ]).unwrap();
-        let remotes = parse_remote_maps(&[
-            json!({"protocol": "http", "host": "a.com", "path": "/app/*", "targetHost": "b.com"}),
-        ]).unwrap();
-        let p = cdp_url_patterns(&locals, &remotes);
-        assert_eq!(p, vec!["http://a.com/app/*".to_string(), "*://b.com/*".to_string()], "去重 + 协议空 → *://");
-        assert!(p.iter().all(|x| !x.contains("**")));
+        assert!(!only_upstream.is_empty(), "只有上游也算非空套组");
+        assert!(only_upstream.local_maps.is_empty() && only_upstream.remote_maps.is_empty());
     }
 
     #[test]

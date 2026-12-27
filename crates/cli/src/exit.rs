@@ -18,7 +18,7 @@ impl ExitCode {
     pub const INVALID_ARGUMENT: ExitCode = ExitCode(2);
     /// 目标资源不存在（*_NOT_FOUND）。
     pub const NOT_FOUND: ExitCode = ExitCode(3);
-    /// 资源已存在（预留：服务端当前无此码，映射规则先行）。
+    /// 资源已存在（如 EXTENSION_ALREADY_EXISTS：`extension add` 对同目录重复注册）。
     pub const ALREADY_EXISTS: ExitCode = ExitCode(4);
     /// 运行时状态冲突 / 运行时错误（409 冲突族、500 运行时错误码族）。
     pub const RUNTIME: ExitCode = ExitCode(5);
@@ -79,8 +79,8 @@ const RUNTIME_ERROR_CODES: &[&str] = &[
     "PROFILE_SNAPSHOT_FAILED",
 ];
 
-/// 预留的「资源已存在」错误码后缀：命中即 → 4，优先级高于 status 分支
-/// （当前服务端无此码；规则先行，服务端加入后 CLI 无需改映射）。
+/// 「资源已存在」错误码后缀：命中即 → 4，优先级高于 status 分支
+/// （当前服务端有 EXTENSION_ALREADY_EXISTS；按后缀匹配，服务端新增同族码时 CLI 无需改映射）。
 const ALREADY_EXISTS_SUFFIX: &str = "_ALREADY_EXISTS";
 
 /// CliError → ExitCode 唯一入口。映射规则：
@@ -98,7 +98,7 @@ pub fn from_cli_error(e: &CliError) -> ExitCode {
 /// 先查精确码表，再按 status 分支，最后落兜底 —— 顺序即优先级。
 fn from_api(status: u16, code: &str) -> ExitCode {
     if (400..500).contains(&status) {
-        // 预留规则优先于 status 分支：409 + *_ALREADY_EXISTS 也应 → 4 而非 5
+        // 后缀规则优先于 status 分支：409 + *_ALREADY_EXISTS 也应 → 4 而非 5
         if code.ends_with(ALREADY_EXISTS_SUFFIX) {
             return ExitCode::ALREADY_EXISTS;
         }
@@ -458,10 +458,15 @@ mod tests {
                 api(503, "SOME_FUTURE_CODE"),
                 ExitCode::GENERAL,
             ),
-            // —— 预留：*_ALREADY_EXISTS → 4（后缀规则优先于 status 分支）——
+            // —— *_ALREADY_EXISTS → 4（后缀规则优先于 status 分支；现网码是扩展目录重复注册）——
             (
-                "409 PROFILE_ALREADY_EXISTS（预留）",
-                api(409, "PROFILE_ALREADY_EXISTS"),
+                "409 EXTENSION_ALREADY_EXISTS（扩展目录重复注册）",
+                api(409, "EXTENSION_ALREADY_EXISTS"),
+                ExitCode::ALREADY_EXISTS,
+            ),
+            (
+                "409 FUTURE_ALREADY_EXISTS（同族新码按后缀命中）",
+                api(409, "FUTURE_ALREADY_EXISTS"),
                 ExitCode::ALREADY_EXISTS,
             ),
             // —— 状态码越出 4xx/5xx 范围 → 1 兜底 ——

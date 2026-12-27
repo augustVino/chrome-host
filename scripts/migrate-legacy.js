@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 旧版 chrome-host 数据迁移（P4 DoD-6，PRD §11）
+ * 旧版 chrome-host 数据迁移（0.7.x 的 hosts 表 → 新模型的环境 hosts 源）
  *
  * 用法：
  *   node scripts/migrate-legacy.js <旧 chrome-host.db 路径> [--api http://127.0.0.1:17890/api/v1]
@@ -10,7 +10,7 @@
  *   2. 按名称幂等去重：新应用中已存在同名环境 → 跳过并提示
  *   3. 调用本应用 REST 创建环境：name → name；host_url（旧版 hosts 源 URL）→ hostsSourceUrl
  *
- * 边界（PRD §11/§16）：
+ * 边界：
  *   - 旧库 host 字段（hosts 映射 JSON）不迁移——新模型在实例启动时现拉最新配置
  *   - 起始页由全局 settings.defaultStartUrl 决定（chrome-host settings update --start-url），不随环境迁移
  *   - 需要 Node ≥ 22.13（node:sqlite）

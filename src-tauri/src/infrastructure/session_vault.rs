@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
-/// tmp 文件名序号（P3 并发双写修复）：stop 主路径与 reconciler 关窗/stop-all
+/// tmp 文件名序号：stop 主路径与 reconciler 关窗/stop-all
 /// 可对同一实例并发导出，固定 tmp 名会让败者的清理删掉胜者刚 rename 好的导出
 /// （详见 write_instance_export）
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -158,7 +158,7 @@ pub fn read_current(env_dir: &Path) -> Option<SessionVault> {
 
 /// 写入新当前版本：旧当前转入 history，修剪至 MAX_GENERATIONS 代。
 /// generation 单调 +1。返回写入的新 vault。
-/// 原子性（P1）：当前文件经 tmp+rename 落盘——写入中断不会留下半写坏的
+/// 原子性：当前文件经 tmp+rename 落盘——写入中断不会留下半写坏的
 /// session-vault.json（读侧对损坏文件按空身份处理，半写意味着静默丢登录态）。
 /// history 代文件是新名写入无覆盖冲突，维持直写。跨路径互斥由 SessionService
 /// 的进程内锁保证，本函数不重复加锁。
@@ -242,7 +242,7 @@ pub fn write_instance_export(path: &Path, instance_id: &str, cookies: &[CookieRe
     };
     let bytes = serde_json::to_vec(&export)?;
     let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-    // tmp 名带进程内唯一序号（P3 并发双写修复）：固定名下 A 写 tmp → B 截断重写
+    // tmp 名带进程内唯一序号：固定名下 A 写 tmp → B 截断重写
     // 同一 tmp → A rename 成功 → B rename ENOENT → B 的失败收尾按路径删
     // "残留"——删掉的是 A 刚落好的本轮导出，promote 无导出跳过（session cookie
     // 丢失）。唯一名保证败者只清自己的 tmp
@@ -381,7 +381,7 @@ mod tests {
         assert!(vault.cookies[0].partition_key.is_none());
     }
 
-    /// 原子落盘（P1）：写后 tmp 不残留、当前文件完整可读
+    /// 原子落盘：写后 tmp 不残留、当前文件完整可读
     #[test]
     fn write_new_leaves_no_tmp_and_reads_back() {
         let dir = tmp_dir();

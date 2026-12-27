@@ -533,8 +533,9 @@ fn extension_type_label(ty: ExtensionType) -> String {
 
 /// 三态纯函数：quiet = 配置的 extensionIds 每行一个（未配置输出 `all`，`[]` 无输出）；
 /// json = 服务端响应原样；table = 配置状态行 + 扩展表（ID/NAME/TYPE/VERSION/
-/// ENABLED/SELECTED/LOCKED）。
-fn extensions_out(view: &InstanceExtensionsView, out: &OutputCtx) -> PageOut {
+/// ENABLED/SELECTED/LOCKED）。pub(crate)：契约测试 crate 经 #[path] 挂载本模块后
+/// 对 fixture 数据断言三态内容（同 `resolve_instance_ref` 的先例）。
+pub(crate) fn extensions_out(view: &InstanceExtensionsView, out: &OutputCtx) -> PageOut {
     if out.quiet {
         return PageOut::Quiet(match &view.extension_ids {
             None => "all".to_string(),
@@ -796,7 +797,7 @@ fn console_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
                         "{}\t{}",
                         e.get("level").and_then(|v| v.as_str()).unwrap_or("?"),
                         // 页面可控字段逐字段清洗（\t→空格、\n 转义、剥 ESC）：保住
-                        // `level\ttext` 分列契约；整行出口清洗会把分隔符当内容（P1 回归）
+                        // `level\ttext` 分列契约；整行出口清洗会把分隔符当内容、破坏分列
                         crate::cli::output::sanitize_line(e.get("text").and_then(|v| v.as_str()).unwrap_or(""))
                     )
                 })
@@ -1309,9 +1310,9 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // P2 字段级清洗：页面可控字段（console text / network url）内的 \t/\n/ESC
+        // 字段级清洗：页面可控字段（console text / network url）内的 \t/\n/ESC
         // 被中和，但 quiet 的分列（\t）与逐行（\n）分隔符原样保留——整行出口清洗
-        // 会把分隔符当内容（P1 回归：`level\ttext` 分列被破坏、pretty JSON 被单行化）
+        // 会把分隔符当内容（回归教训：`level\ttext` 分列被破坏、pretty JSON 被单行化）
         let hostile = json!({
             "instanceId": "ins_x",
             "entries": [

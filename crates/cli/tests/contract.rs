@@ -92,7 +92,7 @@ fn canned_env_local() -> serde_json::Value {
     let mut v = canned_env();
     v["id"] = json!("env_local");
     v["hostsSourceType"] = json!("local");
-    v["hostsLocalText"] = json!("10.0.0.1  api.example.com\n10.0.0.2  web.example.com");
+    v["hostsLocalText"] = json!("192.0.2.1  api.example.com\n192.0.2.2  web.example.com");
     v["hostsSourceUrl"] = json!(null);
     v
 }
@@ -185,6 +185,34 @@ fn canned_extension() -> serde_json::Value {
     })
 }
 
+/// GET/PATCH /api/v1/instances/{id}/extensions 视图（api/instances.rs extensions handler 形状）：
+/// system 恒 selected+locked；user 的 selected 由选择态决定（未配置 = 库默认 enabled）
+fn canned_instance_extensions(selection: Option<&serde_json::Value>) -> serde_json::Value {
+    // 服务端语义：extensionIds=null 即未配置（CLI 的 None 序列化为 null，键仍在）
+    let selection = selection.filter(|v| !v.is_null());
+    let listed = |id: &str| match selection {
+        Some(serde_json::Value::Array(ids)) => ids.iter().any(|v| v.as_str() == Some(id)),
+        _ => false,
+    };
+    let item = |id: &str, name: &str, ty: &str, enabled: bool, selected: bool, locked: bool| {
+        json!({
+            "id": id, "name": name, "version": "1.0.0", "manifestVersion": 3, "type": ty,
+            "enabled": enabled, "status": "ready", "configurable": false, "configDocsUrl": null,
+            "selected": selected, "locked": locked
+        })
+    };
+    json!({
+        "instanceId": "ins_1",
+        "configured": selection.is_some(),
+        "extensionIds": selection,
+        "extensions": [
+            item("ext_sys", "环境标签", "system", true, true, true),
+            item("ext_user", "用户脚本助手", "user", true, if selection.is_some() { listed("ext_user") } else { true }, false),
+            item("ext_off", "停用的扩展", "user", false, listed("ext_off"), false),
+        ]
+    })
+}
+
 fn canned_kernel_status() -> serde_json::Value {
     json!({
         "found": true,
@@ -253,7 +281,9 @@ fn canned_settings() -> serde_json::Value {
     json!({
         "developerMode": false,
         "envLabelPosition": "top-left",
-        "defaultStartUrl": "https://example.com/"
+        "defaultStartUrl": "https://example.com/",
+        "instanceThemeColor": "on",
+        "hostsStartupPolicy": "fallback-cache"
     })
 }
 
@@ -517,6 +547,34 @@ fn fixture_router() -> Router {
             post(|| async { (StatusCode::CREATED, Json(canned_target())) }),
         )
         .route("/api/v1/instances/ins_1/cdp", get(|| async { Json(canned_cdp_endpoint()) }))
+        // —— instance extensions：GET 视图；PATCH 回显 extensionIds 进视图（body 形状锁：
+        // extensionIds 键恒存在，None 序列化为 null 而非缺键；缺键 → 400）——
+        .route(
+            "/api/v1/instances/ins_1/extensions",
+            get(|| async { Json(canned_instance_extensions(None)) }).patch(
+                |Json(body): Json<serde_json::Value>| async move {
+                    match body.get("extensionIds") {
+                        Some(ids) => axum::response::IntoResponse::into_response(Json(
+                            canned_instance_extensions(Some(ids)),
+                        )),
+                        None => axum::response::IntoResponse::into_response((
+                            StatusCode::BAD_REQUEST,
+                            Json(error_body("ECHO_EXTENSION_IDS_MISSING")),
+                        )),
+                    }
+                },
+            ),
+        )
+        // 未知扩展 id → 400 INVALID_REQUEST（exit 7）
+        .route(
+            "/api/v1/instances/ins_bad/extensions",
+            patch(|| async { (StatusCode::BAD_REQUEST, Json(error_body("INVALID_REQUEST"))) }),
+        )
+        // 实例不存在 → 404（exit 3）
+        .route(
+            "/api/v1/instances/ins_gone/extensions",
+            get(|| async { (StatusCode::NOT_FOUND, Json(error_body("INSTANCE_NOT_FOUND"))) }),
+        )
         // 协议破坏样本：2xx 但响应体是纯文本（非 JSON）→ send() 层的 Protocol
         .route(
             "/api/v1/instances/plain",
@@ -991,7 +1049,7 @@ fn fixture_router() -> Router {
             "/api/v1/environments/env_2/login-profile/reset",
             post(|| async { Json(canned_login_profile_view()) }),
         )
-        // —— page 控制命令族（P2-C）：正常响应 + 参数透传 echo + 错误样本 ——
+        // —— page 控制命令族：正常响应 + 参数透传 echo + 错误样本 ——
         .route(
             "/api/v1/instances/ins_x/page/snap",
             post(|| async {
@@ -1046,7 +1104,7 @@ fn fixture_router() -> Router {
                 }))
             }),
         )
-        // —— page 控制命令族（P2-G）：eval/html/clickxy/loadall/type 正常响应 ——
+        // —— page 控制命令族：eval/html/clickxy/loadall/type 正常响应 ——
         .route(
             "/api/v1/instances/ins_x/page/eval",
             post(|| async {
@@ -1522,7 +1580,7 @@ fn env_crud_and_stop_all_contract() {
     assert_eq!(local.hosts_source_type, Some(HostsSourceType::Local));
     assert_eq!(
         local.hosts_local_text.as_deref(),
-        Some("10.0.0.1  api.example.com\n10.0.0.2  web.example.com")
+        Some("192.0.2.1  api.example.com\n192.0.2.2  web.example.com")
     );
     assert!(local.hosts_source_url.is_none());
 
@@ -1798,7 +1856,7 @@ fn network_body_state_and_paged_read_contract() {
 
 /// 常驻诊断（M6）四方法面：console/network 环解包（含 query 透传）、
 /// screenshot 的 base64+PNG 魔数解码链、har 文档解包、409 → exit 5、
-/// P2-D 的 tab 过滤参数透传（echo 路由验证服务端确实收到 tab）
+/// page 族的 tab 过滤参数透传（echo 路由验证服务端确实收到 tab）
 #[test]
 fn resident_diagnostics_endpoints() {
     let client = test_client();
@@ -1813,7 +1871,7 @@ fn resident_diagnostics_endpoints() {
         .expect("network 应成功");
     assert_eq!(network["entries"][0]["status"], 404);
 
-    // P2-D：tab 参数由 client 原样拼入 query（echo 路由回显为 meta.filteredByTab）
+    // tab 参数由 client 原样拼入 query（echo 路由回显为 meta.filteredByTab）
     let console = client
         .instance_console("ins_tab", None, Some("tab-9f"), None)
         .expect("console tab 透传应成功");
@@ -2023,6 +2081,177 @@ fn env_activity_and_status_contract() {
     assert_eq!(status.instances.error, 0);
 }
 
+/// instance extensions：GET 视图解码（configured / extensionIds / 每项 selected+locked 语义）、
+/// PATCH body 形状锁（extensionIds 恒发：[] / 列表 / null 三态）、未知 id 400 → exit 7、
+/// 实例不存在 404 → exit 3；命令层经 clap 解析 → run：读三态渲染、set 三种模式、
+/// --reset/--none/--extension-id 互斥与缺失 → Local → exit 2（fixture 对 ins_1 的 PATCH 恒成功，
+/// 能拿到 Err 即证明没走到网络）。
+#[test]
+fn instance_extensions_view_and_set_contract() {
+    let client = test_client();
+
+    // —— GET：未配置态（extensionIds=null，user 按库默认 enabled 生效）——
+    let view = client
+        .instance_extensions("ins_1")
+        .expect("instance_extensions 应成功");
+    assert_eq!(view.instance_id, "ins_1");
+    assert!(!view.configured);
+    assert!(view.extension_ids.is_none(), "未配置 → extensionIds 解码为 None");
+    assert_eq!(view.extensions.len(), 3);
+    let by = |id: &str| view.extensions.iter().find(|e| e.id == id).expect("fixture 项存在");
+    let sys = by("ext_sys");
+    assert!(sys.selected && sys.locked, "system 恒 selected+locked");
+    let on = by("ext_user");
+    assert!(on.selected && !on.locked, "未配置：enabled 的用户扩展按默认启用生效");
+    let off = by("ext_off");
+    assert!(!off.selected && !off.locked, "未配置：disabled 的用户扩展不生效");
+
+    // —— PATCH body 形状锁 ——
+    let empty: Vec<String> = vec![];
+    let cleared = client
+        .instance_set_extensions("ins_1", Some(empty.as_slice()))
+        .expect("[] 应成功");
+    assert!(cleared.configured, "[] 是明确配置（非 None）");
+    assert_eq!(cleared.extension_ids, Some(Vec::new()), "[] 原样回显");
+    let ids = vec!["ext_user".to_string()];
+    let listed = client
+        .instance_set_extensions("ins_1", Some(ids.as_slice()))
+        .expect("列表应成功");
+    assert!(listed.configured);
+    assert_eq!(listed.extension_ids, Some(ids.clone()));
+    assert!(
+        !listed
+            .extensions
+            .iter()
+            .find(|e| e.id == "ext_off")
+            .expect("fixture 项存在")
+            .selected,
+        "未列入的用户扩展不生效"
+    );
+    let reset = client
+        .instance_set_extensions("ins_1", None)
+        .expect("None 应成功（body 为 extensionIds: null，不是缺键）");
+    assert!(!reset.configured, "null = 重置为未配置");
+    assert!(reset.extension_ids.is_none());
+
+    // —— 错误映射 ——
+    let err = client
+        .instance_set_extensions("ins_bad", Some(ids.as_slice()))
+        .unwrap_err();
+    match &err {
+        CliError::Api { status, code, .. } => {
+            assert_eq!(*status, 400);
+            assert_eq!(code, "INVALID_REQUEST");
+        }
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
+    assert_eq!(exit::from_cli_error(&err).as_u8(), 7, "未知扩展 id 400 → exit 7");
+    let err = client.instance_extensions("ins_gone").unwrap_err();
+    match &err {
+        CliError::Api { status, code, .. } => {
+            assert_eq!(*status, 404);
+            assert_eq!(code, "INSTANCE_NOT_FOUND");
+        }
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
+    assert_eq!(exit::from_cli_error(&err).as_u8(), 3, "实例不存在 → exit 3");
+
+    // —— 命令层：clap 解析 → run（输出走 OutputCtx，测试只断言退出码与错误形状）——
+    let base = fixture_base_url();
+    let globals = |json: bool, quiet: bool| cli::GlobalArgs {
+        json,
+        quiet,
+        verbose: false,
+        no_color: false,
+        auto_start: false,
+        yes: false,
+        api_url: Some(base.clone()),
+        token: None,
+    };
+    let parse = |args: &[&str]| -> cli::instance::InstanceCommands {
+        match <cli::Cli as clap::Parser>::try_parse_from(args)
+            .expect("clap 应解析成功")
+            .command
+            .expect("应有子命令")
+        {
+            cli::Commands::Instance { command } => command,
+            other => panic!("应为 instance 子命令: {other:?}"),
+        }
+    };
+    let read = || parse(&["chrome-host", "instance", "extensions", "ins_1"]);
+    for (json, quiet) in [(false, false), (true, false), (false, true)] {
+        cli::instance::run(&read(), &globals(json, quiet), &client)
+            .expect("读三态（table/json/quiet）均应成功");
+    }
+    for set in [
+        vec!["chrome-host", "instance", "extensions", "set", "ins_1", "--extension-id", "ext_user"],
+        vec!["chrome-host", "instance", "extensions", "set", "ins_1", "--none"],
+        vec!["chrome-host", "instance", "extensions", "set", "ins_1", "--reset"],
+    ] {
+        cli::instance::run(&parse(&set), &globals(false, false), &client)
+            .expect("set 三种模式均应成功");
+    }
+    for bad in [
+        vec!["chrome-host", "instance", "extensions", "set", "ins_1", "--reset", "--none"],
+        vec!["chrome-host", "instance", "extensions", "set", "ins_1", "--reset", "--extension-id", "ext_user"],
+        vec!["chrome-host", "instance", "extensions", "set", "ins_1", "--none", "--extension-id", "ext_user"],
+        vec!["chrome-host", "instance", "extensions", "set", "ins_1"],
+    ] {
+        let err = cli::instance::run(&parse(&bad), &globals(false, false), &client)
+            .expect_err("互斥 / 缺失模式必须在本地拒绝");
+        assert!(matches!(err, CliError::Local(_)), "应为 Local: {err:?}");
+        assert_eq!(exit::from_cli_error(&err).as_u8(), 2, "参数错误 → exit 2");
+    }
+    let err = cli::instance::run(
+        &parse(&[
+            "chrome-host",
+            "instance",
+            "extensions",
+            "set",
+            "ins_bad",
+            "--extension-id",
+            "ext_missing",
+        ]),
+        &globals(false, false),
+        &client,
+    )
+    .expect_err("未知扩展 id 应失败");
+    assert_eq!(exit::from_cli_error(&err).as_u8(), 7, "服务端 400 → exit 7");
+
+    // 三态内容（纯函数）：quiet = extensionIds 逐行 / 未配置输出 all；table 带状态行与 SELECTED/LOCKED 列；
+    // json 原样
+    let quiet = cli::output::OutputCtx { json: false, quiet: true };
+    let json_mode = cli::output::OutputCtx { json: true, quiet: false };
+    let table = cli::output::OutputCtx { json: false, quiet: false };
+    match cli::instance::extensions_out(&view, &quiet) {
+        cli::output::PageOut::Quiet(s) => assert_eq!(s, "all"),
+        other => panic!("{other:?}"),
+    }
+    match cli::instance::extensions_out(&listed, &quiet) {
+        cli::output::PageOut::Quiet(s) => assert_eq!(s, "ext_user"),
+        other => panic!("{other:?}"),
+    }
+    match cli::instance::extensions_out(&cleared, &quiet) {
+        cli::output::PageOut::Quiet(s) => assert!(s.is_empty(), "[] 无输出"),
+        other => panic!("{other:?}"),
+    }
+    match cli::instance::extensions_out(&view, &table) {
+        cli::output::PageOut::Text(t) => {
+            assert!(t.starts_with("configured: false"), "{t}");
+            assert!(t.contains("ext_sys") && t.contains("SELECTED") && t.contains("LOCKED"), "{t}");
+        }
+        other => panic!("{other:?}"),
+    }
+    match cli::instance::extensions_out(&listed, &table) {
+        cli::output::PageOut::Text(t) => assert!(t.starts_with("configured: true；extensionIds: ext_user"), "{t}"),
+        other => panic!("{other:?}"),
+    }
+    match cli::instance::extensions_out(&view, &json_mode) {
+        cli::output::PageOut::Json(v) => assert_eq!(v["instanceId"], "ins_1"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// settings GET + PUT（body 由调用方组装的透传契约，服务端是唯一校验源）
 #[test]
 fn settings_get_and_update_contract() {
@@ -2035,6 +2264,16 @@ fn settings_get_and_update_contract() {
     // 0.8.0 新增字段：服务端未返回时 serde default 兜底为空（不破 decode）
     assert_eq!(view.chrome_path, "");
     assert_eq!(view.upstream_proxy, "");
+    // 实例主题色 / 远程 hosts 启动策略：原样解码（fixture 给的是非默认值，证明不是 default 兜底）
+    assert_eq!(view.instance_theme_color, "on");
+    assert_eq!(view.hosts_startup_policy, "fallback-cache");
+    // 旧版应用无这两个字段：serde default 兜底为 on / strict（CLI 兼容不破）
+    let legacy: model::AppSettingsView = serde_json::from_value(json!({
+        "developerMode": false, "envLabelPosition": "top-left", "defaultStartUrl": "https://example.com/"
+    }))
+    .expect("旧版 settings 形状应可解码");
+    assert_eq!(legacy.instance_theme_color, "on");
+    assert_eq!(legacy.hosts_startup_policy, "strict");
 
     // PUT body 由命令层组装，client 层只透传（fixture 是 canned 契约，不回显 body）
     let updated = client
@@ -2154,7 +2393,7 @@ fn kernel_status_not_found_decodes_with_nulls() {
     assert!(kernel.path.is_none() && kernel.version.is_none() && kernel.source.is_none());
 }
 
-/// page 控制命令族（P2-C）全方法面：正常响应解包、请求体/query 透传
+/// page 控制命令族全方法面：正常响应解包、请求体/query 透传
 /// （echo 路由验证服务端确实收到 tab/target/value/key/timeout/since）、
 /// 四类代表错误码的 exit 映射（404→3 / 409→5 / 422→7 / 504→5 运行时码表）
 #[test]
@@ -2262,7 +2501,7 @@ fn page_endpoints_contract() {
     assert_eq!(dialogs["meta"]["tab"], "TAB9F");
     assert_eq!(dialogs["meta"]["since"], "1");
 
-    // P2-G 五件：eval/html/clickxy/loadall/type —— 正常响应 + 透传 body 形状
+    // eval/html/clickxy/loadall/type 五件 —— 正常响应 + 透传 body 形状
     // （maxClicks 为首个多词 body 键，camelCase 对齐 tabId/failedOnly 先例）
     let eval = client
         .page_eval("ins_x", "({ok:true})", None)

@@ -10,6 +10,6 @@ mod manager;
 mod server;
 mod upstream;
 
-pub use log::{ProxyLogMeta, ProxyLogStore};
-pub use manager::{HostHitView, InstancePolicy, InstanceProxyConfig, ProxyManager, ProxyRegistry, ProxyStatsView};
+pub use log::ProxyLogMeta;
+pub use manager::{HostHitView, InstanceProxyConfig, ProxyManager, ProxyRegistry};
 pub use upstream::parse_upstream;
