@@ -114,7 +114,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `get_instance_extensions` | `instanceId` | 实例级扩展选择视图：`{ instanceId, configured, extensionIds, extensions[] }`。`configured=false`（`extensionIds=null`）= 未按实例配置、沿用库默认启用（`enabled=true`）的用户扩展；`configured=true` 时仅 `extensionIds` 列入的生效（不受库级 `enabled` 影响）；`extensionIds=[]` = 明确不装任何用户扩展；`extensions[]` 每项含 id/name/version/type/enabled/status/configurable/selected/locked（`enabled` = 库默认启用状态；`selected` = 下一次启动是否生效；system 恒 selected+locked）。未知实例 → 404 |
 | `set_instance_extensions` | `instanceId`；可选 `extensionIds`（字符串数组，列入即生效，含 `[]` = 明确不装任何用户扩展） | 设置实例级扩展选择（唯一生效权威）：列入的用户扩展即生效，**不受库级 `enabled`/默认启用影响**（库级禁用也可通过显式列入启用）；**省略或 `null` = 重置为未配置（沿用库默认启用的用户扩展）**。system 扩展锁定始终加载（id 可传入但恒生效）；未知 id → 400 `INVALID_REQUEST` 列出缺失 id；重复 id 去重保序。运行中实例不即时生效，下一次 `start_instance` / `restart_instance` 生效 |
 | `set_instance_color` | `instanceId`；可选 `color`（`g1`..`g8` 覆盖色；省略或 `null` = 清空覆盖、继承环境身份色） | 设置实例覆盖色（用于同环境多实例并行区分；有效色优先级：实例覆盖色 > 环境色 > 环境 id 哈希，驱动该实例的 Chrome 主题色/头像/系统色标与页面角标）。非法值（含空串/未知 key）→ 400 `INVALID_REQUEST` 列出 `g1..g8`；实例不存在 → 404 `INSTANCE_NOT_FOUND`；运行中实例不即时生效，下一次 `start_instance` / `restart_instance` 生效 |
-| `set_instance_proxy_set` | `instanceId`；可选 `proxySetId`（`ps_` 前缀套组 id；省略 / `null` / 空串 = 解绑） | 绑定 / 解绑实例的代理套组。套组不存在 → 404 `PROXY_SET_NOT_FOUND`；实例不存在 → 404 `INSTANCE_NOT_FOUND`。响应 `{instance, proxySetApplied}`：`instance` = 更新后的完整 Instance（含 `proxySetId`）；`proxySetApplied` 三态——`applied` = 带代理的运行中实例已热更新 maps + 套组级上游（新连接生效，在途连接不重连）；`needs-restart` = 实例运行中但未经代理（启动时无 hosts 且未绑定套组，Chrome 不带 `--proxy-server`），**本次不生效，需 `restart_instance`**；`not-running` = 未运行，下次 `start_instance` 生效。拿到 `needs-restart` 不要当作已生效 |
+| `set_instance_proxy_set` | `instanceId`；可选 `proxySetId`（`ps_` 前缀套组 id；省略 / `null` / 空串 = 解绑） | 绑定 / 解绑实例的代理套组。套组不存在 → 404 `PROXY_SET_NOT_FOUND`；实例不存在 → 404 `INSTANCE_NOT_FOUND`。响应 `{instance, proxySetApplied}`：`instance` = 更新后的完整 Instance（含 `proxySetId`）；`proxySetApplied` 四态——`applied` = 带代理的运行中实例已热更新（明文 HTTP 的 maps + 套组级上游在代理层、HTTPS 的 maps 在页面层；新连接生效，在途连接不重连）；`https-only` = 实例运行中但未经代理（启动时无 hosts 且未绑定套组，Chrome 不带 `--proxy-server`），**HTTPS 映射已生效，明文 HTTP 映射与套组级上游需 `restart_instance`**；`needs-restart` = **本次不生效**（代理未运行且套组只有上游、或页面层下发失败），需 `restart_instance`；`not-running` = 未运行，下次 `start_instance` 生效。拿到 `https-only` / `needs-restart` 不要当作已全部生效 |
 | `start_instance` | `instanceId` | 启动已停止实例（重复 start → 409 INSTANCE_ALREADY_RUNNING） |
 | `stop_instance` | `instanceId` | 优雅终止 Chrome 进程 |
 | `restart_instance` | `instanceId` | stop + start，hosts 重新拉取 |
@@ -254,15 +254,19 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 **求值顺序**（对外契约）：`hosts 命中 > localMap > remoteMap > 套组 upstream > 全局 upstreamProxy > 直连`。
 hosts 永远优先于映射；remoteMap 改写后的目标 host 仍会查 hosts，但不再匹配 map（防环）。
 
-**当前边界**：localMap / remoteMap **只对明文 HTTP 生效**——HTTPS 走 CONNECT 隧道，代理看不到 path；
-套组级 upstream 对 HTTP 与 HTTPS 都生效。service worker / WebSocket 不经映射。
+**HTTP 与 HTTPS 的执行层**：明文 HTTP 的 localMap / remoteMap 在代理层完成；HTTPS 走 CONNECT 隧道、代理看不到 path，
+由页面层 CDP Fetch 完成（与代理层同一份匹配语义）。页面层只覆盖 page / iframe 会话：**service worker / worker 发起的
+请求不经映射**，WebSocket 不可映射；新开的 tab / 启动页 / 恢复的会话标签的**首个 document 请求**早于页面层武装、
+不经映射（同 tab 的后续导航与子资源正常——要首个导航就命中，先开 tab、等页面层武装后再 `page navigate`）；实例未运行 /
+页面层下发失败只记 Activity warn `proxy-set-cdp-failed`，不影响代理层已生效的 HTTP 映射。套组级 upstream 对
+HTTP 与 HTTPS 都生效（只在代理层）。
 
 | 工具 | 输入 | 说明 |
 |---|---|---|
 | `list_proxy_sets` | — | 全部套组（`[{id, name, localMaps[], remoteMaps[], upstream, createdAt, updatedAt}]`）。规则以规范形态回显（含 `enabled:false` 的条目） |
-| `save_proxy_set` | `name`；可选 `id`（省略 = 新建，有 = 整组替换且未给字段清空）、`localMaps`（数组）、`remoteMaps`（数组）、`upstream` | 保存。localMaps 每项 `{protocol?, host, path?, localDir, enabled?, caseSensitive?}`（`protocol` 空 = http/https 都匹配；`path` 尾部 `*` = 前缀通配、**最长前缀优先**、空 = `/*`；`host` 不支持通配；`localDir` 须 app 主机绝对路径，可为单文件；目录请求自动取 `index.html`）；remoteMaps 每项 `{protocol?, host, path?, targetProtocol?, targetHost, targetPath?, caseSensitive?}`（保留请求 query；`targetPath` 尾部 `*` 处替换请求余量；`targetProtocol` 空 → https）。两类都兼容 `{match, targetDir}` / `{match, target}`（含 `$1`）glob 形态输入，落库一律规范成结构化。`upstream` 为 `{enabled?, scheme: http\|socks5, host, port?}` 或 `"scheme://host[:port]"`；启用时覆盖全局，`enabled:false` / 省略 = 跟随全局。错误：规则非法 → 400 `INVALID_REQUEST`（message 列字段）；upstream 非法 → 400 `UPSTREAM_PROXY_INVALID`；重名 → 409 `PROXY_SET_NAME_CONFLICT`；带 id 但不存在 → 404 `PROXY_SET_NOT_FOUND`。响应 `{set, appliedTo, needsRestart}`：`appliedTo` = 实际热更新成功的运行中实例 id；`needsRestart` = 运行中但未经代理的实例 id（Chrome 不带 `--proxy-server`，需 `restart_instance` 才生效），两者互斥 |
+| `save_proxy_set` | `name`；可选 `id`（省略 = 新建，有 = 整组替换且未给字段清空）、`localMaps`（数组）、`remoteMaps`（数组）、`upstream` | 保存。localMaps 每项 `{protocol?, host, path?, localDir, enabled?, caseSensitive?}`（`protocol` 空 = http/https 都匹配；`path` 尾部 `*` = 前缀通配、**最长前缀优先**、空 = `/*`；`host` 不支持通配；`localDir` 须 app 主机绝对路径，可为单文件；目录请求自动取 `index.html`）；remoteMaps 每项 `{protocol?, host, path?, targetProtocol?, targetHost, targetPath?, caseSensitive?}`（保留请求 query；`targetPath` 尾部 `*` 处替换请求余量；`targetProtocol` 空 → https）。两类都兼容 `{match, targetDir}` / `{match, target}`（含 `$1`）glob 形态输入，落库一律规范成结构化。`upstream` 为 `{enabled?, scheme: http\|socks5, host, port?}` 或 `"scheme://host[:port]"`；启用时覆盖全局，`enabled:false` / 省略 = 跟随全局。错误：规则非法 → 400 `INVALID_REQUEST`（message 列字段）；upstream 非法 → 400 `UPSTREAM_PROXY_INVALID`；重名 → 409 `PROXY_SET_NAME_CONFLICT`；带 id 但不存在 → 404 `PROXY_SET_NOT_FOUND`。响应 `{set, appliedTo, httpsOnly, needsRestart}`：`appliedTo` = 全部生效的运行中实例 id（代理在跑，两层都已推）；`httpsOnly` = 运行中但未经代理的实例 id（Chrome 不带 `--proxy-server`）：HTTPS 映射已生效、明文 HTTP 映射与套组 upstream 需 `restart_instance` 才生效；`needsRestart` = 本次不生效、需 `restart_instance` 的实例 id；三者互斥 |
 | `delete_proxy_set` | `proxySetId` | 删除。仍被实例绑定 → 409 `PROXY_SET_IN_USE`（message 列出实例 id，先 `set_instance_proxy_set` 解绑）；不存在 → 404 `PROXY_SET_NOT_FOUND`。返回 `{deleted: true, id}` |
-| `set_instance_proxy_set` | `instanceId`；可选 `proxySetId` | 绑定 / 解绑（见上「实例」表）。响应 `{instance, proxySetApplied}`：`applied` 已热更新 / `needs-restart` 需 `restart_instance` / `not-running` 下次 `start_instance` 生效 |
+| `set_instance_proxy_set` | `instanceId`；可选 `proxySetId` | 绑定 / 解绑（见上「实例」表）。响应 `{instance, proxySetApplied}`：`applied` 已热更新 / `https-only` HTTPS 已生效、明文 HTTP 需 `restart_instance` / `needs-restart` 需 `restart_instance` / `not-running` 下次 `start_instance` 生效 |
 
 典型闭环：`save_proxy_set(name="离线包", localMaps=[{protocol:"http", host:"example.com", path:"/app/*", localDir:"/abs/dist"}])` →
 `set_instance_proxy_set(instanceId, proxySetId)` → 在实例里打开 `http://example.com/app/index.html` →

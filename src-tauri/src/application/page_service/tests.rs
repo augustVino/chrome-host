@@ -194,6 +194,21 @@ fn fake_service() -> (PageService, Calls, Script, EventTap) {
     (svc, calls, script, tap)
 }
 
+/// fake connector 变体：暴露闸门表（需要把某条命令挂起在 in-flight 的测试用）
+fn fake_connector_with_gates() -> (Calls, Script, EventTap, Connector, Gates) {
+    let calls: Calls = Arc::default();
+    let script: Script = Arc::default();
+    let tap: EventTap = Arc::default();
+    let gates: Gates = Arc::default();
+    let (c2, s2, t2, g2) = (Arc::clone(&calls), Arc::clone(&script), Arc::clone(&tap), Arc::clone(&gates));
+    let connector: Connector = Arc::new(move |_port, events| {
+        *t2.lock().unwrap() = Some(events.clone());
+        let (c, s, g) = (Arc::clone(&c2), Arc::clone(&s2), Arc::clone(&g2));
+        async move { Ok(fake_conn(&c, &s, Some(events), &g)) }.boxed()
+    });
+    (calls, script, tap, connector, gates)
+}
+
 fn fake_connector() -> (Calls, Script, EventTap, Connector) {
     let calls: Calls = Arc::default();
     let script: Script = Arc::default();
@@ -8072,6 +8087,11 @@ fn journal_of(watched: &Watched, tid: &str) -> Vec<Value> {
 fn armed_with_maps(state: MapState) -> (PageService, Arc<Watched>, Calls, Script) {
     let (svc, watched, calls, script) = armed();
     *watched.proxy_maps.lock().unwrap() = Some(Arc::new(state));
+    // 已 attach 的既有 session 视为握手完成（生产里由 enable_session_domains 链尾标记；
+    // 未标记的 session push_maps 不碰，见 Watched::handshake_done）
+    for sid in ["S1", "S2"] {
+        watched.handshake_done.lock().unwrap().insert(sid.to_string());
+    }
     // 不变量：Fetch 武装的 tab 有 journal 归宿（生产路径由 set_proxy_maps / attach 钩子保证）
     ensure_journal_home(&watched, "T1");
     (svc, watched, calls, script)
@@ -8538,7 +8558,8 @@ async fn on_request_paused_iframe_session_is_answered_and_journaled_to_owner_tab
 }
 
 /// set_proxy_maps：对已 attach 的 page/iframe session 下发并集 patterns；之后新 attach 的
-/// page / iframe 自动下发；Fetch.enable 位于 release 之后、其余 enable 之前
+/// page / iframe 自动下发；Fetch.enable 位于 release 之后、且是 attach 链的**最后一条**
+/// （早于任何 renderer 依赖命令会在导航中自锁，见 enable_session_domains 的不变量）
 #[tokio::test]
 async fn set_proxy_maps_arms_attached_and_new_sessions() {
     let (svc, calls, _script, tap) = fake_service();
@@ -8574,7 +8595,8 @@ async fn set_proxy_maps_arms_attached_and_new_sessions() {
     assert_eq!(svc.intercept_get(INS, "T1").await.unwrap()["proxyMaps"],
         json!({ "local": 1, "remote": 0, "hostsCount": 1, "liveSince": watched.proxy_maps.lock().unwrap().as_ref().unwrap().live_since_ms }));
 
-    // 新 page tab：attach 钩子自动下发；顺序 release < Fetch.enable < handleJavaScriptDialog < Page.enable
+    // 新 page tab：attach 钩子自动下发；顺序 release < handleJavaScriptDialog < Page/DOM/CSS.enable
+    // < session 级 setAutoAttach < getFrameTree < Fetch.enable（Fetch 必须是链上最后一条）
     tx.send(attach_event("T2", "S2", "page")).unwrap();
     eventually("S2 Fetch.enable", || !enable("S2").is_empty()).await;
     eventually("S2 enable 链走完", || calls_of(&calls, "Page.getFrameTree").len() == 2).await;
@@ -8589,7 +8611,16 @@ async fn set_proxy_maps_arms_attached_and_new_sessions() {
     let rel = idx(RELEASE_PARKED_METHOD, "S2");
     let fe = idx("Fetch.enable", "S2");
     assert!(rel < fe, "release 必须先于 Fetch.enable（挂起 target 上首条命令纪律）");
-    assert!(fe < idx("Page.handleJavaScriptDialog", "S2") && fe < idx("Page.enable", "S2"), "Fetch.enable 先于其余 enable（尽早武装）");
+    for renderer_bound in ["Page.handleJavaScriptDialog", "Page.enable", "DOM.enable", "CSS.enable", "Target.setAutoAttach", "Page.getFrameTree"] {
+        assert!(
+            idx(renderer_bound, "S2") < fe,
+            "Fetch.enable 必须晚于 {renderer_bound}：导航中的会话上 renderer 依赖命令会被 pause 挡到 15s 超时，而 requestPaused 又排在串行循环之后（自锁）"
+        );
+    }
+    assert!(
+        calls.lock().unwrap().iter().filter(|r| r.session.as_deref() == Some("S2")).last().map(|r| r.method.as_str()) == Some("Fetch.enable"),
+        "Fetch.enable 是 S2 session 的最后一条命令"
+    );
     // worker 不 attach → 不下发
     tx.send(attach_event("W1", "SW1", "worker")).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -8765,6 +8796,58 @@ async fn proxy_maps_survive_reconnect_and_rearm_on_attach() {
     // forget（实例删除）清服务级登记
     svc.forget(INS);
     assert!(!svc.proxy_maps.lock().unwrap().contains_key(INS));
+}
+
+/// 握手未完成的 session 绝不被 push_maps 中途武装：对导航中的会话提前 Fetch.enable 会让
+/// 其 document 被 pause、renderer 依赖命令挂到 15s 超时（而 requestPaused 排在串行循环
+/// 之后 → 自锁，真机 restart 后 13～28s 不可寻址 / 恢复标签挂起）。set_proxy_maps 只武装
+/// 握手完成的 session；未完成者由链尾自行武装（链尾先标记再读状态 + 这里先写状态再读标记）
+#[tokio::test]
+async fn set_proxy_maps_skips_sessions_mid_handshake() {
+    let (calls, _script, tap, connector, gates) = fake_connector_with_gates();
+    let svc = PageService::with_connector(setup_running(), connector);
+    let (watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+    let tx = tap.lock().unwrap().clone().unwrap();
+    // 事件泵是串行的：先让 S2 一路走完握手，再让 S1 被 CSS.enable 闸门挂在链中途
+    tx.send(attach_event("T2", "S2", "page")).unwrap();
+    eventually("S2 握手走完", || watched.handshake_done.lock().unwrap().contains("S2")).await;
+    let (release_css, gate_css) = tokio::sync::oneshot::channel::<()>();
+    gates.lock().unwrap().insert("CSS.enable".into(), VecDeque::from([gate_css]));
+    tx.send(attach_event("T1", "S1", "page")).unwrap();
+    eventually("S1 已入表并在握手中", || tab_session(&watched, "T1").is_some() && calls_on(&calls, "CSS.enable", "S1").len() == 1).await;
+    assert!(!watched.handshake_done.lock().unwrap().contains("S1"), "S1 仍在握手中");
+    assert!(watched.handshake_done.lock().unwrap().contains("S2"), "S2 握手完成");
+    let (_dir, dist) = local_fixture();
+    svc.set_proxy_maps(INS, map_state(vec![local_rule("/app/*", &dist)], vec![], None)).await.unwrap();
+    assert!(calls_on(&calls, "Fetch.enable", "S1").is_empty(), "握手中的 session 不得被中途武装（会自锁 15s）");
+    assert_eq!(calls_on(&calls, "Fetch.enable", "S2").len(), 1, "握手完成的 session 正常下发");
+    // 放行握手链：链尾自行武装（用链尾读到的同一份状态），且是链上最后一条命令
+    release_css.send(()).unwrap();
+    eventually("S1 链尾武装", || calls_on(&calls, "Fetch.enable", "S1").len() == 1).await;
+    let seq: Vec<String> = calls.lock().unwrap().iter().filter(|r| r.session.as_deref() == Some("S1")).map(|r| r.method.clone()).collect();
+    assert_eq!(seq.last().map(String::as_str), Some("Fetch.enable"), "S1 武装在握手链最后: {seq:?}");
+    assert_eq!(calls_of(&calls, "Fetch.enable").iter().filter(|r| r.session.as_deref() == Some("S1")).count(), 1, "只武装一次（不与 push_maps 重复）");
+    // clear 同理只碰握手完成的 session：此刻 S1 / S2 都完成 → 两者都 disable
+    svc.clear_proxy_maps(INS).await.unwrap();
+    assert_eq!(calls_on(&calls, "Fetch.disable", "S1").len(), 1, "S1 握手完成，clear 下发 disable");
+    assert_eq!(calls_on(&calls, "Fetch.disable", "S2").len(), 1, "S2 握手完成，clear 下发 disable");
+}
+
+/// 已 detach 的 session 从握手完成表里摘除（在途事件里迟到的 sid 不得再被 push_maps 托付）
+#[tokio::test]
+async fn detach_drops_handshake_mark() {
+    let (svc, calls, _script, tap) = fake_service();
+    let (watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("T1", "S1", "page")).unwrap();
+    eventually("S1 握手完成", || watched.handshake_done.lock().unwrap().contains("S1")).await;
+    tx.send(json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": "S1", "targetId": "T1" } })).unwrap();
+    eventually("S1 detach 摘除", || !watched.handshake_done.lock().unwrap().contains("S1")).await;
+    let (_dir, dist) = local_fixture();
+    svc.set_proxy_maps(INS, map_state(vec![local_rule("/*", &dist)], vec![], None)).await.unwrap();
+    assert!(calls_on(&calls, "Fetch.enable", "S1").is_empty(), "已 detach 的 session 不再下发");
 }
 
 /// 单个 session 下发失败不拖累其余：S1 的 Fetch.enable 被脚本拒绝、S2 正常 → 返回首个

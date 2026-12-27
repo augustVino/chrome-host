@@ -169,7 +169,7 @@ chrome-host instance metrics <insId>                       # Performance 水位�
 chrome-host instance proxy-stats <insId>                   # 代理侧归因：hosts 命中统计 + 请求日志（kind=hosts/local-map/remote-map/upstream/direct/error，URL 去 query/fragment；--kind 可按类别过滤）
 ```
 
-**代理套组**（本地目录映射 / 远程 URL 改写 / 套组级上游，按实例绑定、保存即热更新）——需要「线上页面加载本机构建产物」「把接口改写到另一台主机」「给某实例单独配上游」时用；优先级 `hosts > 本地映射 > 远程映射 > 套组上游 > 全局上游 > 直连`，本地/远程映射当前只对明文 HTTP 生效：
+**代理套组**（本地目录映射 / 远程 URL 改写 / 套组级上游，按实例绑定、保存即热更新）——需要「线上页面加载本机构建产物」「把接口改写到另一台主机」「给某实例单独配上游」时用；优先级 `hosts > 本地映射 > 远程映射 > 套组上游 > 全局上游 > 直连`；明文 HTTP 的映射在代理层完成、HTTPS 的映射在页面层（CDP Fetch）完成，两层同一份匹配语义（页面层只覆盖 page / iframe 会话）：
 
 ```bash
 chrome-host proxy-set list                                # 全部套组（ID NAME LOCAL REMOTE UPSTREAM）
@@ -177,7 +177,7 @@ chrome-host proxy-set save --name "本地联调" \
   --local-map '{"protocol":"http","host":"example.com","path":"/app/*","localDir":"/abs/dist"}' \
   --remote-map '{"match":"https://api.example.com/v1/*","target":"https://staging.example.com/v1/$1"}' \
   --upstream http://127.0.0.1:8899 --quiet               # 新建 → ps_xxx；--id <ps_> 为整组替换
-chrome-host instance proxy-set <insId> ps_xxx            # 绑定；none 解绑。回 proxySetApplied: needs-restart = 实例运行中但未经代理，需 instance restart 才生效（不要当作已热更新）
+chrome-host instance proxy-set <insId> ps_xxx            # 绑定；none 解绑。回 proxySetApplied: https-only = 实例运行中但未经代理：HTTPS 映射已生效、明文 HTTP 映射与套组上游需 instance restart；回 needs-restart = 整组需 instance restart（两者都不要当作已全部热更新）
 chrome-host proxy-set delete ps_xxx --yes                # 被实例绑定 → 409 exit 5，先解绑
 ```
 

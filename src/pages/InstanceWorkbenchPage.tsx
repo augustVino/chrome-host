@@ -637,12 +637,15 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   );
 }
 
-/** 绑定/解绑结果文案：按服务端披露的三态分流。运行中但未经代理的实例（启动时无 hosts 且未绑定套组，
- *  Chrome 不带 --proxy-server）热推无处可推，restart 后才生效——不点名的话用户会以为已热更新 */
+/** 绑定/解绑结果文案：按服务端披露的四态分流。运行中但未经代理的实例（启动时无 hosts 且未绑定套组，
+ *  Chrome 不带 --proxy-server）推不动代理层，但 HTTPS 映射已在页面层生效——要让用户看懂「https 已生效、
+ *  http 需重启」，不点名的话用户会以为已全部热更新，或反过来拿 http 页面验证后误判整套组没生效 */
 function bindResultText(verb: string, applied: ProxySetApplied): string {
   switch (applied) {
     case 'applied':
       return `${verb}，运行中实例已热更新（新连接生效，在途连接不重连）`;
+    case 'https-only':
+      return `${verb}；该实例当前未经代理：HTTPS 映射已生效，明文 HTTP 映射与套组上游 restart 后生效`;
     case 'needs-restart':
       return `${verb}；该实例当前未经代理，restart 后生效`;
     case 'not-running':
@@ -754,8 +757,8 @@ function ProxySetCard({
         </Link>
       </div>
       <p className="mt-1.5 text-[11px] text-ink-3">
-        {running ? '保存即热更新（新连接生效，在途连接不重连）；启动时未经代理的实例 restart 后生效' : '下次启动生效'}
-        {' · '}本地/远程映射仅对明文 HTTP 生效
+        {running ? '保存即热更新（新连接生效，在途连接不重连）；启动时未经代理的实例 HTTPS 映射立即生效、明文 HTTP 映射与套组上游 restart 后生效' : '下次启动生效'}
+        {' · '}明文 HTTP 的映射在代理层完成，HTTPS 的映射在页面层完成（仅 page / iframe 会话）
       </p>
     </div>
   );

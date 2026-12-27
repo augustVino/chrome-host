@@ -518,14 +518,18 @@ pub struct ProxySetUpstream {
 }
 
 /// 来源：src-tauri/src/application/instance_service.rs `ProxyPolicyPush`（PATCH /instances/{id}
-/// 响应的 proxySetApplied）。绑定/解绑代理套组对运行中实例是否真的生效——`applied` 之外
-/// 两种都代表「本次没生效」，CLI 文案必须据此分流，不能一律报「已热更新」
+/// 响应的 proxySetApplied）。绑定/解绑代理套组对运行中实例生效了多少——`applied` 之外
+/// 三种都代表「有部分或全部没生效」，CLI 文案必须据此分流，不能一律报「已热更新」
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProxySetApplied {
-    /// 代理在跑，maps + 套组级上游已热更新（新连接生效，在途连接不重连）
+    /// 代理在跑：明文 HTTP 的 maps + 套组级上游已热更新，HTTPS 的 maps 已在页面层生效
+    /// （新连接生效，在途连接不重连）
     Applied,
-    /// 实例运行中但未经代理（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server）：restart 后生效
+    /// 实例运行中但未经代理（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server）：
+    /// HTTPS 的 maps 已在页面层生效；明文 HTTP 的 maps 与套组级上游 restart 后生效
+    HttpsOnly,
+    /// 本次不生效（代理未运行且页面层无可下发或下发失败）：restart 后生效
     NeedsRestart,
     /// 实例未运行：下次 start 生效
     NotRunning,

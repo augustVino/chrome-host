@@ -337,9 +337,9 @@ async fn on_attached(watched: &Watched, params: &Value) {
 
 /// per-session 域启用（page 与 iframe attach 共用）：
 /// 启动挂起释放先行 → 对话框盲探测（悬挂对话框时唯一不被阻塞的命令）→ Page/DOM/CSS
-/// enable → session 级 setAutoAttach。`is_page`：仅 page target 记 css_since
-/// （hover 结算窗口起点）并补登记根帧（下载归属）——frame target 不记
-/// （hover 扫描不进 frame，其样式表事件无 tab 可归属）。
+/// enable → session 级 setAutoAttach → 根帧补登记 → **最后**才武装代理套组的 Fetch。
+/// `is_page`：仅 page target 记 css_since（hover 结算窗口起点）并补登记根帧
+/// （下载归属）——frame target 不记（hover 扫描不进 frame，其样式表事件无 tab 可归属）。
 pub(crate) async fn enable_session_domains(
     watched: &Watched,
     conn: &SharedPageConn,
@@ -353,23 +353,6 @@ pub(crate) async fn enable_session_domains(
     // 同样下发（no-op，一条链路一种顺序）。
     if let Err(e) = release_parked(conn.as_ref(), sid).await {
         tracing::debug!("[page] session {sid} runIfWaitingForDebugger 未生效（忽略）: {e}");
-    }
-    // 代理套组的 Fetch 拦截随 session 建立武装（新 tab / 重连 / 按需 attach 的帧会话
-    // 同一入口）：放在 release 之后、其余 enable 之前——release 必须是 session 首条
-    // 命令（见上），而 Fetch.enable 是 browser 侧命令、不依赖 renderer，尽早武装
-    // 可缩小「release 后首个导航请求逃逸」的窗口。agent 规则在 establish 后恒空
-    //（连接重建即失效）、新 tab 亦无 per-tab 状态，这里只并 maps 的 patterns。
-    // 失败只 warn：该会话请求不经映射，不阻塞 attach 链。
-    // 锁内 clone 出 Arc 再放锁（锁内不 await 的模块纪律；if let 直接持临时 guard 会跨 await）
-    let maps = watched.proxy_maps.lock().unwrap().clone();
-    if let Some(maps) = maps {
-        match sync_fetch_enable(conn, sid, &[], Some(&maps)).await {
-            Ok(_) if !tid.is_empty() => ensure_journal_home(watched, tid),
-            Ok(_) => {}
-            Err(e) => tracing::warn!(
-                "[page] session {sid} 下发代理套组 Fetch patterns 失败（该会话请求不经映射）: {e}"
-            ),
-        }
     }
     // 盲探测必须**先于** enable 发出——对话框悬挂时唯一不被 renderer
     // 阻塞的命令就是 handleJavaScriptDialog（Page/Runtime.enable 等都会挂起
@@ -427,6 +410,31 @@ pub(crate) async fn enable_session_domains(
     // 重建的表以 frameNavigated 为准）。best-effort：失败只 debug 日志。
     if is_page && !tid.is_empty() {
         register_root_frame(watched, conn, tid, sid).await;
+    }
+    // 代理套组的 Fetch 拦截随 session 建立武装（新 tab / 重连 / 按需 attach 的帧会话
+    // 同一入口）。**不变量：Fetch.enable 必须是本链的最后一条命令，不得提前到任何
+    // renderer 依赖命令（Page/DOM/CSS.enable、Page.getFrameTree）之前。** 会话正处在
+    // 导航中时（重启后恢复的标签、release 后的 popup、新 tab 的首个导航），Fetch 一武装
+    // 其 document / 子资源请求即被 pause，renderer 在文档提交前不处理 inspector 命令 →
+    // 这些命令逐个挂到 15s 超时，而能解开 pause 的 Fetch.requestPaused 又排在本串行
+    // 事件循环之后——自锁 15s × 标签数（真机 restart 实测：恢复标签挂起、新开 tab 13～28s
+    // 内不可寻址）。agent 规则在 establish 后恒空（连接重建即失效）、新 tab 亦无 per-tab
+    // 状态，这里只并 maps 的 patterns。失败只 warn：该会话请求不经映射，不阻塞 attach 链。
+    // 代价：武装前（毫秒级）已发出的请求逃逸——但 Target.createTarget 的首个 document
+    // 本就早于 attachedToTarget，逃逸不是本顺序引入的，不构成劣化。
+    // 先标记握手完成、再读状态：push_maps 反向「先写状态、再读标记」，两边任意交错下
+    // 每个 session 至少武装一次；标记若放在读状态之后，中间窗口会让该 session 两头落空
+    watched.handshake_done.lock().unwrap().insert(sid.to_string());
+    // 锁内 clone 出 Arc 再放锁（锁内不 await 的模块纪律；if let 直接持临时 guard 会跨 await）
+    let maps = watched.proxy_maps.lock().unwrap().clone();
+    if let Some(maps) = maps {
+        match sync_fetch_enable(conn, sid, &[], Some(&maps)).await {
+            Ok(_) if !tid.is_empty() => ensure_journal_home(watched, tid),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                "[page] session {sid} 下发代理套组 Fetch patterns 失败（该会话请求不经映射）: {e}"
+            ),
+        }
     }
 }
 
@@ -536,6 +544,9 @@ fn drop_frame(watched: &Watched, tab_tid: &str, fid: &str) {
 fn on_detached(watched: &Watched, params: &Value) {
     let tid = params.get("targetId").and_then(Value::as_str);
     let sid = params.get("sessionId").and_then(Value::as_str);
+    if let Some(s) = sid {
+        watched.handshake_done.lock().unwrap().remove(s);
+    }
     // detach 豁免：capture session 的 detachedFromTarget 带**锚点 targetId**
     //（capture session 挂在同一 page target 上）——不豁免会被 drop_target
     // 当作锚点 tab 关闭误删整 tab。豁免表按 sessionId 消费式摘除（条目

@@ -28,7 +28,7 @@ use crate::infrastructure::platform;
 use crate::infrastructure::process::port_allocator;
 use crate::infrastructure::process::{LaunchSpec, ProcessManager};
 use crate::domain::proxy_log::{ProxyKind, ProxyLogEntry};
-use crate::domain::proxy_rules::compile_set;
+use crate::domain::proxy_rules::{compile_set, CompiledSet};
 use crate::infrastructure::proxy::{
     HostHitView, InstanceProxyConfig, ProxyLogMeta, ProxyManager,
 };
@@ -38,7 +38,7 @@ use super::activity::Activity;
 use super::diagnostics_service::DiagnosticsService;
 use super::extension_service::{ExtensionService, RuntimeExtension};
 use super::keep_alive::KeepAliveWatcher;
-use super::page_service::PageService;
+use super::page_service::{MapState, PageService};
 use super::profile_service::ProfileService;
 use super::reconciler::Reconciler;
 use super::session_service::SessionService;
@@ -56,6 +56,8 @@ const PROXY_LOG_MAX_LIMIT: usize = 1000;
 const CDP_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// 优雅关闭：发出 `Browser.close` 后轮询等进程退出的上限，超时回退 `terminate`
 const GRACEFUL_EXIT_WAIT: Duration = Duration::from_secs(5);
+/// 页面层下发只剩已死会话失败时的重试间隔：给它的 detach 事件落地留一拍（见 push_page_maps）
+const PAGE_PUSH_RETRY_DELAY: Duration = Duration::from_millis(300);
 /// 优雅关闭：进程探活轮询间隔
 const GRACEFUL_EXIT_POLL: Duration = Duration::from_millis(200);
 
@@ -241,39 +243,69 @@ pub struct HostsRuntimeUpdate {
     pub skipped: Vec<String>,
 }
 
-/// 代理套组热推的三态结果（绑定/解绑与套组保存共用；REST `proxySetApplied` / MCP 同名字段 /
-/// CLI、GUI 文案分流都以它为准）。`Applied` 之外两种都代表「本次对运行中的 Chrome 不生效」，
+/// 代理套组热推的生效态（绑定/解绑与套组保存共用；REST `proxySetApplied` / MCP 同名字段 /
+/// CLI、GUI 文案分流都以它为准）。映射分两层生效：明文 HTTP 在代理层（实例代理在跑才推得动），
+/// HTTPS 在页面层（CDP Fetch，实例 Running 即可下发）；上游只在代理层。本枚举回答
+/// 「本次对运行中的 Chrome 生效了多少」——`Applied` 之外的态都代表「有部分或全部没生效」，
 /// 必须让使用者看见——否则三条入口都会把运行中实例报成「已热更新」
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProxyPolicyPush {
-    /// 代理在跑，maps + 实例级上游已热推（新连接生效，在途连接不重连）
+    /// 全部生效：代理在跑，maps（明文 HTTP）+ 实例级上游已热推，HTTPS 的 maps 已下发页面层
+    /// （新连接 / 新请求生效，在途连接不重连）；解绑 / 空套组两层本就无事可做，同此态
     Applied,
-    /// 实例运行中但代理未运行（启动时无 hosts 且无套组，Chrome 进程不带 --proxy-server）：
-    /// restart 后生效
+    /// 实例运行中但代理未运行（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server）：
+    /// HTTPS 的 maps 已经页面层生效；明文 HTTP 的 maps 与套组级上游 restart 后才生效
+    HttpsOnly,
+    /// 本次对运行中的 Chrome 不生效：代理未运行，页面层也无可下发的（套组只有上游）或
+    /// 下发失败——restart 后两层都生效
     NeedsRestart,
-    /// 实例未运行：下次 start 生效
+    /// 实例未运行：下次 start 生效（启动时代理层与页面层都按绑定现编译）
     NotRunning,
 }
 
-/// 三态判定（纯函数）：推成功 = Applied；推不动时看实例是否存活
-pub fn classify_proxy_push(ins_alive: bool, pushed: bool) -> ProxyPolicyPush {
-    if pushed {
-        ProxyPolicyPush::Applied
-    } else if ins_alive {
-        ProxyPolicyPush::NeedsRestart
-    } else {
+/// 生效态判定（纯函数）。代理层推成功（= 代理在跑）即全部生效——页面层即使下发失败也不
+/// 降级（拍板：CDP 降级不进 PATCH 响应，只记 Activity warn，代理层结果不回滚）。代理未运行
+/// 时只看页面层：套组含 maps 且下发成功 = 只剩明文 HTTP 待 restart；套组还有只有代理层能
+/// 交付的部分（上游，或下发失败的 maps）= 需 restart；解绑 / 空套组两层都无事可做 = 已生效
+/// （拍板：不按「代理未跑 → https-only」字面套用——对一次解绑说「https 已生效」是误导）
+pub fn classify_proxy_push(
+    ins_alive: bool,
+    proxy_pushed: bool,
+    set: Option<&CompiledSet>,
+    page_pushed: bool,
+) -> ProxyPolicyPush {
+    if !ins_alive {
         ProxyPolicyPush::NotRunning
+    } else if proxy_pushed || set.is_none_or(|s| s.is_empty()) {
+        ProxyPolicyPush::Applied
+    } else if set.is_some_and(set_has_maps) && page_pushed {
+        ProxyPolicyPush::HttpsOnly
+    } else {
+        ProxyPolicyPush::NeedsRestart
     }
 }
 
+/// CDP `-32001 Session with given id not found`：该 session 在 Chrome 侧已不存在（target 已关闭 /
+/// 已 detach），对它下发失败只说明这个会话没了，不代表其余会话没收到（见 push_page_maps）
+fn is_dead_session_error(e: &AppError) -> bool {
+    e.to_string().contains("-32001")
+}
+
+/// 套组含生效的 maps（页面层唯一关心的部分：上游不经页面层）
+fn set_has_maps(s: &CompiledSet) -> bool {
+    !s.local_maps.is_empty() || !s.remote_maps.is_empty()
+}
+
 /// 套组保存后批量热推的汇总（= `PUT /proxy-sets` / MCP `save_proxy_set` 响应的
-/// `appliedTo` / `needsRestart`）
+/// `appliedTo` / `httpsOnly` / `needsRestart`）；三者互斥，未运行的不在任何一桶
 #[derive(Debug, Default)]
 pub struct ProxyPolicyUpdate {
-    /// 实际热更新成功的实例 id（未运行的不在内）
+    /// 全部生效的实例 id（代理在跑，两层都已推）
     pub applied_to: Vec<String>,
-    /// 运行中但未经代理、restart 后才生效的实例 id
+    /// HTTPS 已生效、明文 HTTP 与套组级上游 restart 后才生效的实例 id（代理未运行）
+    pub https_only: Vec<String>,
+    /// 本次不生效、restart 后才生效的实例 id（代理未运行且页面层无可下发 / 下发失败）
     pub needs_restart: Vec<String>,
 }
 
@@ -1107,6 +1139,15 @@ impl InstanceService {
         // 常驻诊断 watcher：置 running 后 spawn，不阻塞启动返回路径；
         // 只订阅不操作，与外部 agent 的 CDP 会话共存
         self.diagnostics.spawn(&ins.id, cdp_port);
+        // HTTPS 的 maps 在页面层生效，只能在置 running 之后下发（page 连接以 Running 为前置），
+        // 所以启动页与恢复标签自身的首屏不经映射（重新加载即生效；新开 tab 的首个 document
+        // 同理早于 attach 钩子的 Fetch.enable）。无 maps 时同样要调：上一代运行若下发过、之后在
+        // 停止状态下解绑，服务级登记只在这里清掉。hosts 传代理启动时用的同一份（代理未起则为
+        // 空：Chrome 直连，hosts 不在场）。失败只 warn + Activity（push_page_maps 内），不影响启动
+        // 成功——明文 HTTP 已在代理层生效，且下次绑定 / 保存套组 / hosts 热更新都会重推
+        let _ = self
+            .push_page_maps(ins, bound_set.as_ref(), &rules.unwrap_or_default())
+            .await;
         tracing::info!("实例启动成功: {} pid={pid} cdp={cdp_port}", ins.id);
 
         Ok(self.instances.get(&ins.id)?)
@@ -1224,11 +1265,11 @@ impl InstanceService {
     }
 
     /// 绑定 / 解绑实例的代理套组（PATCH /instances/{id}、MCP set_instance_proxy_set、
-    /// CLI instance proxy-set）。一次调用内完成：校验套组存在 → 落库 → 对运行中实例热推
-    /// （maps + 实例级上游）。`None` = 解绑。实例不存在 → 404 INSTANCE_NOT_FOUND；
-    /// 套组不存在 → 404 PROXY_SET_NOT_FOUND。返回更新后的 Instance + 本次热推三态
-    /// （[`ProxyPolicyPush`]）：运行中但代理未运行 → `NeedsRestart`，同时记 Activity
-    /// `proxy-set-needs-restart`——不点名的话三条入口与 GUI 都会报「运行中实例已热更新」
+    /// CLI instance proxy-set）。一次调用内完成：校验套组存在 → 落库 → 对存活实例热推
+    /// （代理层 maps + 实例级上游，页面层 HTTPS maps）。`None` = 解绑。实例不存在 → 404
+    /// INSTANCE_NOT_FOUND；套组不存在 → 404 PROXY_SET_NOT_FOUND。返回更新后的 Instance +
+    /// 本次生效态（[`ProxyPolicyPush`]）：部分生效（HttpsOnly）与不生效（NeedsRestart）都记
+    /// Activity 点名——不点名的话三条入口与 GUI 都会报「运行中实例已热更新」
     pub async fn set_instance_proxy_set(
         &self,
         id: &str,
@@ -1262,6 +1303,22 @@ impl InstanceService {
                     );
                     ProxyPolicyPush::NeedsRestart
                 }
+                Ok(ProxyPolicyPush::HttpsOnly) => {
+                    // 代理未运行但页面层已吃到 maps：HTTPS 即时生效，明文 HTTP 与套组级上游
+                    // 要 restart——半生效也要点名，否则用户会拿 http 页面验证然后困惑
+                    tracing::info!(
+                        "[proxy] 实例 {} 运行中但未经代理：HTTPS 映射已在页面层生效，明文 HTTP 映射与套组级上游 restart 后生效",
+                        ins.id
+                    );
+                    self.activity.record(
+                        "info",
+                        "proxy-set-https-only",
+                        Some(ins.environment_id.as_str()),
+                        Some(ins.id.as_str()),
+                        &format!("实例 {} 运行中但当前未经代理（启动时无 hosts 且未绑定套组）：HTTPS 映射已生效，明文 HTTP 映射与套组级上游 restart 后生效", ins.id),
+                    );
+                    ProxyPolicyPush::HttpsOnly
+                }
                 Ok(applied) => applied,
                 Err(e) => {
                     // 落库已成功、热推失败：对运行中实例本次不生效，但不回滚绑定——下次
@@ -1286,8 +1343,9 @@ impl InstanceService {
     }
 
     /// 把实例当前绑定（套组 maps + 实例级上游）推到运行中的代理（hosts 不动——hosts 由
-    /// update_hosts_runtime 单独推）。返回三态（[`ProxyPolicyPush`]）：推成功 → Applied；
-    /// 实例运行中但代理未运行 → NeedsRestart；实例未运行 → NotRunning（下次 start 现编译）。
+    /// update_hosts_runtime 单独推），再把 maps 下发到实例的页面层（HTTPS）。返回生效态
+    /// （[`ProxyPolicyPush`]，判定见 [`classify_proxy_push`]）：代理在跑 → Applied；代理未跑
+    /// 看页面层 → HttpsOnly / NeedsRestart；实例未运行 → NotRunning（下次 start 现编译）。
     /// 调用点：绑定/解绑、套组内容保存（push_proxy_policy_to_bound 逐个调用）
     pub async fn push_proxy_policy(&self, ins_id: &str) -> Result<ProxyPolicyPush, AppError> {
         let ins = self.instances.get(ins_id)?;
@@ -1313,19 +1371,111 @@ impl InstanceService {
                 set.as_ref().and_then(|s| s.upstream_url.as_deref()).unwrap_or("跟随全局")
             );
         }
-        Ok(classify_proxy_push(ins.status.is_alive_status(), pushed))
+        // 页面层只对 Running 实例下发（set_proxy_maps 经 ensure 建连，Starting / 未运行 → 409；
+        // 启动路径置 running 后自行下发）。hosts 只经实例代理生效：代理未运行时 Chrome 直连、
+        // hosts 不在场，跳过集合必须为空——DB 快照可能是上一代运行（当时有 hosts）的残留，
+        // 照搬会让页面层放行本该映射的请求
+        let page_pushed = if ins.status == InstanceStatus::Running {
+            let hosts = if pushed {
+                ins.host_rules
+                    .as_deref()
+                    .map(snapshot_rules_or_empty)
+                    .unwrap_or_default()
+            } else {
+                HostRules::default()
+            };
+            self.push_page_maps(&ins, set.as_ref(), &hosts).await.is_ok()
+        } else {
+            false
+        };
+        Ok(classify_proxy_push(
+            ins.status.is_alive_status(),
+            pushed,
+            set.as_ref(),
+            page_pushed,
+        ))
     }
 
-    /// 套组保存后的批量热推送：对绑定该套组的**全部**实例推策略，按三态分桶——
-    /// `applied_to` = 实际热更新成功的实例 id（= 响应 appliedTo，未运行的不在内）；
-    /// `needs_restart` = 运行中但未经代理的实例 id（= 响应 needsRestart）。单个实例推送
-    /// 失败（Err）不算整体错误：记 warn、下次 start 现编译（不在此记 Activity——套组页
-    /// 每次自动保存都会走到这里，逐实例点名会刷屏；单实例绑定路径已记）
+    /// 把绑定套组的 maps 下发到实例的页面层（HTTPS 的 localMap / remoteMap；上游不经页面层）。
+    /// 只对 Running 实例调用。套组含 maps → 整表下发；无 maps（含解绑）→ 清理（从未下发过
+    /// 则不建连）。真失败只记 warn + Activity `proxy-set-cdp-failed` 并把错误返回给调用方，
+    /// 是否影响生效态由调用方决定——代理层已推成功的结果不因此回滚。
+    ///
+    /// 「只剩已死会话失败」不算失败：启动页换页 / 用户关标签时 Chrome 对该会话回 -32001
+    /// Session not found，而它的 detach 事件排在事件循环里尚未处理（循环是串行的，一条慢命令
+    /// 能把它拖后数秒）——存活会话其实已吃到 patterns、状态也已登记。先等一拍重试一次给
+    /// detach 事件机会，仍只剩 -32001 就按已下发处理（只记 info），不让一个已死会话把整次下发
+    /// 判成失败（假 needs-restart + 假 warn）。拍板：已死会话不算失败
+    async fn push_page_maps(
+        &self,
+        ins: &Instance,
+        set: Option<&CompiledSet>,
+        hosts: &HostRules,
+    ) -> Result<(), AppError> {
+        let mut result = self.push_page_maps_once(ins, set, hosts).await;
+        if result.as_ref().err().is_some_and(is_dead_session_error) {
+            tokio::time::sleep(PAGE_PUSH_RETRY_DELAY).await;
+            result = self.push_page_maps_once(ins, set, hosts).await;
+        }
+        match result {
+            Err(e) if is_dead_session_error(&e) => {
+                tracing::info!(
+                    "[proxy] 实例 {} 页面层代理套组已下发（个别已关闭会话跳过）: {e}",
+                    ins.id
+                );
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "[proxy] 实例 {} 页面层代理套组下发失败（HTTPS 映射本次不生效，明文 HTTP 不受影响）: {e}",
+                    ins.id
+                );
+                self.activity.record(
+                    "warn",
+                    "proxy-set-cdp-failed",
+                    Some(ins.environment_id.as_str()),
+                    Some(ins.id.as_str()),
+                    &format!("页面层（HTTPS）代理套组下发失败，HTTPS 映射本次不生效: {e}"),
+                );
+                Err(e)
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// 单次页面层下发（幂等：`Fetch.enable` 整表替换；`clear` 对未登记实例为空操作）
+    async fn push_page_maps_once(
+        &self,
+        ins: &Instance,
+        set: Option<&CompiledSet>,
+        hosts: &HostRules,
+    ) -> Result<(), AppError> {
+        match set.filter(|s| set_has_maps(s)) {
+            Some(s) => {
+                self.page
+                    .set_proxy_maps(
+                        &ins.id,
+                        MapState::new(s.local_maps.clone(), s.remote_maps.clone(), hosts.clone()),
+                    )
+                    .await
+            }
+            None => self.page.clear_proxy_maps(&ins.id).await,
+        }
+    }
+
+    /// 套组保存后的批量热推：对绑定该套组的**全部**实例推策略，按生效态分桶——
+    /// `applied_to` = 全部生效的实例 id（= 响应 appliedTo；代理在跑两层都已推，或解绑 / 空套组
+    /// 无事可做；未运行的不在内）；
+    /// `https_only` = HTTPS 已生效、明文 HTTP 待 restart 的实例 id（= 响应 httpsOnly）；
+    /// `needs_restart` = 本次不生效、restart 后才生效的实例 id（= 响应 needsRestart）。
+    /// 单个实例推送失败（Err）不算整体错误：记 warn、下次 start 现编译（不在此记 Activity——
+    /// 套组页每次自动保存都会走到这里，逐实例点名会刷屏；单实例绑定路径已记）
     pub async fn push_proxy_policy_to_bound(&self, set_id: &str) -> Result<ProxyPolicyUpdate, AppError> {
         let mut out = ProxyPolicyUpdate::default();
         for id in self.proxy_sets.instance_ids_bound_to(set_id)? {
             match self.push_proxy_policy(&id).await {
                 Ok(ProxyPolicyPush::Applied) => out.applied_to.push(id),
+                Ok(ProxyPolicyPush::HttpsOnly) => out.https_only.push(id),
                 Ok(ProxyPolicyPush::NeedsRestart) => out.needs_restart.push(id),
                 Ok(ProxyPolicyPush::NotRunning) => {}
                 Err(e) => tracing::warn!("[proxy] 套组 {set_id} 热推到实例 {id} 失败（下次启动生效）: {e}"),
@@ -1998,6 +2148,11 @@ impl InstanceService {
                         tracing::warn!("[proxy] 实例 {} hosts 快照写回失败: {e}", i.id);
                     }
                 }
+                // 页面层 maps 的 hosts 跳过集合跟着换：hosts 永远优先于映射，代理层整表已换而
+                // 页面层仍按旧 hosts 放行的话，hosts 差异部分的主机会被错误地映射 / 放行。
+                // 绑定的套组无 maps 时是空操作（不建连）；失败只 warn + Activity
+                let set = self.resolve_bound_proxy_set(i);
+                let _ = self.push_page_maps(i, set.as_ref(), rules).await;
             } else if !rules.is_empty() {
                 // 存活但没有代理 = 启动时环境没有 hosts 且未绑定套组（Chrome 不带 --proxy-server）：
                 // 新规则对它不生效，必须点名——否则三条路径都会以为"运行中实例已全部热更新"
@@ -2477,70 +2632,262 @@ mod tests {
         assert_eq!(f.matches("set_proxy_set_id(").count(), 1, "失败不回滚绑定：只写一次");
     }
 
-    /// 三态判定矩阵：推成功即 Applied（与存活无关）；推不动时运行中 → NeedsRestart、
-    /// 未运行 → NotRunning。这是「运行中但未经代理的实例不能被报成已热更新」的唯一判定点
+    /// 测试用套组：maps / 上游按需组合（经编译入口构造，与生产同源）
+    fn compiled_set(
+        local: Option<&[serde_json::Value]>,
+        remote: Option<&[serde_json::Value]>,
+        upstream: Option<&serde_json::Value>,
+    ) -> CompiledSet {
+        compile_set(local, remote, upstream).expect("测试套组合法")
+    }
+
+    /// 生效态判定矩阵（存活 × 代理层是否推成 × 套组形态 × 页面层是否推成）：
+    /// 未运行 → NotRunning；代理在跑 → Applied（页面层失败不降级）；代理未跑时只看页面层——
+    /// 套组含 maps 且页面层推成 → HttpsOnly（https 已生效、明文 HTTP 待 restart），推不成 →
+    /// NeedsRestart；套组只有上游（页面层无可下发）→ NeedsRestart；解绑 / 空套组两层都无事
+    /// 可做 → Applied。这是「运行中但未经代理的实例不能被报成已热更新」的唯一判定点
     #[test]
     fn classify_proxy_push_matrix() {
-        assert_eq!(classify_proxy_push(true, true), ProxyPolicyPush::Applied);
-        assert_eq!(classify_proxy_push(false, true), ProxyPolicyPush::Applied);
-        assert_eq!(classify_proxy_push(true, false), ProxyPolicyPush::NeedsRestart);
-        assert_eq!(classify_proxy_push(false, false), ProxyPolicyPush::NotRunning);
+        let local_rule = serde_json::json!({"protocol": "https", "host": "example.com", "path": "/*", "localDir": "/tmp/dist"});
+        let upstream = serde_json::json!({"scheme": "http", "host": "192.0.2.10", "port": 8899});
+        let unbind: Option<&CompiledSet> = None;
+        let empty = compiled_set(None, None, None);
+        let maps_only = compiled_set(Some(&[local_rule.clone()]), None, None);
+        let upstream_only = compiled_set(None, None, Some(&upstream));
+        let maps_upstream = compiled_set(Some(&[local_rule]), None, Some(&upstream));
+        assert!(empty.is_empty() && !maps_only.is_empty() && !upstream_only.is_empty());
+
+        // 未运行：与套组 / 推送结果无关
+        for set in [unbind, Some(&maps_only)] {
+            for proxy_pushed in [true, false] {
+                for page_pushed in [true, false] {
+                    assert_eq!(
+                        classify_proxy_push(false, proxy_pushed, set, page_pushed),
+                        ProxyPolicyPush::NotRunning,
+                        "未运行 → NotRunning"
+                    );
+                }
+            }
+        }
+        // 代理在跑：全部生效，页面层失败也不降级（只记 Activity warn）
+        for set in [unbind, Some(&empty), Some(&maps_only), Some(&upstream_only), Some(&maps_upstream)] {
+            for page_pushed in [true, false] {
+                assert_eq!(
+                    classify_proxy_push(true, true, set, page_pushed),
+                    ProxyPolicyPush::Applied,
+                    "代理在跑 → Applied（页面层结果不降级）"
+                );
+            }
+        }
+        // 代理未跑、解绑 / 空套组：两层都无事可做
+        for set in [unbind, Some(&empty)] {
+            for page_pushed in [true, false] {
+                assert_eq!(classify_proxy_push(true, false, set, page_pushed), ProxyPolicyPush::Applied);
+            }
+        }
+        // 代理未跑、套组含 maps：页面层推成 = 只剩明文 HTTP 待 restart；推不成 = 什么都不生效
+        for set in [&maps_only, &maps_upstream] {
+            assert_eq!(classify_proxy_push(true, false, Some(set), true), ProxyPolicyPush::HttpsOnly);
+            assert_eq!(classify_proxy_push(true, false, Some(set), false), ProxyPolicyPush::NeedsRestart);
+        }
+        // 代理未跑、套组只有上游：页面层无可下发，restart 才生效
+        for page_pushed in [true, false] {
+            assert_eq!(classify_proxy_push(true, false, Some(&upstream_only), page_pushed), ProxyPolicyPush::NeedsRestart);
+        }
         // 披露字符串 = REST / MCP / CLI 共用的契约值
         assert_eq!(serde_json::to_value(ProxyPolicyPush::Applied).unwrap(), "applied");
+        assert_eq!(serde_json::to_value(ProxyPolicyPush::HttpsOnly).unwrap(), "https-only");
         assert_eq!(serde_json::to_value(ProxyPolicyPush::NeedsRestart).unwrap(), "needs-restart");
         assert_eq!(serde_json::to_value(ProxyPolicyPush::NotRunning).unwrap(), "not-running");
     }
 
-    /// 架构守卫：热推三态必须一路披露到使用者——① push_proxy_policy 以 classify_proxy_push
-    /// 收尾（不能把 pushed 布尔直接返回，否则运行中无代理的实例会被当成「无需处理」）；
-    /// ② set_instance_proxy_set 的 NeedsRestart 分支记 Activity `proxy-set-needs-restart` +
-    /// tracing；③ push_proxy_policy_to_bound 只把 Applied 放进 applied_to（= 响应 appliedTo），
-    /// NeedsRestart 单独进 needs_restart（= 响应 needsRestart），Err 记 warn 而非静默丢弃
+    /// 方法源码片段：从 `start`（签名片段）到方法自身的收尾 `    }`（4 空格缩进 = impl 内
+    /// 一级成员的闭合；嵌套块缩进更深不会被误认），供架构守卫按文本锁顺序
+    fn method_block<'a>(src: &'a str, start: &str) -> &'a str {
+        let s = src.find(start).unwrap_or_else(|| panic!("{start} 存在"));
+        let body = &src[s..];
+        let e = body.find("\n    }\n").expect("方法收尾存在");
+        &body[..e + "\n    }\n".len()]
+    }
+
+    /// 架构守卫：热推生效态必须一路披露到使用者——① push_proxy_policy 以 classify_proxy_push
+    /// 收尾（不能把 pushed 布尔直接返回，否则运行中无代理的实例会被当成「无需处理」），页面层
+    /// 只对 Running 实例下发、其失败不中断（`.is_ok()` 而非 `?`：代理层结果不回滚），代理未跑时
+    /// 跳过集合为空（hosts 不在场，DB 快照可能是残留）；② set_instance_proxy_set 的半生效
+    /// （HttpsOnly）与不生效（NeedsRestart）分支都记 Activity + tracing；③ push_proxy_policy_to_bound
+    /// 三桶各归各位（= 响应 appliedTo / httpsOnly / needsRestart），Err 记 warn 而非静默丢弃
     #[test]
-    fn proxy_policy_push_three_state_is_disclosed() {
+    fn proxy_policy_push_states_are_disclosed() {
         let src = include_str!("instance_service.rs");
         // ①
-        let s = src.find("pub async fn push_proxy_policy(").expect("方法存在");
-        let body = &src[s..];
-        let e = body[1..]
-            .find("pub async fn push_proxy_policy_to_bound(")
-            .map(|i| i + 1)
-            .expect("之后紧跟 to_bound");
-        let f = &body[..e];
-        assert!(
-            f.contains("Ok(classify_proxy_push(ins.status.is_alive_status(), pushed))"),
-            "三态由 存活 × 是否推成功 判定"
-        );
+        let f = method_block(src, "pub async fn push_proxy_policy(");
+        let classify = f.find("Ok(classify_proxy_push(").expect("以判定函数收尾");
+        let tail = &f[classify..];
+        for arg in ["ins.status.is_alive_status(),", "pushed,", "set.as_ref(),", "page_pushed,"] {
+            assert!(tail.contains(arg), "四态由 存活 × 代理层 × 套组形态 × 页面层 判定，缺 {arg}");
+        }
         assert!(!f.contains("Ok(maps_pushed || upstream_pushed)"), "不能把布尔直接当结果返回");
+        let gate = f.find("if ins.status == InstanceStatus::Running {").expect("页面层只对 Running 实例下发（ensure 的 Running 前置）");
+        let no_proxy_hosts = f.find("HostRules::default()").expect("代理未跑 → 跳过集合为空");
+        let push = f.find("self.push_page_maps(&ins, set.as_ref(), &hosts).await.is_ok()").expect("页面层下发");
+        assert!(gate < no_proxy_hosts && no_proxy_hosts < push, "hosts 取值与下发都在 Running 门控之内，取值在下发之前");
         // ②
-        let s = src.find("pub async fn set_instance_proxy_set(").expect("方法存在");
-        let body = &src[s..];
-        let e = body[1..]
-            .find("pub async fn push_proxy_policy(")
-            .map(|i| i + 1)
-            .expect("之后紧跟 push_proxy_policy");
-        let f = &body[..e];
-        let branch = f.find("Ok(ProxyPolicyPush::NeedsRestart) =>").expect("NeedsRestart 分支");
-        let activity = f.find("\"proxy-set-needs-restart\"").expect("记 Activity");
-        let trace = f.find("[proxy] 实例 {} 运行中但未经代理").expect("tracing::info!");
-        assert!(branch < activity && branch < trace, "Activity 与 tracing 都在 NeedsRestart 分支内");
+        let f = method_block(src, "pub async fn set_instance_proxy_set(");
+        for (branch, activity, trace) in [
+            ("Ok(ProxyPolicyPush::NeedsRestart) =>", "\"proxy-set-needs-restart\"", "[proxy] 实例 {} 运行中但未经代理，"),
+            ("Ok(ProxyPolicyPush::HttpsOnly) =>", "\"proxy-set-https-only\"", "[proxy] 实例 {} 运行中但未经代理：HTTPS"),
+        ] {
+            let b = f.find(branch).unwrap_or_else(|| panic!("{branch} 分支"));
+            let a = f.find(activity).expect("记 Activity");
+            let t = f.find(trace).expect("tracing::info!");
+            assert!(b < a && b < t, "Activity 与 tracing 都在 {branch} 分支内");
+        }
         // ③
-        let s = src.find("pub async fn push_proxy_policy_to_bound(").expect("方法存在");
-        let body = &src[s..];
-        let e = body[1..]
-            .find("pub async fn list_by_env(")
-            .map(|i| i + 1)
-            .expect("之后紧跟 list_by_env");
-        let f = &body[..e];
+        let f = method_block(src, "pub async fn push_proxy_policy_to_bound(");
         assert!(
             f.contains("Ok(ProxyPolicyPush::Applied) => out.applied_to.push(id)"),
-            "appliedTo 只含实际推成功的实例"
+            "appliedTo 只含全部生效的实例"
+        );
+        assert!(
+            f.contains("Ok(ProxyPolicyPush::HttpsOnly) => out.https_only.push(id)"),
+            "httpsOnly 单独分桶"
         );
         assert!(
             f.contains("Ok(ProxyPolicyPush::NeedsRestart) => out.needs_restart.push(id)"),
             "needsRestart 单独分桶"
         );
         assert!(!f.contains("unwrap_or(false)"), "Err / 推不动不能一律折成 false 静默丢弃");
+    }
+
+    /// 已死会话错误的识别（纯函数）：只有 CDP -32001（Chrome 侧 session 已不存在）算——
+    /// 连接级 / 前置条件失败必须仍按真失败处理
+    #[test]
+    fn dead_session_error_is_recognized_narrowly() {
+        let dead = AppError::business(500, "CDP_COMMAND_FAILED", "CDP 命令 Fetch.enable 被拒绝: -32001 Session with given id not found.");
+        assert!(is_dead_session_error(&dead));
+        for alive in [
+            AppError::business(500, "CDP_COMMAND_FAILED", "CDP 命令发送失败: Trying to work with closed connection"),
+            AppError::conflict("PAGE_SERVICE_UNAVAILABLE", "实例未在运行"),
+            AppError::business(500, "CDP_COMMAND_FAILED", "CDP 命令 CSS.enable 超时（15000ms）"),
+        ] {
+            assert!(!is_dead_session_error(&alive), "不得把真失败当成已死会话: {alive}");
+        }
+    }
+
+    /// 架构守卫：页面层下发失败的纪律——单次下发（push_page_maps_once）只做 maps → set /
+    /// 无 maps → clear；push_page_maps 对「只剩已死会话」的错误等一拍重试一次，仍只剩已死会话
+    /// 就按已下发处理（info，不记 warn）；其它错误才记 warn + Activity `proxy-set-cdp-failed`
+    /// 并把错误原样返回（不吞）；三个调用点都不得用 `?` 把它变成整体失败：绑定/保存路径
+    /// （push_proxy_policy）按 `.is_ok()` 参与判态、代理层结果不回滚；启动路径与 hosts 热更新
+    /// 路径 `let _ =` 忽略（启动必须成功、hosts 已生效的事实不因页面层失败而回滚）
+    #[test]
+    fn page_push_failure_is_recorded_and_never_fails_the_caller() {
+        let src = include_str!("instance_service.rs");
+        let once = method_block(src, "async fn push_page_maps_once(");
+        assert!(
+            once.contains(".set_proxy_maps(") && once.contains(".clear_proxy_maps(&ins.id).await"),
+            "maps → set_proxy_maps，无 maps → clear_proxy_maps"
+        );
+        assert!(!once.contains("?;"), "单次下发不得对结果用 ?（失败交给外层记录 / 重试）");
+        let f = method_block(src, "async fn push_page_maps(");
+        let first = f.find("self.push_page_maps_once(ins, set, hosts).await").expect("首次下发");
+        let retry_gate = f.find("if result.as_ref().err().is_some_and(is_dead_session_error) {").expect("只剩已死会话才重试");
+        let delay = f.find("tokio::time::sleep(PAGE_PUSH_RETRY_DELAY).await").expect("给 detach 事件落地留一拍");
+        let retry = f.rfind("self.push_page_maps_once(ins, set, hosts).await").expect("重试一次");
+        let dead_arm = f.find("Err(e) if is_dead_session_error(&e) =>").expect("已死会话分支");
+        let info = dead_arm + f[dead_arm..].find("tracing::info!(").expect("已死会话只记 info");
+        let dead_ok = dead_arm + f[dead_arm..].find("Ok(())").expect("已死会话按已下发处理");
+        let err_arm = f.find("Err(e) => {").expect("真失败分支");
+        let warn = f.find("tracing::warn!(").expect("记 warn");
+        let activity = f.find("\"proxy-set-cdp-failed\"").expect("记 Activity");
+        assert!(
+            first < retry_gate && retry_gate < delay && delay < retry && retry < dead_arm && dead_arm < dead_ok && dead_ok < err_arm,
+            "顺序：首推 → 只剩已死会话 → 等待 → 重试 → 已死会话分支（info + Ok）→ 真失败分支"
+        );
+        assert!(dead_arm < info && info < dead_ok, "已死会话分支内 info 在前、Ok 在后");
+        assert!(err_arm < warn && err_arm < activity, "warn 与 Activity 都在真失败分支内");
+        assert_eq!(f.matches("push_page_maps_once(").count(), 2, "恰好重试一次（不无限重试）");
+        assert!(f.contains("\n                Err(e)\n            }"), "真失败把错误原样返回，不在 helper 内吞掉");
+        // 调用点（只看生产代码，测试文本里的字面量不算）：恰好三处（绑定/保存、启动、hosts 热更新），
+        // 均不以 ? 传播
+        let prod = &src[..src.find("#[cfg(test)]").expect("tests 模块边界")];
+        let mut ignored_sites = 0;
+        let mut judged_sites = 0;
+        for (i, _) in prod.match_indices(".push_page_maps(") {
+            // 语句尾部 = `.await` 之后到首个空白：`.await.is_ok()`（判态）或 `.await;`（丢弃）
+            let rest = &prod[i..];
+            let awaited = &rest[rest.find(".await").expect("调用点必须 await")..];
+            let tail_end = awaited.find(char::is_whitespace).unwrap_or(awaited.len());
+            let (call, tail) = (&rest[..rest.len() - awaited.len() + tail_end], &awaited[..tail_end]);
+            assert!(!call.contains('?'), "调用点不得用 ? 传播页面层失败: {call}");
+            if tail == ".await.is_ok()" {
+                judged_sites += 1;
+            } else {
+                assert_eq!(tail, ".await;", "调用点要么按 is_ok() 判态、要么丢弃结果");
+                assert!(prod[..i].trim_end().ends_with("let _ = self"), "启动与 hosts 路径显式 let _ = 丢弃结果");
+                ignored_sites += 1;
+            }
+        }
+        assert_eq!((judged_sites, ignored_sites), (1, 2), "绑定/保存路径判态 1 处；启动与 hosts 热更新路径忽略结果 2 处");
+    }
+
+    /// 架构守卫：启动路径的页面层下发必须在置 running **之后**（page 连接以 Running 为前置，
+    /// 早于它必 409），且不受 `proxy_needed` 门控——https 的 maps 恰恰在「无 hosts、无代理」
+    /// 的实例上也要生效（Chrome 不带 --proxy-server 也能在页面层命中）；下发之后不得再有
+    /// 失败回收（return Err / mark_error / cleanup_failed_launch）：启动成功不因 CDP 失败而回滚
+    #[test]
+    fn launch_pushes_page_maps_after_running_mark_without_failing_launch() {
+        let src = include_str!("instance_service.rs");
+        let f = method_block(src, "async fn launch_and_wait(");
+        let running = f.find("status: Some(InstanceStatus::Running),").expect("置 running");
+        let push = f.find(".push_page_maps(ins, bound_set.as_ref(), &rules.unwrap_or_default())").expect("启动后下发页面层");
+        assert!(running < push, "页面层下发在置 running 之后");
+        let head = f[..push].trim_end();
+        assert!(head.ends_with("let _ = self"), "下发结果被忽略（let _ =），不以 ? 影响启动结果");
+        let tail = &f[push..];
+        for forbidden in ["return Err", "mark_error(", "cleanup_failed_launch(", "terminate("] {
+            assert!(!tail.contains(forbidden), "页面层下发之后不得再有失败回收: {forbidden}");
+        }
+        // 无条件：下发前紧邻的是诊断 watcher 的 spawn（函数收尾段），两者之间没有任何分支
+        let diagnostics = f.find("self.diagnostics.spawn(&ins.id, cdp_port);").expect("诊断 watcher");
+        assert!(diagnostics < push, "下发在置 running 之后的收尾段");
+        assert!(!f[diagnostics..push].contains("if "), "下发不受任何条件门控（含 proxy_needed）");
+    }
+
+    /// 架构守卫：hosts 热更新成功替换后对存活实例重推页面层 maps（hosts 跳过集合随之更换），
+    /// 且 skipped 的判定不变——仍是「无代理」（Chrome 不带 --proxy-server 的新规则对它不生效）
+    #[test]
+    fn hosts_update_resyncs_page_maps_and_keeps_skipped_semantics() {
+        let src = include_str!("instance_service.rs");
+        let f = method_block(src, "async fn update_hosts_runtime_inner(");
+        let update = f.find("if self.proxies.update_hosts(&i.id, rules) {").expect("代理层整表替换");
+        let snapshot = f.find("host_rules: Some(snapshot.clone()),").expect("快照写回");
+        let push = f.find(".push_page_maps(i, set.as_ref(), rules).await;").expect("页面层重推");
+        let skipped = f.find("} else if !rules.is_empty() {").expect("skipped 判定");
+        assert!(
+            update < snapshot && snapshot < push && push < skipped,
+            "重推在代理层替换与快照写回之后、skipped 分支之前（即只在替换成功的分支内）"
+        );
+        let set = f.find("let set = self.resolve_bound_proxy_set(i);").expect("按实例当前绑定的套组重推");
+        assert!(set < push, "先读绑定套组再下发");
+        assert!(f[update..skipped].contains("let _ = self"), "页面层失败不改变 hosts 已生效的事实");
+    }
+
+    /// 架构守卫：实例删除不清页面层套组登记的理由——PageService::forget 已顺手清掉服务级
+    /// 登记表（否则反复建/删实例会让登记表累积）。锁住 delete 调 forget、forget 清 proxy_maps
+    /// 两端，任一端被改掉都要重新审视另一端
+    #[test]
+    fn delete_clears_page_proxy_maps_via_forget() {
+        let src = include_str!("instance_service.rs");
+        let delete = method_block(src, "pub async fn delete(");
+        let cas = delete.find("self.instances.delete_if_not_alive(id)?").expect("CAS 删行");
+        let forget = delete.find("self.page.forget(id);").expect("delete 调 PageService::forget");
+        assert!(cas < forget, "forget 在删行之后（删行成功才丢弃运行态）");
+        let page = include_str!("page_service/mod.rs");
+        let f = method_block(page, "pub fn forget(");
+        let watched = f.find("self.watched.lock().unwrap().remove(ins_id)").expect("摘 Watched");
+        let maps = f.find("self.proxy_maps.lock().unwrap().remove(ins_id)").expect("清页面层套组登记");
+        assert!(watched < maps, "forget 内同时清 Watched 与 proxy_maps");
     }
 
     /// 架构守卫：启动链路里「代理是否必须起」= 有 hosts ‖ 有套组；且 LaunchSpec.proxy_port

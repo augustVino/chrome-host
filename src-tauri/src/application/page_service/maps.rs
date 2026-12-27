@@ -25,6 +25,9 @@
 //!   裸 continue 兜底（requestPaused 不回应 = 页面挂死）。
 //! - `Fetch.enable` 的 patterns 是 **session 级整表替换**：agent 规则与 maps 必须
 //!   并集下发（[`sync_fetch_enable`]），任一侧单独 enable 都会把另一侧冲掉。
+//! - attach 链里 `Fetch.enable` 必须是**最后一条**命令：早于任何 renderer 依赖命令
+//!   （Page/DOM/CSS.enable、Page.getFrameTree）会在导航中的会话上自锁 15s（不变量
+//!   与真机证据见 `events::enable_session_domains`）。
 //! - maps 状态按实例登记在 `PageService` 级（[`Watched`] 随断连被 watch_loop 从
 //!   登记表摘除，状态不能只挂在它上面），establish 时复制进新 Watched；每个
 //!   session 的 attach 钩子据此重新下发（新 tab / 重连 / 按需 attach 的帧会话同
@@ -71,9 +74,7 @@ pub struct MapState {
 
 impl MapState {
     /// 规则表在这里再排一次（幂等）：`first_*_map` 要求最长前缀序，调用方传编译
-    /// 形态即可、不必关心顺序。生产构造点是 instance_service 的代理策略推送
-    /// （与 `PageService::set_proxy_maps` 同理逐项 allow 过 dead_code）。
-    #[allow(dead_code)]
+    /// 形态即可、不必关心顺序。生产构造点是 instance_service 的代理策略推送。
     pub fn new(mut local: Vec<LocalMapRule>, mut remote: Vec<RemoteMapRule>, hosts: HostRules) -> Self {
         local.sort_by_key(|r| std::cmp::Reverse(prefix_len(&r.path)));
         remote.sort_by_key(|r| std::cmp::Reverse(prefix_len(&r.path)));
@@ -162,25 +163,38 @@ pub(crate) fn ensure_journal_home(watched: &Watched, tid: &str) {
         .or_insert_with(|| super::intercept::InterceptState::new(Vec::new()));
 }
 
-/// 当前已 attach 的全部 session（page tab + 已归属帧 + 孤儿帧会话），去重稳定序。
-/// `set_proxy_maps` / `clear_proxy_maps` 对它们整表重下发。
+/// 当前已 attach **且握手已完成**的 session（page tab + 已归属帧 + 孤儿帧会话），去重稳定序。
+/// `set_proxy_maps` / `clear_proxy_maps` 只对它们整表重下发：握手链还在跑的 session 不在
+/// 此列（对导航中的会话武装 Fetch 会把其握手链挂到超时，见 Watched::handshake_done），
+/// 它们由链尾自行武装。establish 刚回放完首批 attach 时多数 session 仍在握手中，此刻的
+/// set_proxy_maps 对它们是空操作——这是刻意的。
 pub(crate) fn attached_sessions(watched: &Watched) -> Vec<String> {
+    let done = watched.handshake_done.lock().unwrap();
     let mut out: Vec<String> = watched
         .tabs
         .lock()
         .unwrap()
         .rows
         .iter()
+        .filter(|(_, s)| done.contains(s))
         .map(|(_, s)| s.clone())
         .collect();
     for table in watched.frames.lock().unwrap().values() {
         for info in table.frames.values() {
-            if let Some(s) = &info.session_id {
+            if let Some(s) = info.session_id.as_ref().filter(|s| done.contains(*s)) {
                 out.push(s.clone());
             }
         }
     }
-    out.extend(watched.orphan_frame_sessions.lock().unwrap().values().cloned());
+    out.extend(
+        watched
+            .orphan_frame_sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| done.contains(*s))
+            .cloned(),
+    );
     out.sort();
     out.dedup();
     out

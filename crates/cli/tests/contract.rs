@@ -474,6 +474,16 @@ fn fixture_router() -> Router {
                 })
                 .delete(|| async { Json(json!({ "ok": true })) }),
         )
+        // 四态里的半生效态：运行中但未经代理的实例绑定含 maps 的套组 → https-only（HTTPS 已生效、明文 HTTP 待 restart）
+        .route(
+            "/api/v1/instances/ins_2",
+            patch(|Json(body): Json<serde_json::Value>| async move {
+                let mut v = canned_instance();
+                v["id"] = json!("ins_2");
+                v["proxySetId"] = body["proxySetId"].clone();
+                Json(json!({ "instance": v, "proxySetApplied": "https-only" }))
+            }),
+        )
         .route("/api/v1/instances/ins_1/start", post(|| async { Json(canned_instance()) }))
         .route("/api/v1/instances/ins_1/stop", post(|| async { Json(canned_instance()) }))
         .route("/api/v1/instances/ins_1/restart", post(|| async { Json(canned_instance()) }))
@@ -510,7 +520,7 @@ fn fixture_router() -> Router {
                             set["name"] = body["name"].clone();
                             axum::response::IntoResponse::into_response((
                                 StatusCode::CREATED,
-                                Json(json!({ "set": set, "appliedTo": ["ins_1"], "needsRestart": ["ins_2"] })),
+                                Json(json!({ "set": set, "appliedTo": ["ins_1"], "httpsOnly": ["ins_3"], "needsRestart": ["ins_2"] })),
                             ))
                         }
                         Some(id) => {
@@ -518,7 +528,7 @@ fn fixture_router() -> Router {
                             set["name"] = body["name"].clone();
                             axum::response::IntoResponse::into_response((
                                 StatusCode::OK,
-                                Json(json!({ "set": set, "appliedTo": [], "needsRestart": [] })),
+                                Json(json!({ "set": set, "appliedTo": [], "httpsOnly": [], "needsRestart": [] })),
                             ))
                         }
                     }
@@ -3215,6 +3225,7 @@ fn proxy_set_save_contract() {
     assert_eq!(created["set"]["id"], "ps_new");
     assert_eq!(created["appliedTo"], serde_json::json!(["ins_1"]), "appliedTo = 实际热更新成功的实例");
     assert_eq!(created["needsRestart"], serde_json::json!(["ins_2"]), "needsRestart = 运行中但未经代理的实例，与 appliedTo 互斥");
+    assert_eq!(created["httpsOnly"], serde_json::json!(["ins_3"]), "httpsOnly = 运行中但未经代理、HTTPS 已生效而明文 HTTP 待 restart 的实例（第三桶）");
     let replaced = client
         .proxy_set_save("改名", Some("ps_1"), &[], &[], Some(&serde_json::Value::Null))
         .expect("替换应成功");
@@ -3222,6 +3233,7 @@ fn proxy_set_save_contract() {
     assert_eq!(replaced["set"]["name"], "改名");
     assert_eq!(replaced["appliedTo"], serde_json::json!([]), "无运行中绑定实例 → 空");
     assert_eq!(replaced["needsRestart"], serde_json::json!([]), "无未经代理的运行中实例 → 空");
+    assert_eq!(replaced["httpsOnly"], serde_json::json!([]), "无半生效的运行中实例 → 空");
 
     // handler 分发：--upstream none → null；glob 形态规则对象原样透传；三态都成功
     for (json, quiet) in [(false, false), (true, false), (false, true)] {
@@ -3331,8 +3343,30 @@ fn proxy_set_delete_exit_codes() {
     // （整套契约测试挂起）；非交互拒绝与交互 y/N 由 confirm_with_reader 单测（注入 BufRead）覆盖
 }
 
+/// 半生效态 `https-only` 必须原样解出（serde kebab-case 四态）：运行中但未经代理的实例绑了含 maps
+/// 的套组时服务端回它——CLI 若把它解成未知值，用户会把「HTTPS 已生效、HTTP 待 restart」误读成失败
+#[test]
+fn instance_proxy_set_decodes_https_only() {
+    let base = fixture_base_url();
+    let client = AgentClient::new(&base).unwrap();
+    let bound = client.instance_set_proxy_set("ins_2", Some("ps_1")).unwrap();
+    assert_eq!(bound.instance.id, "ins_2");
+    assert_eq!(bound.proxy_set_applied, model::ProxySetApplied::HttpsOnly, "https-only 原样解出");
+    assert_eq!(
+        serde_json::to_value(model::ProxySetApplied::HttpsOnly).unwrap(),
+        "https-only",
+        "回写形态与服务端一致"
+    );
+    cli::instance::run(
+        &cli::instance::InstanceCommands::ProxySet { id: "ins_2".into(), set: "ps_1".into() },
+        &test_globals(false, false, false),
+        &client,
+    )
+    .expect("半生效态 table 分发应成功");
+}
+
 /// `instance proxy-set <ID> none` → body `{"proxySetId":null}`；ps_ id → 原样；响应 `{instance, proxySetApplied}`
-/// （instance 为完整 Instance，proxySetApplied 三态原样解出）；name 引用经 resolve_instance_ref 解析
+/// （instance 为完整 Instance，proxySetApplied 四态原样解出）；name 引用经 resolve_instance_ref 解析
 #[test]
 fn instance_proxy_set_none_sends_null() {
     let base = fixture_base_url();

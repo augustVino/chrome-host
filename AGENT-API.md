@@ -240,7 +240,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 | `GET /api/v1/instances/{id}/console?level=&limit=&tab=` | 常驻订阅 console 环（500 条）：console API + 未捕获异常/unhandledrejection（`source: "exception"`）+ 页面日志。level 精确匹配，limit 缺省 100。响应 meta 恒带证据边界（见[证据边界契约](#证据边界契约-evidence-bounds)）；`tab` 只匹配该 target 自身，OOPIF 子 target 需不带 tab 全量查；支持 `?autoStart=true`（行为见下） |
 | `GET /api/v1/instances/{id}/network?failedOnly=&limit=&tab=` | 常驻订阅请求环（1000 条，请求完成/失败时入环，进行中不可见——meta `scope:"completed"` 声明）。failedOnly = 失败或 HTTP≥400；条目携带 `bodyState`/`bodyReason`（见[证据边界契约](#证据边界契约-evidence-bounds)）与 `remoteAddress`（`ip:port`，来自 CDP `responseReceived` 的 `remoteIPAddress`/`remotePort`，缺失为 null 不编造；HAR `response.serverIPAddress` 取其中 IP 部分）；支持 `?autoStart=true` |
 | `GET /api/v1/instances/{id}/network/{requestId}/body?offset=&limit=` | **分页读响应体**（脱敏后；UTF-16 code unit 计量）。仅 `bodyState` available/partial 可读；404 `NETWORK_BODY_NOT_FOUND` = requestId 不在环；409 `NETWORK_BODY_UNAVAILABLE` = 状态不可读（message 携带归因）；支持 `?autoStart=true` |
-| `PATCH /api/v1/instances/{id}` | **部分更新实例**（当前仅 `proxySetId`）。body `{"proxySetId": "ps_…" \| null}`：绑定代理套组 / `null` 解绑。缺失字段、空串、非字符串 → 400 `INVALID_REQUEST`（空串被拒而非归一成 null：两种写法表达同一意图会掩盖拼写错误）；未知字段忽略；套组不存在 → 404 `PROXY_SET_NOT_FOUND`；实例不存在 → 404 `INSTANCE_NOT_FOUND`。带代理的运行中实例**立即热更新**（代理层 maps + 套组级上游：新连接生效，已在传输中的连接不重连）；**运行中但未经代理的实例**（启动时无 hosts 且未绑定套组，Chrome 不带 `--proxy-server`）热推无处可推，`restart` 后才生效；未运行实例只落库、下次 `start` 生效。响应 `{ instance, proxySetApplied }`：`instance` = 更新后的完整 `Instance`（含 `proxySetId`）；`proxySetApplied` 三态披露本次是否真的生效——`applied`（已热推）/ `needs-restart`（需 restart，同时记 Activity info 级 `proxy-set-needs-restart`）/ `not-running`（下次 start 生效）。**拿到 `needs-restart` 不要当作已生效**。HTTPS 的映射走页面层（后续切片），本端点对 HTTPS 当前只热更新套组级上游 |
+| `PATCH /api/v1/instances/{id}` | **部分更新实例**（当前仅 `proxySetId`）。body `{"proxySetId": "ps_…" \| null}`：绑定代理套组 / `null` 解绑。缺失字段、空串、非字符串 → 400 `INVALID_REQUEST`（空串被拒而非归一成 null：两种写法表达同一意图会掩盖拼写错误）；未知字段忽略；套组不存在 → 404 `PROXY_SET_NOT_FOUND`；实例不存在 → 404 `INSTANCE_NOT_FOUND`。带代理的运行中实例**立即热更新**（代理层：明文 HTTP 的 maps + 套组级上游；页面层：HTTPS 的 maps 经 CDP Fetch 对已开的 page / iframe 会话整表重下发，之后新开的 tab 自动生效；新连接生效，已在传输中的连接不重连）；**运行中但未经代理的实例**（启动时无 hosts 且未绑定套组，Chrome 不带 `--proxy-server`）代理层推不动，但页面层照常下发——套组含 maps 时 HTTPS 映射即时生效、明文 HTTP 映射与套组级上游 `restart` 后才生效；未运行实例只落库、下次 `start` 生效。响应 `{ instance, proxySetApplied }`：`instance` = 更新后的完整 `Instance`（含 `proxySetId`）；`proxySetApplied` 四态披露本次生效了多少——`applied`（本次变更对运行中实例已全部生效：代理在跑、两层都已热推；解绑 / 空套组在未经代理的实例上无事可做，也回它）/ `https-only`（代理未运行：HTTPS 映射已生效、明文 HTTP 映射与套组级上游需 restart，同时记 Activity info 级 `proxy-set-https-only`）/ `needs-restart`（代理未运行且页面层无可下发——套组只有上游——或下发失败，restart 后生效，记 Activity info 级 `proxy-set-needs-restart`）/ `not-running`（下次 start 生效）。**拿到 `https-only` / `needs-restart` 不要当作已全部生效**。页面层下发失败只记 Activity warn `proxy-set-cdp-failed`、不改变 `applied`（代理层已生效的事实不回滚） |
 | `GET /api/v1/instances/{id}/proxy/stats?limit=&kind=` | **代理归因观测**（本地 hosts 代理侧证据，与浏览器侧 console/network 互补）：响应 `{instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, persistedFailedLines, truncatedLines}}`。`kind` = `hosts`（命中 hosts 映射）/`local-map`（命中代理套组本地目录映射，由本机文件响应；`upstream` 字段记相对路径、未命中记 `miss`、被拒记 `rejected`、方法不允许记 `method-not-allowed`、超限记 `too-large`）/`remote-map`（命中套组远程 URL 改写，按改写后目标转发；`url` 仍记来源 URL）/`upstream`（未命中经上游）/`direct`（未命中直连）/`error`（建连失败 + error 摘要）；`hostsHits` 仅统计命中 hosts 映射 IP 的**成功**转发；`url` 只保留 `scheme://host[:port]/path`（**去掉 `?query` 与 `#fragment`**——归因不需要 query，且 query 常携带令牌/密钥如 `cup2key`，避免红名单漏网；CONNECT 为 `https://host:port`、status=null）；`limit` 缺省 200、范围 1–1000；`kind` 可选，逗号分隔 kind 列表（`hosts,local-map,remote-map,upstream,direct,error` 的子集），只返回匹配 kind 的日志（**过滤后**再取尾部 `limit`；`hostsHits` 与 `meta.persistedLines`/`dropped` 仍反映全局账本，不伪造成过滤后的数字）；未知 kind → 400 `INVALID_REQUEST`。日志环容量 2000（溢出累计 `meta.dropped`），落盘 JSONL `logs/proxy/<id>.jsonl` 每行一条、超 10000 行裁剪最旧（`truncatedLines` 披露）；落盘失败的行累计 `persistedFailedLines`（非零 = 文件比内存环缺行、落盘证据不完整；`persistedLines` 只计成功写入的行；清日志归零；代理未运行时的回读路径拿不到进程内计数，恒为 0；`persisted` 仍只表示是否配置了落盘，不随失败变化）。实例存在但代理未运行 → `running:false` + 从落盘 JSONL 回读尾部（`hostsHits` 为空、`dropped:0`、`persistedLines`=文件总行数、`logs` 时间正序并跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 `INSTANCE_NOT_FOUND`；实例删除时日志文件一并清理 |
 | `POST /api/v1/instances/{id}/proxy/logs/clear` | 清空实例代理归因日志（内存环 + 落盘文件，计数归零），返回 `{ "ok": true }`；实例不存在 → 404 `INSTANCE_NOT_FOUND` |
 | `GET /api/v1/instances/{id}/metrics?tab=` | **绘制/导航里程碑水位**（`FirstContentfulPaint` / `LargestContentfulPaint` / `DomContentLoadedEventEnd` / `LoadEventEnd`，整数 ms，相对导航起点），按标签页分组 `tabs[]`（每项 `targetId/targetUrl/metrics`，attach 序，仅 page 目标）；多页面全部返回，`?tab=` 只看指定页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；已停止/错误 → 409；支持 `?autoStart=true` |
@@ -651,14 +651,24 @@ hosts 永远优先于映射；remoteMap 改写后的目标 host 仍会查 hosts�
 - remoteMap：保留请求 query、丢 fragment；`targetPath` 尾 `*` 处替换余量；来源通配但 `targetPath` 不以 `*` 结尾 → 目录拼接；`targetProtocol` 空 → `https`
 - `upstream`：`{enabled?, scheme: http|socks5, host, port?}` 或 `"scheme://host[:port]"`；缺 port 按 80/1080；启用时覆盖全局（命中 hosts 的流量仍直连不经上游）；`enabled:false` / `null` = 跟随全局
 
-**当前边界（诚实披露）**：localMap / remoteMap **只对明文 HTTP 生效**——HTTPS 走 CONNECT 隧道，代理看不到 path；
-套组级 upstream 对 HTTP 与 HTTPS 都生效。service worker / WebSocket 不经映射。清空套组（解绑）= 新连接即时回到
-hosts + 全局上游；已在传输中的连接不重连。
+**HTTP 与 HTTPS 的执行层（诚实披露）**：明文 HTTP 的 localMap / remoteMap 在**代理层**完成；HTTPS 走 CONNECT 隧道，
+代理看不到 path，由**页面层 CDP Fetch** 完成（与代理层共用同一份 `domain::proxy_rules` 匹配语义，两层行为一致）。
+页面层的边界：只覆盖 page 与 iframe 会话，**service worker / worker 发起的请求不经映射**；WebSocket 不在 Fetch
+可 pause 的资源类型内；实例必须 Running 且 page 控制连接可建（未运行 / CDP 下发失败只记 Activity warn
+`proxy-set-cdp-failed`，不影响代理层已生效的 HTTP 映射）。**首个 document 的逃逸**：新开的 tab（`POST /tabs` 带 url、
+`window.open`）、启动页与重启后恢复的会话标签，其首个 document 请求早于页面层武装（attach 钩子要等
+Page/DOM/CSS.enable 等整条链跑完才 `Fetch.enable`——早武装会让导航中的会话自锁 15s），不经映射；同一 tab 的后续导航 / 刷新与子资源正常——要让首个导航就命中，
+先开 tab、等页面层武装（attach 握手在毫秒级，标签仍在加载时可能稍慢）再 `page navigate`。
+remoteMap 改写后浏览器重发目标 URL（`response.url` 变为改写后 URL，地址栏仍是来源 URL）；localMap 命中时
+**URL 保持不变**（`Fetch.fulfillRequest` 直回文件字节，相对路径资源照常解析，不走回环端口）；命中请求的响应带
+`X-Chrome-Host-Local-Map: 1`。套组级 upstream 对 HTTP 与 HTTPS 都生效（只在代理层）。清空套组（解绑）= 对已开会话
+即时清掉页面层映射、新连接即时回到 hosts + 全局上游；已在传输中的连接不重连。页面层的决策证据在
+`GET /page/intercept` 的 `journal`（`outcome` = `local-map` / `remote-map` / `passed`）与 `proxyMaps` 披露块。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET /api/v1/proxy-sets` | 套组列表（数组直接返回，与 `/instances` 同风格）。元素 `{id, name, localMaps[], remoteMaps[], upstream, createdAt, updatedAt}`，规则以**规范形态**回显（含 `enabled:false` 的条目，供 GUI 重新启用） |
-| `PUT /api/v1/proxy-sets` | 新建（`id` 缺 → `201`）或**整组替换**（`id` 有 → `200`；未给的字段 = 清空，没有「只改一类」的局部语义）。body `{id?, name, localMaps?, remoteMaps?, upstream?}`。响应 `{set, appliedTo, needsRestart}`，`appliedTo` = 实际热更新成功的运行中实例 id（未运行的不在内）；`needsRestart` = 运行中但未经代理的实例 id（启动时无 hosts 且未绑定套组，Chrome 不带 `--proxy-server`，restart 后才生效），两者互斥。错误：规则非法 → 400 `INVALID_REQUEST`（message 列字段路径如 `localMaps[0]`）；`upstream` 非法 → 400 `UPSTREAM_PROXY_INVALID`；同名 → 409 `PROXY_SET_NAME_CONFLICT`；带 id 但不存在 → 404 `PROXY_SET_NOT_FOUND` |
+| `PUT /api/v1/proxy-sets` | 新建（`id` 缺 → `201`）或**整组替换**（`id` 有 → `200`；未给的字段 = 清空，没有「只改一类」的局部语义）。body `{id?, name, localMaps?, remoteMaps?, upstream?}`。响应 `{set, appliedTo, httpsOnly, needsRestart}`，`appliedTo` = 本次变更已全部生效的运行中实例 id（代理在跑、两层都已推；未运行的不在内）；`httpsOnly` = 运行中但未经代理的实例 id（启动时无 hosts 且未绑定套组，Chrome 不带 `--proxy-server`）：HTTPS 映射已生效、明文 HTTP 映射与套组级上游 restart 后才生效；`needsRestart` = 本次不生效、restart 后才生效的实例 id（代理未运行且页面层无可下发或下发失败）；三者互斥。错误：规则非法 → 400 `INVALID_REQUEST`（message 列字段路径如 `localMaps[0]`）；`upstream` 非法 → 400 `UPSTREAM_PROXY_INVALID`；同名 → 409 `PROXY_SET_NAME_CONFLICT`；带 id 但不存在 → 404 `PROXY_SET_NOT_FOUND` |
 | `DELETE /api/v1/proxy-sets/{id}` | 删除。仍被实例绑定 → 409 `PROXY_SET_IN_USE`（message 列出实例 id，最多 5 个 + 剩余计数；先在各实例 `PATCH proxySetId: null` 解绑）。不存在 → 404 `PROXY_SET_NOT_FOUND`。返回 `{deleted: true, id}` |
 
 `Instance` 增加 `proxySetId: string | null`（`null` = 未绑定）。
@@ -671,16 +681,20 @@ hosts + 全局上游；已在传输中的连接不重连。
   "remoteMaps": [{ "protocol": "https", "host": "api.example.com", "path": "/v1/*", "targetProtocol": "https", "targetHost": "staging.example.com", "targetPath": "/v1/*" }],
   "upstream": { "enabled": true, "scheme": "http", "host": "127.0.0.1", "port": 8899 }
 }
-// → 201 { "set": { "id": "ps_…", … }, "appliedTo": ["ins_a"], "needsRestart": ["ins_b"] }
+// → 201 { "set": { "id": "ps_…", … }, "appliedTo": ["ins_a"], "httpsOnly": ["ins_b"], "needsRestart": [] }
 
 // PATCH /api/v1/instances/ins_b  body { "proxySetId": "ps_…" }
-// → 200 { "instance": { … }, "proxySetApplied": "needs-restart" }   // ins_b 运行中但未经代理 → instance restart 后生效
+// → 200 { "instance": { … }, "proxySetApplied": "https-only" }   // ins_b 运行中但未经代理：https 映射已生效，明文 http 映射与上游 → instance restart 后生效
 ```
 
-**热更新语义**：保存套组 → 对绑定该套组的运行中实例推 maps + 套组级上游（hosts 不动）；`PATCH /instances/{id}` 改绑定 →
-同一推送路径；hosts 热更新（`PATCH /environments/{id}` / `hosts/refresh`）只换 hosts、不碰 maps。三者字段级独立，互不覆盖。
-**「运行中」≠「已热更新」**：启动时环境无 hosts 且未绑定套组的实例不起代理（Chrome 不带 `--proxy-server`），对它推策略无处可推——
-`appliedTo` 不含它、进 `needsRestart`；`PATCH /instances/{id}` 则回 `proxySetApplied: "needs-restart"` 并记 Activity `proxy-set-needs-restart`。要让它吃到套组必须 `restart`。
+**热更新语义**：保存套组 → 对绑定该套组的运行中实例推 maps + 套组级上游（代理层，hosts 不动）与 HTTPS maps（页面层）；
+`PATCH /instances/{id}` 改绑定 → 同一推送路径；hosts 热更新（`PATCH /environments/{id}` / `hosts/refresh`）只换 hosts、
+不碰 maps，但对绑了套组的实例会把新的 hosts 跳过集合重推到页面层（hosts 永远优先于映射）。三者字段级独立，互不覆盖。
+实例 `start` / `restart` 时代理层与页面层都按当前绑定现编译（置 running 后下发页面层）。
+**「运行中」≠「已热更新」**：启动时环境无 hosts 且未绑定套组的实例不起代理（Chrome 不带 `--proxy-server`），代理层推不动——
+套组含 maps 时 HTTPS 映射已在页面层生效，进 `httpsOnly` / 回 `proxySetApplied: "https-only"`（记 Activity
+`proxy-set-https-only`）；套组只有上游、或页面层下发失败时什么都不生效，进 `needsRestart` / 回 `"needs-restart"`
+（记 Activity `proxy-set-needs-restart`）。要让它吃到明文 HTTP 映射与套组级上游必须 `restart`。
 代理端口分配会避开全局与各实例级回环上游端口；实例级回环上游指向任一运行中代理端口（含自己）→ 400 `UPSTREAM_PROXY_INVALID`。
 
 ## Settings 应用设置

@@ -112,9 +112,9 @@ export const API_CATALOG: CatalogGroup[] = [
       {
         method: 'PATCH',
         path: '/instances/:id',
-        desc: '部分更新实例（当前仅 proxySetId：绑定代理套组或 null 解绑；带代理的运行中实例立即热更新 maps + 套组级上游，未经代理的需 restart，未运行下次启动生效）',
+        desc: '部分更新实例（当前仅 proxySetId：绑定代理套组或 null 解绑；带代理的运行中实例立即全部热更新，未经代理的 HTTPS 映射立即生效 / 明文 HTTP 需 restart，未运行下次启动生效）',
         body: '{ "proxySetId": "ps_…" }',
-        note: '缺失 / 空串 / 非字符串 → 400 INVALID_REQUEST；套组不存在 → 404 PROXY_SET_NOT_FOUND；实例不存在 → 404 INSTANCE_NOT_FOUND；返回 { instance, proxySetApplied }：instance = 更新后的完整 Instance（含 proxySetId）；proxySetApplied 三态披露本次是否真的生效——applied（代理在跑，已热推）/ needs-restart（实例运行中但未经代理：启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server，restart 后生效；同时记 Activity info 级 proxy-set-needs-restart）/ not-running（下次 start 生效）。已在传输中的连接不重连',
+        note: '缺失 / 空串 / 非字符串 → 400 INVALID_REQUEST；套组不存在 → 404 PROXY_SET_NOT_FOUND；实例不存在 → 404 INSTANCE_NOT_FOUND；返回 { instance, proxySetApplied }：instance = 更新后的完整 Instance（含 proxySetId）；proxySetApplied 四态披露本次生效了多少——applied（代理在跑：明文 HTTP 的 maps + 套组级上游已热推，HTTPS 的 maps 已下发页面层）/ https-only（实例运行中但未经代理：启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server，HTTPS 映射已生效、明文 HTTP 映射与套组级上游 restart 后生效；同时记 Activity info 级 proxy-set-https-only）/ needs-restart（代理未运行且页面层无可下发或下发失败，restart 后生效；记 Activity info 级 proxy-set-needs-restart）/ not-running（下次 start 生效）。已在传输中的连接不重连',
       },
       { method: 'DELETE', path: '/instances/:id', desc: '删除实例（运行中 → 409）' },
       { method: 'GET', path: '/instances/:id/status', desc: '状态摘要' },
@@ -518,7 +518,7 @@ export const API_CATALOG: CatalogGroup[] = [
         path: '/proxy-sets',
         desc: '保存代理套组（id 缺 = 新建 201，有 = 整组替换 200；落库前规范化 + 校验；同名 → 409 PROXY_SET_NAME_CONFLICT；带 id 但不存在 → 404 PROXY_SET_NOT_FOUND）',
         body: '{ "name": "离线包", "localMaps": [{ "protocol": "http", "host": "example.com", "path": "/app/*", "localDir": "/abs/dist" }], "remoteMaps": [{ "protocol": "https", "host": "api.example.com", "path": "/v1/*", "targetProtocol": "https", "targetHost": "staging.example.com", "targetPath": "/v1/*" }], "upstream": { "enabled": true, "scheme": "http", "host": "127.0.0.1", "port": 8899 } }',
-        note: '整组替换语义：未给的字段 = 清空。规则兼容 {match, targetDir} / {match, target}（含 $1）glob 形态输入，落库一律规范成结构化。path 尾部 * = 前缀通配（最长前缀优先）；host 不支持通配；localDir 须绝对路径；规则非法 → 400 INVALID_REQUEST 列字段；upstream 非法 → 400 UPSTREAM_PROXY_INVALID。响应 { set, appliedTo, needsRestart }：appliedTo = 实际热更新成功的运行中实例 id；needsRestart = 运行中但未经代理的实例 id（Chrome 不带 --proxy-server，restart 后才生效），两者互斥。优先级：hosts > localMap > remoteMap > 套组 upstream > 全局 upstream > 直连；localMap/remoteMap 当前仅对明文 HTTP 生效（HTTPS 走 CONNECT 隧道看不到 path）',
+        note: '整组替换语义：未给的字段 = 清空。规则兼容 {match, targetDir} / {match, target}（含 $1）glob 形态输入，落库一律规范成结构化。path 尾部 * = 前缀通配（最长前缀优先）；host 不支持通配；localDir 须绝对路径；规则非法 → 400 INVALID_REQUEST 列字段；upstream 非法 → 400 UPSTREAM_PROXY_INVALID。响应 { set, appliedTo, httpsOnly, needsRestart }：appliedTo = 全部生效的运行中实例 id（代理在跑，两层都已推）；httpsOnly = 运行中但未经代理、HTTPS 映射已生效而明文 HTTP 映射与套组级上游 restart 后才生效的实例 id；needsRestart = 本次不生效、restart 后才生效的实例 id；三者互斥。优先级：hosts > localMap > remoteMap > 套组 upstream > 全局 upstream > 直连；明文 HTTP 的映射在代理层完成，HTTPS 的映射在页面层经 CDP Fetch 完成（同一份匹配语义；只覆盖 page / iframe 会话，service worker / worker 发起的请求不经映射）',
       },
       {
         method: 'DELETE',

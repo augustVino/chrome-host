@@ -6,7 +6,7 @@ use crate::application::page_service::intercept::InterceptState;
 use crate::application::page_service::SheetRegistry;
 use crate::domain::page_control::DialogBuffer;
 use crate::infrastructure::cdp::page_cdp::SharedPageConn;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -166,6 +166,13 @@ pub(crate) struct Watched {
     /// 复制进新 Watched（先于 setAutoAttach，attach 钩子据此对每个新 session 重新
     /// 下发 Fetch.enable，见 maps.rs 模块文档）。
     pub(crate) proxy_maps: Mutex<Option<Arc<crate::application::page_service::maps::MapState>>>,
+    /// attach 握手（enable_session_domains）已跑完的 session。push_maps 只对握手完成的
+    /// session 下发 Fetch：会话导航中时 Fetch 一武装其 document 即被 pause，会把同一会话
+    /// 尚未跑完的握手链（renderer 依赖命令）挂到 15s 超时，而 requestPaused 又排在串行
+    /// 事件循环之后——自锁。握手未完成的会话由链尾自行武装（链尾「先标记再读状态」、
+    /// push_maps「先写状态再读标记」合成双检：任意交错下至少武装一次，且不会中途武装）。
+    /// establish 整清、detach 摘除；与 tabs/frames 交集后才有效，残留 sid 无害。
+    pub(crate) handshake_done: Mutex<HashSet<String>>,
     /// 实例级下载运行态：Browser 域下载事件无 session 维度，整实例
     /// 一份（非 per-tab）。in_flight = WillBegin 登记；history = 终态环形
     /// 记录（容量 20）；waiters = download-wait 的等待者（先注册后触发，
@@ -239,6 +246,7 @@ impl Watched {
             css_since: Mutex::new(HashMap::new()),
             intercept: Mutex::new(HashMap::new()),
             proxy_maps: Mutex::new(None),
+            handshake_done: Mutex::new(HashSet::new()),
             downloads: Mutex::new(DownloadState::default()),
             last_snap: Mutex::new(HashMap::new()),
             profiler: Mutex::new(None),

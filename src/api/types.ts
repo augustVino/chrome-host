@@ -330,19 +330,21 @@ export interface ProxySetView {
 /** PUT /proxy-sets 响应 */
 export interface SaveProxySetResult {
   set: ProxySetView;
-  /** 实际热更新成功的运行中实例 id */
+  /** 全部生效的运行中实例 id（代理在跑：明文 HTTP 的 maps + 套组级上游已热推，HTTPS 的 maps 已下发页面层） */
   appliedTo: string[];
-  /** 运行中但未经代理的实例 id（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server）：本次不生效，restart 后才生效；与 appliedTo 互斥 */
+  /** 运行中但未经代理（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server）、HTTPS 映射已生效而明文 HTTP 映射与套组级上游 restart 后才生效的实例 id */
+  httpsOnly: string[];
+  /** 本次不生效（代理未运行且页面层无可下发或下发失败）、restart 后才生效的实例 id；与 appliedTo / httpsOnly 互斥 */
   needsRestart: string[];
 }
 
-/** PATCH /instances/:id（proxySetId）响应的生效三态：运行中但未经代理的实例不能被报成「已热更新」 */
-export type ProxySetApplied = 'applied' | 'needs-restart' | 'not-running';
+/** PATCH /instances/:id（proxySetId）响应的生效四态：运行中但未经代理的实例不能被报成「已热更新」，半生效要让用户看懂「https 已生效、http 需重启」 */
+export type ProxySetApplied = 'applied' | 'https-only' | 'needs-restart' | 'not-running';
 
 /** PATCH /instances/:id（绑定 / 解绑代理套组）响应 */
 export interface ProxySetBinding {
   instance: Instance;
-  /** applied = 代理在跑、已热推；needs-restart = 实例运行中但未经代理，restart 后生效；not-running = 下次启动生效 */
+  /** applied = 代理在跑、两层都已热推；https-only = 实例运行中但未经代理：HTTPS 映射已生效，明文 HTTP 映射与套组级上游 restart 后生效；needs-restart = 本次不生效，restart 后生效；not-running = 下次启动生效 */
   proxySetApplied: ProxySetApplied;
 }
 

@@ -156,7 +156,8 @@ fn upstream_cell(s: &ProxySetView) -> String {
 }
 
 /// `proxy-set save`：本地校验先于网络请求（exit 2）。quiet 输出套组 id；table = id/name/三类
-/// 计数 + appliedTo 行（+ needsRestart 行，非空时）；json = 响应原样 `{set, appliedTo, needsRestart}`。
+/// 计数 + appliedTo 行（+ httpsOnly / needsRestart 行，非空时）；json = 响应原样
+/// `{set, appliedTo, httpsOnly, needsRestart}`。
 fn save(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -194,35 +195,43 @@ fn save(
         return Ok(());
     }
     let set = &resp["set"];
-    let applied: Vec<&str> = resp
-        .get("appliedTo")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-        .unwrap_or_default();
     let counts = format!(
         "localMaps: {} · remoteMaps: {} · upstream: {}",
         set["localMaps"].as_array().map(Vec::len).unwrap_or(0),
         set["remoteMaps"].as_array().map(Vec::len).unwrap_or(0),
         if set["upstream"].is_null() { "跟随全局".to_string() } else { "套组级".to_string() }
     );
+    let ids_of = |key: &str| -> Vec<&str> {
+        resp.get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default()
+    };
+    let applied = ids_of("appliedTo");
     let applied_line = if applied.is_empty() {
         "appliedTo: （无运行中实例绑定，下次启动生效）".to_string()
     } else {
         format!("appliedTo: {}", applied.join(", "))
     };
-    // 运行中但未经代理的实例（Chrome 不带 --proxy-server）本次不生效，必须点名让使用者 restart
-    let needs_restart: Vec<&str> = resp
-        .get("needsRestart")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-        .unwrap_or_default();
+    // 运行中但未经代理的实例（Chrome 不带 --proxy-server）：HTTPS 映射已生效、明文 HTTP 待 restart
+    // （httpsOnly），或整组不生效（needsRestart）——都必须点名让使用者 restart，否则会被读成已全部热更新
+    let https_only = ids_of("httpsOnly");
+    let https_line = if https_only.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nhttpsOnly: {}（HTTPS 映射已生效；实例运行中但未经代理，明文 HTTP 映射与套组上游需 instance restart 后生效）",
+            https_only.join(", ")
+        )
+    };
+    let needs_restart = ids_of("needsRestart");
     let restart_line = if needs_restart.is_empty() {
         String::new()
     } else {
         format!("\nneedsRestart: {}（运行中但未经代理，需 instance restart 后生效）", needs_restart.join(", "))
     };
     out.render_text(format!(
-        "{} {}\n{counts}\n{applied_line}{restart_line}",
+        "{} {}\n{counts}\n{applied_line}{https_line}{restart_line}",
         if id.is_some() { "updated" } else { "created" },
         set["id"].as_str().unwrap_or("?")
     ));

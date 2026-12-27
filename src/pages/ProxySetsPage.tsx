@@ -78,7 +78,7 @@ export default function ProxySetsPage() {
   const [drafts, setDrafts] = useState<Record<string, ProxySetView>>({});
   /** 最近一次成功保存的快照（JSON 串），用于 dirty 判定与保存后去抖 */
   const savedSnap = useRef<Record<string, string>>({});
-  const [saveState, setSaveState] = useState<{ status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[]; needsRestart?: string[] }>({ status: 'idle' });
+  const [saveState, setSaveState] = useState<{ status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[]; httpsOnly?: string[]; needsRestart?: string[] }>({ status: 'idle' });
 
   const root = useRef<HTMLDivElement>(null);
   usePageEnter(root);
@@ -190,7 +190,7 @@ export default function ProxySetsPage() {
           setSets((prev) => (prev ?? []).map((s) => (s.id === id ? r.set : s)));
           // 服务端规范化（补 id / 补缺省字段）后的形态作为新基线；本地草稿不回滚
           setDrafts((prev) => ({ ...prev, [id]: { ...draft, id: r.set.id } }));
-          setSaveState({ status: 'saved', appliedTo: r.appliedTo, needsRestart: r.needsRestart });
+          setSaveState({ status: 'saved', appliedTo: r.appliedTo, httpsOnly: r.httpsOnly, needsRestart: r.needsRestart });
         } catch (e) {
           // 失败不回滚草稿：用户改一下再触发下一次保存即可
           setSaveState({ status: 'error', msg: errorText(e) });
@@ -321,7 +321,7 @@ export default function ProxySetsPage() {
               </div>
 
               <p className="mt-5 text-[11px] leading-4 text-ink-3">
-                当前边界：本地映射 / 远程映射只对 <b>明文 HTTP</b> 生效（HTTPS 走隧道，代理看不到路径）；套组上游对 HTTP 与 HTTPS 都生效。命中 hosts 的流量永远优先于映射、不经上游。
+                明文 HTTP 的映射在代理层完成，HTTPS 的映射在页面层（CDP Fetch）完成——同一份匹配语义，绑定 / 保存即对运行中实例生效；只覆盖 page / iframe 会话（service worker / worker 发起的请求不经映射），WebSocket 不可映射。套组上游对 HTTP 与 HTTPS 都生效。命中 hosts 的流量永远优先于映射、不经上游。
               </p>
             </section>
           ) : (
@@ -335,7 +335,7 @@ export default function ProxySetsPage() {
   );
 }
 
-function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[]; needsRestart?: string[] } }) {
+function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[]; httpsOnly?: string[]; needsRestart?: string[] } }) {
   if (state.status === 'saving') {
     return (
       <span className="flex items-center gap-1.5 text-[11px] text-ink-3">
@@ -354,13 +354,16 @@ function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 
   }
   if (state.status === 'saved') {
     const n = state.appliedTo?.length ?? 0;
-    // 运行中但未经代理的实例本次不生效，必须点名让用户 restart；否则会被读成「已全部热更新」
+    // 运行中但未经代理的实例：HTTPS 映射已生效、明文 HTTP 待 restart（httpsOnly），或整组不生效
+    // （needsRestart）——都必须点名，否则会被读成「已全部热更新」；半生效要说清哪一半生效了
+    const h = state.httpsOnly?.length ?? 0;
     const m = state.needsRestart?.length ?? 0;
     return (
       <span className="flex items-center gap-1.5 text-[11px] text-ink-2">
         <StatusDot status="running" />
         已保存
-        {n > 0 ? ` · 已热更新 ${n} 个实例` : m > 0 ? '' : ' · 无运行中实例绑定，下次启动生效'}
+        {n > 0 ? ` · 已热更新 ${n} 个实例` : h + m > 0 ? '' : ' · 无运行中实例绑定，下次启动生效'}
+        {h > 0 && <span className="text-amber"> · {h} 个实例未经代理：HTTPS 映射已生效，明文 HTTP 映射与上游 restart 后生效</span>}
         {m > 0 && <span className="text-amber"> · {m} 个实例当前未经代理，restart 后生效</span>}
       </span>
     );

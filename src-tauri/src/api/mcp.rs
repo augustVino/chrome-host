@@ -1267,7 +1267,7 @@ impl ChromeHostMcp {
         run_sync(|| self.state.proxy_set_service.list()).map_err(Into::into)
     }
 
-    #[tool(description = "保存代理套组（省略 id = 新建；有 id = 整组替换，未给的字段清空）。语义同 REST PUT /proxy-sets：规则落库前规范化 + 校验（非法 → 400 INVALID_REQUEST 列字段；upstream 非法 → 400 UPSTREAM_PROXY_INVALID；重名 → 409 PROXY_SET_NAME_CONFLICT；带 id 但不存在 → 404 PROXY_SET_NOT_FOUND）。兼容 {match, targetDir} / {match, target}（含 $1）glob 形态输入。保存后对绑定该套组的运行中实例热推：响应 { set, appliedTo, needsRestart }——appliedTo = 实际热更新成功的实例 id；needsRestart = 运行中但未经代理的实例 id（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server），需 restart_instance 才生效，两者互斥。优先级：hosts > localMap > remoteMap > 套组 upstream > 全局 upstream > 直连；localMap/remoteMap 当前仅对明文 HTTP 生效")]
+    #[tool(description = "保存代理套组（省略 id = 新建；有 id = 整组替换，未给的字段清空）。语义同 REST PUT /proxy-sets：规则落库前规范化 + 校验（非法 → 400 INVALID_REQUEST 列字段；upstream 非法 → 400 UPSTREAM_PROXY_INVALID；重名 → 409 PROXY_SET_NAME_CONFLICT；带 id 但不存在 → 404 PROXY_SET_NOT_FOUND）。兼容 {match, targetDir} / {match, target}（含 $1）glob 形态输入。保存后对绑定该套组的运行中实例热推（明文 HTTP 的 maps 与 upstream 在代理层、HTTPS 的 maps 经 CDP Fetch 在页面层，两层同一份匹配语义）：响应 { set, appliedTo, httpsOnly, needsRestart }——appliedTo = 全部生效的实例 id（代理在跑）；httpsOnly = 运行中但未经代理的实例 id（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server），HTTPS 映射已生效、明文 HTTP 映射与套组 upstream 需 restart_instance 才生效；needsRestart = 本次不生效、需 restart_instance 的实例 id；三者互斥。优先级：hosts > localMap > remoteMap > 套组 upstream > 全局 upstream > 直连。页面层边界：只覆盖 page / iframe 会话（service worker / worker 发起的请求不经映射），WebSocket 不可映射")]
     async fn save_proxy_set(
         &self,
         Parameters(a): Parameters<SaveProxySetArgs>,
@@ -1279,7 +1279,7 @@ impl ChromeHostMcp {
             remote_maps: a.remote_maps,
             upstream: a.upstream,
         };
-        // 与 REST handler 共用同一编排（保存 → 对绑定实例热推 → {set, appliedTo, needsRestart}）
+        // 与 REST handler 共用同一编排（保存 → 对绑定实例热推 → {set, appliedTo, httpsOnly, needsRestart}）
         run(|| async {
             let result = self.state.proxy_set_service.save(&input)?;
             let push = self
@@ -1290,6 +1290,7 @@ impl ChromeHostMcp {
             Ok(serde_json::json!({
                 "set": result.set,
                 "appliedTo": push.applied_to,
+                "httpsOnly": push.https_only,
                 "needsRestart": push.needs_restart,
             }))
         })
@@ -1304,7 +1305,7 @@ impl ChromeHostMcp {
         run_sync(|| self.state.proxy_set_service.delete(&a.proxy_set_id)).map_err(Into::into)
     }
 
-    #[tool(description = "绑定 / 解绑实例的代理套组（proxySetId 省略 / null / 空串 = 解绑）。套组不存在 → 404 PROXY_SET_NOT_FOUND；实例不存在 → 404 INSTANCE_NOT_FOUND。响应 { instance, proxySetApplied }：instance = 更新后的完整 Instance（含 proxySetId）；proxySetApplied 三态——applied = 代理在跑，maps + 套组级上游已热更新（新连接生效，在途连接不重连）；needs-restart = 实例运行中但未经代理（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server），本次不生效，需 restart_instance；not-running = 未运行，下次 start_instance 生效。拿到 needs-restart 不要当作已生效")]
+    #[tool(description = "绑定 / 解绑实例的代理套组（proxySetId 省略 / null / 空串 = 解绑）。套组不存在 → 404 PROXY_SET_NOT_FOUND；实例不存在 → 404 INSTANCE_NOT_FOUND。响应 { instance, proxySetApplied }：instance = 更新后的完整 Instance（含 proxySetId）；proxySetApplied 四态——applied = 代理在跑，明文 HTTP 的 maps + 套组级上游已热更新、HTTPS 的 maps 已在页面层生效（新连接生效，在途连接不重连）；https-only = 实例运行中但未经代理（启动时无 hosts 且未绑定套组，Chrome 不带 --proxy-server），HTTPS 映射已生效、明文 HTTP 映射与套组级上游需 restart_instance 才生效；needs-restart = 本次不生效（代理未运行且页面层无可下发或下发失败），需 restart_instance；not-running = 未运行，下次 start_instance 生效。拿到 https-only / needs-restart 不要当作已全部生效")]
     async fn set_instance_proxy_set(
         &self,
         Parameters(a): Parameters<SetInstanceProxySetArgs>,
