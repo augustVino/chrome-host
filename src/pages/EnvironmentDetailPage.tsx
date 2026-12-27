@@ -16,6 +16,7 @@ import {
   useEnvLoginState,
 } from '../components/LoginState';
 import { envGradient, envInitial } from '../lib/envColor';
+import { EnvColorPicker } from '../components/EnvColorPicker';
 import { Flip, useGSAP } from '../motion/gsap';
 import { qMode } from '../motion/quality';
 import { usePageEnter } from '../motion/hooks';
@@ -157,6 +158,7 @@ export default function EnvironmentDetailPage() {
   const { profile, session, refresh: refreshProfile } = useEnvLoginState(id);
   const [captureIns, setCaptureIns] = useState('');
   const [captureBusy, setCaptureBusy] = useState(false);
+  const [colorBusy, setColorBusy] = useState(false);
   const [activity, setActivity] = useState<AppEvent[]>([]);
   const root = useRef<HTMLDivElement>(null);
   // 卡片 → 详情共享元素（tile / 名称）：有 Flip 状态时标题跳过 SplitText 入场
@@ -265,6 +267,20 @@ export default function EnvironmentDetailPage() {
     setCaptureIns((prev) => (prev && ids.includes(prev) ? prev : ids[0]));
   }, [stoppedSig]);
 
+  const changeColor = async (color: string | null) => {
+    if (colorBusy || color === env?.color) return;
+    setColorBusy(true);
+    try {
+      await api.updateEnvironment(id, { color });
+      await fetchEnvs();
+      showToast('ok', color ? `环境颜色已设为 ${color}` : '环境颜色已恢复自动派生');
+    } catch (e) {
+      showToast('err', errorText(e));
+    } finally {
+      setColorBusy(false);
+    }
+  };
+
   const captureFromInstance = async () => {
     if (!captureIns) return;
     setCaptureBusy(true);
@@ -294,7 +310,7 @@ export default function EnvironmentDetailPage() {
       </Link>
       <header className="ph rv mb-6 mt-3">
         <div className="flex min-w-0 items-center gap-4">
-          <span className={`tile g${envGradient(env.id)}`} style={{ width: 52, height: 52, fontSize: 22 }} data-flip-id={`tile-${env.id}`}>
+          <span className={`tile g${envGradient(env.id, env.color)}`} style={{ width: 52, height: 52, fontSize: 22 }} data-flip-id={`tile-${env.id}`}>
             {envInitial(env.name)}
           </span>
           <div className="min-w-0">
@@ -561,6 +577,27 @@ export default function EnvironmentDetailPage() {
             ))}
           </ul>
         )}
+      </div>
+
+      {/* 环境颜色 */}
+      <div className="gcard rv mb-6 p-5">
+        <h2 className="text-sm font-medium text-ink">环境颜色</h2>
+        <p className="mt-1 text-xs text-ink-3">
+          当前：
+          {env.color
+            ? `指定 ${env.color}`
+            : `自动（按名称派生，当前 g${envGradient(env.id, null)}）`}
+          {' · '}实例下次启动生效
+        </p>
+        <div className="mt-3">
+          <EnvColorPicker
+            id={env.id}
+            name={env.name}
+            value={env.color}
+            onChange={(color) => void changeColor(color)}
+            disabled={colorBusy}
+          />
+        </div>
       </div>
 
       {/* Hosts Mapping */}

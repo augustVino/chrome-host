@@ -86,6 +86,8 @@ pub struct Environment {
     pub keep_alive: bool,
     /// 登录态回写策略（见 SessionCapture）
     pub session_capture: SessionCapture,
+    /// 环境身份色覆盖（g1..g8）；None = 自动按 id 哈希取色
+    pub color: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -109,6 +111,10 @@ pub struct CreateEnvironmentInput {
     pub hosts_source_type: Option<String>,
     #[serde(default)]
     pub hosts_local_text: Option<String>,
+    /// 环境身份色（g1..g8）；缺省/null = 自动按 id 哈希取色。以字符串接收，
+    /// 服务层白名单校验（非法值 → 400 INVALID_REQUEST，不进 axum 反序列化 422）
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 /// 支持 `"x" | null`（缺省不参与更新；null 显式置空）
@@ -160,6 +166,10 @@ pub struct UpdateEnvironmentInput {
     /// 本地文本不做 trim-to-empty 过滤（见下方反序列化器注释）：`null` = Some(None) 显式置空
     #[serde(default, deserialize_with = "deserialize_nullable_raw_string")]
     pub hosts_local_text: Option<Option<String>>,
+    /// 环境身份色：缺省不动 / null = Some(None) 显式置空回自动 / 值原样交服务层白名单校验。
+    /// 复用 raw 反序列化器：空串保留为 Some(Some("")）由服务层拒绝（显式置空只能用 null）
+    #[serde(default, deserialize_with = "deserialize_nullable_raw_string")]
+    pub color: Option<Option<String>>,
 }
 
 impl Environment {
@@ -204,6 +214,7 @@ mod tests {
             startup_args: None,
             keep_alive: false,
             session_capture: SessionCapture::FirstLogin,
+            color: None,
             created_at: 0,
             updated_at: 0,
         }

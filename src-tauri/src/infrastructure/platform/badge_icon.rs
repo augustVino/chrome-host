@@ -1,8 +1,8 @@
 //! 实例色标图案（纯计算、零平台依赖，全平台可编译/单测）。
 //!
-//! 用途：Windows 任务栏/开始菜单 ICO、macOS `.app` 的 icns。图案为「白色描边的
-//! 环境色圆环」——16px 小尺寸下仍能靠色相与环境区分，不依赖字体渲染。
-//! ICO 用未压缩 32bpp BMP DIB 编码（兼容性最好，无需新依赖），PNG 供 iconutil 生成 icns。
+//! 用途：Windows 任务栏/开始菜单 ICO。图案为「白色描边的环境色圆环」——
+//! 16px 小尺寸下仍能靠色相与环境区分，不依赖字体渲染。
+//! ICO 用未压缩 32bpp BMP DIB 编码（兼容性最好，无需新依赖）。
 
 /// Windows ICO 内包含的尺寸档（小图标到 256 大图标）
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -36,16 +36,6 @@ pub fn render_badge_rgba(size: u32, rgb: (u8, u8, u8)) -> image::RgbaImage {
         }
     }
     img
-}
-
-/// 生成指定尺寸的 PNG 字节（供 iconutil 组装 icns）
-pub fn build_badge_png(size: u32, rgb: (u8, u8, u8)) -> Result<Vec<u8>, String> {
-    let img = render_badge_rgba(size, rgb);
-    let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut out, image::ImageFormat::Png)
-        .map_err(|e| format!("色标 PNG 编码失败（{size}px）: {e}"))?;
-    Ok(out.into_inner())
 }
 
 /// 把单尺寸 RGBA 图编码为 ICO 内的 BMP DIB 条目：
@@ -164,9 +154,9 @@ mod tests {
         assert_eq!(expected_offset, ico.len(), "无多余尾字节");
     }
 
-    /// 色标图案：角落透明、中心为环境色、外圈含白色描边；PNG 有标准签名
+    /// 色标图案：角落透明、中心为环境色、外圈含白色描边
     #[test]
-    fn badge_render_has_expected_pixels_and_png_signature() {
+    fn badge_render_has_expected_pixels() {
         let rgb = (0x62, 0xa3, 0xe0);
         let img = render_badge_rgba(64, rgb);
         assert_eq!(img.width(), 64);
@@ -176,9 +166,5 @@ mod tests {
         // 半径 ~0.45*64≈28.8 处是白色描边
         let edge = img.get_pixel(32 + 29, 32);
         assert_eq!([edge[0], edge[1], edge[2], edge[3]], [255, 255, 255, 255]);
-
-        let png = build_badge_png(32, rgb).unwrap();
-        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a], "PNG 签名");
-        assert!(png.len() > 64);
     }
 }

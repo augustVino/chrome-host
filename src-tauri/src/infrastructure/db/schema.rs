@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS environments (
     keep_alive        INTEGER NOT NULL DEFAULT 0,
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL,
-    session_capture   TEXT NOT NULL DEFAULT 'first-login'
+    session_capture   TEXT NOT NULL DEFAULT 'first-login',
+    color             TEXT
 );
 
 CREATE TABLE IF NOT EXISTS login_profiles (
@@ -119,6 +120,7 @@ pub fn init_schema(pool: &DbPool) -> Result<(), AppError> {
     drop_login_profile_cdp_port(&conn)?;
     ensure_session_capture_column(&conn)?;
     ensure_environments_hosts_source(&conn)?;
+    ensure_environment_color_column(&conn)?;
     ensure_instances_name(&conn)?;
     ensure_instances_proxy_port(&conn)?;
     ensure_instances_extension_columns(&conn)?;
@@ -311,6 +313,22 @@ fn ensure_session_capture_column(conn: &PooledConnection<SqliteConnectionManager
     Ok(())
 }
 
+/// 迁移：为旧库的 environments 补 color 列（环境身份色覆盖，g1..g8；NULL = 自动派生）。
+/// 与 ensure_session_capture_column 同款 pragma 检查 + 幂等；列固定加在末尾，
+/// 保证新库（CREATE 内联）与旧库（ALTER 追加）列序一致。
+fn ensure_environment_color_column(conn: &PooledConnection<SqliteConnectionManager>) -> Result<(), AppError> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('environments') WHERE name = 'color'",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        conn.execute("ALTER TABLE environments ADD COLUMN color TEXT", [])?;
+        tracing::info!("[schema] 已为 environments 增加 color 列（可空，NULL=自动派生）");
+    }
+    Ok(())
+}
+
 /// 迁移：为旧库的 environments 补 hosts_source_type / hosts_local_text 两列
 /// （v0.8.0 hosts 源本地/远程双形态）。与 ensure_session_capture_column 同款 pragma
 /// 检查 + 幂等；逐列独立检查（不假设两列同时存在，半迁移库也能收敛）。
@@ -435,6 +453,7 @@ mod tests {
         assert!(!cols.contains(&"host".to_string()), "host 列已删除: {cols:?}");
         assert!(!cols.contains(&"auto_start".to_string()), "auto_start 列已删除: {cols:?}");
         assert!(cols.contains(&"session_capture".to_string()), "旧库自动补 session_capture 列: {cols:?}");
+        assert!(cols.contains(&"color".to_string()), "旧库自动补 color 列: {cols:?}");
         let (name, keep_alive): (String, bool) = conn
             .query_row(
                 "SELECT name, keep_alive FROM environments WHERE id = 'env_old'",
@@ -452,6 +471,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sc, "first-login", "存量行自动取默认档");
+        let color: Option<String> = conn
+            .query_row("SELECT color FROM environments WHERE id = 'env_old'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(color, None, "存量行 color 为 NULL（自动派生）");
     }
 
     /// 迁移：v0.7.5 库（有 hosts_source_url、无 hosts_source_type/hosts_local_text）→

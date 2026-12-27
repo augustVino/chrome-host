@@ -129,6 +129,7 @@ export const api = {
     hostsSourceType?: HostsSourceType;
     hostsSourceUrl?: string | null;
     hostsLocalText?: string | null;
+    color?: string | null;
   }) => request<Environment>('/environments', { method: 'POST', body: JSON.stringify(body) }),
   updateEnvironment: (
     id: string,
@@ -139,6 +140,7 @@ export const api = {
       hostsLocalText: string | null;
       startupArgs: string | null;
       sessionCapture: SessionCapture;
+      color: string | null;
     }>,
   ) => request<Environment>(`/environments/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteEnvironment: (id: string) => request(`/environments/${id}`, { method: 'DELETE', timeoutMs: 120_000 }),

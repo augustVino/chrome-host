@@ -43,6 +43,9 @@ pub struct Environment {
     /// 登录态回写策略（off / first-login / always）；旧服务端无此字段 → None
     #[serde(default)]
     pub session_capture: Option<String>,
+    /// 环境身份色覆盖（g1..g8）；None/null = 自动按 id 哈希派生；旧服务端无此字段 → None
+    #[serde(default)]
+    pub color: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }

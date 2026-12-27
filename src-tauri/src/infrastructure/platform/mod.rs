@@ -5,9 +5,6 @@
 mod autostart;
 pub mod badge_icon;
 
-#[cfg(target_os = "macos")]
-pub mod bundle_mac;
-
 #[cfg(target_os = "windows")]
 pub mod shortcut_win;
 
@@ -91,7 +88,8 @@ end tell"#
 }
 
 /// 实例短 ID（文件名/标识符安全）：取 ins_id 的字母数字字符，去掉 `ins` 前缀，取前 8 位。
-/// 用于 macOS `.app` 命名/bundle id 与 Windows 快捷方式 AUMID，确定性、无路径字符。
+/// 用于 Windows 快捷方式 AUMID，确定性、无路径字符。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn instance_short_id(ins_id: &str) -> String {
     let alnum: String = ins_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let body = alnum.strip_prefix("ins").unwrap_or(&alnum);

@@ -17,7 +17,7 @@ impl EnvironmentRepository {
     pub fn insert(&self, env: &Environment) -> Result<(), AppError> {
         let conn = self.pool.get()?;
         conn.execute(
-            "INSERT INTO environments (id, name, hosts_source_type, hosts_local_text, hosts_source_url, icon, startup_args, keep_alive, created_at, updated_at, session_capture) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO environments (id, name, hosts_source_type, hosts_local_text, hosts_source_url, icon, startup_args, keep_alive, created_at, updated_at, session_capture, color) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 env.id,
                 env.name,
@@ -30,6 +30,7 @@ impl EnvironmentRepository {
                 env.created_at,
                 env.updated_at,
                 env.session_capture.as_str(),
+                env.color,
             ],
         )?;
         Ok(())
@@ -38,7 +39,7 @@ impl EnvironmentRepository {
     /// 按列名显式 SELECT（不用 SELECT *）：旧库 ALTER 追加的两列在末尾，与新库
     /// CREATE 内联的列序不同，按位置读会错位。
     const SELECT_COLS: &'static str =
-        "id, name, hosts_source_type, hosts_local_text, hosts_source_url, icon, startup_args, keep_alive, created_at, updated_at, session_capture";
+        "id, name, hosts_source_type, hosts_local_text, hosts_source_url, icon, startup_args, keep_alive, created_at, updated_at, session_capture, color";
 
     pub fn get(&self, id: &str) -> Result<Environment, AppError> {
         let conn = self.pool.get()?;
@@ -79,7 +80,7 @@ impl EnvironmentRepository {
     pub fn update(&self, env: &Environment) -> Result<(), AppError> {
         let conn = self.pool.get()?;
         conn.execute(
-            "UPDATE environments SET name = ?1, hosts_source_type = ?2, hosts_local_text = ?3, hosts_source_url = ?4, icon = ?5, startup_args = ?6, keep_alive = ?7, updated_at = ?8, session_capture = ?9 WHERE id = ?10",
+            "UPDATE environments SET name = ?1, hosts_source_type = ?2, hosts_local_text = ?3, hosts_source_url = ?4, icon = ?5, startup_args = ?6, keep_alive = ?7, updated_at = ?8, session_capture = ?9, color = ?10 WHERE id = ?11",
             params![
                 env.name,
                 env.hosts_source_type.as_str(),
@@ -90,6 +91,7 @@ impl EnvironmentRepository {
                 env.keep_alive as i64,
                 env.updated_at,
                 env.session_capture.as_str(),
+                env.color,
                 env.id,
             ],
         )?;
@@ -117,6 +119,7 @@ impl EnvironmentRepository {
                 .get::<_, Option<String>>(10)?
                 .map(|s| SessionCapture::from_db(&s))
                 .unwrap_or_default(),
+            color: row.get(11)?,
         })
     }
 }
@@ -145,6 +148,7 @@ mod tests {
             startup_args: None,
             keep_alive: false,
             session_capture: Default::default(),
+            color: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -183,10 +187,17 @@ mod tests {
 
         env.hosts_source_type = HostsSourceType::Remote;
         env.hosts_local_text = None;
+        env.color = Some("g3".into());
         repo.update(&env).unwrap();
         let fetched = repo.get("env_local").unwrap();
         assert_eq!(fetched.hosts_source_type, HostsSourceType::Remote);
         assert!(fetched.hosts_local_text.is_none());
+        assert_eq!(fetched.color.as_deref(), Some("g3"), "update 写入 color 并回读");
+        assert_eq!(repo.list().unwrap()[0].color.as_deref(), Some("g3"), "list 同样读得到 color");
+
+        env.color = None;
+        repo.update(&env).unwrap();
+        assert_eq!(repo.get("env_local").unwrap().color, None, "显式置空回自动");
     }
 
     #[test]

@@ -617,9 +617,9 @@ impl InstanceService {
         }
 
         // 3. 启动参数：hosts 注入改走本地代理（LaunchSpec.proxy_port），此处只剩
-        //    startupArgs + 扩展调试开关。环境辨识四层由下方身份段统一装配：
+        //    startupArgs + 扩展调试开关。环境辨识由下方身份段统一装配：
         //    主题色（环境色，可经 instanceThemeColor 关）/ profile 名+头像 /
-        //    Windows 色标 ICO+开始菜单快捷方式 / macOS 独立 .app / 老会话恢复
+        //    Windows 色标 ICO+开始菜单快捷方式 / 老会话恢复
         let mut extra_args: Vec<String> = Vec::new();
         if let Some(args) = &env.startup_args {
             extra_args.extend(args.split_whitespace().map(str::to_string));
@@ -641,9 +641,10 @@ impl InstanceService {
         // 与 environment-label 角标/标题前缀文本同源（Profile 名只在不改装 Chrome 的
         // 前提下多一处显示环境名的地方；窗口级区分主要靠标题前缀）
         let display_name = format!("{} · Chrome #{}", env.name, chrome_index);
-        // 环境色（纯函数派生，不落库）：主题色 / 头像索引 / 色标图标同源
-        let env_rgb = crate::domain::env_color::rgb_for(&env.id);
-        let avatar_index = crate::domain::env_color::avatar_index(&env.id);
+        // 环境色（显式 color 覆盖优先，未指定回退 id 哈希）：主题色 / 头像索引 / 色标图标同源
+        let env_rgb = crate::domain::env_color::rgb_for_override(&env.id, env.color.as_deref());
+        let avatar_index =
+            crate::domain::env_color::avatar_index_override(&env.id, env.color.as_deref());
         // instanceThemeColor 设置：off 时不追加强制主题参数、不写 theme prefs（名字/头像照旧）
         let theme_on = self.settings.instance_theme_color_enabled().unwrap_or(true);
         let theme_rgb = theme_on.then_some(env_rgb);
@@ -669,20 +670,6 @@ impl InstanceService {
             env_rgb,
         );
 
-        // macOS 独立 .app bundle（cfg(macos)）：生成带环境色 icns 与实例名的 bundle 产物。
-        // 启动仍直接 spawn Chrome：真机验证 Chrome 启动约 1s 后会向 LaunchServices 重新
-        // 注册为 com.google.Chrome（lsappinfo 可复现），经包装 .app 启动并不能让 Dock 保持
-        // 独立图标/实例名，改为直接 spawn 以保持原有进程生命周期语义。
-        #[cfg(target_os = "macos")]
-        if let Err(e) = platform::bundle_mac::ensure_bundle(
-            &self.paths.root,
-            &ins.id,
-            &display_name,
-            &executable,
-            env_rgb,
-        ) {
-            tracing::warn!("[bundle] 实例 {} 独立 .app 生成失败（忽略）: {e}", ins.id);
-        }
         let ext_configs = self
             .extension_configs
             .resolve_map_for_env(&env.id)
@@ -2302,6 +2289,7 @@ mod tests {
             startup_args: None,
             keep_alive: false,
             session_capture: Default::default(),
+            color: None,
             created_at: 0,
             updated_at: 0,
         }

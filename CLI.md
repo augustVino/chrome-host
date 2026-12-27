@@ -164,8 +164,8 @@ Error: [EXTENSION_SYSTEM_LOCKED] 系统扩展不可禁用（HTTP 403）
 |---|---|
 | `env list` | 全部环境（含对账后的 running/total 计数） |
 | `env get <ID>` | 环境详情 |
-| `env create <NAME> [--hosts-source-type <local\|remote>] [--hosts-url <URL>] [--hosts-text <TEXT>\|--hosts-file <PATH>] [--icon <PATH>] [--session-capture <off\|first-login\|always>]` | 创建环境（**创建即校验** hosts 源：remote 拉一次、local 解析一次，不合法拒绝）。`--hosts-url`（0.8.0 改名，原 `--hosts-source-url`）；local 源二选一 `--hosts-text`/`--hosts-file`（内容支持 hosts 文本或 JSON 包装，见下）；session-capture 身份层回写策略（默认 first-login：首个实例退出时保存登录态） |
-| `env update <ID> [--name] [--hosts-source-type] [--hosts-url] [--hosts-text\|--hosts-file] [--icon] [--startup-args] [--keep-alive <true\|false>] [--session-capture <off\|first-login\|always>]` | 部分更新：只更新传入的 flag；可空字段的**空串 = 显式置空**（如 `--hosts-url ""`） |
+| `env create <NAME> [--hosts-source-type <local\|remote>] [--hosts-url <URL>] [--hosts-text <TEXT>\|--hosts-file <PATH>] [--icon <PATH>] [--session-capture <off\|first-login\|always>] [--color <g1..g8\|auto>]` | 创建环境（**创建即校验** hosts 源：remote 拉一次、local 解析一次，不合法拒绝）。`--hosts-url`（0.8.0 改名，原 `--hosts-source-url`）；local 源二选一 `--hosts-text`/`--hosts-file`（内容支持 hosts 文本或 JSON 包装，见下）；session-capture 身份层回写策略（默认 first-login：首个实例退出时保存登录态）；`--color` 环境身份色：`g1`..`g8` 或 `auto`（缺省 auto = null 自动按 id 派生；其它值透传服务端白名单校验，空串/非法 → 400 exit 7） |
+| `env update <ID> [--name] [--hosts-source-type] [--hosts-url] [--hosts-text\|--hosts-file] [--icon] [--startup-args] [--keep-alive <true\|false>] [--session-capture <off\|first-login\|always>] [--color <g1..g8\|auto>]` | 部分更新：只更新传入的 flag；可空字段的**空串 = 显式置空**（如 `--hosts-url ""`）。`--color auto` = 显式置空回自动派生（body 发 null）；`--color g1`..`g8` 设置；其它值（含空串）原样透传服务端校验（非法 → 400 exit 7）。`env list` 的 COLOR 列与 `env get` 的 `color` 字段显示 `g1..g8` 或 `auto`（`--json` 原样 null） |
 | `env delete <ID> [--yes]` | 删除环境。有运行中实例时自动 stop-all 后删除（`--yes` 直接执行；交互模式会二次确认）。stop-all 串行停止每个实例且含登录态保存，多实例 + 大 profile 时可能耗时数十秒到分钟 |
 | `env activity <ID> [--limit <N>]` | 环境活动事件流（TIME/LEVEL/EVENT/TARGET/MESSAGE；`--limit` 1–200，越界由服务端 clamp） |
 | `env status <ID>` | 环境实例状态计数（total/running/starting/stopped/error） |
@@ -176,7 +176,9 @@ Error: [EXTENSION_SYSTEM_LOCKED] 系统扩展不可禁用（HTTP 403）
 ```bash
 chrome-host env create qa --hosts-source-type remote --hosts-url "https://cfg.example.com/hosts?env=qa"
 chrome-host env create dev --hosts-source-type local --hosts-file ./my-hosts.txt   # 或 --hosts-text "..."
-chrome-host env update <id> --name "QA 新名称" --keep-alive true
+chrome-host env create prod --color g1
+chrome-host env update <id> --name "QA 新名称" --keep-alive true --color g3
+chrome-host env update <id> --color auto   # 恢复按环境 id 自动派生
 chrome-host env delete <id> --yes
 ```
 

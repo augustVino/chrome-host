@@ -53,6 +53,9 @@ pub enum EnvCommands {
         /// 登录态回写策略：off / first-login / always（缺省 first-login）
         #[arg(long, value_name = "POLICY")]
         session_capture: Option<String>,
+        /// 环境身份色：g1..g8；auto = 自动按环境 id 派生（缺省 auto）
+        #[arg(long, value_name = "g1..g8|auto")]
+        color: Option<String>,
     },
 
     /// 更新环境（只更新传入的 flag；值为空串表示显式置空）
@@ -87,6 +90,9 @@ pub enum EnvCommands {
         /// 登录态回写策略：off / first-login / always
         #[arg(long, value_name = "POLICY")]
         session_capture: Option<String>,
+        /// 环境身份色：g1..g8；auto = 显式置空回自动派生，其它值透传服务端校验
+        #[arg(long, value_name = "g1..g8|auto")]
+        color: Option<String>,
     },
 
     /// hosts 源操作
@@ -164,6 +170,7 @@ pub fn run(cmd: &EnvCommands, globals: &GlobalArgs, client: &AgentClient) -> Res
             hosts_file,
             icon,
             session_capture,
+            color,
         } => create(
             globals,
             client,
@@ -174,6 +181,7 @@ pub fn run(cmd: &EnvCommands, globals: &GlobalArgs, client: &AgentClient) -> Res
             hosts_file.as_deref(),
             icon.as_deref(),
             session_capture.as_deref(),
+            color.as_deref(),
         ),
         EnvCommands::Update {
             id,
@@ -186,6 +194,7 @@ pub fn run(cmd: &EnvCommands, globals: &GlobalArgs, client: &AgentClient) -> Res
             startup_args,
             keep_alive,
             session_capture,
+            color,
         } => update(
             globals,
             client,
@@ -199,6 +208,7 @@ pub fn run(cmd: &EnvCommands, globals: &GlobalArgs, client: &AgentClient) -> Res
             startup_args.as_deref(),
             *keep_alive,
             session_capture.as_deref(),
+            color.as_deref(),
         ),
         EnvCommands::Hosts { command } => match command {
             HostsCommands::Refresh { id } => hosts_refresh(globals, client, id),
@@ -277,8 +287,9 @@ fn status(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), Cl
     Ok(())
 }
 
-/// `chrome-host env list`。table 列集冻结：
-/// ID NAME HOSTS-SOURCE RUNNING TOTAL（HOSTS-SOURCE：local / remote / `-`）；
+/// `chrome-host env list`。table 列集：
+/// ID NAME HOSTS-SOURCE COLOR RUNNING TOTAL（HOSTS-SOURCE：local / remote / `-`；
+/// COLOR：g1..g8 / `auto`）；
 /// json 模式输出 EnvironmentSummary 数组原样；quiet 模式每行一个 id。
 fn list(globals: &GlobalArgs, client: &AgentClient) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
@@ -292,6 +303,7 @@ fn list(globals: &GlobalArgs, client: &AgentClient) -> Result<(), CliError> {
                 s.environment.name.clone(),
                 // `-` 仅是 table 模式的占位显示；json 原样保留 null（两模式无信息差）
                 hosts_source_label(&s.environment),
+                s.environment.color.clone().unwrap_or_else(|| "auto".into()),
                 s.running_instances.to_string(),
                 s.total_instances.to_string(),
             ],
@@ -300,7 +312,7 @@ fn list(globals: &GlobalArgs, client: &AgentClient) -> Result<(), CliError> {
             json: serde_json::to_value(s).expect("纯数据 DTO 的序列化不会失败"),
         })
         .collect();
-    out.render_list(&["ID", "NAME", "HOSTS-SOURCE", "RUNNING", "TOTAL"], &rows);
+    out.render_list(&["ID", "NAME", "HOSTS-SOURCE", "COLOR", "RUNNING", "TOTAL"], &rows);
     Ok(())
 }
 
@@ -339,6 +351,10 @@ fn env_kv_pairs(env: &Environment) -> Vec<(String, String)> {
             env.hosts_source_url.clone().unwrap_or_else(|| "-".into()),
         ),
         ("icon".into(), env.icon.clone().unwrap_or_else(|| "-".into())),
+        (
+            "color".into(),
+            env.color.clone().unwrap_or_else(|| "auto".into()),
+        ),
         ("keepAlive".into(), env.keep_alive.to_string()),
         (
             "sessionCapture".into(),
@@ -394,15 +410,19 @@ fn create(
     hosts_file: Option<&str>,
     icon: Option<&str>,
     session_capture: Option<&str>,
+    color: Option<&str>,
 ) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
     let hosts_text = resolve_local_text(hosts_text, hosts_file)?;
+    // `auto` = 自动派生（body 发 null）；其它值（含空串）原样透传服务端白名单校验
+    let color = color.filter(|c| *c != "auto");
     let env = client.env_create(EnvHostsInput {
         kind: hosts_source_type,
         url: hosts_url,
         text: hosts_text.as_deref(),
         icon,
         session_capture,
+        color,
         name,
     })?;
     if out.quiet {
@@ -438,6 +458,7 @@ fn update(
     startup_args: Option<&str>,
     keep_alive: Option<bool>,
     session_capture: Option<&str>,
+    color: Option<&str>,
 ) -> Result<(), CliError> {
     let out = OutputCtx::from(globals);
     let mut body = serde_json::Map::new();
@@ -464,6 +485,17 @@ fn update(
     }
     if let Some(v) = session_capture {
         body.insert("sessionCapture".into(), serde_json::Value::String(v.to_string()));
+    }
+    if let Some(v) = color {
+        // 只认 `auto` 为显式置空（null）；其它值（含空串）透传服务端校验，不做本地兜底
+        body.insert(
+            "color".into(),
+            if v == "auto" {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(v.to_string())
+            },
+        );
     }
 
     let env = client.env_patch(id, serde_json::Value::Object(body))?;
@@ -671,6 +703,7 @@ mod tests {
             startup_args: None,
             keep_alive: false,
             session_capture: None,
+            color: None,
             created_at: 0,
             updated_at: 0,
         }
