@@ -857,7 +857,6 @@ mod tests {
     /// 204 放行；未知 token 也维持 204（token 无关的探测不炸）。
     #[tokio::test]
     async fn mock_upstream_preflight_respects_allow_origin() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let upstream = MockUpstream::shared().await.unwrap();
         async fn raw_options(port: u16, path: &str, origin: Option<&str>) -> String {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
