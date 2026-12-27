@@ -34,7 +34,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'PATCH',
         path: '/environments/:id',
         desc: '部分更新环境（hostsSourceType / hostsLocalText / hostsSourceUrl 变化时对终值前移校验；null 为显式置空；color 设 g1..g8 或 null 回自动，空串 → 400 INVALID_REQUEST）',
-        body: '{ "name": "新名称", "hostsSourceType": "local", "hostsLocalText": "10.0.0.1  api.example.com", "color": "g3", "keepAlive": true }',
+        body: '{ "name": "新名称", "hostsSourceType": "local", "hostsLocalText": "192.0.2.1  api.example.com", "color": "g3", "keepAlive": true }',
       },
       { method: 'DELETE', path: '/environments/:id', desc: '删除环境（运行中 → 409）' },
       { method: 'GET', path: '/environments/:id/status', desc: '运行时摘要' },

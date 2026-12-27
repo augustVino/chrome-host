@@ -262,6 +262,19 @@ export default function SettingsPage() {
     updateSettings({ remoteAccessEnabled: !settings?.remoteAccessEnabled });
   }, [settings, updateSettings]);
 
+  // 令牌是 17891 全路由 Bearer 凭证：默认脱敏，只在显式「显示」后短暂明文（截屏 / 共享屏幕 /
+  // 翻译插件都能读到明文），复制走剪贴板不经过展示层；轮换 / 关闭开关后立即回到脱敏
+  const [tokenRevealed, setTokenRevealed] = useState(false);
+  const remoteOn = settings?.remoteAccessEnabled ?? false;
+  useEffect(() => {
+    if (!tokenRevealed) return;
+    const t = setTimeout(() => setTokenRevealed(false), 30_000);
+    return () => clearTimeout(t);
+  }, [tokenRevealed]);
+  useEffect(() => {
+    if (!remoteOn) setTokenRevealed(false);
+  }, [remoteOn]);
+
   const rotateToken = useCallback(async () => {
     const ok = await confirm({
       title: '轮换访问令牌',
@@ -275,6 +288,7 @@ export default function SettingsPage() {
     try {
       await api.rotateRemoteToken();
       await fetchSettings();
+      setTokenRevealed(false);
       showToast('ok', '访问令牌已轮换');
     } catch (e) {
       showToast('err', errorText(e));
@@ -282,9 +296,14 @@ export default function SettingsPage() {
   }, [fetchSettings, showToast]);
 
   const copyToken = useCallback(async () => {
-    if (!settings?.remoteAccessToken) return;
-    await copyText(settings.remoteAccessToken);
-    showToast('ok', '令牌已复制');
+    const token = settings?.remoteAccessToken;
+    if (!token) return;
+    try {
+      await copyText(token);
+      showToast('ok', '令牌已复制');
+    } catch (e) {
+      showToast('err', `令牌复制失败：${errorText(e)}`);
+    }
   }, [settings, showToast]);
 
   const runRemoteCli = useCallback(
@@ -618,11 +637,14 @@ export default function SettingsPage() {
         {settings && settings.remoteAccessEnabled && settings.remoteAccessToken && (
           <div className="mt-3 flex items-center gap-2 text-xs">
             <span className="shrink-0 text-ink-2">访问令牌：</span>
-            <span className="truncate font-mono text-ink" title={settings.remoteAccessToken}>
-              {settings.remoteAccessToken}
+            <span className="truncate font-mono text-ink" aria-label={tokenRevealed ? '访问令牌（明文显示中）' : '访问令牌（已脱敏）'}>
+              {tokenRevealed ? settings.remoteAccessToken : '••••••••'}
             </span>
             <button className={`${btnGhost} shrink-0`} onClick={copyToken}>
               复制
+            </button>
+            <button className={`${btnGhost} shrink-0`} onClick={() => setTokenRevealed((v) => !v)} aria-pressed={tokenRevealed}>
+              {tokenRevealed ? '隐藏' : '显示'}
             </button>
             <button className={`${btnGhost} shrink-0`} onClick={rotateToken}>
               轮换
