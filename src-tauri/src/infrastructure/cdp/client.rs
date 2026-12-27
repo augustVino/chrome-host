@@ -181,6 +181,29 @@ pub async fn close_target(port: u16, target_id: &str) -> Result<bool, AppError> 
     }
 }
 
+/// Browser.close：请求浏览器优雅退出（跳过 beforeunload、关掉全部窗口、把
+/// cookie/本地状态落盘）。比直接 TERM/KILL 更能保住未刷盘的 cookie。
+///
+/// 语义边界：本函数只负责「送出关闭请求」，不保证进程已退出；Chrome 收到命令后
+/// 通常直接断连、未必回响应帧（此时 `send` 报断连错误，对调用方等同「已尽力尝试」）。
+/// 连接失败/发送失败/超时统一返回 Err，由调用方忽略并降级 TERM/KILL。
+pub async fn close_browser(port: u16, timeout: Duration) -> Result<(), AppError> {
+    let attempt = async {
+        let conn = CdpConnection::connect(port).await?;
+        conn.send::<serde_json::Value>("Browser.close", json!({}), None)
+            .await
+            .map(|_| ())
+    };
+    match tokio::time::timeout(timeout, attempt).await {
+        Ok(result) => result,
+        Err(_) => Err(AppError::business(
+            500,
+            "CDP_CLOSE_TIMEOUT",
+            format!("Browser.close 超时（{}ms）", timeout.as_millis()),
+        )),
+    }
+}
+
 /// 轮询直到 CDP 就绪或超时
 pub async fn wait_until_ready(port: u16, timeout: Duration) -> Result<VersionInfo, AppError> {
     let deadline = Instant::now() + timeout;
@@ -243,6 +266,7 @@ mod tests {
                         }})
                     }
                 }
+                Some("Browser.close") => json!({ "id": id, "result": {} }),
                 _ => continue,
             };
             let _ = socket.send(Message::Text(reply.to_string().into())).await;
@@ -321,5 +345,36 @@ mod tests {
     async fn close_target_tolerates_already_closed_target() {
         let (port, _log) = spawn_mock_cdp().await;
         assert!(!close_target(port, "gone").await.unwrap());
+    }
+
+    /// Browser.close 走 WS 且不带 session（browser 级命令）：优雅关闭的落点
+    #[tokio::test]
+    async fn close_browser_sends_ws_browser_close() {
+        let (port, log) = spawn_mock_cdp().await;
+        close_browser(port, Duration::from_secs(2)).await.unwrap();
+
+        let cmds = log.lock().unwrap().clone();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0]["method"], "Browser.close");
+        assert!(cmds[0].get("sessionId").is_none(), "browser 级命令不带 session");
+    }
+
+    /// 端口不可达时必须在传入 timeout 内返回 Err（不是一直挂到内部 1.5s/10s 超时），
+    /// 否则 stop 会为已经不存在的 CDP 白白拖慢
+    #[tokio::test]
+    async fn close_browser_returns_err_within_timeout_on_unreachable_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let started = Instant::now();
+        close_browser(port, Duration::from_millis(200))
+            .await
+            .expect_err("不可达端口必须报错");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "必须在短超时内返回，实际 {:?}",
+            started.elapsed()
+        );
     }
 }
