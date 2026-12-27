@@ -213,8 +213,8 @@ chrome-host env delete <id> --yes
 | `instance cdp <ID\|NAME>` | 输出 CDP 端点（host/port/httpUrl/webSocketUrl），可直接接入 Playwright / Puppeteer / puppeteer-core |
 | `instance cdp-session <ID\|NAME>` | 发放 CDP 会话（远程/代理访问用，30 分钟有效）。`--quiet` 输出**完整代理 URL**（新契约，供 `CDP_BASE=$(...)` 直接捕获）；`--json` 含 sessionId/baseUrl/expiresAt/fullUrl。远程调用需 `CHROME_HOST_TOKEN` |
 | `instance delete <ID\|NAME> [--yes]` | 删除实例（含 profile 数据）。运行中实例：`--yes` 自动 stop → delete；stop 失败则原样报错。name 引用在确认**之前**解析：不存在 → exit 3、不唯一 → exit 2 列候选（非 TTY 无 `--yes` 时同样先解析再拦，所以 name 不存在为 exit 3 而非「需要 --yes」的 exit 2） |
-| `instance extensions <ID\|NAME>` | 读实例级扩展选择视图：table 带配置状态行（`configured: false（沿用全部 enabled 用户扩展）` 或 `extensionIds: ...`）+ 扩展表（ID/NAME/TYPE/VERSION/ENABLED/SELECTED/LOCKED）；`--json` 输出 `{ instanceId, configured, extensionIds, extensions[] }` 原样；`--quiet` 输出配置的 extensionIds（每行一个；未配置输出 `all`；明确 `[]` 无输出）。system 扩展恒 `selected=yes locked=yes` |
-| `instance extensions set <ID\|NAME> (--extension-id <EXT_ID>... \| --reset \| --none)` | 设置实例级扩展选择。`--extension-id` 可重复（列入的用户扩展，服务端校验存在并去重保序）；`--reset` = 重置为未配置（全部 enabled 用户扩展）；`--none` = 明确不装任何用户扩展；**三者互斥且至少传一个（违规 exit 2，请求不发出）**。未知扩展 id → 400 `INVALID_REQUEST` 列出缺失 id（exit 7）；实例不存在 → 404（exit 3）。`--quiet` 输出实例 id。运行中实例不即时生效，下一次 `start` / `restart` 生效；本轮不再生效的上一轮扩展经 CDP `Extensions.uninstall` 卸载 |
+| `instance extensions <ID\|NAME>` | 读实例级扩展选择视图：table 带配置状态行（`configured: false（沿用库默认启用的用户扩展）` 或 `extensionIds: ...`）+ 扩展表（ID/NAME/TYPE/VERSION/ENABLED/SELECTED/LOCKED；`ENABLED` 为库默认启用状态，`SELECTED` 为下次启动是否生效）；`--json` 输出 `{ instanceId, configured, extensionIds, extensions[] }` 原样；`--quiet` 输出配置的 extensionIds（每行一个；未配置输出 `all`；明确 `[]` 无输出）。system 扩展恒 `selected=yes locked=yes` |
+| `instance extensions set <ID\|NAME> (--extension-id <EXT_ID>... \| --reset \| --none)` | 设置实例级扩展选择（唯一生效权威）。`--extension-id` 可重复（列入的用户扩展即生效，不受库级 `enabled`/默认启用影响；服务端校验存在并去重保序）；`--reset` = 重置为未配置（沿用库默认启用的用户扩展）；`--none` = 明确不装任何用户扩展；**三者互斥且至少传一个（违规 exit 2，请求不发出）**。未知扩展 id → 400 `INVALID_REQUEST` 列出缺失 id（exit 7）；实例不存在 → 404（exit 3）。`--quiet` 输出实例 id。运行中实例不即时生效，下一次 `start` / `restart` 生效；本轮不再生效的上一轮扩展经 CDP `Extensions.uninstall` 卸载 |
 
 实例状态机：`starting → running → stopped`，异常路径 `error`（`crashed` 为保留值，当前不写入）。读路径全部经过对账（以真实进程为准，不轻信数据库）。
 
@@ -322,19 +322,19 @@ chrome-host page extract ins_xxx @e3 --out orders.json   # 全量 payload 落文
 
 ### extension 扩展管理
 
-扩展是全局资源（不属于任何环境/实例），**配置变更只影响之后启动的实例**，不热加载到运行中实例。两类：
+扩展是全局资产（不属于任何环境/实例）：注册/删除/系统锁定在扩展库；**库级 `enabled` = 默认启用**（仅作用于未按实例配置的实例与新建实例）；**实例选择 = 唯一生效权威**（列入即生效，不受库默认启用影响）。**配置变更只影响之后启动的实例**，不热加载到运行中实例。两类：
 
 - `system`：随应用内置（目录自动发现注册），**锁定**——不可启停/移除（403 → exit 6）
 - `user`：`extension add` 注册的本地目录（Direct Mode，只引用路径不复制；源目录改动后新实例即加载最新）
 
-实例可选择启用哪些 user 扩展（`instance extensions <ID>` / `instance extensions set <ID> ...`；未配置 = 全部 enabled 用户扩展；system 扩展始终加载）。扩展删除会同步清理各实例选择中的该 id 引用；不再生效的上一轮扩展在实例下次启动时经 CDP 卸载。
+实例可选择启用哪些 user 扩展（`instance extensions <ID>` / `instance extensions set <ID> ...`；未配置 = 沿用库默认启用的用户扩展；已配置 = 仅列入的生效，不受库默认启用影响；system 扩展始终加载）。扩展删除会同步清理各实例选择中的该 id 引用；不再生效的上一轮扩展在实例下次启动时经 CDP 卸载。
 
 | 命令 | 说明 |
 |---|---|
 | `extension list` | 全部扩展（type: system/user，status: ready/missing/invalid，configurable 标记可配置性） |
 | `extension get <ID>` | 扩展详情（manifest 元数据） |
 | `extension add <PATH>` | 注册用户扩展目录。本地先校验目录存在且含 `manifest.json`；路径会转为绝对路径存储。同目录已注册（含已禁用）→ 409 `EXTENSION_ALREADY_EXISTS`（exit 4，message 携带既有 id）；内置目录 → 400 |
-| `extension enable <ID>` / `extension disable <ID>` | 启停。仅 user 扩展可用；system 扩展 → exit 6 |
+| `extension enable <ID>` / `extension disable <ID>` | 设置库级默认启用/禁用（仅影响未按实例配置的实例与新建实例；实例显式选择列入仍生效）。仅 user 扩展可用；system 扩展 → exit 6 |
 | `extension remove <ID> [--yes]` | 移除注册项（**不删除源目录文件**） |
 | `extension config get <ID> [--env <ENV_ID>]` | 读运行时配置（未配置 → `config: null`；省略 `--env` = 全局默认；未知 env → 404 exit 3） |
 | `extension config set <ID> <JSON> [--env <ENV_ID>]` | 写运行时配置（JSON 对象，整体覆盖；非法 → 400 exit 7）。**对新启动实例生效** |

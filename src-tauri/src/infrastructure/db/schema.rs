@@ -263,7 +263,7 @@ fn ensure_instances_proxy_port(
 }
 
 /// 迁移：为旧库的 instances 补实例级扩展选择列。
-/// - `extension_ids`：JSON 数组字符串；NULL = 未配置（沿用全部 enabled 用户扩展），
+/// - `extension_ids`：JSON 数组字符串；NULL = 未配置（沿用库默认启用的用户扩展），
 ///   `[]` = 明确不装任何用户扩展，`["ext_..."]` = 子集
 /// - `installed_chrome_ids`：JSON 对象 `{registry_id: chrome_id}`，记录上一轮实际
 ///   装入 Chrome 的映射，供下一轮按差集调用 `Extensions.uninstall`

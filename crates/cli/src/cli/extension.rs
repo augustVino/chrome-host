@@ -37,15 +37,15 @@ pub enum ExtensionCommands {
         path: String,
     },
 
-    /// 启用扩展（仅 user 扩展；system 内置扩展锁定）
-    #[command(about = "启用扩展（仅 user 扩展；system 内置扩展锁定）")]
+    /// 设为默认启用（仅 user 扩展；仅作用于未按实例配置的实例与新建实例；system 内置扩展锁定）
+    #[command(about = "设为默认启用（仅 user 扩展；仅作用于未按实例配置的实例与新建实例；system 内置扩展锁定）")]
     Enable {
         /// 扩展 id
         id: String,
     },
 
-    /// 停用扩展（仅 user 扩展；system 内置扩展锁定）
-    #[command(about = "停用扩展（仅 user 扩展；system 内置扩展锁定）")]
+    /// 设为默认停用（仅 user 扩展；实例显式选择列入仍生效；system 内置扩展锁定）
+    #[command(about = "设为默认停用（仅 user 扩展；实例显式选择列入仍生效；system 内置扩展锁定）")]
     Disable {
         /// 扩展 id
         id: String,
@@ -286,8 +286,9 @@ fn add(globals: &GlobalArgs, client: &AgentClient, path: &str) -> Result<(), Cli
     Ok(())
 }
 
-/// `chrome-host extension enable/disable <id>`：PATCH `{enabled}`（服务端语义：配置
-/// 只影响之后启动的实例）。403 `EXTENSION_SYSTEM_LOCKED` 翻译语义后上抛。
+/// `chrome-host extension enable/disable <id>`：PATCH `{enabled}`（服务端语义：库级默认
+/// 启用，仅影响未按实例配置的实例与新建实例，变化只影响之后启动的实例）。403
+/// `EXTENSION_SYSTEM_LOCKED` 翻译语义后上抛。
 fn set_enabled(
     globals: &GlobalArgs,
     client: &AgentClient,

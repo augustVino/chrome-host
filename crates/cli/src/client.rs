@@ -945,7 +945,7 @@ impl AgentClient {
     }
 
     /// PATCH /api/v1/instances/{id}/extensions —— body `{extensionIds: [...] | null}`。
-    /// None = 重置为未配置（全部 enabled 用户扩展）；Some([]) = 明确不装任何用户扩展。
+    /// None = 重置为未配置（沿用库默认启用的用户扩展）；Some([]) = 明确不装任何用户扩展。
     pub fn instance_set_extensions(
         &self,
         id: &str,

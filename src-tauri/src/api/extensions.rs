@@ -47,7 +47,7 @@ pub struct PatchBody {
     pub enabled: bool,
 }
 
-/// PATCH /api/v1/extensions/:id：启用/禁用（System → 403）
+/// PATCH /api/v1/extensions/:id：设置库级默认启用/禁用（仅影响未按实例配置的实例与新建实例；System → 403）
 pub async fn patch(
     State(state): State<ApiState>,
     Path(id): Path<String>,

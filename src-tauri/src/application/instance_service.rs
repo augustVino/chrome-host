@@ -94,14 +94,14 @@ pub struct InstanceExtensionItem {
     pub status: ExtensionStatus,
     pub configurable: bool,
     pub config_docs_url: Option<Vec<String>>,
-    /// 下一次启动是否生效（system 恒 true；user = enabled 且被选中/未配置全量）
+    /// 下一次启动是否生效（system 恒 true；user = 已配置按列入 / 未配置按库默认 enabled）
     pub selected: bool,
     /// system 扩展锁定：不可禁停/移除，始终加载
     pub locked: bool,
 }
 
 /// GET/PATCH /instances/{id}/extensions 响应视图：
-/// `configured=false`（extensionIds=null）= 未按实例配置，沿用全部 enabled 用户扩展；
+/// `configured=false`（extensionIds=null）= 未按实例配置，沿用库默认启用的用户扩展；
 /// `configured=true` 且 `extensionIds=[]` = 明确不装任何用户扩展。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,8 +112,8 @@ pub struct InstanceExtensionsView {
     pub extensions: Vec<InstanceExtensionItem>,
 }
 
-/// 视图拼装纯函数：selection=None 未配置全量生效；Some(list) 子集生效；
-/// system 恒 selected+locked，user 需 enabled 且（未配置或列入）。
+/// 视图拼装纯函数：selection=None 未配置按库默认 enabled；Some(list) 仅列入生效
+/// （不受库级 enabled 约束）；system 恒 selected+locked。
 fn build_instance_extensions_view(
     instance_id: &str,
     selection: Option<Vec<String>>,
@@ -130,10 +130,10 @@ fn build_instance_extensions_view(
             let selected = if locked {
                 true
             } else {
-                ext.enabled
-                    && selected_ids
-                        .as_ref()
-                        .map_or(true, |set| set.contains(ext.id.as_str()))
+                match &selected_ids {
+                    Some(set) => set.contains(ext.id.as_str()),
+                    None => ext.enabled,
+                }
             };
             InstanceExtensionItem {
                 id: ext.id.clone(),
@@ -680,8 +680,8 @@ impl InstanceService {
                 tracing::warn!("扩展配置读取失败（按空配置继续）: {e}");
                 Default::default()
             });
-        // 实例级扩展选择：NULL（未配置）= 全部 enabled 用户扩展；Some(list)=子集；
-        // system 扩展恒加载（锁定语义由 select_runtime_extensions 统一给出）
+        // 实例级扩展选择：NULL（未配置）= 库默认启用的用户扩展；Some(list)=仅列入生效
+        // （不受库级 enabled 约束）；system 扩展恒加载（锁定语义由 select_runtime_extensions 统一给出）
         let extension_selection = match self.instances.extension_selection(&ins.id) {
             Ok(selection) => selection,
             Err(e) => {
@@ -1044,7 +1044,7 @@ impl InstanceService {
     }
 
     /// 设置实例级扩展选择（PATCH /instances/{id}/extensions）：
-    /// `None` = 重置为未配置（全部 enabled 用户扩展）；`Some(vec)` = 校验 id 存在
+    /// `None` = 重置为未配置（沿用库默认启用的用户扩展）；`Some(vec)` = 校验 id 存在
     /// （未知 → 400 INVALID_REQUEST 列出缺失 id）后去重保序写入。system 扩展 id
     /// 允许传入并原样保存，但加载时始终生效（锁定语义）；运行中实例不即时生效，
     /// 下一次 start/restart 生效。
@@ -2764,8 +2764,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 实例级扩展视图拼装（纯函数）：未配置全量生效、`[]` 仅 system 生效、
-    /// 子集按 enabled 过滤、system 恒 selected+locked。
+    /// 实例级扩展视图拼装（纯函数）：未配置按库默认 enabled、`[]` 仅 system 生效、
+    /// 已配置仅列入生效（不受 enabled 约束）、system 恒 selected+locked。
     #[test]
     fn instance_extensions_view_matrix() {
         let mk = |id: &str, ty: ExtensionType, enabled: bool| Extension {
@@ -2833,9 +2833,14 @@ mod tests {
                 ("ext_sys".into(), true, true),
                 ("ext_a".into(), false, false),
                 ("ext_b".into(), true, false),
-                ("ext_off".into(), false, false),
+                ("ext_off".into(), true, false),
             ],
-            "列入但 disabled 的 user 仍不生效；未知 id 无副作用"
+            "已配置仅列入生效（disabled 的 user 显式列入也生效）；未知 id 无副作用"
+        );
+        assert_eq!(
+            v.extensions.iter().find(|e| e.id == "ext_off").unwrap().enabled,
+            false,
+            "enabled 字段保留库默认启用状态供 UI 展示"
         );
     }
 

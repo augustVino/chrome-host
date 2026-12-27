@@ -65,7 +65,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
    **可选 `auto_start`**：全部 `page_*` 工具、`list_tabs` / `open_tab` / `navigate` 与诊断工具 `get_console` / `get_network` / `get_network_body` / `get_screenshot` / `get_har` / `get_metrics` 支持，默认 false；true 时先自动拉起 stopped 实例并等 CDP 就绪（starting 等待；失败返回 `INSTANCE_START_FAILED`），再执行原工具。
 3. **时间戳**为 Unix epoch 毫秒。
 4. **内核 = 本机 Google Chrome**（自动探测或 Settings `chromePath` 指定）——找不到时 `create_instance` 返回 `KERNEL_NOT_READY`，复杂任务可先调 `kernel_status` 预判。
-5. 扩展启停/实例级选择只影响**之后启动的实例**（`get_instance_extensions` / `set_instance_extensions`）；实例创建非幂等（每次新增一个）。可选 `name` 在同环境内唯一——重名创建会得到 409，可先 `list_instances` 查名再建。
+5. 扩展库级 `enabled` 为「默认启用」（`set_extension_enabled`，仅影响未按实例配置的实例与新建实例）；实例级选择是唯一生效权威（`set_instance_extensions` 列入即生效，不受库默认启用影响）；两者与实例级选择均只影响**之后启动的实例**；实例创建非幂等（每次新增一个）。可选 `name` 在同环境内唯一——重名创建会得到 409，可先 `list_instances` 查名再建。
 6. **MCP 不暴露 Settings**（`upstreamProxy` / `chromePath` 等）：改上游代理请走 REST `PUT /api/v1/settings`、CLI `settings update` 或 GUI。hosts 文本的修改也只有 REST `PATCH /environments/{id}` / CLI `env update`（`refresh_hosts` 只重拉不改文本）。MCP 亦不暴露会话级 Fetch 拦截（REST `page/intercept` / CLI `page intercept-set/get`）：需要 mock / block / setHeaders 走 REST 或 CLI。
 
 ## 工具总览（74 个）
@@ -109,8 +109,8 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `create_instance` | `environmentId`；可选 `name`（1-64 字符、非纯空白；同环境唯一，重名 → 409 `INSTANCE_NAME_CONFLICT`） | 创建并启动完全隔离的 Chrome 实例（独立 profile + hosts 注入 + 登录态克隆）。内核即本机 Google Chrome（首次拉起稍慢属正常）；出错先查 `kernel_status`。多任务并行时建议命名，便于按任务锚定（返回体与 list 均携带 name） |
 | `list_instances` | `environmentId` | 环境下全部实例（name/状态/端口/pid） |
 | `get_instance` | `instanceId` | 单实例详情（name/状态/pid/CDP 端口/profile 目录） |
-| `get_instance_extensions` | `instanceId` | 实例级扩展选择视图：`{ instanceId, configured, extensionIds, extensions[] }`。`configured=false`（`extensionIds=null`）= 未按实例配置、沿用全部 enabled 用户扩展；`extensionIds=[]` = 明确不装任何用户扩展；`extensions[]` 每项含 id/name/version/type/enabled/status/configurable/selected/locked（system 恒 selected+locked）。未知实例 → 404 |
-| `set_instance_extensions` | `instanceId`；可选 `extensionIds`（字符串数组，含 `[]` = 明确不装任何用户扩展） | 设置实例级扩展选择：仅列入且 enabled 的用户扩展生效；**省略或 `null` = 重置为未配置（沿用全部 enabled 用户扩展）**。system 扩展锁定始终加载（id 可传入但恒生效）；未知 id → 400 `INVALID_REQUEST` 列出缺失 id；重复 id 去重保序。运行中实例不即时生效，下一次 `start_instance` / `restart_instance` 生效 |
+| `get_instance_extensions` | `instanceId` | 实例级扩展选择视图：`{ instanceId, configured, extensionIds, extensions[] }`。`configured=false`（`extensionIds=null`）= 未按实例配置、沿用库默认启用（`enabled=true`）的用户扩展；`configured=true` 时仅 `extensionIds` 列入的生效（不受库级 `enabled` 影响）；`extensionIds=[]` = 明确不装任何用户扩展；`extensions[]` 每项含 id/name/version/type/enabled/status/configurable/selected/locked（`enabled` = 库默认启用状态；`selected` = 下一次启动是否生效；system 恒 selected+locked）。未知实例 → 404 |
+| `set_instance_extensions` | `instanceId`；可选 `extensionIds`（字符串数组，列入即生效，含 `[]` = 明确不装任何用户扩展） | 设置实例级扩展选择（唯一生效权威）：列入的用户扩展即生效，**不受库级 `enabled`/默认启用影响**（库级禁用也可通过显式列入启用）；**省略或 `null` = 重置为未配置（沿用库默认启用的用户扩展）**。system 扩展锁定始终加载（id 可传入但恒生效）；未知 id → 400 `INVALID_REQUEST` 列出缺失 id；重复 id 去重保序。运行中实例不即时生效，下一次 `start_instance` / `restart_instance` 生效 |
 | `start_instance` | `instanceId` | 启动已停止实例（重复 start → 409 INSTANCE_ALREADY_RUNNING） |
 | `stop_instance` | `instanceId` | 优雅终止 Chrome 进程 |
 | `restart_instance` | `instanceId` | stop + start，hosts 重新拉取 |
@@ -236,8 +236,8 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 |---|---|---|
 | `list_extensions` | — | 已注册扩展（status: ready/missing/invalid；type: system=内置锁定 / user=用户注册） |
 | `get_extension` | `extensionId` | manifest 元数据详情 |
-| `register_extension` | `path`（**绝对路径**，须含合法 manifest.json） | 注册用户扩展；安全边界：只接受显式注册，无按任意路径加载。内置目录 → 400 INVALID_REQUEST；同目录已注册（含已禁用行）→ 409 `EXTENSION_ALREADY_EXISTS` |
-| `set_extension_enabled` | `extensionId`, `enabled: bool` | 启停（system → 403 EXTENSION_SYSTEM_LOCKED；只影响之后启动的实例） |
+| `register_extension` | `path`（**绝对路径**，须含合法 manifest.json） | 注册用户扩展（注册后默认启用）；安全边界：只接受显式注册，无按任意路径加载。内置目录 → 400 INVALID_REQUEST；同目录已注册（含已禁用行）→ 409 `EXTENSION_ALREADY_EXISTS` |
+| `set_extension_enabled` | `extensionId`, `enabled: bool` | 设置库级**默认启用**/禁用（仅影响未按实例配置的实例与新建实例；实例显式选择列入仍生效；system → 403 EXTENSION_SYSTEM_LOCKED；只影响之后启动的实例） |
 | `delete_extension` | `extensionId` | 移除注册项（不删源文件；system → 403） |
 | `get_extension_config` | `extensionId`；可选 `environmentId` | 读运行时配置（未配置 → `config: null`；省略 `environmentId` = 全局默认；未知 environmentId → 404）。仅 `configurable: true` 的扩展可读（见下） |
 | `set_extension_config` | `extensionId`, `config`（JSON 对象）；可选 `environmentId` | 写运行时配置（整体覆盖，对新启动实例生效）。仅内置 system 扩展且声明 `configFile` 才可配置——**当前内置扩展均未声明，暂无任何扩展可配置**；用户注册的扩展为 Direct Mode，`configurable` 恒为 `false`。非法 → 400 `EXTENSION_CONFIG_INVALID`（含对不可配置扩展调用） |

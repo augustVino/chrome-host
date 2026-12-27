@@ -184,7 +184,7 @@ impl InstanceRepository {
         Ok(n > 0)
     }
 
-    /// 读取实例级扩展选择列：`Ok(None)` = 未配置（NULL，沿用全部 enabled 用户扩展），
+    /// 读取实例级扩展选择列：`Ok(None)` = 未配置（NULL，沿用库默认启用的用户扩展），
     /// `Ok(Some(vec))` = 明确子集（`[]` = 不装任何用户扩展）。损坏 JSON 按未配置
     /// 降级并告警，避免脏数据阻断启动。实例不存在 → 404。
     pub fn extension_selection(&self, id: &str) -> Result<Option<Vec<String>>, AppError> {

@@ -190,6 +190,7 @@ pub async fn extensions(
 }
 
 /// PATCH /api/v1/instances/{id}/extensions：设置/重置实例级扩展选择。
+/// 列入即生效（不受库级 enabled 影响）；null 重置为跟随库默认启用。
 /// body `{"extensionIds": [...] | null}`；缺失字段 → 400 INVALID_REQUEST；
 /// 未知扩展 id → 400 INVALID_REQUEST；实例不存在 → 404 INSTANCE_NOT_FOUND。
 /// 运行中实例不即时生效（下一次 start/restart 生效）。
@@ -469,7 +470,7 @@ mod tests {
         assert_eq!(
             parse_extensions_patch_body(b"{\"extensionIds\":null}").unwrap(),
             None,
-            "null = 重置未配置（全部 enabled 用户扩展）"
+            "null = 重置未配置（沿用库默认启用的用户扩展）"
         );
         assert_eq!(
             parse_extensions_patch_body(b"{\"extensionIds\":[]}").unwrap(),

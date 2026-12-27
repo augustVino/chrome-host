@@ -276,7 +276,7 @@ pub enum InstanceExtensionsCommands {
         /// 选中的用户扩展 id（可重复；服务端去重保序）
         #[arg(long = "extension-id", value_name = "EXT_ID")]
         extension_ids: Vec<String>,
-        /// 重置为未配置（沿用全部 enabled 用户扩展）
+        /// 重置为未配置（沿用库默认启用的用户扩展）
         #[arg(long)]
         reset: bool,
         /// 明确不装任何用户扩展
@@ -386,7 +386,7 @@ fn extensions(
 }
 
 /// `--reset` / `--none` / `--extension-id` 互斥且至少一个（纯函数，便于单测）：
-/// - `--reset` → `Ok(None)`（重置为未配置 = 全部 enabled 用户扩展）；
+/// - `--reset` → `Ok(None)`（重置为未配置 = 沿用库默认启用的用户扩展）；
 /// - `--none` → `Ok(Some(vec![]))`（明确不装任何用户扩展）；
 /// - `--extension-id ...` → `Ok(Some(ids))`（子集，服务端校验存在性并去重保序）。
 fn extensions_selection_from_flags(
@@ -472,7 +472,7 @@ fn extensions_out(view: &InstanceExtensionsView, out: &OutputCtx) -> PageOut {
         );
     }
     let state_line = match &view.extension_ids {
-        None => "configured: false（沿用全部 enabled 用户扩展）".to_string(),
+        None => "configured: false（沿用库默认启用的用户扩展）".to_string(),
         Some(ids) => format!(
             "configured: true；extensionIds: {}",
             if ids.is_empty() {

@@ -261,7 +261,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   );
 
   const toggleExtension = useCallback((ext: InstanceExtensionItem) => {
-    if (ext.type === 'system' || ext.locked || !ext.enabled) return;
+    if (ext.type === 'system' || ext.locked) return;
     setExtDraft((prev) => {
       const next = new Set(prev);
       if (next.has(ext.id)) next.delete(ext.id);
@@ -618,7 +618,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
           onToggle={toggleExtension}
           onReload={() => void loadExtensions()}
           onSave={() => void saveExtensionIds(extDraftIds, '实例扩展选择已保存（下次启动/重启生效）')}
-          onReset={() => void saveExtensionIds(null, '已恢复跟随全局启用（下次启动/重启生效）')}
+          onReset={() => void saveExtensionIds(null, '已恢复跟随默认启用（下次启动/重启生效）')}
           onClearUser={() => setExtDraft(new Set())}
         />
       )}
@@ -1301,20 +1301,20 @@ function ExtensionsTab({
     <section className="gcard space-y-3 p-5">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-sm font-medium text-ink">实例级扩展</h2>
-        {view && <span className="badge">{view.configured ? '已按实例配置' : '跟随全局启用（默认）'}</span>}
+        {view && <span className="badge">{view.configured ? '已按实例配置' : '跟随默认启用（默认）'}</span>}
         {ins.status === 'running' && <span className="badge warn">运行中实例：需重启后生效</span>}
         <div className="ml-auto flex gap-1.5">
           <button className={btnGhostSm} disabled={loading} onClick={onReload}>
             {loading ? '读取中…' : '刷新'}
           </button>
           <button className={btnGhostSm} disabled={saving || !view?.configured} onClick={onReset}>
-            恢复跟随全局
+            恢复跟随默认启用
           </button>
         </div>
       </div>
 
       <p className="text-[11px] leading-4 text-ink-3">
-        当前配置仅在下次启动 / 重启实例后生效；系统扩展始终加载，不可取消勾选。
+        当前配置仅在下次启动 / 重启实例后生效；系统扩展始终加载，不可取消勾选；用户扩展以本页选择为准（列入即生效，不受库默认启用影响）。
       </p>
 
       {error && <p className="text-xs text-coral">{error}</p>}
@@ -1330,14 +1330,14 @@ function ExtensionsTab({
           <ul className="divide-y divide-hairline-soft rounded-2xl bg-surface-inset">
             {view.extensions.map((ext) => {
               const system = ext.type === 'system' || ext.locked;
-              const checked = system ? true : ext.type === 'user' && ext.enabled && draft.has(ext.id);
+              const checked = system ? true : ext.type === 'user' && draft.has(ext.id);
               return (
                 <li key={ext.id} className="flex items-center gap-2.5 px-3 py-2">
                   <input
                     type="checkbox"
                     className="size-4 shrink-0 accent-brand"
                     checked={checked}
-                    disabled={system || ext.type !== 'user' || !ext.enabled || saving}
+                    disabled={system || ext.type !== 'user' || saving}
                     onChange={() => onToggle(ext)}
                     aria-label={`选择扩展 ${ext.name}`}
                   />
@@ -1351,7 +1351,7 @@ function ExtensionsTab({
                     </div>
                     {system && <p className="mt-0.5 text-[10.5px] text-ink-3">系统扩展始终加载</p>}
                     {!system && !ext.enabled && (
-                      <p className="mt-0.5 text-[10.5px] text-ink-3">全局已禁用（在 Extensions 页启用后可勾选）</p>
+                      <p className="mt-0.5 text-[10.5px] text-ink-3">库默认禁用（实例显式选择仍生效）</p>
                     )}
                   </div>
                 </li>
@@ -1362,7 +1362,7 @@ function ExtensionsTab({
           <div className="flex flex-wrap items-center gap-2">
             <button
               className={btnGhostSm}
-              disabled={saving || !view.extensions.some((e) => e.type === 'user' && e.enabled)}
+              disabled={saving || !view.extensions.some((e) => e.type === 'user')}
               onClick={onClearUser}
             >
               全不选用户扩展
