@@ -10,6 +10,7 @@ on:
       # 内部交接文档已被 srcExclude 排除出站点，改动它不应触发部署
       - '!docs/v0.8.0-system-chrome-handoff.md'
       - 'scripts/sync-docs.mjs'
+      - 'scripts/check-open-source.mjs'
       - '.github/workflows/docs.yml'
       - 'package.json'
       - 'pnpm-lock.yaml'
@@ -39,6 +40,9 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # 发布前两道开源 denylist：先扫入库内容，再由 docs:build 内的 sync-docs 扫同步进
+      # docs/reference/ 的生成物（根目录手册里的真实路径会原样上线，必须在构建前拦下）
+      - run: pnpm check:open-source
       - run: pnpm docs:build # 含根目录手册同步进 docs/reference/
       - uses: actions/upload-pages-artifact@v3
         with:
