@@ -45,7 +45,8 @@ pub struct LoadResult {
     pub error: Option<String>,
 }
 
-/// 单个 chrome 扩展 id 的卸载结果：`error` 为空 = 成功
+/// 单个 chrome 扩展 id 的卸载结果：`error` 为空 = 成功（含扩展本就不存在——
+/// Chrome 不跨进程持久化 unpacked 扩展，重启后对旧 id 卸载必然未找到，视为成功移除）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UninstallResult {
     pub chrome_id: String,
@@ -115,7 +116,9 @@ pub async fn uninstall(port: u16, chrome_ids: &[String]) -> Result<UninstallOutc
             )
             .await?;
         match classify_uninstall_response(&raw) {
-            UninstallFrame::Ok => results.push(UninstallResult {
+            // 扩展已不存在（如跨进程重启后旧 id 本就不在新 Chrome 中）：无需卸载，
+            // 按成功移除处理，不产生 failed/warn Activity
+            UninstallFrame::Ok | UninstallFrame::Absent => results.push(UninstallResult {
                 chrome_id: chrome_id.clone(),
                 error: None,
             }),
@@ -165,12 +168,17 @@ pub fn classify_load_response(target: &LoadTarget, raw: &str) -> LoadResult {
 
 enum UninstallFrame {
     Ok,
+    /// 扩展本就不存在/未安装（无需卸载，视为成功移除）
+    Absent,
     Unsupported(String),
     Failed(String),
 }
 
 /// 原始响应帧 → 卸载单条判定（纯函数）。无 error 且有 result → 成功；
-/// 错误码 -32601 或 message 表达「方法不支持」→ Unsupported；其余 error → Failed。
+/// 错误码 -32601 或 message 表达「方法不支持」→ Unsupported；
+/// 错误表达「扩展不存在/未安装」→ Absent（Chrome 不跨进程持久化 unpacked 扩展，
+/// 重启后对新进程卸载上一轮 chrome id 会返 `-32000 ... could not find extension`，
+/// 此时扩展功能上已不存在，不得记成卸载失败）；其余 error → Failed。
 fn classify_uninstall_response(raw: &str) -> UninstallFrame {
     let Ok(frame) = serde_json::from_str::<Value>(raw) else {
         return UninstallFrame::Failed("uninstall 响应不是合法 JSON".to_string());
@@ -179,6 +187,7 @@ fn classify_uninstall_response(raw: &str) -> UninstallFrame {
         let code = err.get("code").and_then(|c| c.as_i64());
         let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("");
         let lower = message.to_ascii_lowercase();
+        // 先判「方法不支持」：'-32601 method not found' 也含 not found，不能误归 Absent
         let unsupported = code == Some(-32601)
             || lower.contains("method not found")
             || lower.contains("wasn't found")
@@ -191,8 +200,15 @@ fn classify_uninstall_response(raw: &str) -> UninstallFrame {
         )
         .trim()
         .to_string();
-        return if unsupported {
-            UninstallFrame::Unsupported(text)
+        if unsupported {
+            return UninstallFrame::Unsupported(text);
+        }
+        let absent = lower.contains("could not find extension")
+            || lower.contains("not found")
+            || lower.contains("not installed")
+            || lower.contains("no such extension");
+        return if absent {
+            UninstallFrame::Absent
         } else {
             UninstallFrame::Failed(text)
         };
@@ -270,7 +286,24 @@ mod tests {
             r#"{"id":1,"error":{"code":-32601,"message":"'Extensions.uninstall' wasn't found"}}"#,
         ) {
             UninstallFrame::Unsupported(msg) => assert!(msg.contains("-32601")),
-            _ => panic!("-32601 应判方法不支持"),
+            _ => panic!("-32601 应判方法不支持（不得因 message 含 not found 误归 Absent）"),
+        }
+        // 扩展已不存在/未安装 → Absent（视为成功移除，不告警）；大小写不敏感、多措辞
+        for msg in [
+            "Uninstall failed. Reason: could not find extension.",
+            "Extension NOT FOUND",
+            "Extension is not installed",
+            "No such extension",
+        ] {
+            let frame = serde_json::json!({
+                "id": 1,
+                "error": { "code": -32000, "message": msg }
+            })
+            .to_string();
+            assert!(
+                matches!(classify_uninstall_response(&frame), UninstallFrame::Absent),
+                "{msg} 应判 Absent"
+            );
         }
         assert!(matches!(
             classify_uninstall_response("not json"),
@@ -315,6 +348,9 @@ mod tests {
                         }}),
                         "bad" => json!({ "id": id, "error": {
                             "code": -32000, "message": "Failed to uninstall extension",
+                        }}),
+                        "absent" => json!({ "id": id, "error": {
+                            "code": -32000, "message": "Uninstall failed. Reason: could not find extension.",
                         }}),
                         _ => json!({ "id": id, "result": {} }),
                     }
@@ -391,24 +427,30 @@ mod tests {
     #[tokio::test]
     async fn uninstall_continues_past_single_failure() {
         let (port, log) = spawn_mock_cdp().await;
-        let ids = vec!["id1".to_string(), "bad".to_string(), "id2".to_string()];
+        let ids = vec![
+            "id1".to_string(),
+            "bad".to_string(),
+            "absent".to_string(),
+            "id2".to_string(),
+        ];
         let outcome = uninstall(port, &ids).await.unwrap();
         let UninstallOutcome::Completed(results) = outcome else {
             panic!("应支持 Extensions.uninstall");
         };
-        assert_eq!(results.len(), 3);
+        assert_eq!(results.len(), 4);
         assert_eq!(results[0].error, None);
         assert!(results[1].error.as_deref().unwrap().contains("Failed to uninstall"));
-        assert_eq!(results[2].error, None, "单条失败不影响后续条");
+        assert_eq!(results[2].error, None, "扩展不存在视为成功移除（不记 failed）");
+        assert_eq!(results[3].error, None, "单条失败不影响后续条");
 
         let cmds = log.lock().unwrap().clone();
         let cmds: Vec<&Value> = cmds
             .iter()
             .filter(|c| c["method"] == "Extensions.uninstall")
             .collect();
-        assert_eq!(cmds.len(), 3, "每条都发");
+        assert_eq!(cmds.len(), 4, "每条都发");
         assert_eq!(cmds[0]["params"]["id"], "id1");
-        assert_eq!(cmds[2]["params"]["id"], "id2");
+        assert_eq!(cmds[3]["params"]["id"], "id2");
         assert!(cmds.iter().all(|c| c.get("sessionId").is_none()), "browser 级不带 session");
     }
 

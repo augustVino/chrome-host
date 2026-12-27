@@ -2483,6 +2483,29 @@ mod tests {
         );
     }
 
+    /// 启动顺序守卫：扩展同步（卸载 + loadUnpacked + 映射写回）必须先于启动页
+    /// 与 Running 置位——API 返回 running 时本轮扩展已就位，此后页面 reload 可命中。
+    /// （老 profile 的已恢复标签由 Chrome 在 spawn 阶段自行创建并加载，早于 CDP 扩展同步，
+    /// 首屏 content script 可能未注入，需 reload；此处锁定扩展同步顺序不被后续改动挪后）
+    #[test]
+    fn extensions_sync_precedes_start_page_and_running_mark() {
+        let src = include_str!("instance_service.rs");
+        let s = src.find("async fn launch_and_wait(").unwrap();
+        let e = src[s..].find("pub async fn get(").unwrap() + s;
+        let body = &src[s..e];
+        let sync = body
+            .find("reconcile_runtime_extensions(cdp_port")
+            .expect("扩展同步调用");
+        let start_page = body
+            .find("open_start_page(cdp_port")
+            .expect("启动页打开");
+        let running = body
+            .find("status: Some(InstanceStatus::Running)")
+            .expect("Running 置位");
+        assert!(sync < start_page, "扩展同步必须先于启动页打开");
+        assert!(sync < running, "扩展同步必须先于 Running 置位");
+    }
+
     /// 启动参数守卫：只要本轮有扩展要加载，或上一轮有已装映射需要差集卸载
     /// （含 resolved 为空的选择置空/全禁用场景），都必须追加扩展调试开关；
     /// 且 launch_and_wait 中必须在组装 extra_args 前读取上一轮映射。
@@ -2804,6 +2827,11 @@ mod tests {
                             serde_json::json!({ "id": id, "error": {
                                 "code": -32000, "message": "Failed to uninstall extension"
                             }})
+                        } else if chrome_id.starts_with("absent") {
+                            serde_json::json!({ "id": id, "error": {
+                                "code": -32000,
+                                "message": "Uninstall failed. Reason: could not find extension."
+                            }})
                         } else {
                             serde_json::json!({ "id": id, "result": {} })
                         }
@@ -2937,6 +2965,19 @@ mod tests {
             reconcile_runtime_extensions(dead_port, &previous, &[rt_ext("ext_new", "new")]).await;
         assert!(sync.uninstall_connection_error.is_some());
         assert!(sync.load_connection_error.is_some());
+        assert!(sync.installed.is_empty());
+    }
+
+    /// Chrome 重启后 unpacked 扩展不持久化：对新进程卸载上一轮 chrome id 返回
+    /// could not find extension → 视为成功移除，不进入 uninstall_failed / Unsupported。
+    #[tokio::test]
+    async fn reconcile_absent_extension_is_treated_as_removed() {
+        let (port, _log) = spawn_ext_mock_cdp().await;
+        let previous = BTreeMap::from([("ext_gone".to_string(), "absent-1".to_string())]);
+        let sync = reconcile_runtime_extensions(port, &previous, &[]).await;
+        assert_eq!(sync.uninstalled, vec!["absent-1"]);
+        assert!(sync.uninstall_failed.is_empty(), "不存在不得记为卸载失败");
+        assert!(sync.uninstall_unsupported.is_none());
         assert!(sync.installed.is_empty());
     }
 
