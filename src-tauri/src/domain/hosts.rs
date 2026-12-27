@@ -10,7 +10,8 @@
 
 use std::collections::BTreeMap;
 
-const SYSTEM_HOSTNAMES: [&str; 4] = ["localhost", "broadcasthost", "ip6-localhost", "ip6-loopback"];
+pub(crate) const SYSTEM_HOSTNAMES: [&str; 4] =
+    ["localhost", "broadcasthost", "ip6-localhost", "ip6-loopback"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRules(BTreeMap<String, String>);
@@ -32,7 +33,7 @@ impl HostRules {
 
     /// 解析 hosts 格式文本（本地与远程同构）
     pub fn parse(text: &str) -> Self {
-        let mut map = BTreeMap::new();
+        let mut rules = HostRules::default();
         for raw_line in text.lines() {
             // 行内注释：# 之后全部剔除
             let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -44,19 +45,33 @@ impl HostRules {
                 continue;
             }
             let ip = parts[0];
-            if !is_valid_ip(ip) || is_system_ip(ip) {
-                continue;
-            }
             for host in &parts[1..] {
-                // 写入侧与查询侧（lookup）同款归一化：/etc/hosts 里 `host.` 这种
-                // 绝对名写法合法，不归一化会导致 lookup 永远查不到
-                let host = normalize_host(host);
-                if !host.is_empty() && !SYSTEM_HOSTNAMES.contains(&host.as_str()) {
-                    map.insert(host, ip.to_string()); // 同名后者覆盖
-                }
+                rules.insert_validated(ip, host);
             }
         }
-        HostRules(map)
+        rules
+    }
+
+    /// 单条入表：IP 校验 + 系统/回环剔除 + 主机名归一化 + 系统主机名剔除。
+    /// hosts 文本与 JSON 包装（`domain::hosts_source`）共用此唯一入口——两条路径不得
+    /// 各自实现校验，否则任一处遗漏都会让回环/系统条目绕过过滤（注入劫持风险）
+    pub(crate) fn insert_validated(&mut self, raw_ip: &str, raw_host: &str) {
+        let ip = raw_ip.trim();
+        if !is_valid_ip(ip) || is_system_ip(ip) {
+            return;
+        }
+        // 写入侧与查询侧（lookup）同款归一化：/etc/hosts 里 `host.` 这种
+        // 绝对名写法合法，不归一化会导致 lookup 永远查不到
+        let host = normalize_host(raw_host);
+        if host.is_empty() || SYSTEM_HOSTNAMES.contains(&host.as_str()) {
+            return;
+        }
+        self.0.insert(host, ip.to_string()); // 同名后者覆盖
+    }
+
+    /// 已校验规则并入本表（同键覆盖）。JSON 包装里的 hosts 文本段用
+    pub(crate) fn merge_from(&mut self, other: HostRules) {
+        self.0.extend(other.0);
     }
 
     /// 合并：local 打底，remote 同名覆盖（远程为准）
@@ -102,7 +117,7 @@ impl HostRules {
 
 /// host 归一化：去首尾空白、去 IPv6 字面量方括号、去绝对名尾点、转小写。
 /// ASCII 小写即可：DNS 名字里非 ASCII 只可能是 punycode 后的 ASCII。
-fn normalize_host(host: &str) -> String {
+pub(crate) fn normalize_host(host: &str) -> String {
     let host = host.trim();
     let host = host.strip_prefix('[').unwrap_or(host);
     let host = host.strip_suffix(']').unwrap_or(host);
@@ -121,7 +136,7 @@ pub fn is_valid_ip(value: &str) -> bool {
 /// 按解析后的地址判定而非字符串前缀：`::ffff:127.0.0.1`（IPv4-mapped IPv6 回环）、`::`（unspecified）
 /// 此前都能绕过 `127.` / `::1` 前缀匹配入表。私网段（10./192.168./fc00::/7 等）继续放行——
 /// 内网映射正是 hosts 注入的用途；multicast 不扩大语义
-fn is_system_ip(ip: &str) -> bool {
+pub(crate) fn is_system_ip(ip: &str) -> bool {
     if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
         return v4.is_loopback() || v4.is_unspecified() || v4.is_broadcast() || v4.is_link_local();
     }
