@@ -342,6 +342,11 @@ fn routes(state: ApiState) -> Router {
             get(crate::api::instances::cdp),
         )
         .route(
+            "/api/v1/instances/{id}/extensions",
+            get(crate::api::instances::extensions)
+                .patch(crate::api::instances::patch_extensions),
+        )
+        .route(
             "/api/v1/instances/{id}/console",
             get(crate::api::instances::console),
         )

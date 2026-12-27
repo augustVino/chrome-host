@@ -23,6 +23,38 @@ pub struct CreateInstanceBody {
     pub name: Option<String>,
 }
 
+/// PATCH /api/v1/instances/{id}/extensions body 解析（纯函数，单测覆盖）：
+/// 必须为 JSON 对象且含 `extensionIds` 字段——缺失 → 400 INVALID_REQUEST；
+/// `null` → `Ok(None)`（重置为未配置）；字符串数组（含 `[]`）→ `Ok(Some(vec))`；
+/// 非数组/非字符串元素 → 400。手写 bytes 解析避免 axum Json 提取器的
+/// 非统一错误体（与 optional_json_body 同纪律）。
+pub fn parse_extensions_patch_body(body: &[u8]) -> Result<Option<Vec<String>>, AppError> {
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| AppError::invalid_request(format!("请求 body 不是合法 JSON: {e}")))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| AppError::invalid_request("请求 body 必须是 JSON 对象"))?;
+    let field = obj.get("extensionIds").ok_or_else(|| {
+        AppError::invalid_request("缺少 extensionIds 字段（字符串数组或 null）")
+    })?;
+    match field {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    AppError::invalid_request(format!("extensionIds[{i}] 必须是字符串"))
+                })?;
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+        _ => Err(AppError::invalid_request(
+            "extensionIds 必须是字符串数组或 null",
+        )),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct NavigateBody {
     #[serde(rename = "tabId")]
@@ -145,6 +177,34 @@ pub async fn focus(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let ins = state.instance_service.focus(&id).await?;
     Ok(Json(json!(ins)))
+}
+
+/// GET /api/v1/instances/{id}/extensions：实例级扩展选择视图
+pub async fn extensions(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(Json(json!(
+        state.instance_service.instance_extensions(&id).await?
+    )))
+}
+
+/// PATCH /api/v1/instances/{id}/extensions：设置/重置实例级扩展选择。
+/// body `{"extensionIds": [...] | null}`；缺失字段 → 400 INVALID_REQUEST；
+/// 未知扩展 id → 400 INVALID_REQUEST；实例不存在 → 404 INSTANCE_NOT_FOUND。
+/// 运行中实例不即时生效（下一次 start/restart 生效）。
+pub async fn patch_extensions(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let selection = parse_extensions_patch_body(&body)?;
+    Ok(Json(json!(
+        state
+            .instance_service
+            .set_instance_extensions(&id, selection)
+            .await?
+    )))
 }
 
 /// GET /api/v1/instances/{id}/cdp
@@ -342,4 +402,46 @@ pub async fn create_cdp_session(
     state.instance_service.require_cdp_port(&id).await?;
     let view = state.sessions.create(&id);
     Ok((StatusCode::CREATED, Json(json!(view))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_extensions_patch_body;
+
+    #[test]
+    fn patch_body_missing_field_is_400_invalid_request() {
+        let err = parse_extensions_patch_body(b"{}").unwrap_err();
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "INVALID_REQUEST");
+
+        let err = parse_extensions_patch_body(b"").unwrap_err();
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "INVALID_REQUEST");
+
+        let err = parse_extensions_patch_body(b"{\"extensionIds\":\"ext_a\"}").unwrap_err();
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "INVALID_REQUEST");
+
+        let err = parse_extensions_patch_body(b"{\"extensionIds\":[1]}").unwrap_err();
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "INVALID_REQUEST");
+    }
+
+    #[test]
+    fn patch_body_null_empty_and_subset() {
+        assert_eq!(
+            parse_extensions_patch_body(b"{\"extensionIds\":null}").unwrap(),
+            None,
+            "null = 重置未配置（全部 enabled 用户扩展）"
+        );
+        assert_eq!(
+            parse_extensions_patch_body(b"{\"extensionIds\":[]}").unwrap(),
+            Some(vec![]),
+            "[] = 明确不装任何用户扩展"
+        );
+        assert_eq!(
+            parse_extensions_patch_body(b"{\"extensionIds\":[\"ext_a\",\"ext_b\"]}").unwrap(),
+            Some(vec!["ext_a".to_string(), "ext_b".to_string()])
+        );
+    }
 }

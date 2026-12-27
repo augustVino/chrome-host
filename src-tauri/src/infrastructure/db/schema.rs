@@ -54,7 +54,9 @@ CREATE TABLE IF NOT EXISTS instances (
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL,
     name             TEXT,
-    proxy_port       INTEGER
+    proxy_port       INTEGER,
+    extension_ids    TEXT,
+    installed_chrome_ids TEXT
 );
 
 -- 注意：instances 的同环境 name 唯一索引（partial，NULL 不参与）不在本 batch 内
@@ -119,6 +121,7 @@ pub fn init_schema(pool: &DbPool) -> Result<(), AppError> {
     ensure_environments_hosts_source(&conn)?;
     ensure_instances_name(&conn)?;
     ensure_instances_proxy_port(&conn)?;
+    ensure_instances_extension_columns(&conn)?;
     ensure_extensions_source_path_unique(&conn);
     Ok(())
 }
@@ -253,6 +256,38 @@ fn ensure_instances_proxy_port(
     if exists == 0 {
         conn.execute("ALTER TABLE instances ADD COLUMN proxy_port INTEGER", [])?;
         tracing::info!("[schema] 已为 instances 增加 proxy_port 列（可空，实例本地代理端口）");
+    }
+    Ok(())
+}
+
+/// 迁移：为旧库的 instances 补实例级扩展选择列。
+/// - `extension_ids`：JSON 数组字符串；NULL = 未配置（沿用全部 enabled 用户扩展），
+///   `[]` = 明确不装任何用户扩展，`["ext_..."]` = 子集
+/// - `installed_chrome_ids`：JSON 对象 `{registry_id: chrome_id}`，记录上一轮实际
+///   装入 Chrome 的映射，供下一轮按差集调用 `Extensions.uninstall`
+/// 与 ensure_instances_proxy_port 同款 pragma 检查 + 幂等；逐列独立检查，
+/// 列固定追加在末尾（proxy_port 之后），保证新旧库列序一致。
+fn ensure_instances_extension_columns(
+    conn: &PooledConnection<SqliteConnectionManager>,
+) -> Result<(), AppError> {
+    let column_exists = |name: &str| -> Result<bool, AppError> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('instances') WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(n > 0)
+    };
+    if !column_exists("extension_ids")? {
+        conn.execute("ALTER TABLE instances ADD COLUMN extension_ids TEXT", [])?;
+        tracing::info!("[schema] 已为 instances 增加 extension_ids 列（实例级扩展选择，NULL=未配置）");
+    }
+    if !column_exists("installed_chrome_ids")? {
+        conn.execute(
+            "ALTER TABLE instances ADD COLUMN installed_chrome_ids TEXT",
+            [],
+        )?;
+        tracing::info!("[schema] 已为 instances 增加 installed_chrome_ids 列（上一轮加载映射）");
     }
     Ok(())
 }
@@ -655,7 +690,11 @@ mod tests {
         let conn = pool.get().unwrap();
         let cols = column_names(&conn, "instances");
         assert!(cols.contains(&"proxy_port".to_string()), "旧库自动补 proxy_port 列: {cols:?}");
-        assert_eq!(cols.last().unwrap(), "proxy_port", "列固定加在末尾: {cols:?}");
+        assert_eq!(
+            &cols[cols.len() - 3..],
+            ["proxy_port", "extension_ids", "installed_chrome_ids"],
+            "列固定按序加在末尾（proxy_port → extension_ids → installed_chrome_ids）: {cols:?}"
+        );
         let (status, name, cdp, proxy): (String, Option<String>, Option<i64>, Option<i64>) = conn
             .query_row(
                 "SELECT status, name, cdp_port, proxy_port FROM instances WHERE id = 'ins_old'",

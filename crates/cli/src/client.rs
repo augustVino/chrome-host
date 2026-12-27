@@ -27,8 +27,8 @@ use crate::error::CliError;
 use crate::model::{
     AppEvent, AppSettingsView, CdpEndpoint, CdpSessionView, CdpTarget, EnvStatus,
     Environment, EnvironmentSummary, Extension, HealthReport, HostsRefreshResult, Instance,
-    InstanceStatusView, InstanceView, KernelStatus, LoginProfileRow, LoginProfileView,
-    SessionCaptureResult, SessionStatus,
+    InstanceExtensionsView, InstanceStatusView, InstanceView, KernelStatus, LoginProfileRow,
+    LoginProfileView, SessionCaptureResult, SessionStatus,
 };
 
 /// `env_create` 的 hosts 相关入参（与 clap flag 一一对应；收成结构体避免 7 参数长表，
@@ -903,6 +903,33 @@ impl AgentClient {
             Method::POST,
             &format!("/api/v1/instances/{id}/focus"),
             None,
+            false,
+        ))
+    }
+
+    /// GET /api/v1/instances/{id}/extensions —— 实例级扩展选择视图
+    /// （configured/extensionIds + 每项 selected/locked）。
+    pub fn instance_extensions(&self, id: &str) -> Result<InstanceExtensionsView, CliError> {
+        Self::decode(self.send(
+            Method::GET,
+            &format!("/api/v1/instances/{id}/extensions"),
+            None,
+            false,
+        ))
+    }
+
+    /// PATCH /api/v1/instances/{id}/extensions —— body `{extensionIds: [...] | null}`。
+    /// None = 重置为未配置（全部 enabled 用户扩展）；Some([]) = 明确不装任何用户扩展。
+    pub fn instance_set_extensions(
+        &self,
+        id: &str,
+        extension_ids: Option<&[String]>,
+    ) -> Result<InstanceExtensionsView, CliError> {
+        let body = serde_json::json!({ "extensionIds": extension_ids });
+        Self::decode(self.send(
+            Method::PATCH,
+            &format!("/api/v1/instances/{id}/extensions"),
+            Some(body),
             false,
         ))
     }

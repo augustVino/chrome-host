@@ -403,6 +403,42 @@ pub struct InstanceStatusView {
     pub browser_version: Option<String>,
 }
 
+/// 来源：src-tauri/src/application/instance_service.rs `InstanceExtensionItem`
+/// （GET/PATCH /api/v1/instances/{id}/extensions 响应 extensions[] 元素）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceExtensionItem {
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub manifest_version: Option<i64>,
+    /// 线上字段名是 `"type"`（服务端显式 rename），非 extensionType
+    #[serde(rename = "type")]
+    pub extension_type: ExtensionType,
+    pub enabled: bool,
+    pub status: ExtensionStatus,
+    pub configurable: bool,
+    #[serde(default)]
+    pub config_docs_url: Option<Vec<String>>,
+    /// 下一次启动是否生效（system 恒 true；user = enabled 且被选中/未配置全量）
+    pub selected: bool,
+    /// system 扩展锁定：不可禁停/移除，始终加载
+    pub locked: bool,
+}
+
+/// 来源：src-tauri/src/application/instance_service.rs `InstanceExtensionsView`
+/// （GET/PATCH /api/v1/instances/{id}/extensions）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceExtensionsView {
+    pub instance_id: String,
+    /// false（extensionIds=null）= 未按实例配置，沿用全部 enabled 用户扩展；
+    /// true 且 extensionIds=[] = 明确不装任何用户扩展
+    pub configured: bool,
+    pub extension_ids: Option<Vec<String>>,
+    pub extensions: Vec<InstanceExtensionItem>,
+}
+
 // ===== Session 身份层（实例即登录源）=====
 
 /// GET /api/v1/environments/{id}/session 响应。
