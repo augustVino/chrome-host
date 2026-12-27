@@ -406,7 +406,7 @@ function PopEnv({ g, instances, loaded, busy, onRelease, onNew, onDelete, act }:
   );
 
   return (
-    <div ref={el} className={`pop-env g${envGradient(env.id)} ${running > 0 ? 'live' : ''}`}>
+    <div ref={el} className={`pop-env g${envGradient(env.id, env.color)} ${running > 0 ? 'live' : ''}`}>
       <i className="bar" />
       <div className="flex items-center gap-2">
         <b className="min-w-0 flex-1 truncate text-[13px] font-bold">{env.name}</b>

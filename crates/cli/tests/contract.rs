@@ -65,6 +65,7 @@ fn canned_env() -> serde_json::Value {
         "icon": null,
         "startupArgs": "--lang=zh-CN",
         "keepAlive": false,
+        "color": null,
         "createdAt": 1,
         "updatedAt": 2
     })
@@ -296,6 +297,7 @@ fn fixture_router() -> Router {
                     let ok = v.get("hostsSourceType").is_some()
                         && v.get("hostsSourceUrl").is_some()
                         && v.get("hostsLocalText").is_some()
+                        && v.get("color").is_some()
                         && v.get("name").and_then(|n| n.as_str()).is_some();
                     if ok {
                         axum::response::IntoResponse::into_response((
@@ -1306,6 +1308,7 @@ fn env_crud_and_stop_all_contract() {
             text: None,
             icon: None,
             session_capture: Some("first-login"),
+            color: Some("g1"),
         })
         .expect("env_create 应成功");
     // fixture 是 canned 契约（不回显 body）：断言点在 DTO 的 Some/null 双向解码，
@@ -1320,6 +1323,7 @@ fn env_crud_and_stop_all_contract() {
     );
     assert_eq!(env.startup_args.as_deref(), Some("--lang=zh-CN"));
     assert!(env.icon.is_none(), "null 应解码为 None");
+    assert!(env.color.is_none(), "null color 应解码为 None（自动派生）");
 
     // create body 形状锁：三 hosts 字段恒发（None → null 不是缺键），fixture 对缺键返回 400
     client
@@ -1330,6 +1334,7 @@ fn env_crud_and_stop_all_contract() {
             text: None,
             icon: None,
             session_capture: None,
+            color: None,
         })
         .expect("三 hosts 字段恒发为 null，fixture 应放行");
 

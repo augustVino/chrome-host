@@ -145,6 +145,10 @@ struct CreateEnvironmentArgs {
         description = "remote 源：返回 hosts 文本或 JSON 包装（同 local 支持的形态）的 http(s) URL，响应体 ≤ 2 MiB。创建时拉一次仅校验（失败 → 500 HOSTS_FETCH_FAILED；坏 JSON / 不支持结构 → 400 HOSTS_SOURCE_INVALID）；实例启动时现拉"
     )]
     hosts_source_url: Option<String>,
+    #[schemars(
+        description = "可选环境身份色：g1 / g2 / g3 / g4 / g5 / g6 / g7 / g8；省略或 null = 自动按环境 id 哈希派生。其它值（含空串）→ 400 INVALID_REQUEST"
+    )]
+    color: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1016,6 +1020,7 @@ impl ChromeHostMcp {
             hosts_source_url: a.hosts_source_url,
             icon: None,
             session_capture: None,
+            color: a.color,
         };
         run(|| self.state.env_service.create(input)).await
     }

@@ -16,6 +16,8 @@ export interface Environment {
   keepAlive: boolean;
   /** 登录态回写策略（off / first-login / always） */
   sessionCapture: SessionCapture;
+  /** 环境身份色覆盖（g1..g8）；null = 自动按 id 哈希派生 */
+  color: string | null;
   createdAt: number;
   updatedAt: number;
 }
