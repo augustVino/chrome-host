@@ -1,13 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { listen } from '@tauri-apps/api/event';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, errorText, RequestError } from '../api/client';
 import { copyText } from '../lib/clipboard';
-import { confirm } from '../components/confirm';
 import { confirmDeleteEnv, deleteEnv } from '../lib/deleteEnv';
-import type { AppEvent, Environment, Instance, LoginProfileView } from '../api/types';
+import type { AppEvent, Environment, Instance } from '../api/types';
 import { useStore } from '../store';
 import { EmptyState, StatusDot, btnGhostSm, btnPrimary, btnQuietDanger, inputCls } from '../components/ui';
+import { InstanceEvidence } from '../components/InstanceEvidence';
+import {
+  LoginResetButton,
+  LoginStateSummary,
+  SessionPolicyControl,
+  SessionRestoreControl,
+  loginProfileStatus,
+  useEnvLoginState,
+} from '../components/LoginState';
 import { envGradient, envInitial } from '../lib/envColor';
 import { Flip, useGSAP } from '../motion/gsap';
 import { qMode } from '../motion/quality';
@@ -27,8 +34,6 @@ function displayName(list: Instance[], id: string): string {
   const idx = list.findIndex((i) => i.id === id);
   return `Chrome #${idx + 1}`;
 }
-
-const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString();
 
 /** Hosts Mapping 卡片（按源类型分流）：
  *  - local：文本可编辑 + 保存 → PATCH（服务端对终值解析校验，全无效 → HOSTS_EMPTY）；
@@ -140,105 +145,6 @@ function HostsMappingCard({ env, hostsCount, onSaved }: { env: Environment; host
   );
 }
 
-/** 实例诊断抽屉（M7-C⑤）：console 错误 + 失败请求 + 当前页截图，
- * 数据源为三个现成常驻诊断端点，零新后端。打开时拉取一次，刷新按钮重拉
- * （环形缓冲是服务端实时态，不自动轮询——人看到问题去实例里操作才是主路径）。 */
-function DiagnosticsPanel({ insId, onClose }: { insId: string; onClose: () => void }) {
-  const [loading, setLoading] = useState(true);
-  const [errors, setErrors] = useState<{ ts: number; text: string; source: string }[]>([]);
-  const [failed, setFailed] = useState<{ ts: number; method: string; url: string; status: number | null; error: string | null }[]>([]);
-  const [shot, setShot] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setErr(null);
-    try {
-      // 截图失败（无 http 页/连接未就绪）不拖垮面板：静默置空
-      const [c, n, s] = await Promise.all([
-        api.getInstanceConsole(insId, 'error', 50),
-        api.getInstanceNetwork(insId, true, 50),
-        api.getInstanceScreenshot(insId).catch((): null => null),
-      ]);
-      setErrors(c.entries ?? []);
-      setFailed(n.entries ?? []);
-      setShot(s?.data ?? null);
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setLoading(false);
-    }
-  }, [insId]);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  return (
-    <div className="mt-2 w-full rounded-2xl bg-surface-inset p-3">
-      <div className="mb-2 flex items-center gap-2">
-        <span className="text-xs font-medium text-ink">诊断</span>
-        <span className="text-[11px] text-ink-3">console 错误 / 失败请求 / 当前页截图（进程内态，实例重启即清）</span>
-        <div className="ml-auto flex gap-1.5">
-          <button className={btnGhostSm} disabled={loading} onClick={load}>
-            刷新
-          </button>
-          <button className={btnGhostSm} onClick={onClose}>
-            收起
-          </button>
-        </div>
-      </div>
-      {err && <p className="text-xs text-status-error">{err}</p>}
-      {loading && <p className="text-xs text-ink-3">读取中…</p>}
-      {!loading && !err && (
-        <div className="flex flex-wrap items-start gap-3">
-          {shot ? (
-            <img
-              src={`data:image/png;base64,${shot}`}
-              alt="实例当前页面截图"
-              className="w-64 shrink-0 rounded-xl ring-1 ring-hairline"
-            />
-          ) : (
-            <div className="flex w-64 shrink-0 items-center justify-center rounded-xl bg-surface-card px-2 py-8 text-center text-[11px] text-ink-3 ring-1 ring-hairline">
-              截图不可用（无 http 页或连接未就绪）
-            </div>
-          )}
-          <div className="min-w-0 flex-1 space-y-2">
-            <div>
-              <p className="text-[11px] font-medium text-ink-2">console 错误（最近 {errors.length} 条）</p>
-              {errors.length === 0 ? (
-                <p className="text-[11px] text-ink-3">无</p>
-              ) : (
-                <ul className="max-h-28 space-y-0.5 overflow-y-auto font-mono text-[11px] leading-4 text-ink-2">
-                  {errors.map((e, i) => (
-                    <li key={i} className="truncate" title={`${e.source}: ${e.text}`}>
-                      {fmtTime(e.ts)} [{e.source}] {e.text}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-            <div>
-              <p className="text-[11px] font-medium text-ink-2">失败请求（失败或 HTTP≥400，最近 {failed.length} 条）</p>
-              {failed.length === 0 ? (
-                <p className="text-[11px] text-ink-3">无</p>
-              ) : (
-                <ul className="max-h-28 space-y-0.5 overflow-y-auto font-mono text-[11px] leading-4 text-ink-2">
-                  {failed.map((f, i) => (
-                    <li key={i} className="truncate" title={f.url}>
-                      {fmtTime(f.ts)} {f.method} {f.status ?? `FAIL(${f.error ?? '?'})`} {f.url}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 export default function EnvironmentDetailPage() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
@@ -248,8 +154,9 @@ export default function EnvironmentDetailPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [diagId, setDiagId] = useState<string | null>(null);
-  const [profile, setProfile] = useState<LoginProfileView | null>(null);
-  const [profileBusy, setProfileBusy] = useState(false);
+  const { profile, session, refresh: refreshProfile } = useEnvLoginState(id);
+  const [captureIns, setCaptureIns] = useState('');
+  const [captureBusy, setCaptureBusy] = useState(false);
   const [activity, setActivity] = useState<AppEvent[]>([]);
   const root = useRef<HTMLDivElement>(null);
   // 卡片 → 详情共享元素（tile / 名称）：有 Flip 状态时标题跳过 SplitText 入场
@@ -263,14 +170,6 @@ export default function EnvironmentDetailPage() {
     { scope: root },
   );
 
-  const fetchProfile = useCallback(async () => {
-    try {
-      setProfile((await api.getLoginProfile(id)) as LoginProfileView);
-    } catch {
-      /* 环境不存在等场景静默，主列表已有提示 */
-    }
-  }, [id]);
-
   const fetchActivity = useCallback(async () => {
     try {
       setActivity((await api.getActivity(id)) as AppEvent[]);
@@ -282,26 +181,21 @@ export default function EnvironmentDetailPage() {
   useEffect(() => {
     fetchEnvs();
     fetchInstances(id);
-    fetchProfile();
     fetchActivity();
     fetchSettings();
-  }, [id, fetchEnvs, fetchInstances, fetchProfile, fetchActivity, fetchSettings]);
-
-  // 快照状态变更事件（浏览器退出/捕获完成）→ 即时刷新；轮询兜底
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    listen('login-profile-changed', () => fetchProfile()).then((fn) => (unlisten = fn));
-    const t = setInterval(fetchProfile, 3000);
-    return () => {
-      unlisten?.();
-      clearInterval(t);
-    };
-  }, [fetchProfile]);
+  }, [id, fetchEnvs, fetchInstances, fetchActivity, fetchSettings]);
 
   const refresh = useCallback(() => {
     fetchEnvs();
     fetchInstances(id);
   }, [id, fetchEnvs, fetchInstances]);
+
+  const refreshAfterLoginChange = useCallback(async () => {
+    await refreshProfile();
+    fetchEnvs();
+    fetchInstances(id);
+    fetchActivity();
+  }, [id, refreshProfile, fetchEnvs, fetchInstances, fetchActivity]);
 
   const hostsCount = useMemo(() => {
     const withRules = instances.find((i) => i.hostRules);
@@ -359,26 +253,29 @@ export default function EnvironmentDetailPage() {
     }
   };
 
-  /** Login Profile 重置（实例即登录源后，保存路径已自动化，仅剩重置入口） */
-  const profileAct = async () => {
-    if (
-      !(await confirm({
-        title: '重置登录态',
-        message: ['环境登录态将被清空（Cookie 保险库 + 文件快照）。', '已创建实例不受影响。确定重置？'],
-        confirmText: '重置',
-      }))
-    ) {
+  const stoppedInstances = useMemo(() => instances.filter((i) => i.status === 'stopped'), [instances]);
+  const stoppedSig = stoppedInstances.map((i) => i.id).join(',');
+
+  useEffect(() => {
+    if (!stoppedSig) {
+      setCaptureIns('');
       return;
     }
-    setProfileBusy(true);
+    const ids = stoppedSig.split(',');
+    setCaptureIns((prev) => (prev && ids.includes(prev) ? prev : ids[0]));
+  }, [stoppedSig]);
+
+  const captureFromInstance = async () => {
+    if (!captureIns) return;
+    setCaptureBusy(true);
     try {
-      await api.resetLoginProfile(id);
-      showToast('ok', '已重置');
+      await api.captureLoginProfile(id, captureIns);
+      showToast('ok', '已从实例固化登录态');
     } catch (e) {
       showToast('err', errorText(e));
     } finally {
-      setProfileBusy(false);
-      fetchProfile();
+      setCaptureBusy(false);
+      await refreshAfterLoginChange();
     }
   };
 
@@ -471,7 +368,13 @@ export default function EnvironmentDetailPage() {
                   </span>
                 )}
                 {diagId === ins.id && (
-                  <DiagnosticsPanel insId={ins.id} onClose={() => setDiagId(null)} />
+                  <div className="w-full">
+                    <InstanceEvidence
+                      insId={ins.id}
+                      running={ins.status === 'running'}
+                      onClose={() => setDiagId(null)}
+                    />
+                  </div>
                 )}
                 {settings?.developerMode && (
                   <div className="w-full font-mono text-[10px] leading-4 text-ink-3">
@@ -479,6 +382,12 @@ export default function EnvironmentDetailPage() {
                   </div>
                 )}
                 <div className="ml-auto flex items-center gap-1.5">
+                  <button
+                    className={btnGhostSm}
+                    onClick={() => navigate(`/instances/${ins.id}`)}
+                  >
+                    工作台
+                  </button>
                   {ins.status === 'running' && (
                     <button
                       className={btnGhostSm}
@@ -544,46 +453,83 @@ export default function EnvironmentDetailPage() {
         )}
       </div>
 
-      {/* Login Profile（实例即登录源：在实例里登录 → 关闭，登录态自动保存） */}
+      {/* 环境登录态（实例即登录源：在实例里登录 → 关闭，登录态自动保存） */}
       <div className="gcard rv mb-6 p-5">
-        <h2 className="text-sm font-medium text-ink">🔐 {profile?.name ?? 'Login Profile'}</h2>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-medium text-ink">环境登录态</h2>
+            <p className="mt-1 text-xs text-ink-3">在实例里登录 → 关闭实例 → 新实例自动免登录</p>
+          </div>
+          {profile && (
+            <span
+              className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10.5px] font-bold ${loginProfileStatus(profile).cls}`}
+            >
+              {loginProfileStatus(profile).label}
+            </span>
+          )}
+        </div>
         {profile ? (
-          <>
-            <div className="mt-1.5 space-y-1 text-xs text-ink-2">
-              <p>
-                {profile.snapshotVersion > 0 ? (
-                  <>
-                    已登录{' '}
-                    <span className="font-medium text-run-text">v{profile.snapshotVersion}</span>
-                    {' · '}
-                    {profile.lastCapturedAt ? new Date(profile.lastCapturedAt).toLocaleString() : '-'}
-                    {' · '}
-                    {profile.instancesUsing} 个实例使用
-                  </>
-                ) : (
-                  <>未登录：在任一实例中登录后关闭它，登录态自动保存</>
+          <div className="mt-3 space-y-4">
+            <LoginStateSummary profile={profile} session={session} />
+            {profile.snapshotVersion === 0 && (
+              <p className="text-xs text-ink-3">在任一实例中登录后关闭，之后新实例自动免登。</p>
+            )}
+            <SessionPolicyControl
+              envId={id}
+              value={env.sessionCapture}
+              onSaved={() => void refreshProfile()}
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  className="rounded-xl bg-surface-inset px-2.5 py-1.5 text-xs font-semibold outline-none ring-1 ring-hairline"
+                  value={captureIns}
+                  onChange={(e) => setCaptureIns(e.target.value)}
+                  disabled={stoppedInstances.length === 0 || captureBusy}
+                  title={stoppedInstances.length === 0 ? '先停止一个实例，再从它固化登录态' : undefined}
+                >
+                  {stoppedInstances.length === 0 ? (
+                    <option value="">无已停止实例</option>
+                  ) : (
+                    stoppedInstances.map((i) => {
+                      const idx = instances.findIndex((x) => x.id === i.id);
+                      return (
+                        <option key={i.id} value={i.id}>
+                          {i.name || `Chrome #${idx + 1}`}（{i.id.slice(0, 10)}）
+                        </option>
+                      );
+                    })
+                  )}
+                </select>
+                <button
+                  className={btnGhostSm}
+                  disabled={!captureIns || captureBusy || profile.status === 'capturing'}
+                  onClick={() => void captureFromInstance()}
+                >
+                  {captureBusy ? '固化中…' : '从停止实例固化'}
+                </button>
+                {stoppedInstances.length === 0 && (
+                  <span className="text-[11px] text-ink-3">先停止一个实例再固化</span>
                 )}
-              </p>
-              {profile.status === 'error' && (
-                <p className="text-status-error">上次登录态保存失败，重新登录一次即可恢复</p>
-              )}
+              </div>
+              <LoginResetButton
+                envId={id}
+                disabled={profile.status === 'capturing'}
+                onDone={refreshAfterLoginChange}
+              />
             </div>
-            <div className="mt-3 flex items-center gap-1.5">
-              <button
-                className={btnGhostSm}
-                disabled={profileBusy || profile.status === 'capturing'}
-                onClick={() => profileAct()}
-              >
-                重置登录态
-              </button>
-            </div>
-            <p className="mt-2 text-[11px] text-ink-3">
-              在实例里登录 → 关闭实例 → 之后创建的实例自动免登录（含 Cookie 与本地存储）；
-              也可用 CLI <code className="font-mono">login-profile capture --from</code> 从指定实例固化
+            <SessionRestoreControl
+              envId={id}
+              history={session?.history ?? []}
+              onDone={refreshAfterLoginChange}
+            />
+            <p className="text-[11px] leading-4 text-ink-3">
+              在实例里登录 → 关闭实例 → 之后创建的实例自动免登录（含 Cookie 与本地存储）；也可用 CLI{' '}
+              <code className="font-mono">login-profile capture --from</code> 从指定实例固化
             </p>
-          </>
+          </div>
         ) : (
-          <p className="mt-1.5 text-xs text-ink-3">加载中…</p>
+          <p className="mt-3 text-xs text-ink-3">加载中…</p>
         )}
       </div>
 
