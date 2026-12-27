@@ -21,7 +21,7 @@ import {
   btnQuietDanger,
   inputCls,
 } from '../components/ui';
-import { splitUrl } from '../lib/urlParts';
+import { splitUrl, type UrlParts } from '../lib/urlParts';
 import { usePageEnter } from '../motion/hooks';
 
 /** 自动保存防抖（PUT 会对绑定的运行中实例热推，略长于输入节奏） */
@@ -398,7 +398,9 @@ function RulesCard({
   );
 }
 
-/** 三字段输入 + 「粘贴整条 URL 自动拆」：任一字段粘贴出含 URL 形态的文本时，整侧三字段一起替换 */
+/** 三字段输入 + 「粘贴整条 URL 自动拆」：任一字段粘贴出含 URL 形态的文本时，整侧三字段经 onApplyParts **一次**提交。
+ *  不能分三次调 onProtocol/onHost/onPath：Card 的 onChange 以渲染时闭包里的旧 rule 展开，三次调用互相覆盖，
+ *  最后一次会把前两次写入的字段冲回旧值（丢 host）。单字段输入仍走 onProtocol/onHost/onPath */
 function UrlFields({
   protocol,
   host,
@@ -406,6 +408,7 @@ function UrlFields({
   onProtocol,
   onHost,
   onPath,
+  onApplyParts,
   protocolOptions,
   idPrefix,
 }: {
@@ -415,15 +418,14 @@ function UrlFields({
   onProtocol: (p: ProtocolKey) => void;
   onHost: (h: string) => void;
   onPath: (p: string) => void;
+  onApplyParts: (p: UrlParts) => void;
   protocolOptions: readonly (readonly [ProtocolKey, string])[];
   idPrefix: string;
 }) {
   const applyUrl = (raw: string): boolean => {
     const parts = splitUrl(raw);
     if (!parts) return false;
-    onProtocol(parts.protocol);
-    onHost(parts.host);
-    onPath(parts.path);
+    onApplyParts(parts);
     return true;
   };
   const onPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
@@ -491,6 +493,7 @@ function LocalMapCard({ rule, onChange, onRemove }: { rule: LocalMapRule; onChan
           onProtocol={(p) => set({ protocol: p })}
           onHost={(h) => set({ host: h })}
           onPath={(p) => set({ path: p })}
+          onApplyParts={(p) => onChange({ ...rule, protocol: p.protocol, host: p.host, path: p.path })}
           protocolOptions={PROTOCOL_OPTIONS}
           idPrefix="local"
         />
@@ -541,6 +544,7 @@ function RemoteMapCard({ rule, onChange, onRemove }: { rule: RemoteMapRule; onCh
           onProtocol={(p) => set({ protocol: p })}
           onHost={(h) => set({ host: h })}
           onPath={(p) => set({ path: p })}
+          onApplyParts={(p) => onChange({ ...rule, protocol: p.protocol, host: p.host, path: p.path })}
           protocolOptions={PROTOCOL_OPTIONS}
           idPrefix="remote-src"
         />
@@ -554,6 +558,7 @@ function RemoteMapCard({ rule, onChange, onRemove }: { rule: RemoteMapRule; onCh
           onProtocol={(p) => set({ targetProtocol: p === '' ? 'https' : p })}
           onHost={(h) => set({ targetHost: h })}
           onPath={(p) => set({ targetPath: p })}
+          onApplyParts={(p) => onChange({ ...rule, targetProtocol: p.protocol, targetHost: p.host, targetPath: p.path })}
           protocolOptions={[
             ['https', 'https'],
             ['http', 'http'],
