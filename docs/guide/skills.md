@@ -23,7 +23,7 @@
 
 安装版 / 挂载的 skill 是仓库内 `skills/chrome-host` 的一份拷贝，**需与本仓库 tag 同步**（命令、flag 与错误语义随版本演进）：升级本仓库后执行 `rsync -a --delete skills/chrome-host/ <技能目录>/chrome-host/`，否则 agent 会按旧契约操作（撞未知 flag、发错规则形态）。
 
-若 agent 环境支持 MCP，更简单的路径是直接接 MCP 服务（见 [MCP 手册](/reference/mcp)），70 个工具覆盖编排与操控（含 `page_*` 命令族）；skills 的价值在于更细的排障决策知识与工作流经验。
+若 agent 环境支持 MCP，更简单的路径是直接接 MCP 服务（见 [MCP 手册](/reference/mcp)），72 个工具覆盖编排与操控（含 `page_*` 命令族）；skills 的价值在于更细的排障决策知识与工作流经验。
 
 ## page 命令族：人类也能直接用
 

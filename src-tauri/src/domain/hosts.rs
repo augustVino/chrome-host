@@ -102,7 +102,7 @@ impl HostRules {
 
 /// host 归一化：去首尾空白、去 IPv6 字面量方括号、去绝对名尾点、转小写。
 /// ASCII 小写即可：DNS 名字里非 ASCII 只可能是 punycode 后的 ASCII。
-fn normalize_host(host: &str) -> String {
+pub(crate) fn normalize_host(host: &str) -> String {
     let host = host.trim();
     let host = host.strip_prefix('[').unwrap_or(host);
     let host = host.strip_suffix(']').unwrap_or(host);

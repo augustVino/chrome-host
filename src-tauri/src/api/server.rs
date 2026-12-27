@@ -192,6 +192,14 @@ fn routes(state: ApiState) -> Router {
             get(crate::api::instances::metrics),
         )
         .route(
+            "/api/v1/instances/{id}/proxy/stats",
+            get(crate::api::instances::proxy_stats),
+        )
+        .route(
+            "/api/v1/instances/{id}/proxy/logs/clear",
+            post(crate::api::instances::clear_proxy_logs),
+        )
+        .route(
             "/api/v1/instances/{id}/tabs",
             get(crate::api::instances::tabs).post(crate::api::instances::open_tab),
         )

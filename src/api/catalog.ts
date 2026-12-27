@@ -167,6 +167,18 @@ export const API_CATALOG: CatalogGroup[] = [
       },
       {
         method: 'GET',
+        path: '/instances/:id/proxy/stats',
+        desc: '代理归因观测（?limit=，缺省 200 / 范围 1–1000）',
+        note: '响应 { instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, truncatedLines} }；kind = hosts/upstream/direct/error；url 已脱敏（敏感 query 值为 [redacted]）；仅命中 hosts 映射 IP 的成功转发计入 hostsHits；实例未运行 → running=false + 空统计（不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND',
+      },
+      {
+        method: 'POST',
+        path: '/instances/:id/proxy/logs/clear',
+        desc: '清空实例代理归因日志（内存环 + 落盘 JSONL，计数归零）',
+        note: '返回 { ok: true }；实例不存在 → 404 INSTANCE_NOT_FOUND；实例未运行但存在落盘日志文件时同样清空',
+      },
+      {
+        method: 'GET',
         path: '/instances/:id/har',
         desc: '请求环生成 HAR 1.2',
         note: '未采集字段按规范 -1/空集占位（无请求/响应头、分阶段耗时）；_targetUrl 标注归属页面；顶层 _meta 扩展键声明占位语义与证据边界（dropped/capacity/since/live/scope）',

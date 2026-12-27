@@ -9,17 +9,23 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use serde::Serialize;
 use tokio::sync::watch;
 
 use crate::domain::hosts::HostRules;
+use crate::domain::proxy_log::{
+    HostHitStat, ProxyLogEntry, PROXY_LOG_CAPACITY,
+};
 use crate::error::AppError;
 use crate::infrastructure::process::port_allocator;
 
-use super::server;
+use super::log::{ProxyLogMeta, ProxyLogStore};
+use super::server::{self, ProxyCtx};
 use super::upstream::Upstream;
 
 /// bind 重试窗口：stop 后立即 start，上一代 listener 释放有瞬态延迟
@@ -60,11 +66,62 @@ pub trait ProxyManager: Send + Sync {
     /// 回环上游的端口（非回环 / 未配置 → None）：端口分配须避开它
     fn reserved_port(&self) -> Option<u16>;
     fn is_running(&self, ins_id: &str) -> bool;
+    /// 实例代理观测视图（hosts 命中统计 + 日志尾部 + 证据边界）；
+    /// 无运行中代理 → 空视图（running=false，不报错）
+    fn instance_stats(&self, ins_id: &str, limit: usize) -> ProxyStatsView;
+    /// 清空实例的代理日志（内存环 + 落盘文件）；返回是否成功
+    fn clear_logs<'a>(
+        &'a self,
+        ins_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>>;
+}
+
+/// hosts 命中统计的对外条目：host 键平铺 + 统计字段（camelCase）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostHitView {
+    pub host: String,
+    #[serde(flatten)]
+    pub stat: HostHitStat,
+}
+
+/// 代理观测视图（应用层包上 instanceId 即为 REST 响应）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStatsView {
+    pub running: bool,
+    pub proxy_port: Option<u16>,
+    pub hosts_hits: Vec<HostHitView>,
+    pub logs: Vec<ProxyLogEntry>,
+    pub meta: ProxyLogMeta,
+}
+
+impl ProxyStatsView {
+    /// 无运行中代理时的空统计（显式字段，不编造数据）
+    pub fn empty() -> Self {
+        ProxyStatsView {
+            running: false,
+            proxy_port: None,
+            hosts_hits: Vec::new(),
+            logs: Vec::new(),
+            meta: ProxyLogMeta {
+                dropped: 0,
+                capacity: PROXY_LOG_CAPACITY,
+                persisted: false,
+                persisted_lines: 0,
+                truncated_lines: 0,
+            },
+        }
+    }
 }
 
 struct ProxyHandle {
     port: u16,
     rules: Arc<RwLock<HostRules>>,
+    /// hosts 命中统计（仅命中规则并成功建连的转发更新）
+    hits: server::Hits,
+    /// 请求日志（内存环 + 可选 JSONL 落盘）
+    logs: Arc<ProxyLogStore>,
     /// 显式发 true 通知 accept loop 退出；随 handle drop 关闭 channel 是第二道兜底
     /// （changed() 在 channel 关闭时同样返回 Err）
     cancel: watch::Sender<bool>,
@@ -74,14 +131,31 @@ pub struct ProxyRegistry {
     inner: std::sync::Mutex<HashMap<String, Arc<ProxyHandle>>>,
     /// 全局上游（Settings.upstreamProxy 解析值）；所有实例代理共享，连接建连时现读
     upstream: Arc<RwLock<Option<Upstream>>>,
+    /// 代理日志落盘目录（None = 仅内存环，不落盘）
+    log_dir: Option<PathBuf>,
 }
 
 impl ProxyRegistry {
+    /// 不落盘（仅内存环）：单测与无数据目录场景
     pub fn new() -> Self {
         ProxyRegistry {
             inner: std::sync::Mutex::new(HashMap::new()),
             upstream: Arc::new(RwLock::new(None)),
+            log_dir: None,
         }
+    }
+
+    /// 落盘到指定目录（生产：`AppPaths::proxy_log_dir()`）
+    pub fn with_log_dir(log_dir: PathBuf) -> Self {
+        ProxyRegistry {
+            inner: std::sync::Mutex::new(HashMap::new()),
+            upstream: Arc::new(RwLock::new(None)),
+            log_dir: Some(log_dir),
+        }
+    }
+
+    fn log_file(&self, ins_id: &str) -> Option<PathBuf> {
+        self.log_dir.as_ref().map(|d| d.join(format!("{ins_id}.jsonl")))
     }
 
     fn handle(&self, ins_id: &str) -> Option<Arc<ProxyHandle>> {
@@ -128,10 +202,14 @@ impl ProxyRegistry {
             )
         })?;
         let rules = Arc::new(RwLock::new(rules));
+        let hits: server::Hits = Arc::new(RwLock::new(HashMap::new()));
+        let logs = ProxyLogStore::new(self.log_file(ins_id));
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let handle = Arc::new(ProxyHandle {
             port,
             rules: Arc::clone(&rules),
+            hits: Arc::clone(&hits),
+            logs: Arc::clone(&logs),
             cancel: cancel_tx,
         });
         self.inner
@@ -144,7 +222,14 @@ impl ProxyRegistry {
         // accept loop 必须跑在同一 runtime 上，否则 io 对象跨 runtime 驱动失效
         // （diagnostics 从 main 的同步 setup 调用，才需要 tauri 全局 runtime）
         let upstream = Arc::clone(&self.upstream);
-        tokio::spawn(accept_loop(listener, rules, upstream, cancel_rx));
+        let ctx = ProxyCtx {
+            rules,
+            upstream,
+            hits,
+            logs: Arc::clone(&logs),
+        };
+        tokio::spawn(logs.run_flusher(cancel_rx.clone()));
+        tokio::spawn(accept_loop(listener, Arc::new(ctx), cancel_rx));
         tracing::info!("[proxy] 实例 {ins_id} 代理已启动: 127.0.0.1:{port}");
         Ok(())
     }
@@ -160,6 +245,8 @@ impl ProxyRegistry {
         // 显式发信号 → accept loop 的 changed() 唤醒 → break → drop listener
         let port = handle.port;
         let _ = handle.cancel.send(true);
+        // shutdown 后不会再有合法请求：停止接收并尽力把待写日志刷盘
+        handle.logs.close().await;
         drop(handle);
         for _ in 0..RELEASE_WAIT_ATTEMPTS {
             if port_allocator::is_free(port).await {
@@ -239,6 +326,58 @@ impl ProxyManager for ProxyRegistry {
     fn is_running(&self, ins_id: &str) -> bool {
         self.handle(ins_id).is_some()
     }
+
+    fn instance_stats(&self, ins_id: &str, limit: usize) -> ProxyStatsView {
+        let Some(handle) = self.handle(ins_id) else {
+            return ProxyStatsView::empty();
+        };
+        let mut hosts_hits: Vec<HostHitView> = handle
+            .hits
+            .read()
+            .map(|m| {
+                m.iter()
+                    .map(|(host, stat)| HostHitView {
+                        host: host.clone(),
+                        stat: stat.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 稳定排序：按 host 字典序，避免 HashMap 迭代序导致响应抖动
+        hosts_hits.sort_by(|a, b| a.host.cmp(&b.host));
+        ProxyStatsView {
+            running: true,
+            proxy_port: Some(handle.port),
+            hosts_hits,
+            logs: handle.logs.snapshot(limit),
+            meta: handle.logs.meta(),
+        }
+    }
+
+    fn clear_logs<'a>(
+        &'a self,
+        ins_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>> {
+        Box::pin(self.clear_logs_inner(ins_id))
+    }
+}
+
+impl ProxyRegistry {
+    async fn clear_logs_inner(&self, ins_id: &str) -> Result<(), AppError> {
+        if let Some(handle) = self.handle(ins_id) {
+            return handle
+                .logs
+                .clear()
+                .await
+                .map_err(|e| AppError::internal(format!("清空代理日志失败: {e}")));
+        }
+        if let Some(path) = self.log_file(ins_id) {
+            super::log::truncate_log_file(path)
+                .await
+                .map_err(|e| AppError::internal(format!("清空代理日志失败: {e}")))?;
+        }
+        Ok(())
+    }
 }
 
 async fn bind_with_retry(port: u16) -> Option<tokio::net::TcpListener> {
@@ -262,8 +401,7 @@ async fn bind_with_retry(port: u16) -> Option<tokio::net::TcpListener> {
 /// accept 失败（典型：fd 耗尽 EMFILE）退避后再试，避免忙循环把 CPU 打满
 async fn accept_loop(
     listener: tokio::net::TcpListener,
-    rules: Arc<RwLock<HostRules>>,
-    upstream: Arc<RwLock<Option<Upstream>>>,
+    ctx: Arc<ProxyCtx>,
     mut cancel: watch::Receiver<bool>,
 ) {
     let self_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -278,10 +416,9 @@ async fn accept_loop(
                         continue;
                     }
                 };
-                let rules = Arc::clone(&rules);
-                let upstream = Arc::clone(&upstream);
+                let ctx = Arc::clone(&ctx);
                 tokio::spawn(async move {
-                    server::handle(stream, rules, upstream, self_port).await;
+                    server::handle(stream, ctx, self_port).await;
                 });
             }
             _ = cancel.changed() => break,
@@ -1170,5 +1307,240 @@ mod tests {
         );
         drop(handle);
         proxy.shutdown("ins_r").await;
+    }
+
+    // ---------- 归因观测（hosts 命中 / 请求日志 / 落盘 / 清空） ----------
+
+    use crate::domain::proxy_log::ProxyKind;
+
+    async fn wait_logs(proxy: &ProxyRegistry, ins: &str, n: usize) -> ProxyStatsView {
+        for _ in 0..100 {
+            let v = proxy.instance_stats(ins, 50);
+            if v.logs.len() >= n {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        proxy.instance_stats(ins, 50)
+    }
+
+    /// 命中 hosts：CONNECT 成功转发更新 hits（configured_ip / peer addr / 次数 / 时刻），
+    /// 日志归因 kind=hosts、upstream=映射 IP:端口、url=https://host:port、status=None
+    #[tokio::test]
+    async fn hosts_hit_updates_stats_and_attributes_log() {
+        let (up_port, up) = upstream_echo().await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy
+            .start("ins_stats", port, rules("api.test", "127.0.0.1"))
+            .await
+            .unwrap();
+        assert!(connect_through(port, "api.test", up_port, b"ping\n").await);
+        let _ = up.await.unwrap();
+        let v = wait_logs(&proxy, "ins_stats", 1).await;
+        assert!(v.running);
+        assert_eq!(v.proxy_port, Some(port));
+        assert_eq!(v.hosts_hits.len(), 1);
+        let hit = &v.hosts_hits[0];
+        assert_eq!(hit.host, "api.test");
+        assert_eq!(hit.stat.configured_ip, "127.0.0.1");
+        assert_eq!(hit.stat.hits, 1);
+        assert!(
+            hit.stat.last_peer_addr.starts_with("127.0.0.1:"),
+            "peer 地址含端口: {}",
+            hit.stat.last_peer_addr
+        );
+        assert!(!hit.stat.last_hit_at.is_empty());
+        let log = &v.logs[0];
+        assert_eq!(log.kind, ProxyKind::Hosts);
+        assert_eq!(log.method, "CONNECT");
+        assert_eq!(log.host, "api.test");
+        assert_eq!(log.url, format!("https://api.test:{up_port}"));
+        assert_eq!(log.upstream, format!("127.0.0.1:{up_port}"));
+        assert_eq!(log.status, None, "隧道无响应状态");
+        assert!(log.duration_ms.is_some());
+        assert!(log.error.is_none());
+
+        // 第二次命中：同一 host 累计 hits
+        let (up_port2, up2) = upstream_echo().await;
+        assert!(connect_through(port, "API.TEST.", up_port2, b"pong\n").await);
+        let _ = up2.await.unwrap();
+        let v = wait_logs(&proxy, "ins_stats", 2).await;
+        assert_eq!(v.logs.len(), 2);
+        assert_eq!(v.hosts_hits.len(), 1, "归一化 host 归并到同一键");
+        assert_eq!(v.hosts_hits[0].stat.hits, 2);
+        proxy.shutdown("ins_stats").await;
+    }
+
+    /// 未命中且无上游：直连归因 kind=direct、upstream 空串、不计 hosts 命中
+    #[tokio::test]
+    async fn direct_route_is_attributed_without_hosts_hit() {
+        let (up_port, up) = upstream_echo().await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy.start("ins_direct", port, HostRules::default()).await.unwrap();
+        assert!(connect_through(port, "127.0.0.1", up_port, b"hello\n").await);
+        let _ = up.await.unwrap();
+        let v = wait_logs(&proxy, "ins_direct", 1).await;
+        let log = &v.logs[0];
+        assert_eq!(log.kind, ProxyKind::Direct);
+        assert_eq!(log.upstream, "");
+        assert_eq!(log.host, "127.0.0.1");
+        assert_eq!(log.url, format!("https://127.0.0.1:{up_port}"));
+        assert!(v.hosts_hits.is_empty(), "直连不算 hosts 命中");
+        proxy.shutdown("ins_direct").await;
+    }
+
+    /// 未命中且配置上游：归因 kind=upstream、upstream=上游地址
+    #[tokio::test]
+    async fn upstream_route_is_attributed() {
+        let (up_port, _seen) = upstream_echo_multi().await;
+        let (px_port, _px_log) = fake_http_proxy().await;
+        let proxy = ProxyRegistry::new();
+        proxy
+            .set_upstream(parse_upstream(&format!("http://127.0.0.1:{px_port}")).unwrap())
+            .unwrap();
+        let port = free_port().await;
+        proxy.start("ins_up", port, HostRules::default()).await.unwrap();
+        assert!(connect_through(port, "127.0.0.1", up_port, b"via\n").await);
+        let v = wait_logs(&proxy, "ins_up", 1).await;
+        let log = &v.logs[0];
+        assert_eq!(log.kind, ProxyKind::Upstream);
+        assert_eq!(log.upstream, format!("http://127.0.0.1:{px_port}"));
+        assert!(v.hosts_hits.is_empty());
+        proxy.shutdown("ins_up").await;
+    }
+
+    /// 建连失败：kind=error + error 摘要，仍回 502 不改变转发行为，不计 hosts 命中
+    #[tokio::test]
+    async fn connect_failure_is_attributed_as_error() {
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy
+            .start("ins_err", port, rules("dead.test", "127.0.0.1"))
+            .await
+            .unwrap();
+        let dead_port = free_port().await;
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(
+            format!("CONNECT dead.test:{dead_port} HTTP/1.1\r\nHost: dead.test:{dead_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut b = [0u8; 64];
+        let n = c.read(&mut b).await.unwrap();
+        assert!(
+            std::str::from_utf8(&b[..n]).unwrap().starts_with("HTTP/1.1 502"),
+            "建连失败仍回 502"
+        );
+        let v = wait_logs(&proxy, "ins_err", 1).await;
+        let log = &v.logs[0];
+        assert_eq!(log.kind, ProxyKind::Error);
+        assert_eq!(log.upstream, format!("127.0.0.1:{dead_port}"));
+        assert!(log.error.as_deref().is_some_and(|e| !e.is_empty()));
+        assert!(v.hosts_hits.is_empty(), "失败不计命中");
+        proxy.shutdown("ins_err").await;
+    }
+
+    /// 明文 HTTP：日志记录 method/host/status/duration，URL 过脱敏（敏感 query 值替换）
+    #[tokio::test]
+    async fn plain_http_log_redacts_url_and_records_status() {
+        let (up_port, up) = upstream_http_echo().await;
+        let proxy = ProxyRegistry::new();
+        let port = free_port().await;
+        proxy
+            .start("ins_http", port, rules("web.test", "127.0.0.1"))
+            .await
+            .unwrap();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://web.test:{up_port}/x?token=secret123&q=1 HTTP/1.1\r\nHost: web.test:{up_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let resp = read_until_closed(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), up).await;
+        let v = wait_logs(&proxy, "ins_http", 1).await;
+        let log = &v.logs[0];
+        assert_eq!(log.kind, ProxyKind::Hosts);
+        assert_eq!(log.method, "GET");
+        assert_eq!(log.host, "web.test");
+        assert_eq!(log.status, Some(200), "从响应状态行解析");
+        assert_eq!(
+            log.url,
+            format!("http://web.test:{up_port}/x?token=[redacted]&q=1"),
+            "敏感 query 值脱敏"
+        );
+        assert!(!log.url.contains("secret123"), "原始凭据不落日志");
+        assert_eq!(log.upstream, format!("127.0.0.1:{up_port}"));
+        assert_eq!(v.hosts_hits[0].stat.hits, 1);
+        assert_eq!(v.hosts_hits[0].stat.configured_ip, "127.0.0.1");
+        proxy.shutdown("ins_http").await;
+    }
+
+    /// 落盘：shutdown 刷盘后文件为合法 JSONL；clear_logs 清空内存环与文件并归零计数
+    #[tokio::test]
+    async fn logs_persist_to_jsonl_and_clear_wipes_ring_and_file() {
+        let dir = std::env::temp_dir().join(format!("cem-proxy-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxy = ProxyRegistry::with_log_dir(dir.clone());
+        let (up_port, up) = upstream_echo().await;
+        let port = free_port().await;
+        proxy
+            .start("ins_file", port, rules("api.test", "127.0.0.1"))
+            .await
+            .unwrap();
+        assert!(connect_through(port, "api.test", up_port, b"x\n").await);
+        let _ = up.await.unwrap();
+        let v = wait_logs(&proxy, "ins_file", 1).await;
+        assert!(v.meta.persisted);
+        proxy.shutdown("ins_file").await;
+        let path = dir.join("ins_file.jsonl");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 1, "shutdown 已刷盘");
+        let parsed: serde_json::Value =
+            serde_json::from_str(content.lines().next().unwrap()).unwrap();
+        assert_eq!(parsed["kind"], "hosts");
+        assert_eq!(parsed["host"], "api.test");
+
+        let (up_port2, up2) = upstream_echo().await;
+        let port2 = free_port().await;
+        proxy
+            .start("ins_file", port2, rules("api.test", "127.0.0.1"))
+            .await
+            .unwrap();
+        assert!(connect_through(port2, "api.test", up_port2, b"y\n").await);
+        let _ = up2.await.unwrap();
+        wait_logs(&proxy, "ins_file", 1).await;
+        proxy.clear_logs("ins_file").await.unwrap();
+        let v = proxy.instance_stats("ins_file", 50);
+        assert!(v.logs.is_empty(), "内存环清空");
+        assert_eq!(v.meta.dropped, 0);
+        assert_eq!(v.meta.persisted_lines, 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 0, "文件截断");
+        proxy.shutdown("ins_file").await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 无运行中代理 → 空统计（running=false、不报错）
+    #[tokio::test]
+    async fn stats_for_unknown_instance_returns_empty_view() {
+        let proxy = ProxyRegistry::new();
+        let v = proxy.instance_stats("ghost", 10);
+        assert!(!v.running);
+        assert_eq!(v.proxy_port, None);
+        assert!(v.hosts_hits.is_empty());
+        assert!(v.logs.is_empty());
+        assert_eq!(v.meta.capacity, 1000);
+        assert!(!v.meta.persisted);
+        // 清不存在的日志也成功（幂等）
+        proxy.clear_logs("ghost").await.unwrap();
     }
 }

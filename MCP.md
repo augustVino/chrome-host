@@ -8,7 +8,7 @@
 
 - [连接配置](#连接配置)
 - [通用行为约定](#通用行为约定)
-- [工具总览（70 个）](#工具总览-70-个)
+- [工具总览（72 个）](#工具总览-72-个)
 - [内核](#内核)
 - [环境](#环境)
 - [实例](#实例)
@@ -67,14 +67,14 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 5. 扩展启停只影响**之后启动的实例**；实例创建非幂等（每次新增一个）。可选 `name` 在同环境内唯一——重名创建会得到 409，可先 `list_instances` 查名再建。
 6. **MCP 不暴露 Settings**（`upstreamProxy` / `chromePath` 等）：改上游代理请走 REST `PUT /api/v1/settings`、CLI `settings update` 或 GUI。hosts 文本的修改也只有 REST `PATCH /environments/{id}` / CLI `env update`（`refresh_hosts` 只重拉不改文本）。MCP 亦不暴露会话级 Fetch 拦截（REST `page/intercept` / CLI `page intercept-set/get`）：需要 mock / block / setHeaders 走 REST 或 CLI。
 
-## 工具总览（70 个）
+## 工具总览（72 个）
 
 | 分组 | 工具 |
 |---|---|
 | 内核（1） | `kernel_status` |
 | 环境（7） | `list_environments` · `create_environment` · `delete_environment` · `set_keep_alive` · `stop_all_for_environment` · `refresh_hosts` · `activity` |
 | 实例（9） | `create_instance` · `list_instances` · `get_instance` · `start_instance` · `stop_instance` · `restart_instance` · `delete_instance` · `get_cdp` · `create_cdp_session` |
-| 常驻诊断（6） | `get_console` · `get_network` · `get_network_body` · `get_metrics` · `get_screenshot` · `get_har` |
+| 常驻诊断（8） | `get_console` · `get_network` · `get_network_body` · `get_metrics` · `get_screenshot` · `get_har` · `get_proxy_stats` · `clear_proxy_logs` |
 | 标签页（3） | `list_tabs` · `open_tab` · `navigate` |
 | 页面控制（35） | `page_snap` · `page_click` · `page_fill` · `page_press` · `page_hover` · `page_scroll` · `page_drag` · `page_select` · `page_check` · `page_tap` · `page_wait` · `page_dialogs` · `page_eval` · `page_raw` · `page_html` · `page_clickxy` · `page_loadall` · `page_type` · `page_navigate` · `page_back` · `page_forward` · `page_reload` · `page_screenshot` · `page_pdf` · `page_diff` · `page_diff_shot` · `page_profiler_start` · `page_profiler_stop` · `page_record_start` · `page_record_stop` · `page_emulate` · `page_extract` · `page_download_wait` · `page_downloads` · `page_upload` |
 | 登录态（2） | `login_profile`（action: get / capture / reset） · `session_status` |
@@ -115,9 +115,11 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `create_cdp_session` | `instanceId` | 发放 CDP 会话（远程/代理访问用，30 分钟有效）→ `{ sessionId, baseUrl, expiresAt }`。远程客户端以 baseUrl 代理访问 CDP（`/json/version` 与 `/devtools/*` WS，webSocketDebuggerUrl 已改写）；本地直连场景优先 `get_cdp` |
 | `get_cdp` | `instanceId` | CDP endpoint（含 WebSocket URL，可直接连 Chrome DevTools Protocol 做页面自动化） |
 | `get_console` | `instanceId`；可选 `level`、`tab`、`limit` | 常驻 console 环（500 条，进程内态重启即清）：console API + 未捕获异常/unhandledrejection（`source: "exception"`）+ 页面日志。`tab` 只匹配该 target 自身（跨域 iframe/OOPIF 是独立子 target，需不带 tab 全量查）；响应 meta 带证据边界（dropped/capacity/since/live） |
-| `get_network` | `instanceId`；可选 `failedOnly`、`tab`、`limit` | 常驻请求环（1000 条，完成/失败时入环，进行中不可见——meta `scope:"completed"`；`tab` 边界同 get_console）。完整时序用 `get_har` |
+| `get_network` | `instanceId`；可选 `failedOnly`、`tab`、`limit` | 常驻请求环（1000 条，完成/失败时入环，进行中不可见——meta `scope:"completed"`；`tab` 边界同 get_console）。条目含 `remoteAddress`（`ip:port`，来自 CDP responseReceived 的 remoteIPAddress/remotePort，缺失为 null，不编造）。完整时序用 `get_har` |
 | `get_network_body` | `instanceId`, `requestId`；可选 `offset`、`limit` | 分页读响应体（脱敏后；UTF-16 单位计量不劈代理对，limit 缺省 8192/上限 65536，truncated=true 时 offset+=returned 续读）。仅 bodyState available/partial 可读：404 = requestId 不在环（进程内态重启即清）；409 = 状态不可读（message 携带 bodyState/bodyReason，如 mime/timeout/no-data/not-text/not-finished/redact-failed/evicted） |
 | `get_screenshot` | `instanceId` | 当前页面 png 截图（base64，复用常驻连接；已停止/错误/未就绪/无 http 页/后台页 5s 未渲染超时 → 409） |
+| `get_proxy_stats` | `instanceId`；可选 `limit`（缺省 200，范围 1–1000，超出被钳制） | 实例本地代理的归因观测：`{instanceId, running, proxyPort, hostsHits[], logs[], meta}`。`hostsHits` 每项 `{host, configuredIp, lastPeerAddr, hits, lastHitAt}`（仅命中 hosts 映射 IP 的成功转发计数）；`logs` 每项 `{ts, kind, method, host, url, status, durationMs, upstream, error}`（`kind` 为 `hosts`/`upstream`/`direct`/`error`；`url` 已脱敏，敏感 query 值为 `[redacted]`；CONNECT 的 url 为 `https://host:port`、status 为 null）；`meta` 为证据边界 `{dropped, capacity, persisted, persistedLines, truncatedLines}`（环容量 1000 / 落盘文件裁剪上限 2000 行）。实例存在但代理未运行 → `running: false` + 空统计（不报错）；实例不存在 → 404 `INSTANCE_NOT_FOUND` |
+| `clear_proxy_logs` | `instanceId` | 清空实例的代理归因日志（内存环 + 落盘 JSONL 文件，`dropped`/`persistedLines`/`truncatedLines` 归零）；返回 `{ok: true}`。实例不存在 → 404 `INSTANCE_NOT_FOUND`；实例未运行但有残留日志文件时同样清空 |
 | `get_har` | `instanceId` | 请求环生成 HAR 1.2 文档（`_targetUrl` 标注归属页面；未采集字段按规范占位，语义见顶层 `_meta.uncollected`） |
 | `get_metrics` | `instanceId`；可选 `tab`（targetId） | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，相对导航起点，未发生的键不出现；查询时经页内 Performance API 现查），按标签页分组返回 `tabs[]`（每项 `targetId/targetUrl/metrics`）；多页面全部返回，不臆造当前页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；已停止/错误 → 409 `DIAGNOSTICS_UNAVAILABLE` |
 

@@ -166,9 +166,10 @@ chrome-host instance network-body <insId> <requestId> [--offset N]  # 读响应�
 chrome-host instance screenshot <insId> --out /tmp/now.png # 不动页面看当前现场（png）
 chrome-host instance har      <insId> --out /tmp/trace.har # 完整时序导出（HAR 1.2，可直接给 LLM 分析）
 chrome-host instance metrics <insId>                       # Performance 水位：LCP/FCP/DCL/Load（ms），按标签页分组
+chrome-host instance proxy-stats <insId>                   # 代理侧归因：hosts 命中统计 + 请求日志（kind=hosts/upstream/direct/error，URL 已脱敏）
 ```
 
-选择顺序：console/network 先定位直接证据 → 需要看接口返回内容时 `network-body`（requestId 从 network 输出拿；仅 bodyState=available/partial 可读，响应已自动脱敏——敏感字段值变 [redacted] 是安全特性不是 bug）→ screenshot 看视觉现场 → metrics 拿绘制里程碑（FCP/LCP/DCL/Load）→ har 导出做完整时序分析。
+选择顺序：console/network 先定位直接证据 → 怀疑 hosts 映射/上游出口/代理建连失败时看 `proxy-stats`（hosts 命中次数、实际出口 upstream、error 摘要；代理未运行返回空统计）→ 需要看接口返回内容时 `network-body`（requestId 从 network 输出拿；仅 bodyState=available/partial 可读，响应已自动脱敏——敏感字段值变 [redacted] 是安全特性不是 bug）→ screenshot 看视觉现场 → metrics 拿绘制里程碑（FCP/LCP/DCL/Load）→ har 导出做完整时序分析。
 
 **`--tab` 的边界**：console/network 的 `--tab` **只匹配该 target 自身**。跨域 iframe（OOPIF）在 CDP 里是独立子 target（targetId ≠ 父页面），它发出的请求/异常归属到子 target——用父页面的 tab 过滤看不到。排「支付弹窗/广告/第三方登录 iframe 里的接口 500 或报错」时**不带 `--tab` 全量查**，按条目 `targetUrl` 分辨来源。
 
@@ -217,7 +218,7 @@ agent 的 shell 是非交互环境（非 TTY），缺 `--yes` 时这些命令直
 | page 命令族全量速查与 PAGE_* 错误码表 | references/cli.md「页面操控（page 命令族）」 |
 | 登录态自动保存 / 显式固化 / 回滚 | references/cli.md「登录态」 |
 | 远程接入原理与隧道排障 | references/cli.md「远程接入」 |
-| MCP 入口（70 个 tools，含 page_* 族）与安全边界 | references/cli.md 末尾两章 |
+| MCP 入口（72 个 tools，含 page_* 族）与安全边界 | references/cli.md 末尾两章 |
 
 ## 评估与回归（evals/）
 

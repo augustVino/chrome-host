@@ -89,6 +89,15 @@ struct InstanceArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+struct ProxyStatsArgs {
+    #[schemars(description = "实例 id（ins_ 前缀）")]
+    instance_id: String,
+    #[schemars(description = "日志尾部条数（缺省 200，有效范围 1–1000，超出被钳制）")]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct CreateInstanceArgs {
     #[schemars(description = "环境 id（env_ 前缀）")]
     environment_id: String,
@@ -1143,6 +1152,33 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<MetricsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| self.state.diagnostics.metrics(&a.instance_id, a.tab.as_deref())).await
+    }
+
+    #[tool(
+        description = "实例本地代理的归因观测：hosts 命中统计（host/configuredIp/lastPeerAddr/hits/lastHitAt，仅命中 hosts 映射 IP 的成功转发计数）+ 请求日志尾部（ts/kind/method/host/url/status/durationMs/upstream/error；kind 为 hosts/upstream/direct/error；url 已脱敏）+ 证据边界 meta（dropped/capacity/persisted/persistedLines/truncatedLines）。可选 limit（缺省 200，范围 1–1000）；实例存在但代理未运行 → running=false 与空统计（不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND。完整证据面请配合 get_network/get_har 使用"
+    )]
+    async fn get_proxy_stats(
+        &self,
+        Parameters(a): Parameters<ProxyStatsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| self.state.instance_service.proxy_stats(&a.instance_id, a.limit)).await
+    }
+
+    #[tool(
+        description = "清空实例的代理归因日志（内存环 + 落盘 JSONL 文件，计数归零）；实例不存在 → 404 INSTANCE_NOT_FOUND。实例未运行但存在残留日志文件时也会清空"
+    )]
+    async fn clear_proxy_logs(
+        &self,
+        Parameters(a): Parameters<InstanceArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| async {
+            self.state
+                .instance_service
+                .clear_proxy_logs(&a.instance_id)
+                .await
+                .map(|_| serde_json::json!({ "ok": true }))
+        })
+        .await
     }
 
     // ── 登录态 ──────────────────────────────────────────────────────────

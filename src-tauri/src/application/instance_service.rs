@@ -22,7 +22,8 @@ use crate::infrastructure::paths::AppPaths;
 use crate::infrastructure::platform;
 use crate::infrastructure::process::port_allocator;
 use crate::infrastructure::process::{LaunchSpec, ProcessManager};
-use crate::infrastructure::proxy::ProxyManager;
+use crate::domain::proxy_log::ProxyLogEntry;
+use crate::infrastructure::proxy::{HostHitView, ProxyLogMeta, ProxyManager};
 use crate::infrastructure::session_vault;
 
 use super::activity::Activity;
@@ -36,6 +37,9 @@ use super::session_service::SessionService;
 use super::settings_service::SettingsService;
 
 const CDP_READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// 代理日志查询默认尾部条数 / 上限（与 console/network 的 limit 口径一致）
+const PROXY_LOG_DEFAULT_LIMIT: usize = 200;
+const PROXY_LOG_MAX_LIMIT: usize = 1000;
 
 /// 优雅关闭：CDP `Browser.close` 的等待上限（通常几百 ms 内断连），超时即降级 TERM/KILL
 const CDP_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -67,6 +71,19 @@ pub struct InstanceView {
     #[serde(flatten)]
     pub instance: Instance,
     pub environment_name: String,
+}
+
+/// 代理归因观测视图（GET /api/v1/instances/{id}/proxy/stats 的对外契约）：
+/// 实例上下文 + 代理运行态 + hosts 命中统计 + 日志尾部 + 证据边界 meta
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStatsResponse {
+    pub instance_id: String,
+    pub running: bool,
+    pub proxy_port: Option<u16>,
+    pub hosts_hits: Vec<HostHitView>,
+    pub logs: Vec<ProxyLogEntry>,
+    pub meta: ProxyLogMeta,
 }
 
 pub struct InstanceService {
@@ -1031,6 +1048,35 @@ impl InstanceService {
         Ok(new)
     }
 
+    /// 代理归因观测：先对账（读端点统一纪律），实例不存在 → 404；
+    /// 实例存在但代理未运行/无代理 → 空统计 + running=false（不报错）。
+    pub async fn proxy_stats(
+        &self,
+        id: &str,
+        limit: Option<usize>,
+    ) -> Result<ProxyStatsResponse, AppError> {
+        let ins = self.reconciler.reconciled(id).await?;
+        let limit = limit
+            .unwrap_or(PROXY_LOG_DEFAULT_LIMIT)
+            .clamp(1, PROXY_LOG_MAX_LIMIT);
+        let view = self.proxies.instance_stats(&ins.id, limit);
+        Ok(ProxyStatsResponse {
+            instance_id: ins.id.clone(),
+            running: view.running,
+            // 未运行时 manager 不知端口，回退实例表登记的代理端口（历史分配值）
+            proxy_port: view.proxy_port.or(ins.proxy_port),
+            hosts_hits: view.hosts_hits,
+            logs: view.logs,
+            meta: view.meta,
+        })
+    }
+
+    /// 清空实例代理日志（内存环 + 落盘文件）；实例不存在 → 404
+    pub async fn clear_proxy_logs(&self, id: &str) -> Result<(), AppError> {
+        let ins = self.reconciler.reconciled(id).await?;
+        self.proxies.clear_logs(&ins.id).await
+    }
+
     /// 删除：运行中 → 409 必须先 stop；清理 profile 目录 + 记录。
     pub async fn delete(&self, id: &str) -> Result<(), AppError> {
         let ins = self.reconciler.reconciled(id).await?;
@@ -1043,6 +1089,8 @@ impl InstanceService {
         self.keep_alive.cancel(id);
         // 代理随实例删除（停实例时已 shutdown；此处兼底 error/stopped 残留）
         self.proxies.shutdown(id).await;
+        // 代理日志文件与实例同生命周期：shutdown 已刷盘，这里删文件
+        self.paths.remove_proxy_log(id);
         // 删 profile 之前等在途登录态保存完成（P1 竞态修复，方案 D）：promote 正从本目录
         // 同步复制到母本，抢先 remove_dir_all 会让 copier 中途 NotFound → 固化早退 → profile 置 error
         self.sessions.wait_idle().await;

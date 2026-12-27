@@ -18,16 +18,20 @@
 //! 上游得 400）。每个请求都经完整的改写路径；响应体帧（Content-Length/chunked）
 //! 不解析，头之后原样双向透传
 
-use std::sync::Arc;
-use std::time::Duration;
-
-use std::sync::RwLock;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::domain::hosts::HostRules;
+use crate::domain::proxy_log::{
+    normalize_log_host, now_iso, sanitize_url, summarize_error, HostHitStat, ProxyKind,
+    ProxyLogEntry,
+};
 
+use super::log::ProxyLogStore;
 use super::upstream::{connect_tcp, dial_via_upstream, Upstream, UpstreamScheme};
 
 /// 读首块的目标大小：足以覆盖「请求行 + 头」的常见形态
@@ -54,13 +58,23 @@ struct Head {
 
 /// 规则表：std 同步锁——查表是微秒级且从不跨 await 持有（lookup 结果在 await 前
 /// 已 clone 成 String），同步锁避免 blocking_write 在 async 上下文的隐患
-type Rules = Arc<RwLock<HostRules>>;
+pub(super) type Rules = Arc<RwLock<HostRules>>;
 /// 上游引用：全局一项，所有实例代理共享；建连时现读，set_upstream 即时生效
-type UpstreamRef = Arc<RwLock<Option<Upstream>>>;
+pub(super) type UpstreamRef = Arc<RwLock<Option<Upstream>>>;
+/// hosts 命中统计：键为归一化 host；仅命中规则并成功建连的转发才更新
+pub(super) type Hits = Arc<RwLock<HashMap<String, HostHitStat>>>;
+
+/// 单实例代理的共享请求处理上下文（规则 / 上游 / 命中统计 / 日志存储）
+pub(super) struct ProxyCtx {
+    pub(super) rules: Rules,
+    pub(super) upstream: UpstreamRef,
+    pub(super) hits: Hits,
+    pub(super) logs: Arc<ProxyLogStore>,
+}
 
 /// 处理一条入站连接。所有错误只记日志（连接级故障不应影响 accept loop）。
 /// `self_port`：本代理监听端口，用于拒绝「回环上游指向自己」的回环建连（见 connect_upstream）。
-pub(super) async fn handle(mut client: TcpStream, rules: Rules, upstream: UpstreamRef, self_port: u16) {
+pub(super) async fn handle(mut client: TcpStream, ctx: Arc<ProxyCtx>, self_port: u16) {
     let head = match read_head(&mut client).await {
         Ok(Some(h)) => h,
         Ok(None) => return, // 对端在发任何字节前关闭
@@ -73,7 +87,7 @@ pub(super) async fn handle(mut client: TcpStream, rules: Rules, upstream: Upstre
     };
 
     if head.method.eq_ignore_ascii_case("CONNECT") {
-        if let Err(e) = tunnel_connect(&mut client, &head.target, rules, upstream, self_port).await {
+        if let Err(e) = tunnel_connect(&mut client, &head.target, &ctx, self_port).await {
             tracing::warn!("[proxy] CONNECT {} 失败: {e}", head.target);
         }
         return;
@@ -81,8 +95,55 @@ pub(super) async fn handle(mut client: TcpStream, rules: Rules, upstream: Upstre
 
     // 普通 HTTP（absolute-form 或 origin-form + Host 头）；日志只记 method + authority，不记 path/query
     let authority = authority_of(&head).unwrap_or_default();
-    if let Err(e) = plain_http(client, &head, rules, upstream, self_port).await {
+    if let Err(e) = plain_http(client, &head, &ctx, self_port).await {
         tracing::warn!("[proxy] {} {authority} 转发失败: {e}", head.method);
+    }
+}
+
+/// 写入一条代理日志（不变量：日志写入的任何失败都不得影响转发行为）
+#[allow(clippy::too_many_arguments)]
+fn record_entry(
+    ctx: &ProxyCtx,
+    started: Instant,
+    kind: ProxyKind,
+    method: &str,
+    host: &str,
+    url: &str,
+    status: Option<u16>,
+    upstream: &str,
+    error: Option<String>,
+) {
+    let entry = ProxyLogEntry {
+        ts: now_iso(),
+        kind,
+        method: method.to_string(),
+        host: normalize_log_host(host),
+        url: sanitize_url(url),
+        status,
+        duration_ms: Some(started.elapsed().as_millis() as u64),
+        upstream: upstream.to_string(),
+        error: error.map(|e| summarize_error(&e)),
+    };
+    ctx.logs.record(entry);
+}
+
+/// 更新 hosts 命中统计（仅成功转发到映射 IP 的连接调用；键与查表同口径）
+fn record_hit(ctx: &ProxyCtx, configured_ip: &str, host: &str, peer: std::io::Result<std::net::SocketAddr>) {
+    let peer_addr = peer.map(|a| a.to_string()).unwrap_or_default();
+    let now = now_iso();
+    if let Ok(mut hits) = ctx.hits.write() {
+        let stat = hits
+            .entry(normalize_log_host(host))
+            .or_insert_with(|| HostHitStat {
+                configured_ip: configured_ip.to_string(),
+                last_peer_addr: peer_addr.clone(),
+                hits: 0,
+                last_hit_at: String::new(),
+            });
+        stat.configured_ip = configured_ip.to_string();
+        stat.last_peer_addr = peer_addr;
+        stat.hits += 1;
+        stat.last_hit_at = now;
     }
 }
 
@@ -165,31 +226,99 @@ const BAD_GATEWAY: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nCo
 async fn tunnel_connect(
     client: &mut TcpStream,
     target: &str,
-    rules: Rules,
-    upstream: UpstreamRef,
+    ctx: &ProxyCtx,
     self_port: u16,
 ) -> std::io::Result<()> {
+    let started = Instant::now();
     let (host, port) = match split_host_port(target) {
         Some(hp) => hp,
         None => {
             let _ = client.write_all(BAD_GATEWAY).await;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "CONNECT 目标缺端口",
-            ));
+            let err = std::io::Error::new(std::io::ErrorKind::InvalidData, "CONNECT 目标缺端口");
+            record_entry(
+                ctx,
+                started,
+                ProxyKind::Error,
+                "CONNECT",
+                target,
+                &format!("https://{target}"),
+                None,
+                "",
+                Some(err.to_string()),
+            );
+            return Err(err);
         }
     };
-    let remote = match connect_upstream(&host, port, &rules, &upstream, Dial::Tunnel, self_port).await {
-        Ok(c) => c,
+    let url = format!("https://{host}:{port}");
+    let route = match resolve_route(&host, port, &ctx.rules, &ctx.upstream, Dial::Tunnel, self_port) {
+        Ok(r) => r,
         Err(e) => {
             let _ = client.write_all(BAD_GATEWAY).await;
+            record_entry(
+                ctx,
+                started,
+                ProxyKind::Error,
+                "CONNECT",
+                &host,
+                &url,
+                None,
+                "",
+                Some(e.to_string()),
+            );
             return Err(e);
         }
     };
-    client
+    let remote = match dial_route(&host, port, &route).await {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = client.write_all(BAD_GATEWAY).await;
+            record_entry(
+                ctx,
+                started,
+                ProxyKind::Error,
+                "CONNECT",
+                &host,
+                &url,
+                None,
+                &route.upstream,
+                Some(e.to_string()),
+            );
+            return Err(e);
+        }
+    };
+    if let Some(ip) = &route.mapped_ip {
+        record_hit(ctx, ip, &host, remote.stream.peer_addr());
+    }
+    if let Err(e) = client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await?;
-    copy(client, remote.stream).await
+        .await
+    {
+        record_entry(
+            ctx,
+            started,
+            route.kind,
+            "CONNECT",
+            &host,
+            &url,
+            None,
+            &route.upstream,
+            Some(e.to_string()),
+        );
+        return Err(e);
+    }
+    let result = copy(client, remote.stream).await;
+    record_entry(
+        ctx,
+        started,
+        route.kind,
+        "CONNECT",
+        &host,
+        &url,
+        None,
+        &route.upstream,
+        result.as_ref().err().map(|e| e.to_string()),
+    );
+    result
 }
 
 /// 非 CONNECT：目标来自 absolute-form 请求行（`http://host[:port]/path`）或
@@ -202,24 +331,52 @@ async fn tunnel_connect(
 /// （Nginx/Tomcat/Express 对 >首块的 POST 都如此，`Expect: 100-continue` 更是等
 /// 100 才发 body），串行「先等响应头再 copy」会互相等待到超时。
 /// WebSocket 升级（请求带 `Upgrade`）例外：头原样透传，101 之后两向持续到任一侧关闭。
+fn request_url(head: &Head, authority: &str) -> String {
+    let target = head.target.as_str();
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return target.to_string();
+    }
+    let path = if target.starts_with('/') {
+        target.to_string()
+    } else {
+        format!("/{target}")
+    };
+    if authority.is_empty() {
+        format!("http://{path}")
+    } else {
+        format!("http://{authority}{path}")
+    }
+}
+
 async fn plain_http(
     client: TcpStream,
     head: &Head,
-    rules: Rules,
-    upstream: UpstreamRef,
+    ctx: &ProxyCtx,
     self_port: u16,
 ) -> std::io::Result<()> {
+    let started = Instant::now();
+    let method = head.method.clone();
     let authority = match authority_of(head) {
         Some(a) => a,
         None => {
             let mut client = client;
             let _ = client.write_all(BAD_GATEWAY).await;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "普通 HTTP 请求无 Host",
-            ));
+            let err = std::io::Error::new(std::io::ErrorKind::InvalidData, "普通 HTTP 请求无 Host");
+            record_entry(
+                ctx,
+                started,
+                ProxyKind::Error,
+                &method,
+                "",
+                &request_url(head, ""),
+                None,
+                "",
+                Some(err.to_string()),
+            );
+            return Err(err);
         }
     };
+    let url = request_url(head, &authority);
     let (host, port) = match split_host_port(&authority)
         .or_else(|| split_host_port(&format!("{authority}:80")))
     {
@@ -227,21 +384,63 @@ async fn plain_http(
         None => {
             let mut client = client;
             let _ = client.write_all(BAD_GATEWAY).await;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "HTTP 请求目标无法解析",
-            ));
+            let err = std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP 请求目标无法解析");
+            record_entry(
+                ctx,
+                started,
+                ProxyKind::Error,
+                &method,
+                &authority,
+                &url,
+                None,
+                "",
+                Some(err.to_string()),
+            );
+            return Err(err);
         }
     };
-    let connected = connect_upstream(&host, port, &rules, &upstream, Dial::PlainHttp, self_port).await;
+    let route = match resolve_route(&host, port, &ctx.rules, &ctx.upstream, Dial::PlainHttp, self_port) {
+        Ok(r) => r,
+        Err(e) => {
+            let mut client = client;
+            let _ = client.write_all(BAD_GATEWAY).await;
+            record_entry(
+                ctx,
+                started,
+                ProxyKind::Error,
+                &method,
+                &host,
+                &url,
+                None,
+                "",
+                Some(e.to_string()),
+            );
+            return Err(e);
+        }
+    };
+    let connected = dial_route(&host, port, &route).await;
     let remote = match connected {
         Ok(c) => c,
         Err(e) => {
             let mut client = client;
             let _ = client.write_all(BAD_GATEWAY).await;
+            record_entry(
+                ctx,
+                started,
+                ProxyKind::Error,
+                &method,
+                &host,
+                &url,
+                None,
+                &route.upstream,
+                Some(e.to_string()),
+            );
             return Err(e);
         }
     };
+    if let Some(ip) = &route.mapped_ip {
+        record_hit(ctx, ip, &host, remote.stream.peer_addr());
+    }
     let via_http_upstream = remote.via_http_upstream;
     let (mut remote_rd, mut remote_wr) = remote.stream.into_split();
     // 头 + 已读到的 body 前缀一次写出（少一个 TCP 段，也避免对端只读到半截）
@@ -250,6 +449,17 @@ async fn plain_http(
     if let Err(e) = remote_wr.write_all(&request).await {
         let mut client = client;
         let _ = client.write_all(BAD_GATEWAY).await;
+        record_entry(
+            ctx,
+            started,
+            route.kind,
+            &method,
+            &host,
+            &url,
+            None,
+            &route.upstream,
+            Some(e.to_string()),
+        );
         return Err(e);
     }
     let (mut client_rd, mut client_wr) = client.into_split();
@@ -261,17 +471,35 @@ async fn plain_http(
     });
     // 响应：头改写（1xx 透传 / 101 原样）→ body 直到上游 EOF（上游已 Connection: close）
     let forwarded = async {
-        let body_prefix = forward_response_head(&mut remote_rd, &mut client_wr).await?;
+        let (body_prefix, status) = forward_response_head(&mut remote_rd, &mut client_wr).await?;
         if !body_prefix.is_empty() {
             client_wr.write_all(&body_prefix).await?;
         }
         tokio::io::copy(&mut remote_rd, &mut client_wr).await?;
-        client_wr.shutdown().await
+        client_wr.shutdown().await?;
+        Ok::<u16, std::io::Error>(status)
     };
     let result = forwarded.await;
     // 响应结束即连接结束（普通 HTTP 一连接一请求；WebSocket 为对端关闭）：
     // 不等 client→上游那一向自然 EOF，否则 Chrome 不关连接时任务悬挂
     body_pump.abort();
+    let status = result
+        .as_ref()
+        .ok()
+        .copied()
+        .and_then(|s| (s != 0).then_some(s));
+    let error = result.as_ref().err().map(|e| e.to_string());
+    record_entry(
+        ctx,
+        started,
+        route.kind,
+        &method,
+        &host,
+        &url,
+        status,
+        &route.upstream,
+        error,
+    );
     result.map(|_| ())
 }
 
@@ -310,20 +538,20 @@ async fn read_upstream_head<R: AsyncRead + Unpin>(
 async fn forward_response_head<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     upstream: &mut R,
     client: &mut W,
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<(Vec<u8>, u16)> {
     loop {
         let (raw, body_prefix) = read_upstream_head(upstream).await?;
         let status = response_status(&raw);
         if status == 101 {
             client.write_all(&raw).await?;
-            return Ok(body_prefix);
+            return Ok((body_prefix, status));
         }
         if (100..200).contains(&status) {
             client.write_all(&raw).await?;
             continue;
         }
         client.write_all(&rewrite_response_head(&raw)).await?;
-        return Ok(body_prefix);
+        return Ok((body_prefix, status));
     }
 }
 
@@ -390,27 +618,44 @@ struct Connected {
     via_http_upstream: bool,
 }
 
-/// 规则查表 → 命中：直连映射 IP（永不经上游）；未命中：有上游则经上游（由上游
-/// 解析域名——这正是上游存在的意义：本机解析器解不出 VPN 内网域名时仍可达），
-/// 无上游按原 host 走系统 DNS 直连。建连整体限时 15s。
-/// 普通 HTTP 经 http 上游不走 CONNECT 而是直接连上游、以 absolute-form 发请求
-/// （标准 HTTP 代理转发；也兼容只放行 443 CONNECT 的代理）。
-/// `self_port`：回环上游指向本代理自身端口时拒绝建连（502）——否则未命中流量会连回
-/// 自己再发 CONNECT，递归到 fd 耗尽；保存时已拦（见 ProxyRegistry::set_upstream），
-/// 这里兜住「设置早于端口分配」等时序
-async fn connect_upstream(
+/// 路由归因：与建连解耦，建连失败时仍能把「本该走哪条路」写进日志
+#[derive(Debug, Clone)]
+struct Route {
+    kind: ProxyKind,
+    /// 命中 hosts → `映射IP:端口`；上游 → 上游地址；直连 → 空串
+    upstream: String,
+    mapped_ip: Option<String>,
+    target: DialTarget,
+}
+
+#[derive(Debug, Clone)]
+enum DialTarget {
+    MappedIp(String),
+    /// 普通 HTTP 经 http 上游：只连上游、请求行保持 absolute-form
+    HttpUpstream(Upstream),
+    /// 经上游 CONNECT 隧道 / socks5 握手到目标
+    UpstreamTunnel(Upstream),
+    Direct,
+}
+
+/// 规则查表与归因：命中 → 映射 IP（永不经上游）；未命中 → 上游（有配置）或直连。
+/// `self_port`：回环上游指向本代理自身端口时拒绝（否则递归到 fd 耗尽）。
+fn resolve_route(
     host: &str,
     port: u16,
     rules: &Rules,
     upstream: &UpstreamRef,
     dial: Dial,
     self_port: u16,
-) -> std::io::Result<Connected> {
+) -> std::io::Result<Route> {
     let mapped = rules.read().unwrap().lookup(host).map(str::to_string);
     if let Some(ip) = mapped {
-        return tcp_connect(&ip, port)
-            .await
-            .map(|stream| Connected { stream, via_http_upstream: false });
+        return Ok(Route {
+            kind: ProxyKind::Hosts,
+            upstream: format!("{ip}:{port}"),
+            mapped_ip: Some(ip.clone()),
+            target: DialTarget::MappedIp(ip),
+        });
     }
     let current = upstream.read().unwrap().clone();
     if let Some(u) = &current {
@@ -421,19 +666,58 @@ async fn connect_upstream(
             ));
         }
     }
-    match current {
-        Some(u) if dial == Dial::PlainHttp && u.scheme == UpstreamScheme::Http => {
-            connect_tcp(&u, CONNECT_TIMEOUT)
-                .await
-                .map(|stream| Connected { stream, via_http_upstream: true })
+    Ok(match current {
+        Some(u) => {
+            let target = if dial == Dial::PlainHttp && u.scheme == UpstreamScheme::Http {
+                DialTarget::HttpUpstream(u.clone())
+            } else {
+                DialTarget::UpstreamTunnel(u.clone())
+            };
+            Route {
+                kind: ProxyKind::Upstream,
+                upstream: u.to_url(),
+                mapped_ip: None,
+                target,
+            }
         }
-        Some(u) => dial_via_upstream(&u, host, port, CONNECT_TIMEOUT)
+        None => Route {
+            kind: ProxyKind::Direct,
+            upstream: String::new(),
+            mapped_ip: None,
+            target: DialTarget::Direct,
+        },
+    })
+}
+
+async fn dial_route(host: &str, port: u16, route: &Route) -> std::io::Result<Connected> {
+    match &route.target {
+        DialTarget::MappedIp(ip) => tcp_connect(ip, port)
             .await
             .map(|stream| Connected { stream, via_http_upstream: false }),
-        None => tcp_connect(host, port)
+        DialTarget::HttpUpstream(u) => connect_tcp(u, CONNECT_TIMEOUT)
+            .await
+            .map(|stream| Connected { stream, via_http_upstream: true }),
+        DialTarget::UpstreamTunnel(u) => dial_via_upstream(u, host, port, CONNECT_TIMEOUT)
+            .await
+            .map(|stream| Connected { stream, via_http_upstream: false }),
+        DialTarget::Direct => tcp_connect(host, port)
             .await
             .map(|stream| Connected { stream, via_http_upstream: false }),
     }
+}
+
+/// 规则查表 → 建连（resolve_route + dial_route 的组合；保留给单测与语义清晰的调用点）
+#[cfg(test)]
+async fn connect_upstream(
+    host: &str,
+    port: u16,
+    rules: &Rules,
+    upstream: &UpstreamRef,
+    dial: Dial,
+    self_port: u16,
+) -> std::io::Result<Connected> {
+    let route = resolve_route(host, port, rules, upstream, dial, self_port)?;
+    dial_route(host, port, &route).await
 }
 
 /// 直连 `target:port`（IP 字面量或走系统 DNS 的主机名），整体限时 15s

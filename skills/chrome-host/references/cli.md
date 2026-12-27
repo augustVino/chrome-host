@@ -56,6 +56,8 @@ chrome-host instance network <id> [--failed-only] [--tab T]               请求
 chrome-host instance network-body <id> <requestId> [--offset N] [--limit N]  读响应体（已脱敏；UTF-16 单位分页，truncated=true 时续读；404=不在环 409=不可读含归因）
 chrome-host instance screenshot <id> [--out F]  当前页 png（缺省 <id>.png）
 chrome-host instance har <id> [--out F]         请求环生成 HAR 1.2（缺省 <id>.har；body 可用条目含脱敏后 text）
+chrome-host instance proxy-stats <id> [--limit N] 代理归因观测：hosts 命中统计 + 请求日志（kind=hosts/upstream/direct/error；url 已脱敏；--json 含 meta 证据边界）
+chrome-host instance proxy-logs clear <id> [--yes] 清空代理日志（内存环 + 落盘 JSONL；非交互需 --yes）
 chrome-host instance metrics <id> [--tab T]    绘制里程碑（LCP/FCP/DCL/Load，ms，查询时现查），按标签页分组
 chrome-host env hosts refresh <envId>           重拉 remote hosts 并热更新运行中实例
 chrome-host instance delete <id> --yes      删除（运行中自动 stop→delete）
@@ -243,7 +245,7 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 
 ## MCP 入口
 
-应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，70 个 tools，能力为 CLI 子集——无 settings、无 intercept）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
+应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，72 个 tools，能力为 CLI 子集——无 settings、无 intercept）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
 
 ## 安全与边界
 
