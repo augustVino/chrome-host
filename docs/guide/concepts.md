@@ -2,7 +2,7 @@
 
 ## 环境与实例
 
-**环境（Environment）= 一份配置**：hosts 配置源、keepAlive 开关、启动参数、登录态快照、扩展注册表。环境本身不运行浏览器。
+**环境（Environment）= 一份配置**：hosts 配置源、keepAlive 开关、启动参数、登录态快照、环境身份色。环境本身不运行浏览器。扩展库是**全局资产**（注册一次、所有环境可用），不属于环境或实例，见下文「扩展」。
 
 **实例（Instance）= 环境的一次隔离运行**：
 
@@ -47,7 +47,7 @@
 每个实例启动时附带一个**本地正向代理**（`127.0.0.1:<proxyPort>`，Chrome 经 `--proxy-server` 接入），环境的 hosts 源解析为映射表加载进代理：
 
 - hosts 源两种：**本地**（hosts 格式文本，`hostsLocalText`）/ **远程**（`http(s)://` URL，`hostsSourceUrl`），`hostsSourceType` 指定；创建环境时即校验（远程源拉一次、本地源解析一次），不合法拒绝创建；
-- 实例**每次启动现解析**（远程源现拉），失败即 `HOSTS_FETCH_FAILED`——不起"缺环境"的实例（不接受缓存降级）；
+- 实例**每次启动现解析**（远程源现拉）。失败时怎么办由设置页 `hostsStartupPolicy` 决定：默认 `strict`——失败即 `HOSTS_FETCH_FAILED`，不起"缺环境"的实例；可选 `fallback-cache`——改用该实例上次成功解析的规则快照启动，并在 Activity 记 warn 级 `hosts-fallback-used`（快照为空/损坏仍按原错误失败）。策略修改对之后的启动生效；
 - **热更新**：`POST /api/v1/environments/{id}/hosts/refresh`（远程重拉）或 PATCH 本地文本，对运行中实例的代理整表替换，刷新页面即生效（代理查表绕过了 Chrome 的 DNS 缓存）；清空 hosts = 整表换空，实例直连；
 - 只影响该实例进程，不改系统 hosts；代理只绑回环，不进远程接入隧道；
 - 回环/系统条目（`127.*`、`::1`、`localhost` 等）在解析时剔除——不能把域名映射到本机回环地址（需映射请用非回环的内网 IP）；
@@ -67,15 +67,21 @@
 
 ## 扩展（Extensions）
 
-扩展分两类：
+扩展库是**全局资产**，分两类：
 
-- **系统扩展**：应用内置，随启动自动同步，锁定不可禁用/移除（`EXTENSION_SYSTEM_LOCKED`）。当前内置：
-  - **Environment Label**（环境标签角标 + 标题前缀）：document_start 即在每个实例窗口叠加环境名角标（不等页面加载完成，慢页面/白屏期间即可区分环境），位置/颜色在 Settings 页配置；同时给标签页标题加 `[环境名 #N] ` 前缀——标签栏每个标签、Chrome「窗口」菜单、Mission Control 缩略图、Dock 图标右键的窗口列表里都直接看到环境名（多实例并行时按颜色分不出环境的窗口级解法；text/plain、JSON 响应等无标题文档以 URL 兜底）。错误页/崩溃页/about:blank 不运行 content script，无角标也无前缀；
+- **系统扩展**：应用内置，随启动自动同步，锁定不可禁用/移除（`EXTENSION_SYSTEM_LOCKED`）。当前内置 **Environment Label**（环境标签角标 + 标题前缀）：document_start 即在每个实例窗口叠加环境名角标（不等页面加载完成，慢页面/白屏期间即可区分环境），位置在 Settings 页配置、颜色跟随实例有效身份色（环境 `color` > 环境 id 哈希，实例可再覆盖）；同时给标签页标题加 `[环境名 #N] ` 前缀——标签栏每个标签、Chrome「窗口」菜单、Mission Control 缩略图、Dock 图标右键的窗口列表里都直接看到环境名（多实例并行时按颜色分不出环境的窗口级解法；text/plain、JSON 响应等无标题文档以 URL 兜底）。错误页/崩溃页/about:blank 不运行 content script，无角标也无前缀；
+- **用户扩展**：任意本地扩展目录，GUI Extensions 页选目录注册，或 CLI `extension add`；可删除（只删注册项，不删源文件）。
 
-  - **常驻诊断**（非扩展）：实例启动后 chrome-host 维持一条只订阅的 CDP 连接（console 500 条 / 请求 1000 条环形缓冲，进程内态重启即清；唯一例外：对新 attach 的 session 首条发 `Runtime.runIfWaitingForDebugger`，解除 Chrome 158 对 `window.open` 弹窗的启动暂停，见 AGENT-API.md「新 target 握手」），提供 console/network/screenshot/HAR/**metrics**（Performance 指标 LCP/FCP 等，按标签页分组）查询（`GET /instances/:id/console|network|screenshot|har|metrics`，CLI/MCP 同名能力）；响应按「证据边界契约」（AGENT-API.md）自带 meta：`dropped`（环溢出累计丢弃）/`capacity`/`since`（watcher 挂载时刻，更早数据从未采集）/`live`，network 与 HAR 另声明 `scope:"completed"`（进行中的请求不可见），HAR 顶层 `_meta` 同时标注 -1 占位语义；网络条目另携带 `bodyState`/`bodyReason`（available/partial/evicted/unavailable 多态）：文本类 mime 的响应体自动拉取（单条 ≤256KiB、环级 8MiB 分层驱逐）、**落环前脱敏**（敏感 query/字段值 → `[redacted]`），可经 `GET /instances/:id/network/:requestId/body` 分页读（UTF-16 单位计量）；
-- **用户扩展**：任意本地扩展目录，GUI Extensions 页选目录注册，或 CLI `extension add`；可启停、可删除。
+### 哪些扩展会生效：实例选择是唯一权威
 
-实例启动后经 CDP `Extensions.loadUnpacked` 加载当前启用的扩展（正式版 Chrome 已移除 `--load-extension`）；全部不可用时不阻断启动。
+- 库级 `enabled` 只是**默认启用**——仅对未按实例配置的实例与新建实例起作用；
+- 实例级选择（实例工作台「扩展」页签，CLI `instance extensions set`，REST `PATCH /instances/{id}/extensions`）是**唯一生效权威**：一旦配置，只有列入的用户扩展生效，**不受库级 `enabled` 约束**（库里禁用的扩展显式列入照样生效；`[]` = 明确不装任何用户扩展；重置 = 回到跟随默认启用）；
+- 只影响之后启动的实例：运行中实例不热生效，`instance restart` 后生效；
+- 加载与卸载闭环：实例启动时经 CDP `Extensions.loadUnpacked` 加载本轮生效的扩展（正式版 Chrome 已移除 `--load-extension`），对本轮不再生效的扩展按上一轮记录的 chrome id 调 CDP `Extensions.uninstall`——所以把某扩展从实例选择里移掉并重启，它就真的从该实例消失；单扩展加载失败仅告警（Activity `extension-load-failed`），不阻断启动。
+
+### 常驻诊断（非扩展）
+
+实例启动后 chrome-host 维持一条只订阅的 CDP 连接（console 500 条 / 请求 1000 条环形缓冲，进程内态重启即清；唯一例外：对新 attach 的 session 首条发 `Runtime.runIfWaitingForDebugger`，解除 Chrome 158 对 `window.open` 弹窗的启动暂停，见 AGENT-API.md「新 target 握手」），提供 console/network/screenshot/HAR/**metrics**（Performance 指标 LCP/FCP 等，按标签页分组）查询（`GET /instances/:id/console|network|screenshot|har|metrics`，CLI/MCP 同名能力）；响应按「证据边界契约」（AGENT-API.md）自带 meta：`dropped`（环溢出累计丢弃）/`capacity`/`since`（watcher 挂载时刻，更早数据从未采集）/`live`，network 与 HAR 另声明 `scope:"completed"`（进行中的请求不可见），HAR 顶层 `_meta` 同时标注 -1 占位语义；网络条目另携带 `bodyState`/`bodyReason`（available/partial/evicted/unavailable 多态）：文本类 mime 的响应体自动拉取（单条 ≤256KiB、环级 8MiB 分层驱逐）、**落环前脱敏**（敏感 query/字段值 → `[redacted]`），可经 `GET /instances/:id/network/:requestId/body` 分页读（UTF-16 单位计量）。
 
 ## 诚实证据（证据边界）
 
@@ -88,7 +94,7 @@
 | `live` | 采集是否存活 | false = 已停止采集，数据是残照 |
 | `scope: "completed"` | 只见已完成的请求 | 进行中的请求不可见，等完成再查 |
 
-响应体另有 `bodyState`（available / partial / evicted / unavailable + reason）逐条披露 body 可用性（机制见上文「扩展 · 常驻诊断」）。排障读历史时先看 meta：**证据不完整时明说「证据不完整」，而不是把「没采到」误报成「没问题」**。缓冲是进程内态，实例重启即清；HAR 未采集字段以 -1/空集占位（占位语义在 HAR 顶层 `_meta` 声明）。
+响应体另有 `bodyState`（available / partial / evicted / unavailable + reason）逐条披露 body 可用性（机制见上文「常驻诊断」）。排障读历史时先看 meta：**证据不完整时明说「证据不完整」，而不是把「没采到」误报成「没问题」**。缓冲是进程内态，实例重启即清；HAR 未采集字段以 -1/空集占位（占位语义在 HAR 顶层 `_meta` 声明）。
 
 ## 内核（系统 Google Chrome）
 
@@ -100,7 +106,7 @@
 
 正式版 Chrome 已移除 `--load-extension` 支持。实例带 `--enable-unsafe-extension-debugging` 启动，CDP 就绪后经 `Extensions.loadUnpacked` 逐个加载扩展，**再**经 `Target.createTarget` 打开启动页——content script 类扩展对首屏生效。单扩展失败仅告警（Activity `extension-load-failed`），不阻断启动。
 
-环境区分（多实例在 Dock/任务栏全是 "Google Chrome"）：每个实例的 Chrome Profile 写入显示名 `<环境名> · Chrome #N`；窗口级靠 `environment-label` 的**标题前缀** `[环境名 #N] 页面标题`（标签栏 / 窗口菜单 / Mission Control / Dock 窗口列表直接显示环境名），页面级靠角标。原 `--install-autogenerated-theme`（工具栏按环境色染色）在系统 Chrome 158 / macOS 上肉眼无差，已移除；扩展主题路线也不可行——`chrome.theme` API 对普通扩展不开放，manifest 带 `theme` 键的扩展是纯主题、不带 content script。
+环境区分（多实例在 Dock/任务栏全是 "Google Chrome"）：每个实例的 Chrome Profile 写入显示名 `<环境名> · Chrome #N`；窗口级靠 `environment-label` 的**标题前缀** `[环境名 #N] 页面标题`（标签栏 / 窗口菜单 / Mission Control / Dock 窗口列表直接显示环境名），页面级靠角标。**实例主题色**默认开启（设置页「实例主题色」，`instanceThemeColor=on`）：启动时按实例有效身份色（实例覆盖色 > 环境 `color` > 环境 id 哈希）写入 Chrome 主题（`--install-autogenerated-theme` + profile 主题色），让工具栏随环境色着色；不需要可设 `instanceThemeColor=off` 关闭（不再追加强制主题参数，Profile 名/头像/系统色标照旧）。Dock / 应用级区分仍靠 profile 名 + 标题前缀。扩展主题路线不可行——`chrome.theme` API 对普通扩展不开放，manifest 带 `theme` 键的扩展是纯主题、不带 content script。
 
 ## 四入口共享服务层
 

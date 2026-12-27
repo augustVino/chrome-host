@@ -58,7 +58,7 @@ chrome-host --version
 ```bash
 # 1. 创建环境（环境 = hosts 配置源 + 一组隔离 Chrome 实例的容器）
 chrome-host env create staging --hosts-source-type remote --hosts-url https://example.com/hosts.txt
-#    或本地源：--hosts-source-type local --hosts-text "10.0.0.1  api.example.com"
+#    或本地源：--hosts-source-type local --hosts-text "192.0.2.1  api.example.com"
 
 # 2. 创建并启动一个完全隔离的 Chrome 实例（独立 profile + hosts 注入 + 登录态克隆）
 chrome-host instance create <env_id> --quiet        # 输出实例 id；创建即启动

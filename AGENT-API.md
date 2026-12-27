@@ -85,13 +85,13 @@
 { "name": "staging", "hostsSourceType": "remote", "hostsSourceUrl": "https://cfg.example.com/hosts?env=staging", "color": "g1" }
 
 // 本地源
-{ "name": "dev", "hostsSourceType": "local", "hostsLocalText": "10.0.0.1  api.example.com\n10.0.0.1  static.example.com" }
+{ "name": "dev", "hostsSourceType": "local", "hostsLocalText": "192.0.2.1  api.example.com\n192.0.2.1  static.example.com" }
 ```
 
 hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省按传了哪个字段推导——有 `hostsSourceUrl` → remote，否则 local）、`hostsSourceUrl`（remote：返回 hosts 内容的 http(s) 地址，响应体最大 2 MiB）、`hostsLocalText`（local：hosts 内容）。两者都不传则不做 hosts 注入。
 
 **源内容形态（本地 / 远程同构解析）**：支持 **hosts 纯文本** 与 **JSON 包装**（首字符 `{` 或 `[` 按 JSON 解析，编码可带 UTF-8 BOM）：
-- 包装形态：① 顶层条目数组 `[{"ip":"10.0.0.1","host":"a.example.com"}]`；② `{"content":"<hosts 文本>"}`；③ `{"hosts":"<hosts 文本>"}` 或 `{"hosts":[条目]}`；④ `{"list":[条目]}`；⑤ `{"data":{"content?":"...","hosts?":"...|[条目]","list?":[条目]}}`（多包装字段并存按 content→hosts→list→data 依次并入，同名后者覆盖）。
+- 包装形态：① 顶层条目数组 `[{"ip":"192.0.2.1","host":"a.example.com"}]`；② `{"content":"<hosts 文本>"}`；③ `{"hosts":"<hosts 文本>"}` 或 `{"hosts":[条目]}`；④ `{"list":[条目]}`；⑤ `{"data":{"content?":"...","hosts?":"...|[条目]","list?":[条目]}}`（多包装字段并存按 content→hosts→list→data 依次并入，同名后者覆盖）。
 - 条目字段别名：`ip|address`、`host|domain|hostname`；可选 `enabled`（仅布尔 `false` 跳过）；未知字段忽略；缺必填字段 / 非字符串 / 空串的条目跳过（整个包装 0 条有效条目按 `HOSTS_EMPTY` 处理）。条目数与 hosts 文本条目行数合计上限 50,000，超限报 `400 HOSTS_SOURCE_INVALID`。
 - JSON 条目与 hosts 文本走**同一套校验/归一化**（IP 合法性、回环/系统 IP `127.*`/`::1`/`::ffff:127.0.0.1`/`0.0.0.0`/`169.254.*`/`fe80::` 剔除、`localhost` 等系统主机名剔除、同名后者覆盖），无法绕过。
 - JSON 语法错误 / JSON 合法但无受支持包装 → `400 HOSTS_SOURCE_INVALID`（消息含原因与支持形态，不会静默当文本解析）。
@@ -730,7 +730,7 @@ curl -N http://127.0.0.1:17890/api/v1/events      # 挂住订阅（-N 禁用缓�
   ],
   "counts": { "environments": 2, "instances": 1, "running": 0, "extensions": 1 },
   "hostId": "6f1c2d8e-3b7a-4c55-9d21-0a8e7f6b5c4d",
-  "dataDir": "/Users/vino/Library/Application Support/com.chromehost.dev"
+  "dataDir": "/Users/example/Library/Application Support/com.chromehost.dev"
 }
 ```
 

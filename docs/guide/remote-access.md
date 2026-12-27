@@ -72,14 +72,14 @@ app 用系统 `ssh` 建 `-R` 隧道，密钥体系完全复用你本机的 ssh �
 
 ```sshconfig
 # ~/.ssh/config（本地）
-Host yun
+Host cloud-desktop
   HostName cloud-desktop.internal   # 云桌面地址（IP 或域名）
   Port 22
   User agent
   IdentityFile ~/.ssh/id_ed25519
 ```
 
-设置页的 SSH 目标直接填 `yun` 即可。
+设置页的 SSH 目标直接填 `cloud-desktop` 即可。
 
 **云桌面（sshd 侧）**：
 
@@ -88,7 +88,7 @@ Host yun
 
 **主机密钥（中间人防护）**：
 
-- 隧道用 `StrictHostKeyChecking=accept-new`：**首次**连接自动信任并记录云桌面主机密钥，之后密钥变化会拒绝连接（防中间人）。建议先手工 `ssh yun` 一次完成首次确认与指纹留档；
+- 隧道用 `StrictHostKeyChecking=accept-new`：**首次**连接自动信任并记录云桌面主机密钥，之后密钥变化会拒绝连接（防中间人）。建议先手工 `ssh cloud-desktop` 一次完成首次确认与指纹留档；
 - 轮换：换私钥后重跑 `ssh-copy-id` 并在设置页关闭再打开远程接入开关即可，隧道自动以新密钥重建；访问令牌的轮换在 Settings 页独立进行（轮换令牌会即时清空全部远程 CDP 会话，隧道不受影响）。
 
 **故障对照**：状态行/`doctor` 的 remote_access 项 + stderr 环形缓冲会给出 `Permission denied (publickey)`（密钥/口令问题）、`remote port forwarding failed`（云桌面 17891 被 stale 进程占用，app 会自动一次性清理）等原文特征。
