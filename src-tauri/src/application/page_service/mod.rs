@@ -400,6 +400,8 @@ impl PageService {
         // Fetch 拦截随死会话失效（Fetch.enable 是 session 级，新连接需重新
         // 下发规则——契约：连接重建即失效，GET intercept 返回空 + liveSince null）
         watched.intercept.lock().unwrap().clear();
+        // 握手完成标记随旧会话失效（新代 attach 回放会重新标记）
+        watched.handshake_done.lock().unwrap().clear();
         // diff 滚动基线与 profiler 运行态同理属于死会话——tracing session
         // 随连接失效，基线快照的 @eN 也随 refs 代际作废，整清不残留
         watched.last_snap.lock().unwrap().clear();

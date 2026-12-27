@@ -265,9 +265,10 @@ pub enum ProxyPolicyPush {
 }
 
 /// 生效态判定（纯函数）。代理层推成功（= 代理在跑）即全部生效——页面层即使下发失败也不
-/// 降级（只记 Activity warn，代理层结果不回滚）。代理未运行时只看页面层：套组含 maps 且
-/// 下发成功 = 只剩明文 HTTP 待 restart；套组还有只有代理层能交付的部分（上游，或下发
-/// 失败的 maps）= 需 restart；解绑 / 空套组两层都无事可做 = 已生效
+/// 降级（拍板：CDP 降级不进 PATCH 响应，只记 Activity warn，代理层结果不回滚）。代理未运行
+/// 时只看页面层：套组含 maps 且下发成功 = 只剩明文 HTTP 待 restart；套组还有只有代理层能
+/// 交付的部分（上游，或下发失败的 maps）= 需 restart；解绑 / 空套组两层都无事可做 = 已生效
+/// （拍板：不按「代理未跑 → https-only」字面套用——对一次解绑说「https 已生效」是误导）
 pub fn classify_proxy_push(
     ins_alive: bool,
     proxy_pushed: bool,
@@ -1404,7 +1405,7 @@ impl InstanceService {
     /// Session not found，而它的 detach 事件排在事件循环里尚未处理（循环是串行的，一条慢命令
     /// 能把它拖后数秒）——存活会话其实已吃到 patterns、状态也已登记。先等一拍重试一次给
     /// detach 事件机会，仍只剩 -32001 就按已下发处理（只记 info），不让一个已死会话把整次下发
-    /// 判成失败（假 needs-restart + 假 warn）
+    /// 判成失败（假 needs-restart + 假 warn）。拍板：已死会话不算失败
     async fn push_page_maps(
         &self,
         ins: &Instance,

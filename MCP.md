@@ -257,7 +257,7 @@ hosts 永远优先于映射；remoteMap 改写后的目标 host 仍会查 hosts�
 **HTTP 与 HTTPS 的执行层**：明文 HTTP 的 localMap / remoteMap 在代理层完成；HTTPS 走 CONNECT 隧道、代理看不到 path，
 由页面层 CDP Fetch 完成（与代理层同一份匹配语义）。页面层只覆盖 page / iframe 会话：**service worker / worker 发起的
 请求不经映射**，WebSocket 不可映射；新开的 tab / 启动页 / 恢复的会话标签的**首个 document 请求**早于页面层武装、
-不经映射（同 tab 的后续导航与子资源正常——要首个导航就命中，先开 tab 再 `page navigate`）；实例未运行 /
+不经映射（同 tab 的后续导航与子资源正常——要首个导航就命中，先开 tab、等页面层武装后再 `page navigate`）；实例未运行 /
 页面层下发失败只记 Activity warn `proxy-set-cdp-failed`，不影响代理层已生效的 HTTP 映射。套组级 upstream 对
 HTTP 与 HTTPS 都生效（只在代理层）。
 

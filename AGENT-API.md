@@ -656,9 +656,9 @@ hosts 永远优先于映射；remoteMap 改写后的目标 host 仍会查 hosts�
 页面层的边界：只覆盖 page 与 iframe 会话，**service worker / worker 发起的请求不经映射**；WebSocket 不在 Fetch
 可 pause 的资源类型内；实例必须 Running 且 page 控制连接可建（未运行 / CDP 下发失败只记 Activity warn
 `proxy-set-cdp-failed`，不影响代理层已生效的 HTTP 映射）。**首个 document 的逃逸**：新开的 tab（`POST /tabs` 带 url、
-`window.open`）、启动页与重启后恢复的会话标签，其首个 document 请求早于页面层武装（attach 钩子在
-`attachedToTarget` 之后才 `Fetch.enable`），不经映射；同一 tab 的后续导航 / 刷新与子资源正常——要让首个导航就命中，
-先开 tab 再 `page navigate`。
+`window.open`）、启动页与重启后恢复的会话标签，其首个 document 请求早于页面层武装（attach 钩子要等
+Page/DOM/CSS.enable 等整条链跑完才 `Fetch.enable`——早武装会让导航中的会话自锁 15s），不经映射；同一 tab 的后续导航 / 刷新与子资源正常——要让首个导航就命中，
+先开 tab、等页面层武装（attach 握手在毫秒级，标签仍在加载时可能稍慢）再 `page navigate`。
 remoteMap 改写后浏览器重发目标 URL（`response.url` 变为改写后 URL，地址栏仍是来源 URL）；localMap 命中时
 **URL 保持不变**（`Fetch.fulfillRequest` 直回文件字节，相对路径资源照常解析，不走回环端口）；命中请求的响应带
 `X-Chrome-Host-Local-Map: 1`。套组级 upstream 对 HTTP 与 HTTPS 都生效（只在代理层）。清空套组（解绑）= 对已开会话

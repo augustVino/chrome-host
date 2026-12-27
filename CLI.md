@@ -224,7 +224,7 @@ chrome-host env delete <id> --yes
 ### proxy-set 代理套组
 
 套组 = 一组「本地目录映射 / 远程 URL 改写 / 套组级上游」规则，按实例绑定（`instance proxy-set`），保存即对绑定的运行中实例热更新。
-求值顺序：`hosts > 本地映射 > 远程映射 > 套组上游 > 全局上游 > 直连`。明文 HTTP 的映射在代理层完成，HTTPS 的映射在页面层（CDP Fetch，只覆盖 page / iframe 会话；service worker / worker 与 WebSocket 不经映射；新开 tab / 启动页 / 恢复标签的**首个 document 请求**早于页面层武装、不经映射，同 tab 后续导航与子资源正常——要首个导航就命中，先开 tab 再 `page navigate`）完成，两层同一份匹配语义；套组上游对 HTTP 与 HTTPS 都生效。
+求值顺序：`hosts > 本地映射 > 远程映射 > 套组上游 > 全局上游 > 直连`。明文 HTTP 的映射在代理层完成，HTTPS 的映射在页面层（CDP Fetch，只覆盖 page / iframe 会话；service worker / worker 与 WebSocket 不经映射；新开 tab / 启动页 / 恢复标签的**首个 document 请求**早于页面层武装、不经映射，同 tab 后续导航与子资源正常——要首个导航就命中，先开 tab、等页面层武装后再 `page navigate`）完成，两层同一份匹配语义；套组上游对 HTTP 与 HTTPS 都生效。
 
 | 命令 | 说明 |
 |---|---|
