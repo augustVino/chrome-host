@@ -52,7 +52,7 @@ pub struct SessionGenerationView {
     pub cookie_count: usize,
 }
 
-/// 登录态提升（promote）在途登记（P1 竞态修复，方案 D）。
+/// 登录态提升（promote）在途登记。
 ///
 /// 问题：正常 `stop` 路径里退出 watcher 几乎总是赢得 CAS，promote 被 spawn 异步执行；
 /// `restart` / `start` / `delete` 紧随其后时，母本从**正在启动的 Chrome profile** 撕裂复制、
@@ -156,7 +156,7 @@ pub struct SessionService {
     profiles: Arc<ProfileService>,
     paths: AppPaths,
     activity: Arc<Activity>,
-    /// 保险库写互斥（P1）：三条停止路径（stop/stop-all/退出回调/reconciler 关窗）
+    /// 保险库写互斥：三条停止路径（stop/stop-all/退出回调/reconciler 关窗）
     /// 并发触发 promote 时串行化 read_current→write_new 全程，保证代际单调不互覆。
     /// 进程内锁足够：单实例应用，vault 文件无跨进程写者
     vault_lock: Arc<tokio::sync::Mutex<()>>,
@@ -222,7 +222,7 @@ impl SessionService {
                 );
                 // 旧导出文件（上一轮停止遗留）必须删除：promote/显式捕获按文件
                 // 存在性判定，残留会让过期 Cookie 被当成本轮新代提升。
-                // 已知边界（P3-20 残余窗口）：并发双导出时若本侧因**真实 IO 错误**
+                // 已知边界（残余窗口）：并发双导出时若本侧因**真实 IO 错误**
                 // 失败而并发侧已 rename 成功，此处删的 final 路径是对方刚落好的
                 // 导出 → 本轮 promote 无导出跳过（session cookie 不入保险库，
                 // 文件快照仍在）。彻底封死需把 tmp 路径从 vault 层穿透回错误方，

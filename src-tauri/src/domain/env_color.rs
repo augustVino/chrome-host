@@ -51,33 +51,6 @@ pub fn gradient_index(id: &str) -> u8 {
     ((h % 8) + 1) as u8
 }
 
-/// 有效色板序号：显式 color（g1..g8）优先，None/未知值回退按 id 哈希
-fn palette_index_override(id: &str, color: Option<&str>) -> u8 {
-    color
-        .and_then(palette_index_for_key)
-        .unwrap_or_else(|| gradient_index(id))
-}
-
-/// 环境主色（sRGB，取自 g1..g8 首色）
-pub fn rgb_for(id: &str) -> (u8, u8, u8) {
-    GRADIENT_PRIMARY[(gradient_index(id) - 1) as usize]
-}
-
-/// 带覆盖的环境主色：`Some(gN)` 用色板对应项，`None`/未知走 `rgb_for(id)`
-pub fn rgb_for_override(id: &str, color: Option<&str>) -> (u8, u8, u8) {
-    GRADIENT_PRIMARY[(palette_index_override(id, color) - 1) as usize]
-}
-
-/// Chrome profile 头像索引（0..=25 合法值域内按色板 0..=7 取色，稳定且不越界）
-pub fn avatar_index(id: &str) -> i32 {
-    (gradient_index(id) - 1) as i32
-}
-
-/// 带覆盖的头像索引：与 `rgb_for_override` 同一色板序号，保证主题色与头像同色
-pub fn avatar_index_override(id: &str, color: Option<&str>) -> i32 {
-    (palette_index_override(id, color) - 1) as i32
-}
-
 /// 实例有效色板序号（1..=8）：实例覆盖色优先，其次环境覆盖色，最后按环境 id 哈希。
 /// 未知/空白值按回退处理不报错（白名单校验在服务层）；与前端
 /// `resolveInstanceGradient` 同源，供启动主题色/头像/色标与页面角标共用。
@@ -160,12 +133,12 @@ mod tests {
     #[test]
     fn deterministic_and_in_valid_range() {
         for id in ["env_1", "env_staging", "env_qa", "", "very-long-env-id-0123456789"] {
-            let a = rgb_for(id);
-            let b = rgb_for(id);
+            let a = rgb_for_instance(id, None, None);
+            let b = rgb_for_instance(id, None, None);
             assert_eq!(a, b, "同一 id 稳定：{id}");
             let idx = gradient_index(id);
             assert!((1..=8).contains(&idx), "序号 1..=8，实际 {idx}");
-            let av = avatar_index(id);
+            let av = avatar_index_for_instance(id, None, None);
             assert!((0..=25).contains(&av), "头像索引 0..=25，实际 {av}");
             assert_eq!(a, GRADIENT_PRIMARY[(idx - 1) as usize]);
         }
@@ -176,24 +149,32 @@ mod tests {
     fn override_maps_all_keys_to_palette() {
         for (i, key) in COLOR_KEYS.iter().enumerate() {
             let expected = GRADIENT_PRIMARY[i];
-            assert_eq!(rgb_for_override("env_1", Some(key)), expected, "{key}");
-            assert_eq!(avatar_index_override("env_1", Some(key)), i as i32, "{key}");
+            assert_eq!(rgb_for_instance("env_1", Some(key), None), expected, "{key}");
+            assert_eq!(avatar_index_for_instance("env_1", Some(key), None), i as i32, "{key}");
         }
         // 显式覆盖必须压过 id 哈希（env_1 哈希为 g8）
         assert_eq!(gradient_index("env_1"), 8);
-        assert_eq!(rgb_for_override("env_1", Some("g1")), GRADIENT_PRIMARY[0]);
-        assert_eq!(avatar_index_override("env_1", Some("g1")), 0);
+        assert_eq!(rgb_for_instance("env_1", Some("g1"), None), GRADIENT_PRIMARY[0]);
+        assert_eq!(avatar_index_for_instance("env_1", Some("g1"), None), 0);
     }
 
-    /// None 与未知值回退哈希：与旧 rgb_for/avatar_index 行为一致
+    /// None 与未知值回退哈希：环境色/实例色任一侧为 None 或未知 key 都落到 id 哈希项
     #[test]
     fn override_falls_back_to_hash_for_none_or_unknown() {
         for id in ["env_1", "env_staging", "测试"] {
-            assert_eq!(rgb_for_override(id, None), rgb_for(id));
-            assert_eq!(avatar_index_override(id, None), avatar_index(id));
-            for bad in ["", "g0", "g9", "G1", "red", " g1 "] {
-                assert_eq!(rgb_for_override(id, Some(bad)), rgb_for(id), "未知值 {bad:?} 回退");
-                assert_eq!(avatar_index_override(id, Some(bad)), avatar_index(id), "未知值 {bad:?} 回退");
+            let hashed = GRADIENT_PRIMARY[(gradient_index(id) - 1) as usize];
+            let hashed_avatar = (gradient_index(id) - 1) as i32;
+            assert_eq!(rgb_for_instance(id, None, None), hashed);
+            assert_eq!(avatar_index_for_instance(id, None, None), hashed_avatar);
+            for bad in ["", "g0", "g9", "G1", "red"] {
+                assert_eq!(rgb_for_instance(id, Some(bad), None), hashed, "未知环境色 {bad:?} 回退");
+                assert_eq!(rgb_for_instance(id, None, Some(bad)), hashed, "未知实例色 {bad:?} 回退");
+                assert_eq!(rgb_for_instance(id, Some(bad), Some(bad)), hashed);
+                assert_eq!(
+                    avatar_index_for_instance(id, Some(bad), Some(bad)),
+                    hashed_avatar,
+                    "未知值 {bad:?} 回退"
+                );
             }
         }
     }
@@ -224,7 +205,7 @@ mod tests {
         assert_eq!(effective_index("env_1", Some("g1"), None), 1, "实例未覆盖继承环境色");
         assert_eq!(rgb_for_instance("env_1", Some("g1"), None), GRADIENT_PRIMARY[0]);
         assert_eq!(effective_index("env_1", None, None), 8, "都未设置走环境 id 哈希");
-        assert_eq!(rgb_for_instance("env_1", None, None), rgb_for("env_1"));
+        assert_eq!(rgb_for_instance("env_1", None, None), GRADIENT_PRIMARY[7]);
         assert_eq!(effective_index("env_1", Some("g9"), Some("g5")), 5);
         assert_eq!(
             effective_index("env_1", Some("g1"), Some("g9")),

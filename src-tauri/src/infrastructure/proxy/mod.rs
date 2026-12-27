@@ -8,6 +8,6 @@ mod manager;
 mod server;
 mod upstream;
 
-pub use log::{ProxyLogMeta, ProxyLogStore};
-pub use manager::{HostHitView, ProxyManager, ProxyRegistry, ProxyStatsView};
+pub use log::ProxyLogMeta;
+pub use manager::{HostHitView, ProxyManager, ProxyRegistry};
 pub use upstream::parse_upstream;

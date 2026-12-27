@@ -6,8 +6,7 @@ edition = "2021"
 license = "MIT"
 
 # GUI 的 cargo 产物名用 -app 后缀：workspace 下 CLI crate（crates/cli）已占用
-# `chrome-host` 作为 PRD §26 规定的产品入口命令名，同名 bin 会 output collision
-# 互相覆盖（P5 计划 §2.2）。包名保持 chrome-host 不变（tauri 配置/identifier 无感知）；
+# `chrome-host` 作为 CLI 的产品入口命令名，同名 bin 会 output collision 互相覆盖。包名保持 chrome-host 不变（tauri 配置/identifier 无感知）；
 # 打包后的用户可见名也不变（.app 名来自 productName）。
 # mainBinaryName 在 tauri.conf.json 同步为 chrome-host-app。
 autobins = false

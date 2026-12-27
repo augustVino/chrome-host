@@ -175,13 +175,13 @@ mod tests {
         let repo = EnvironmentRepository::new(pool);
         let mut env = sample_env("env_local");
         env.hosts_source_type = HostsSourceType::Local;
-        env.hosts_local_text = Some("10.0.0.1 api.example.com\n# 注释\n".into());
+        env.hosts_local_text = Some("192.0.2.1 api.example.com\n# 注释\n".into());
         env.hosts_source_url = Some("https://h/hosts".into());
         repo.insert(&env).unwrap();
 
         let fetched = repo.get("env_local").unwrap();
         assert_eq!(fetched.hosts_source_type, HostsSourceType::Local);
-        assert_eq!(fetched.hosts_local_text.as_deref(), Some("10.0.0.1 api.example.com\n# 注释\n"));
+        assert_eq!(fetched.hosts_local_text.as_deref(), Some("192.0.2.1 api.example.com\n# 注释\n"));
         assert_eq!(fetched.hosts_source_url.as_deref(), Some("https://h/hosts"));
         assert_eq!(repo.list().unwrap()[0].id, "env_local", "list 同样读得到新列");
 

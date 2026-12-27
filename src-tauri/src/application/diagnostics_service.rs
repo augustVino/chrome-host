@@ -28,6 +28,7 @@ use crate::error::AppError;
 use crate::infrastructure::cdp::session::release_parked;
 use crate::infrastructure::cdp::ws::CdpConnection;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
+use crate::infrastructure::lock::lock_or_poison;
 
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(15);
@@ -50,6 +51,9 @@ const METRICS_TIMEOUT: Duration = Duration::from_millis(2500);
 /// 截图预算：后台/隐藏 tab 的 Page.captureScreenshot 可能挂到渲染可用；前端诊断抽屉
 /// 三请求 Promise.all 任一慢即整体 loading，不能让它吃满命令通道 15s
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+/// [`DiagnosticsService::await_live`] 的轮询间隔：远小于 autoStart 的等待上限，
+/// 连接一建立就能放行，又不至于空转打满 registry 锁
+const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(40);
 
 /// metrics 求值表达式：页内 Performance API 取绘制/导航里程碑（相对导航起点，整数 ms）。
 /// 为什么不用 CDP Performance 域：真机 Chrome 158 实测 `Performance.enable` 后不上报
@@ -134,7 +138,7 @@ impl DiagnosticsService {
     /// 实例置 running 后由 InstanceService 调用。同步部分只有登记 + spawn，
     /// 绝不阻塞启动路径。同实例重复调用（restart）触发代际切换。
     pub fn spawn(&self, ins_id: &str, port: u16) {
-        let mut map = self.registry.lock().unwrap();
+        let mut map = lock_or_poison(&self.registry);
         if let Some(old) = map.get(ins_id) {
             old.current.store(false, Ordering::Relaxed); // 旧代在下一个检查点退出
         }
@@ -145,8 +149,8 @@ impl DiagnosticsService {
         let repo = Arc::clone(&self.repo);
         let registry = Arc::clone(&self.registry);
         let ins_id = ins_id.to_string();
-        // tauri::async_runtime::spawn：调用方含 main 的同步启动段（P0-2 重挂）
-        // 与 async 启动路径，tokio::spawn 在同步上下文会 panic（无 reactor）。
+        // tauri::async_runtime::spawn：调用方既有 async 启动路径，也有 main 的同步
+        // 启动段（重启后重挂 watcher），tokio::spawn 在同步上下文会 panic（无 reactor）。
         // tauri runtime 全局常驻，任意线程可调度（与 exit watcher 钩子同款）
         tauri::async_runtime::spawn(async move {
             watch_loop(ins_id, port, repo, registry, watched).await
@@ -160,6 +164,33 @@ impl DiagnosticsService {
             .unwrap_or(false)
     }
 
+    /// 常驻连接是否在手（与响应 `meta.live` 同口径：实例活着 + watcher 登记在表 +
+    /// 连接已建立）。退避重连窗口、watcher 刚 spawn 尚未连上、实例已停止均为 false
+    pub fn is_live(&self, ins_id: &str) -> bool {
+        match self.require(ins_id) {
+            Ok(Some(watched)) => lock_or_poison(&watched.conn).is_some(),
+            _ => false,
+        }
+    }
+
+    /// 轮询等待常驻连接就绪，最长 `budget`；返回是否 live。
+    /// 用于 autoStart 路径：ensure_running 只等到 CDP 就绪，而 watcher 是实例置
+    /// running 之后异步拉起的——不等则首个诊断请求落在「刚启动」窗口（screenshot /
+    /// network body 409，console/network 假空）。超时由调用方决定去向
+    pub async fn await_live(&self, ins_id: &str, budget: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            if self.is_live(ins_id) {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::time::sleep_until((now + LIVE_POLL_INTERVAL).min(deadline)).await;
+        }
+    }
+
     /// 查询前置：实例活着（否则 409）；watcher 尚未起来/刚重启 → 空数据而非错误
     fn require(&self, ins_id: &str) -> Result<Option<Arc<Watched>>, AppError> {
         if !self.alive(ins_id) {
@@ -167,7 +198,7 @@ impl DiagnosticsService {
                 "实例 {ins_id} 未在运行，常驻诊断仅对运行中实例可用"
             )));
         }
-        Ok(self.registry.lock().unwrap().get(ins_id).cloned())
+        Ok(lock_or_poison(&self.registry).get(ins_id).cloned())
     }
 
     /// GET console?level=&limit=&tab=：level 精确匹配（error/warning/info/debug/log）；
@@ -186,8 +217,8 @@ impl DiagnosticsService {
             Some(w) => {
                 // 活采集 = 连接在手（先取后进 buffer 锁，两锁不嵌套）；断线退避重连
                 // 窗口内 watcher 仍在登记表，但旧数据不再增长——必须如实声明非活采集
-                let live = w.conn.lock().unwrap().is_some();
-                let buf = w.buffer.lock().unwrap();
+                let live = lock_or_poison(&w.conn).is_some();
+                let buf = lock_or_poison(&w.buffer);
                 (
                     buf.console_entries(level, tab, limit),
                     buf.console_stats(),
@@ -220,8 +251,8 @@ impl DiagnosticsService {
         let (tabs, unreadable, since, live) = match watched {
             Some(w) => {
                 // 锁内微秒级：session 快照 + 连接引用，不跨 await 持锁
-                let sessions = w.buffer.lock().unwrap().page_sessions(tab);
-                let conn = w.conn.lock().unwrap().clone();
+                let sessions = lock_or_poison(&w.buffer).page_sessions(tab);
+                let conn = lock_or_poison(&w.conn).clone();
                 let mut tabs = Vec::with_capacity(sessions.len());
                 let mut unreadable = 0usize;
                 // 并发求值：页内脚本有 setTimeout，隐藏标签页被节流到 1s，串行 N 页 ≈ N 秒
@@ -233,7 +264,6 @@ impl DiagnosticsService {
                 }))
                 .await;
                 for ((session_id, info), metrics) in sessions.into_iter().zip(results) {
-                    let _ = session_id;
                     match metrics {
                         Some(metrics) => tabs.push(TabMetrics {
                             target_id: info.target_id,
@@ -277,8 +307,8 @@ impl DiagnosticsService {
         let limit = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
         let (result, stats, since, live) = match watched {
             Some(w) => {
-                let live = w.conn.lock().unwrap().is_some();
-                let buf = w.buffer.lock().unwrap();
+                let live = lock_or_poison(&w.conn).is_some();
+                let buf = lock_or_poison(&w.buffer);
                 (
                     buf.network_entries(failed_only, tab, limit),
                     buf.network_stats(),
@@ -313,8 +343,8 @@ impl DiagnosticsService {
         // 同纪律：重活不进 DiagBuffer Mutex，事件泵与查询不被 HAR 生成阻塞
         let (snapshot, stats, since, live) = match watched {
             Some(w) => {
-                let live = w.conn.lock().unwrap().is_some();
-                let buf = w.buffer.lock().unwrap();
+                let live = lock_or_poison(&w.conn).is_some();
+                let buf = lock_or_poison(&w.buffer);
                 (
                     buf.har_snapshot(),
                     buf.network_stats(),
@@ -370,7 +400,7 @@ impl DiagnosticsService {
             ));
         };
         let view = {
-            let buf = watched.buffer.lock().unwrap();
+            let buf = lock_or_poison(&watched.buffer);
             buf.network_body(request_id, offset, limit)
         };
         let Some(view) = view else {
@@ -415,16 +445,10 @@ impl DiagnosticsService {
         let watched = self
             .require(ins_id)?
             .ok_or_else(|| unavailable("常驻诊断连接未就绪（实例刚启动，稍后重试）"))?;
-        let shared = watched
-            .conn
-            .lock()
-            .unwrap()
+        let shared = lock_or_poison(&watched.conn)
             .clone()
             .ok_or_else(|| unavailable("常驻诊断连接断开重连中，稍后重试"))?;
-        let session_id = watched
-            .buffer
-            .lock()
-            .unwrap()
+        let session_id = lock_or_poison(&watched.buffer)
             .pick_page_session()
             .ok_or_else(|| unavailable("无可截图的 http(s) 页面目标"))?;
         let resp: Value = match tokio::time::timeout(
@@ -489,7 +513,7 @@ fn body_response(
 /// 条目不停畆在悬挂态。
 fn dispatch_body_fetch(watched: &Arc<Watched>, session_id: String, request_id: String) {
     if watched.body_backlog.load(Ordering::Relaxed) >= BODY_BACKLOG_CAP {
-        watched.buffer.lock().unwrap().store_body(
+        lock_or_poison(&watched.buffer).store_body(
             &request_id,
             SettledBody::Unavailable {
                 reason: REASON_NO_DATA,
@@ -501,7 +525,7 @@ fn dispatch_body_fetch(watched: &Arc<Watched>, session_id: String, request_id: S
     let gate = Arc::clone(&watched.body_gate);
     let backlog = Arc::clone(&watched.body_backlog);
     let buffer = Arc::clone(&watched.buffer);
-    let conn = watched.conn.lock().unwrap().clone();
+    let conn = lock_or_poison(&watched.conn).clone();
     // 拉取完全异步：事件泵只登记不等待（诊断连接是常驻事件流，不能被 body 拉取堵死）
     tauri::async_runtime::spawn(async move {
         // 排队等待 permit（≤4 并发）；拿到 permit 即退出排队计数
@@ -509,7 +533,7 @@ fn dispatch_body_fetch(watched: &Arc<Watched>, session_id: String, request_id: S
         backlog.fetch_sub(1, Ordering::Relaxed);
         // 两段式结算（重活锁外化）：① 锁内 mime 快照（短锁）——目标条目
         // 已被并发结算/环溢出挤出则诚实丢弃，网络拉取与解码脱敏全部跳过
-        let Some(mime) = buffer.lock().unwrap().pending_body_mime(&request_id) else {
+        let Some(mime) = lock_or_poison(&buffer).pending_body_mime(&request_id) else {
             return;
         };
         let payload = match conn {
@@ -526,7 +550,7 @@ fn dispatch_body_fetch(watched: &Arc<Watched>, session_id: String, request_id: S
         let settled = settle_body(mime.as_deref(), payload);
         // ③ 锁内轻活：终态入账 + 预算驱逐（最旧先驱；快照-计算-回锁提交
         // 期间账本可能被并发结算推进，驱逐基于锁内最新 body_bytes 重验）
-        buffer.lock().unwrap().store_body(&request_id, settled);
+        lock_or_poison(&buffer).store_body(&request_id, settled);
     });
 }
 
@@ -657,15 +681,15 @@ async fn watch_loop(
         match start_session(port, &watched).await {
             Ok(mut rx) => {
                 backoff = BACKOFF_START;
-                // 重连成功即清账（P2 重连残留修复）：旧连接的 session/pending 全部
+                // 重连成功即清账：旧连接的 session/pending 全部
                 // 作废（连接私有 sessionId，旧代条目永不随 detach 事件清理），新连接
                 // 的 setAutoAttach 会重新 attach + enable 存活页面，不丢数据
-                watched.buffer.lock().unwrap().reset_sessions();
+                lock_or_poison(&watched.buffer).reset_sessions();
                 while let Some(event) = rx.recv().await {
                     if !watched.current.load(Ordering::Relaxed) {
                         break;
                     }
-                    let outcome = watched.buffer.lock().unwrap().apply(&event, now_ms());
+                    let outcome = lock_or_poison(&watched.buffer).apply(&event, now_ms());
                     match outcome {
                         ApplyOutcome::Attach(sid) => enable_session(&watched, &sid).await,
                         ApplyOutcome::BodyFetch {
@@ -676,17 +700,17 @@ async fn watch_loop(
                     }
                 }
                 // 通道关闭 = reader 结束 = 连接已死；清空连接引用后进入退避重连
-                *watched.conn.lock().unwrap() = None;
+                *lock_or_poison(&watched.conn) = None;
                 // 退避窗口内 sessions 全是死代：同步清，避免查询端点在此窗口选中
                 // 死 session（与重连成功后的清账双保险，也覆盖实例存活但长退避的场景）
-                watched.buffer.lock().unwrap().reset_sessions();
+                lock_or_poison(&watched.buffer).reset_sessions();
             }
             Err(e) => {
                 tracing::warn!("[diagnostics] 实例 {ins_id} 常驻连接建立失败（退避重试）: {e}");
                 // start_session 在 connect 成功后即写入 conn、setAutoAttach 失败才早退
-                // ——不清会让整个退避窗口 live==true（F-H-02 要修的病，review H
-                // I-01）；与 Ok 路径同款清空，退避期间诚实报非活采集
-                *watched.conn.lock().unwrap() = None;
+                // ——不清会让整个退避窗口 live==true（报活采集却收不到数据）；
+                // 与 Ok 路径同款清空，退避期间诚实报非活采集
+                *lock_or_poison(&watched.conn) = None;
             }
         }
         if !watched.current.load(Ordering::Relaxed) || !alive(&repo, &ins_id) {
@@ -695,7 +719,7 @@ async fn watch_loop(
         tokio::time::sleep(backoff).await;
         backoff = std::cmp::min(backoff * 2, BACKOFF_MAX);
     }
-    let mut map = registry.lock().unwrap();
+    let mut map = lock_or_poison(&registry);
     if map
         .get(&ins_id)
         .is_some_and(|cur| Arc::ptr_eq(cur, &watched))
@@ -718,7 +742,7 @@ async fn start_session(
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let conn = CdpConnection::connect_eventing(port, tx).await?;
     let shared = Arc::new(conn);
-    *watched.conn.lock().unwrap() = Some(Arc::clone(&shared));
+    *lock_or_poison(&watched.conn) = Some(Arc::clone(&shared));
     // waitForDebuggerOnStart 在 CfT 131 为必填参数（缺省即 -32602 Invalid parameters，
     // 实测确认）。注意 false **并不能**阻止 Chrome 158 对 window.open 弹窗的启动
     // 暂停（与取值无关，见 infrastructure/cdp/session.rs）——暂停由 enable_session
@@ -740,7 +764,7 @@ async fn start_session(
 /// 真挂了重试也无效），只留 warn 级痕迹。Performance 域不启用：绘制里程碑改为
 /// 查询时经页内 Performance API 现查（见 PAINT_METRICS_JS）
 async fn enable_session(watched: &Watched, session_id: &str) {
-    let Some(shared) = watched.conn.lock().unwrap().clone() else {
+    let Some(shared) = lock_or_poison(&watched.conn).clone() else {
         return;
     };
     // 握手第一步：解除启动挂起（infrastructure/cdp/session.rs）。对 window.open
@@ -754,16 +778,13 @@ async fn enable_session(watched: &Watched, session_id: &str) {
     for method in ["Runtime.enable", "Network.enable", "Log.enable"] {
         if let Err(e) = shared.send::<Value>(method, (), Some(session_id)).await {
             let msg = e.to_string();
-            // teardown 判定（a13cfd6 + P3 超时补充）：①文案命中连接/会话消亡；②连接
+            // teardown 判定：①文案命中连接/会话消亡；②连接
             // 半开（写成功但不回包）时的超时形态「CDP 命令 X 超时」且连接已被重连/清空
             // （Arc 指针不同 = 本次 enable 所持连接已死，剩余域必然同样失败，逐域
             // 串行 15s 只会占住事件泵刷 WARN）——连接仍活着时的超时保持 WARN（真数据缺口）
             let teardown = is_teardown_error(&msg)
                 || (msg.contains("超时（")
-                    && watched
-                        .conn
-                        .lock()
-                        .unwrap()
+                    && lock_or_poison(&watched.conn)
                         .as_ref()
                         .is_none_or(|cur| !Arc::ptr_eq(cur, &shared)));
             if teardown {
@@ -821,7 +842,7 @@ mod tests {
             name: None,
             environment_id: "env_x".into(),
             login_profile_id: None,
-            profile_dir: "/tmp/x".into(),
+            profile_dir: "/tmp/cem-diag-test-profile".into(),
             pid: None,
             cdp_port: Some(9333),
             proxy_port: None,
@@ -1415,7 +1436,7 @@ mod tests {
     /// 测试内 bind → store → spawn server，单测试独占，无并发写）
     static PORT_HOLDER: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
-    /// 截图端点（mock CDP）：目标选择跳过 service_worker 只取 page（F-H-03）；
+    /// 截图端点（mock CDP）：目标选择跳过 service_worker 只取 page；
     /// captureScreenshot 不应答 → 预算内 409 DIAGNOSTICS_UNAVAILABLE（不吃满命令通道
     /// 15s）；正常应答 → data 原样透出。watcher 为手工登记 + 真实 ws 连接
     #[tokio::test]
@@ -1505,9 +1526,9 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2), "预算生效，非命令通道 15s");
     }
 
-    /// review H I-01：start_session 在 WS 成功后即写 conn、Target.setAutoAttach 被拒
-    /// 才早退——watch_loop 的 Err 分支须清 conn，否则整个退避窗口（首个 ≥1s）
-    /// live==true（F-H-02 要修的病）。mock 对 setAutoAttach 回 error；首个失败
+    /// start_session 在 WS 成功后即写 conn、Target.setAutoAttach 被拒才早退——
+    /// watch_loop 的 Err 分支须清 conn，否则整个退避窗口（首个 ≥1s）live==true
+    /// （报活采集却收不到数据）。mock 对 setAutoAttach 回 error；首个失败
     /// 回复后、退避窗口内采样 console().meta.live 必须恒为 false（旧实现恒 true）。
     /// mock 先 bind 再建 Router：/json/version 直接回真实端口，不依赖 PORT_HOLDER
     ///（与其它用它的测试并发不串）
@@ -1657,5 +1678,129 @@ mod tests {
             let i = pos(later).unwrap_or_else(|| panic!("{later} 应已发出: {seq:?}"));
             assert!(release < i, "runIfWaitingForDebugger 必须先于 {later}: {seq:?}");
         }
+    }
+
+    // ---------- autoStart 放行前的 live 等待 ----------
+
+    /// mock ws：对任何带 id 的命令回 `{id, result:{}}`——只为拿到一条真实连接
+    async fn serve_echo_ws() -> String {
+        use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+        use axum::routing::get;
+        use axum::Router;
+        async fn echo(mut socket: WebSocket) {
+            while let Some(Ok(msg)) = socket.recv().await {
+                let Message::Text(text) = msg else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                let Some(id) = v.get("id").cloned() else { continue };
+                let reply = json!({ "id": id, "result": {} });
+                let _ = socket.send(Message::Text(reply.to_string().into())).await;
+            }
+        }
+        let app = Router::new().route(
+            "/ws",
+            get(|ws: WebSocketUpgrade| async move { ws.on_upgrade(echo) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("ws://127.0.0.1:{}/ws", addr.port())
+    }
+
+    /// 连接已就绪 → 立即放行，不空等一个轮询周期（autoStart 路径不能给已就绪实例加延迟）
+    #[tokio::test]
+    async fn await_live_returns_immediately_when_connected() {
+        let (repo, ins) = setup();
+        let svc = DiagnosticsService::new(repo, "0.9.4".into());
+        let watched = Arc::new(Watched::new());
+        svc.registry
+            .lock()
+            .unwrap()
+            .insert(ins.id.clone(), Arc::clone(&watched));
+        let conn = CdpConnection::connect_ws(&serve_echo_ws().await, Duration::from_secs(5))
+            .await
+            .unwrap();
+        *watched.conn.lock().unwrap() = Some(Arc::new(conn));
+        assert!(svc.is_live(&ins.id));
+        let start = std::time::Instant::now();
+        assert!(svc.await_live(&ins.id, Duration::from_secs(2)).await);
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "已连接不得空等: {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// 连接延迟建立（watcher 异步拉起的真实形态）：等待期内连上即放行，不吃满预算
+    #[tokio::test]
+    async fn await_live_passes_when_connection_arrives_within_budget() {
+        let (repo, ins) = setup();
+        let svc = DiagnosticsService::new(repo, "0.9.4".into());
+        let watched = Arc::new(Watched::new());
+        svc.registry
+            .lock()
+            .unwrap()
+            .insert(ins.id.clone(), Arc::clone(&watched));
+        assert!(!svc.is_live(&ins.id), "watcher 已登记但连接未建立 = 非 live");
+        let url = serve_echo_ws().await;
+        let late = Arc::clone(&watched);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let conn = CdpConnection::connect_ws(&url, Duration::from_secs(5)).await.unwrap();
+            *late.conn.lock().unwrap() = Some(Arc::new(conn));
+        });
+        let start = std::time::Instant::now();
+        assert!(
+            svc.await_live(&ins.id, Duration::from_secs(2)).await,
+            "200ms 后连上，预算内应放行"
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(150) && start.elapsed() < Duration::from_secs(1),
+            "确实等到了连接、且连上即返回: {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// 超时返回 false 且耗时受上限约束；随后照常进 handler，拿到的是既有的
+    /// 409 DIAGNOSTICS_UNAVAILABLE（autoStart 路径不新造错误码与文案）。
+    /// 无 watcher、实例已停止同样 false
+    #[tokio::test]
+    async fn await_live_times_out_and_handler_keeps_existing_409() {
+        let (repo, ins) = setup();
+        let svc = DiagnosticsService::new(repo.clone(), "0.9.4".into());
+        // 无 watcher（spawn 之前的窗口）
+        assert!(!svc.await_live(&ins.id, Duration::from_millis(120)).await);
+        // 有 watcher 但连接一直未建立（CDP 不可达 → 退避重连）
+        let watched = Arc::new(Watched::new());
+        svc.registry
+            .lock()
+            .unwrap()
+            .insert(ins.id.clone(), Arc::clone(&watched));
+        let start = std::time::Instant::now();
+        assert!(!svc.await_live(&ins.id, Duration::from_millis(120)).await);
+        assert!(
+            start.elapsed() >= Duration::from_millis(100) && start.elapsed() < Duration::from_secs(1),
+            "上限生效: {:?}",
+            start.elapsed()
+        );
+        let err = svc
+            .screenshot_with_timeout(&ins.id, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!((err.status(), err.code()), (409, "DIAGNOSTICS_UNAVAILABLE"));
+        // 既有两种文案：无 watcher「实例刚启动」/ 有 watcher 未连上「断开重连中」
+        assert!(
+            err.to_string().contains("稍后重试"),
+            "沿用既有文案（不新造）: {err}"
+        );
+        // 实例停止 → 恒 false（与 require 同门卫）
+        repo.update_runtime(
+            &ins.id,
+            crate::domain::instance::RuntimeUpdate {
+                status: Some(InstanceStatus::Stopped),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!svc.await_live(&ins.id, Duration::from_millis(50)).await);
     }
 }

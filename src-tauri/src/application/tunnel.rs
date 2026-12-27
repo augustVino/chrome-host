@@ -439,7 +439,7 @@ async fn supervise(shared: Arc<Shared>, notify: Arc<Notify>, on_event: EventSink
                 terminate_child(&shared, &mut c);
             }
             kill_tracked(&shared);
-            reconcile_orphans(&shared);
+            reconcile_orphans();
             let program = shared.child_program.clone();
             // 每次 spawn 前刷新净化配置（剔除用户 config 的转发指令，见模块注释）
             let config = refresh_tunnel_config(shared.data_dir.as_deref());
@@ -682,8 +682,7 @@ fn take_stderr_tail(shared: &Shared) -> String {
 
 /// 启动对账：清理特征串命中的孤儿 ssh（守尸包裹之外的人祸兜底）。
 /// 逐个校验进程名为 ssh 后才杀——防 cmdline 撞车的无辜进程误杀。
-fn reconcile_orphans(shared: &Shared) {
-    let _ = shared; // 当前不读 shared；保留参数为将来留痕（事件走 on_event）
+fn reconcile_orphans() {
     let Ok(out) = std::process::Command::new("pgrep").arg("-f").arg(FORWARD_SPEC).output() else {
         return;
     };
@@ -972,10 +971,10 @@ mod tests {
     /// 净化函数：转发指令行（三种、大小写不敏感、容忍缩进）剔除，其余原样保留
     #[test]
     fn strip_forward_lines_removes_only_forwards() {
-        let src = "Host yun\n  HostName 10.0.0.1\n  RemoteForward 7890 127.0.0.1:7890\n  remoteforward 9222 x\n  LocalForward 1 2\n  DynamicForward 1080\n  IdentityFile ~/.ssh/k\n";
+        let src = "Host cloud-desktop\n  HostName 192.0.2.1\n  RemoteForward 7890 127.0.0.1:7890\n  remoteforward 9222 x\n  LocalForward 1 2\n  DynamicForward 1080\n  IdentityFile ~/.ssh/k\n";
         let out = strip_forward_lines(src);
-        assert!(out.contains("Host yun"));
-        assert!(out.contains("HostName 10.0.0.1"));
+        assert!(out.contains("Host cloud-desktop"));
+        assert!(out.contains("HostName 192.0.2.1"));
         assert!(out.contains("IdentityFile"));
         assert!(!out.to_lowercase().contains("forward 7890"));
         assert!(!out.to_lowercase().contains("forward 9222"));
@@ -1038,7 +1037,7 @@ mod tests {
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
-        reconcile_orphans(&new_shared("ssh"));
+        reconcile_orphans();
         let survived = child.try_wait().unwrap().is_none();
         let _ = child.kill();
         let _ = child.wait();
@@ -1133,7 +1132,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(
             home.join("config"),
-            "Host yun\n  HostName 10.0.0.1\n  RemoteForward 7890 127.0.0.1:7890\n",
+            "Host cloud-desktop\n  HostName 192.0.2.1\n  RemoteForward 7890 127.0.0.1:7890\n",
         )
         .unwrap();
         // refresh_tunnel_config 读 HOME 环境变量：测试内临时改写（单测进程串行跑 tunnel 模块，
@@ -1147,7 +1146,7 @@ mod tests {
         let dest = dest.expect("应生成净化配置");
         assert_eq!(dest, data_dir.join("ssh-tunnel-config"));
         let text = std::fs::read_to_string(&dest).unwrap();
-        assert!(text.contains("Host yun") && !text.contains("RemoteForward"));
+        assert!(text.contains("Host cloud-desktop") && !text.contains("RemoteForward"));
         let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "权限须在 rename 前收紧");
         let leftovers: Vec<String> = std::fs::read_dir(&data_dir)

@@ -649,7 +649,7 @@ mod tests {
         assert_eq!(st.target_triple.as_deref(), Some("aarch64-apple-darwin"));
 
         assert!(parse_probe("").is_err(), "空输出不是合法探测结果");
-        assert!(parse_probe("Warning: Permanently added 'yun' to the list of known hosts.\n").is_err());
+        assert!(parse_probe("Warning: Permanently added 'cloud-desktop' to the list of known hosts.\n").is_err());
     }
 
     #[test]

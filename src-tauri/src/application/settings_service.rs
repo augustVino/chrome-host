@@ -1,12 +1,14 @@
 //! 应用设置服务：Developer Mode 等开关，存 manager.db app_settings 表。
+//!
+//! 本层只负责键名/默认值/校验与编排；SQL 在 SettingsRepository。
 
 use std::path::Path;
 
-use rusqlite::params;
 use serde::Serialize;
 
 use crate::error::AppError;
 use crate::infrastructure::db::client::DbPool;
+use crate::infrastructure::db::repositories::settings_repository::SettingsRepository;
 
 const KEY_DEVELOPER_MODE: &str = "developer_mode";
 const KEY_ENV_LABEL_POSITION: &str = "env_label_position";
@@ -94,64 +96,34 @@ pub struct AppSettingsView {
 }
 
 pub struct SettingsService {
-    pool: DbPool,
+    settings: SettingsRepository,
 }
 
 impl SettingsService {
     pub fn new(pool: DbPool) -> Self {
-        SettingsService { pool }
+        SettingsService {
+            settings: SettingsRepository::new(pool),
+        }
     }
 
     fn get_str_with_default(&self, key: &str, default: &str) -> Result<String, AppError> {
-        let conn = self.pool.get()?;
-        let value: Option<String> = conn
-            .query_row(
-                "SELECT value FROM app_settings WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })?;
-        Ok(value.unwrap_or_else(|| default.to_string()))
+        Ok(self
+            .settings
+            .get(key)?
+            .unwrap_or_else(|| default.to_string()))
     }
 
     fn set_str(&self, key: &str, value: &str) -> Result<(), AppError> {
-        let conn = self.pool.get()?;
-        conn.execute(
-            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = ?3",
-            params![key, value, chrono::Utc::now().timestamp_millis()],
-        )?;
-        Ok(())
+        self.settings.set(key, value)
     }
 
+    /// 布尔以字符串 "true" 落库；缺行与其它取值均按 false
     fn get_bool(&self, key: &str) -> Result<bool, AppError> {
-        let conn = self.pool.get()?;
-        let value: Option<String> = conn
-            .query_row(
-                "SELECT value FROM app_settings WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })?;
-        Ok(value.as_deref() == Some("true"))
+        Ok(self.settings.get(key)?.as_deref() == Some("true"))
     }
 
     fn set_bool(&self, key: &str, value: bool) -> Result<(), AppError> {
-        let conn = self.pool.get()?;
-        conn.execute(
-            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = ?3",
-            params![key, value.to_string(), chrono::Utc::now().timestamp_millis()],
-        )?;
-        Ok(())
+        self.settings.set(key, if value { "true" } else { "false" })
     }
 
     pub fn get(&self) -> Result<AppSettingsView, AppError> {

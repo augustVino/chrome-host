@@ -549,7 +549,7 @@ impl InstanceService {
         env: &Environment,
         ins: &Instance,
     ) -> Result<Instance, AppError> {
-        // 等在途登录态保存完成（P1 竞态修复，方案 D）：stop 返回后 watcher 的 promote 可能仍在
+        // 等在途登录态保存完成：stop 返回后 watcher 的 promote 可能仍在
         // 异步复制本实例 profile → 母本，此时 spawn 同一 profile_dir 的新 Chrome 会撕裂母本；
         // 放在内核定位 / hosts 解析之前——那两步最长可达 30s，白等期间 promote 早已完成
         self.sessions.wait_idle().await;
@@ -780,7 +780,7 @@ impl InstanceService {
             restore_session,
         };
 
-        // 清上轮导出残留（P0-3）：export 文件生命周期 = 本轮实例——崩溃场景（无新导出）
+        // 清上轮导出残留：export 文件生命周期 = 本轮实例——崩溃场景（无新导出）
         // 不会把上轮 Cookie 当本轮新代提升。放在 spawn 之前：Starting 阶段进程死亡时退出
         // watcher 也会走 promote 判定，此时上轮 stop 留下的 export 必须已不存在
         let stale = self.paths.instance_cookies(&ins.environment_id, &ins.id);
@@ -1484,7 +1484,7 @@ impl InstanceService {
         self.proxies.shutdown(id).await;
         // 代理日志文件与实例同生命周期：shutdown 已刷盘，这里删文件
         self.paths.remove_proxy_log(id);
-        // 删 profile 之前等在途登录态保存完成（P1 竞态修复，方案 D）：promote 正从本目录
+        // 删 profile 之前等在途登录态保存完成：promote 正从本目录
         // 同步复制到母本，抢先 remove_dir_all 会让 copier 中途 NotFound → 固化早退 → profile 置 error
         self.sessions.wait_idle().await;
         self.profiles.wait_idle().await;
@@ -1499,7 +1499,7 @@ impl InstanceService {
             ));
         }
 
-        // 条件删行（P1-1 竞态修复）**先于文件删除**（R3 二次修复）：CAS 在删目录之前
+        // 条件删行**先于文件删除**：CAS 在删目录之前
         // 落定输赢——赢 = 行已删，keepAlive monitor / 并发 start 的 mark_starting 必
         // 匹配 0 行（行都不在了），不会 spawn Chrome 到即将被清空的目录；输 = 409
         // 且文件未动。先删后 CAS 的旧顺序里，输家拿到 409 时 profile 已被清空、
@@ -1563,7 +1563,7 @@ impl InstanceService {
         }
     }
 
-    /// 启动重挂常驻诊断 watcher（P0）：应用重启丢进程内 registry，对账确认
+    /// 启动重挂常驻诊断 watcher：应用重启丢进程内 registry，对账确认
     /// 存活的实例补挂，否则 console/network 查询面假空数据。
     /// main 启动编排（reconcile_all 后）调用
     pub fn reattach_diagnostics_watchers(&self) {
@@ -1620,7 +1620,7 @@ impl InstanceService {
             };
             match self
                 .proxies
-                .start(&ins.id, port, HostRules::from_snapshot_json(snapshot))
+                .start(&ins.id, port, snapshot_rules_or_empty(snapshot))
                 .await
             {
                 Ok(()) => {
@@ -1820,7 +1820,7 @@ impl InstanceService {
                         "进程退出（事件驱动检测）",
                     );
                     tracing::info!("实例进程退出（事件驱动检测）: {id} pid={pid}");
-                    // 身份层挂钩（P1）：仅走 on_instance_stopped 的 promote 判定——
+                    // 身份层挂钩：仅走 on_instance_stopped 的 promote 判定——
                     // 进程已死无法导出；旧 export 已在实例启动时清除（见 launch_and_wait），
                     // 此处读到文件必为本轮 stop 主路径刚写的（正常停止），promote 照常；
                     // 崩溃场景无 export 自然跳过。reaper 同步回调经 async_runtime 调度。
@@ -1982,6 +1982,16 @@ async fn reconcile_runtime_extensions(
     sync
 }
 
+/// 启动重挂代理时的快照解析：损坏 → 告警并按空表起（代理照常起来，未命中直连/
+/// 上游，后台刷新会把它换掉）。与 fallback_snapshot_for 的「损坏即失败」不同：
+/// 重挂发生在应用启动的同步路径，缺环境实例优于实例无代理
+fn snapshot_rules_or_empty(snapshot_json: &str) -> HostRules {
+    HostRules::from_snapshot_json(snapshot_json).unwrap_or_else(|e| {
+        tracing::warn!("[hosts] 实例规则快照损坏，代理按空表重挂: {e}");
+        HostRules::default()
+    })
+}
+
 /// 快照字节来自本实例上次启动时解析并通过校验的规则（to_snapshot_json），
 /// 与 reattach_proxies 同源同用法，不额外重算
 fn fallback_snapshot_for(
@@ -1992,8 +2002,13 @@ fn fallback_snapshot_for(
         return None;
     }
     let snapshot = snapshot_json?;
-    let rules = HostRules::from_snapshot_json(snapshot);
-    (!rules.is_empty()).then_some(rules)
+    match HostRules::from_snapshot_json(snapshot) {
+        Ok(rules) => (!rules.is_empty()).then_some(rules),
+        Err(e) => {
+            tracing::warn!("[hosts] 实例规则快照损坏，fallback-cache 降级不可用: {e}");
+            None
+        }
+    }
 }
 
 /// insert 唯一约束错误 → 409 INSTANCE_NAME_CONFLICT（冻结契约码）。
@@ -2176,14 +2191,22 @@ mod tests {
             .map(|i| i + 1)
             .expect("reattach 之后紧跟后台刷新函数");
         let body = &body[..end];
-        for forbidden in ["resolver::resolve", "fetch_remote", "dial_via_upstream", "connect_tcp"] {
+        let network_calls = ["resolver::resolve", "fetch_remote", "dial_via_upstream", "connect_tcp"];
+        for forbidden in network_calls {
             assert!(
                 !body.contains(forbidden),
                 "reattach_proxies 不得调用 {forbidden}（它是同步阻塞启动路径，刷新请放到 refresh_hosts_after_reattach）"
             );
         }
-        assert!(body.contains("from_snapshot_json"), "重挂必须只用 DB 快照");
         assert!(body.contains("spawn"), "刷新必须在后台任务里");
+        // 重挂必须只用 DB 快照：规则经 snapshot_rules_or_empty 解析，helper 本身同样不得碰网络
+        assert!(body.contains("snapshot_rules_or_empty("), "重挂必须只用 DB 快照");
+        let helper = &src[src.find("fn snapshot_rules_or_empty(").expect("snapshot_rules_or_empty 存在")..];
+        let helper = &helper[..helper.find("\n}").expect("helper 有结尾") + 2];
+        assert!(helper.contains("from_snapshot_json"), "helper 解析的是 DB 快照");
+        for forbidden in network_calls {
+            assert!(!helper.contains(forbidden), "snapshot_rules_or_empty 不得调用 {forbidden}");
+        }
     }
 
     /// hosts 启动降级策略（纯函数分支）：strict 失败即失败；fallback-cache 用非空快照；
@@ -2340,7 +2363,7 @@ mod tests {
             name: None,
             environment_id: env_id.into(),
             login_profile_id: None,
-            profile_dir: "/tmp/x".into(),
+            profile_dir: "/tmp/cem-instance-test-profile".into(),
             pid: None,
             cdp_port: Some(9333),
             proxy_port: None,

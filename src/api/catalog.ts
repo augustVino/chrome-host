@@ -189,7 +189,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/instances/:id/proxy/stats',
         desc: '代理归因观测（?limit=，缺省 200 / 范围 1–1000；?kind= 逗号分隔 hosts,upstream,direct,error 过滤，过滤后取尾部 limit）',
-        note: '响应 { instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, truncatedLines} }；kind = hosts/upstream/direct/error；url 只保留 scheme://host[:port]/path（去掉 query/fragment，防令牌泄漏）；未知 kind → 400 INVALID_REQUEST；仅命中 hosts 映射 IP 的成功转发计入 hostsHits；实例未运行 → running=false 并从落盘 JSONL 回读尾部日志（hostsHits 为空、persistedLines=文件总行数、跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND',
+        note: '响应 { instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, persistedFailedLines, truncatedLines} }；persistedFailedLines = 累计落盘失败行数（非零 = 文件比内存环缺行、落盘证据不完整；persistedLines 只计成功写入的行；清日志归零；代理未运行回读路径恒为 0）；kind = hosts/upstream/direct/error；url 只保留 scheme://host[:port]/path（去掉 query/fragment，防令牌泄漏）；未知 kind → 400 INVALID_REQUEST；仅命中 hosts 映射 IP 的成功转发计入 hostsHits；实例未运行 → running=false 并从落盘 JSONL 回读尾部日志（hostsHits 为空、persistedLines=文件总行数、跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND',
       },
       {
         method: 'POST',

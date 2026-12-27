@@ -188,7 +188,7 @@ impl Reconciler {
         // 等待会让读请求阻塞数秒到十数秒；等待由后续的 start/create/delete 自己做
         let inflight = ins.pid.map(|_| self.sessions.begin_promote(&ins.id));
         if let Some(pid) = ins.pid {
-            // terminate 失败且探活仍活时不得 CAS 置 stopped（P3 修复）：DB=stopped 但
+            // terminate 失败且探活仍活时不得 CAS 置 stopped：DB=stopped 但
             // Chrome 活着会让 keepAlive 拉起第二个 Chrome 共用同一 profile_dir（Cookies
             // SQLite 并发写撕裂）——与 stop 主路径的 terminate 早退纪律对齐
             if self.process.terminate(pid).is_err()

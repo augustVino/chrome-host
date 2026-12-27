@@ -5,6 +5,7 @@ use serde::Deserialize;
 use super::query::AppQuery;
 use serde_json::json;
 
+use crate::application::extension_service::{config_too_large_error, CONFIG_MAX_BYTES};
 use crate::error::AppError;
 
 use super::server::ApiState;
@@ -97,13 +98,9 @@ pub async fn put_config(
     AppQuery(q): AppQuery<ConfigQuery>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    // 与 service 层 CONFIG_MAX_BYTES 同码同文案（handler 先拦，service 层校验仍保留作兜底）
-    if body.len() > 64 * 1024 {
-        return Err(AppError::business(
-            400,
-            "EXTENSION_CONFIG_INVALID",
-            "配置体超过 64KB 上限",
-        ));
+    // handler 先拦（进 service 之前就给出统一 400）；service 层校验仍保留作兜底
+    if body.len() > CONFIG_MAX_BYTES {
+        return Err(config_too_large_error());
     }
     let body = String::from_utf8(body.to_vec()).map_err(|_| {
         AppError::business(400, "EXTENSION_CONFIG_INVALID", "配置体不是合法 UTF-8 文本")

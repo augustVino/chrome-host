@@ -4,6 +4,7 @@ pub mod db;
 pub mod extension;
 pub mod hosts;
 pub mod kernel;
+pub mod lock;
 pub mod paths;
 pub mod platform;
 pub mod process;

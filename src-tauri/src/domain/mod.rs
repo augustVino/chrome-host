@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod diagnostics;
 pub mod emulate;
 pub mod env_color;

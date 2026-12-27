@@ -24,6 +24,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::infrastructure::lock::lock_or_poison;
+
 /// 一次 mock 命中的响应规格（domain 规则的 Mock action 运行态）。
 #[derive(Debug, Clone)]
 pub struct MockSpec {
@@ -100,22 +102,20 @@ impl MockUpstream {
     /// 注册一次性 spec，返回 mock URL（拦截侧 continueRequest 的改写目标）。
     pub fn register(&self, spec: MockSpec) -> String {
         let token = uuid::Uuid::new_v4().simple().to_string();
-        self.specs.lock().unwrap().insert(token.clone(), spec);
+        lock_or_poison(&self.specs).insert(token.clone(), spec);
         format!("http://127.0.0.1:{}/m/{token}", self.port)
     }
 
     /// 一次性消费 token（listener 路径；重复/未知 token → None）。
     fn take(&self, token: &str) -> Option<MockSpec> {
-        self.specs.lock().unwrap().remove(token)
+        lock_or_poison(&self.specs).remove(token)
     }
 
     /// 只读查询 token 在册 spec 的 allowOrigin（不消费——preflight OPTIONS
     /// 不吃掉 token，真实请求到达时才 take；CORS 收紧需要 preflight
     /// 与正式响应同一口径）。
     fn peek_allow_origin(&self, token: &str) -> Option<Option<String>> {
-        self.specs
-            .lock()
-            .unwrap()
+        lock_or_poison(&self.specs)
             .get(token)
             .map(|s| s.allow_origin.clone())
     }

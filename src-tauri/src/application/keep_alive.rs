@@ -108,21 +108,15 @@ impl KeepAliveWatcher {
     /// 启动扫描：keepAlive 环境 + running/starting 实例 → 恢复监控（应用重启后监控不丢）。
     /// 已停止/失败的实例不注册：用户重启前显式 stop 的实例不会被拉起
     pub fn scan_register(self: &Arc<Self>) {
-        let Ok(conn) = self.instances.pool().get() else { return };
-        let Ok(ids) = conn
-            .prepare(
-                "SELECT i.id FROM instances i JOIN environments e ON i.environment_id = e.id
-                 WHERE e.keep_alive = 1 AND i.status IN ('running', 'starting')",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map([], |row| row.get::<_, String>(0))
-                    .map(|rows| rows.filter_map(|r| r.ok()).collect::<Vec<String>>())
-            })
-        else {
-            return;
-        };
-        for id in ids {
-            self.register(&id);
+        match self.instances.keep_alive_candidates() {
+            Ok(ids) => {
+                for id in ids {
+                    self.register(&id);
+                }
+            }
+            // 扫描失败只是本次不恢复监控（实例本身不受影响），但必须留痕——
+            // 否则「重启后 keepAlive 没拉起」无从排查
+            Err(e) => tracing::warn!("[keepAlive] 启动扫描失败，本次不恢复监控: {e}"),
         }
     }
 
@@ -167,7 +161,7 @@ impl KeepAliveWatcher {
                 // 确认崩溃：标记 stopped（start 流程要求非 running）。正常情况 watcher 已抢先
                 // 完成收尾（事件 / promote / 停代理）；能走到这里说明 watcher 未挂上（退化为轮询），
                 // 补一条 stopped 事件留痕
-                // CAS 置位（P2-9 同源纪律）：退出 watcher / stop 主路径可能已抢先置
+                // CAS 置位（与 start / 熔断置位同一纪律）：退出 watcher / stop 主路径可能已抢先置
                 // stopped——false = 事件由抢先方发出，本轮不重复 instance-stopped，
                 // 继续走拉起判断（stopped 即需拉起，不因置位输家跳过）
                 let marked = self
@@ -200,7 +194,7 @@ impl KeepAliveWatcher {
                 );
             }
 
-            // 恢复前复查（P2-9：先于熔断计数）：用户 / 其它路径可能已 start
+            // 恢复前复查（必须先于熔断计数）：用户 / 其它路径可能已 start
             // （starting/running）→ 不重复拉起，也不给已被拉起的实例计入重启窗口
             // （此前计数在前：抢占窗口内熔断会命中并把 starting 硬覆盖成 error）
             match self.instances.get(&ins_id) {
@@ -220,7 +214,7 @@ impl KeepAliveWatcher {
                 over_limit
             };
             if over_limit {
-                // CAS 置位（P2-9）：复查之后仍可能被并发 start 抢先——starting/running
+                // CAS 置位：复查之后仍可能被并发 start 抢先——starting/running
                 // 不被硬覆盖成 error（UI 闪异常、误导删除预检）。false = 已被拉起，
                 // 监控对象已存活，break 退出由 start 侧重新 register
                 if self.instances.mark_error_if_not_alive(&ins_id).unwrap_or(false) {

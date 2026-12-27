@@ -333,7 +333,7 @@ struct SpanAnchor {
 fn expand_grid(rows: &[&RowFacts], keep_header_only_label: bool) -> Grid {
     // 占位表：覆盖到 (r, c) 的锚点跨度（供 rowspan 下探占位）
     let mut covered: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
-    let mut covered_by: std::collections::HashMap<(usize, usize), (usize, usize)> =
+    let covered_by: std::collections::HashMap<(usize, usize), (usize, usize)> =
         std::collections::HashMap::new();
     let mut grid = Grid { rows: Vec::new(), width: 0, spans: Vec::new(), covered_by };
 

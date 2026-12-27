@@ -71,7 +71,7 @@ pub(crate) async fn profiler_start_tool(
     sid: &str,
     categories: Option<Vec<String>>,
 ) -> Result<Value, AppError> {
-    // 互斥检查（锁内同步，无 await）：槽位存在即互斥——含占位条目（P2 竞态修复：
+    // 互斥检查（锁内同步，无 await）：槽位存在即互斥——含占位条目（
     // 此前只判 tracing.active，profiler-start 自身的 CDP 往返窗口内槽仍为 None，
     // record-start 与并发 profiler-start 的槽检查可穿透，两者同时常驻，正是互斥
     // 要消灭的场景；Chrome 兜底只覆盖 profiler-vs-profiler，Tracing×Screencast 无兜底）
@@ -94,7 +94,7 @@ pub(crate) async fn profiler_start_tool(
         .into());
     }
     let client = kit_client(watched)?;
-    // 占位槽（P2 竞态修复）：检查通过即在锁内写入（active=false = starting），封住
+    // 占位槽：检查通过即在锁内写入（active=false = starting），封住
     // CDP 往返窗口——期间 record-start 与并发 profiler-start 的槽检查都会看到占位。
     // 失败按身份撤槽（take_if），防连接重建整清槽后新 start 写入的新槽被误删
     // （与 recording_tool 的 discard 同纪律）

@@ -22,6 +22,7 @@ use crate::domain::proxy_log::{
     HostHitStat, ProxyKind, ProxyLogEntry, PROXY_LOG_CAPACITY,
 };
 use crate::error::AppError;
+use crate::infrastructure::lock::lock_or_poison;
 use crate::infrastructure::process::port_allocator;
 
 use super::log::{ProxyLogMeta, ProxyLogStore};
@@ -66,11 +67,9 @@ pub trait ProxyManager: Send + Sync {
     /// 回环上游的端口（非回环 / 未配置 → None）：端口分配须避开它
     fn reserved_port(&self) -> Option<u16>;
     fn is_running(&self, ins_id: &str) -> bool;
-    /// 实例代理观测视图（hosts 命中统计 + 日志尾部 + 证据边界）；
-    /// 无运行中代理 → 空视图（running=false，不报错）
-    fn instance_stats(&self, ins_id: &str, limit: usize) -> ProxyStatsView;
-    /// 同 [`ProxyManager::instance_stats`]，但日志按 kind 过滤后再取尾部
-    /// （hostsHits 与 meta 仍为全局账本，不受过滤影响）
+    /// 实例代理观测视图（hosts 命中统计 + 日志尾部 + 证据边界）；日志先按 kind 过滤
+    /// （None = 不过滤）再取尾部，hostsHits 与 meta 仍为全局账本、不受过滤影响；
+    /// 无运行中代理 → 回读落盘尾部（running=false，不报错）
     fn instance_stats_filtered(
         &self,
         ins_id: &str,
@@ -148,7 +147,7 @@ impl ProxyRegistry {
     }
 
     fn handle(&self, ins_id: &str) -> Option<Arc<ProxyHandle>> {
-        self.inner.lock().unwrap().get(ins_id).cloned()
+        lock_or_poison(&self.inner).get(ins_id).cloned()
     }
 }
 
@@ -201,10 +200,7 @@ impl ProxyRegistry {
             logs: Arc::clone(&logs),
             cancel: cancel_tx,
         });
-        self.inner
-            .lock()
-            .unwrap()
-            .insert(ins_id.to_string(), Arc::clone(&handle));
+        lock_or_poison(&self.inner).insert(ins_id.to_string(), Arc::clone(&handle));
 
         // tokio::spawn 而非 tauri::async_runtime::spawn（与 diagnostics 不同）：
         // start 是 async fn，调用方必在 runtime 内；listener 由本 runtime 创建，
@@ -227,7 +223,7 @@ impl ProxyRegistry {
     /// 等待是契约的一部分：调用方（stop→start 紧凑衔接、ensure_port_ready 预检）
     /// 依赖「返回即端口可绑定」，不能靠 reactor 的下一次调度运气
     async fn shutdown_inner(&self, ins_id: &str) {
-        let Some(handle) = self.inner.lock().unwrap().remove(ins_id) else {
+        let Some(handle) = lock_or_poison(&self.inner).remove(ins_id) else {
             return;
         };
         // 取出即从注册表移除：后续 connect 落到已释放端口会被拒绝（而非挂起）。
@@ -278,10 +274,7 @@ impl ProxyManager for ProxyRegistry {
     fn set_upstream(&self, upstream: Option<Upstream>) -> Result<(), AppError> {
         if let Some(u) = &upstream {
             if u.is_loopback() {
-                let colliding: Vec<String> = self
-                    .inner
-                    .lock()
-                    .unwrap()
+                let colliding: Vec<String> = lock_or_poison(&self.inner)
                     .iter()
                     .filter(|(_, h)| h.port == u.port)
                     .map(|(id, _)| id.clone())
@@ -316,10 +309,6 @@ impl ProxyManager for ProxyRegistry {
         self.handle(ins_id).is_some()
     }
 
-    fn instance_stats(&self, ins_id: &str, limit: usize) -> ProxyStatsView {
-        self.instance_stats_filtered(ins_id, limit, None)
-    }
-
     fn instance_stats_filtered(
         &self,
         ins_id: &str,
@@ -344,6 +333,8 @@ impl ProxyManager for ProxyRegistry {
                     persisted: self.log_dir.is_some(),
                     persisted_lines,
                     truncated_lines: 0,
+                    // 回读历史文件：拿不到上一代进程内的失败计数
+                    persisted_failed_lines: 0,
                 },
             };
         };
@@ -697,7 +688,7 @@ mod tests {
         proxy.shutdown("ins_c").await;
     }
 
-    /// 回归（P0）：头与 body 在同一 TCP 段到达时，body 不得随 truncate 丢失。
+    /// 回归锁定：头与 body 在同一 TCP 段到达时，body 不得随 truncate 丢失。
     /// read_head 曾把 `\r\n\r\n` 之后的字节丢掉，导致带 body 的 http 请求
     /// （表单提交、XHR POST）上游永远等不到 body → 挂起。头几百字节 + body 紧随
     /// 其后在同一段是常态，不是边界情况。
@@ -1303,13 +1294,13 @@ mod tests {
         let proxy = ProxyRegistry::new();
         let port = free_port().await;
         let mut rules_a = std::collections::BTreeMap::new();
-        rules_a.insert("api.test".to_string(), "10.0.0.1".to_string());
+        rules_a.insert("api.test".to_string(), "192.0.2.1".to_string());
         proxy
             .start("ins_r", port, HostRules::from_map(rules_a))
             .await
             .unwrap();
         let mut rules_b = std::collections::BTreeMap::new();
-        rules_b.insert("api.test".to_string(), "10.0.0.2".to_string());
+        rules_b.insert("api.test".to_string(), "192.0.2.2".to_string());
         proxy
             .start("ins_r", port, HostRules::from_map(rules_b))
             .await
@@ -1318,7 +1309,7 @@ mod tests {
         let handle = proxy.handle("ins_r").expect("代理仍在注册表");
         assert_eq!(
             handle.rules.read().unwrap().lookup("api.test"),
-            Some("10.0.0.2"),
+            Some("192.0.2.2"),
             "重复 start 后规则表是本次传入的"
         );
         drop(handle);
@@ -1331,13 +1322,13 @@ mod tests {
 
     async fn wait_logs(proxy: &ProxyRegistry, ins: &str, n: usize) -> ProxyStatsView {
         for _ in 0..100 {
-            let v = proxy.instance_stats(ins, 50);
+            let v = proxy.instance_stats_filtered(ins, 50, None);
             if v.logs.len() >= n {
                 return v;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        proxy.instance_stats(ins, 50)
+        proxy.instance_stats_filtered(ins, 50, None)
     }
 
     /// 命中 hosts：CONNECT 成功转发更新 hits（configured_ip / peer addr / 次数 / 时刻），
@@ -1538,7 +1529,7 @@ mod tests {
         let _ = up2.await.unwrap();
         wait_logs(&proxy, "ins_file", 1).await;
         proxy.clear_logs("ins_file").await.unwrap();
-        let v = proxy.instance_stats("ins_file", 50);
+        let v = proxy.instance_stats_filtered("ins_file", 50, None);
         assert!(v.logs.is_empty(), "内存环清空");
         assert_eq!(v.meta.dropped, 0);
         assert_eq!(v.meta.persisted_lines, 0);
@@ -1587,7 +1578,7 @@ mod tests {
         text.push_str("{corrupt\n");
         std::fs::write(&path, text).unwrap();
 
-        let v = proxy.instance_stats("ins_off", 2);
+        let v = proxy.instance_stats_filtered("ins_off", 2, None);
         assert!(!v.running, "无运行中代理");
         assert_eq!(v.proxy_port, None);
         assert!(v.hosts_hits.is_empty(), "内存命中统计不保留");
@@ -1601,27 +1592,27 @@ mod tests {
         assert_eq!(v.meta.capacity, PROXY_LOG_CAPACITY);
         assert_eq!(v.meta.truncated_lines, 0);
 
-        let all = proxy.instance_stats("ins_off", 100);
+        let all = proxy.instance_stats_filtered("ins_off", 100, None);
         assert_eq!(all.logs.len(), 5, "损坏行跳过、其余全读");
         assert_eq!(all.logs[4].host, "h4.example.com");
 
         // 未知实例但存在日志文件：同样回读（分层：manager 不要求 handle）
         std::fs::copy(&path, dir.join("ins_orphan.jsonl")).unwrap();
-        let orphan = proxy.instance_stats("ins_orphan", 100);
+        let orphan = proxy.instance_stats_filtered("ins_orphan", 100, None);
         assert!(!orphan.running);
         assert_eq!(orphan.logs.len(), 5);
         assert!(orphan.meta.persisted);
         assert_eq!(orphan.meta.persisted_lines, 6);
 
         // 文件不存在 → 空、persistedLines=0、persisted 仍披露落盘已配置
-        let missing = proxy.instance_stats("ins_missing", 10);
+        let missing = proxy.instance_stats_filtered("ins_missing", 10, None);
         assert!(missing.logs.is_empty());
         assert_eq!(missing.meta.persisted_lines, 0);
         assert!(missing.meta.persisted);
 
         // clear 后为空
         proxy.clear_logs("ins_off").await.unwrap();
-        let cleared = proxy.instance_stats("ins_off", 10);
+        let cleared = proxy.instance_stats_filtered("ins_off", 10, None);
         assert!(cleared.logs.is_empty());
         assert_eq!(cleared.meta.persisted_lines, 0);
         assert!(cleared.meta.persisted);
@@ -1637,7 +1628,7 @@ mod tests {
         let _ = up.await.unwrap();
         wait_logs(&proxy, "ins_off2", 1).await;
         proxy.shutdown("ins_off2").await;
-        let stopped = proxy.instance_stats("ins_off2", 10);
+        let stopped = proxy.instance_stats_filtered("ins_off2", 10, None);
         assert!(!stopped.running);
         assert_eq!(stopped.logs.len(), 1, "shutdown 刷盘后可回读");
         assert_eq!(stopped.logs[0].kind, ProxyKind::Hosts);
@@ -1711,7 +1702,7 @@ mod tests {
         assert_eq!(v.logs.len(), 1);
         assert_eq!(v.logs[0].host, "c.example.com", "离线回读过滤后取尾部");
         assert_eq!(v.meta.persisted_lines, 4, "persistedLines 是全局物理行数");
-        let all = proxy.instance_stats("ins_offkind", 10);
+        let all = proxy.instance_stats_filtered("ins_offkind", 10, None);
         assert_eq!(all.logs.len(), 4, "无过滤返回全部");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1720,7 +1711,7 @@ mod tests {
     #[tokio::test]
     async fn stats_for_unknown_instance_returns_empty_view() {
         let proxy = ProxyRegistry::new();
-        let v = proxy.instance_stats("ghost", 10);
+        let v = proxy.instance_stats_filtered("ghost", 10, None);
         assert!(!v.running);
         assert_eq!(v.proxy_port, None);
         assert!(v.hosts_hits.is_empty());
