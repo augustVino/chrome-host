@@ -33,7 +33,7 @@ use super::page_service::PageService;
 use super::profile_service::ProfileService;
 use super::reconciler::Reconciler;
 use super::session_service::SessionService;
-use super::settings_service::SettingsService;
+use super::settings_service::{HostsStartupPolicy, SettingsService};
 
 const CDP_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -410,12 +410,41 @@ impl InstanceService {
             }
         };
 
-        // 1. hosts 解析（在 spawn 之前；失败即失败，不起"缺环境"的实例）
+        // 1. hosts 解析（在 spawn 之前）：strict（默认）失败即失败，不起"缺环境"的实例；
+        //    fallback-cache 时可用实例 DB 的 host_rules 快照降级（见 fallback_snapshot_for）
         let rules = match hosts::resolver::resolve(&env.hosts_source()).await {
             Ok(r) => r,
             Err(e) => {
-                self.mark_error(&ins.id, &e);
-                return Err(e);
+                let policy = self
+                    .settings
+                    .get()
+                    .map(|v| HostsStartupPolicy::from_db(&v.hosts_startup_policy))
+                    .unwrap_or_default();
+                if let Some(snapshot_rules) =
+                    fallback_snapshot_for(policy, ins.host_rules.as_deref())
+                {
+                    // 原错误 message 在 resolver 已脱敏（URL query 不落库/不回显）
+                    let summary = format!("{}: {e}", e.code());
+                    tracing::warn!(
+                        "[hosts] 实例 {} 启动时 hosts 解析失败（{summary}），按 fallback-cache 策略改用实例快照（{} 条）",
+                        ins.id,
+                        snapshot_rules.len()
+                    );
+                    self.activity.record(
+                        "warn",
+                        "hosts-fallback-used",
+                        Some(env.id.as_str()),
+                        Some(ins.id.as_str()),
+                        &format!(
+                            "hosts 解析失败（{summary}），按 fallback-cache 策略使用实例快照（{} 条映射）",
+                            snapshot_rules.len()
+                        ),
+                    );
+                    Some(snapshot_rules)
+                } else {
+                    self.mark_error(&ins.id, &e);
+                    return Err(e);
+                }
             }
         };
         if let Some(rules) = &rules {
@@ -1390,6 +1419,24 @@ impl InstanceService {
     }
 }
 
+/// hostsStartupPolicy 降级决策（纯函数，便于单测）：
+/// - `Strict`（默认）→ None（保留原错误，失败即失败）；
+/// - `FallbackCache` → 仅当实例 DB 的 host_rules 快照非空且可解析时返回 Some(快照规则)；
+///   无快照/空快照/损坏快照 → None（仍按原错误失败，不静默起"缺环境"实例）。
+/// 快照字节来自本实例上次启动时解析并通过校验的规则（to_snapshot_json），
+/// 与 reattach_proxies 同源同用法，不额外重算
+fn fallback_snapshot_for(
+    policy: HostsStartupPolicy,
+    snapshot_json: Option<&str>,
+) -> Option<HostRules> {
+    if policy != HostsStartupPolicy::FallbackCache {
+        return None;
+    }
+    let snapshot = snapshot_json?;
+    let rules = HostRules::from_snapshot_json(snapshot);
+    (!rules.is_empty()).then_some(rules)
+}
+
 /// insert 唯一约束错误 → 409 INSTANCE_NAME_CONFLICT（冻结契约码）。
 /// 独立成色函数供单测：并发竞态兜底语义不依赖完整服务装配即可验证。
 fn map_insert_unique_violation(e: AppError, name: &Option<String>) -> AppError {
@@ -1463,6 +1510,46 @@ mod tests {
         }
         assert!(body.contains("from_snapshot_json"), "重挂必须只用 DB 快照");
         assert!(body.contains("spawn"), "刷新必须在后台任务里");
+    }
+
+    /// hosts 启动降级策略（纯函数分支）：strict 失败即失败；fallback-cache 用非空快照；
+    /// 无快照 / 空快照 / 损坏快照仍失败（不静默起「缺环境」实例）
+    #[test]
+    fn hosts_startup_policy_fallback_uses_snapshot_only_when_valid() {
+        let snapshot = HostRules::parse("10.1.1.1 fallback.example.com\n").to_snapshot_json();
+        assert!(
+            fallback_snapshot_for(HostsStartupPolicy::Strict, Some(&snapshot)).is_none(),
+            "strict 失败即失败，即使有快照也不用"
+        );
+        let rules = fallback_snapshot_for(HostsStartupPolicy::FallbackCache, Some(&snapshot))
+            .expect("fallback-cache 且快照非空 → 用快照");
+        assert_eq!(rules.lookup("fallback.example.com"), Some("10.1.1.1"));
+        assert!(fallback_snapshot_for(HostsStartupPolicy::FallbackCache, None).is_none(), "无快照仍失败");
+        assert!(
+            fallback_snapshot_for(HostsStartupPolicy::FallbackCache, Some("{}")).is_none(),
+            "空快照仍失败"
+        );
+        assert!(
+            fallback_snapshot_for(HostsStartupPolicy::FallbackCache, Some("not json")).is_none(),
+            "损坏快照仍失败"
+        );
+    }
+
+    /// 架构守卫：launch_and_wait 的 hosts 失败分支必须接上策略并用快照降级时打标
+    #[test]
+    fn launch_fallback_is_wired_and_tagged() {
+        let src = include_str!("instance_service.rs");
+        let start = src.find("async fn launch_and_wait(").expect("launch_and_wait 存在");
+        let body = &src[start..];
+        let end = body[1..]
+            .find("pub async fn get(")
+            .map(|i| i + 1)
+            .expect("launch_and_wait 之后紧跟 get");
+        let body = &body[..end];
+        assert!(body.contains("fallback_snapshot_for("), "失败分支需走策略决策");
+        assert!(body.contains("\"hosts-fallback-used\""), "用快照时需记 Activity 打标");
+        assert!(body.contains("tracing::warn!"), "用快照时需 warn 日志");
+        assert!(body.contains("HostsStartupPolicy::from_db"), "策略从设置读取");
     }
 
     /// 架构守卫（方案 D 的死锁关键顺序）：stop / stop_all_for_env / 退出 watcher 回调里

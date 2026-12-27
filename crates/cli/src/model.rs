@@ -317,6 +317,14 @@ pub struct AppSettingsView {
     /// 的流量与 hosts 源拉取经它）。0.8.0 新增，serde default 保证旧版应用兼容
     #[serde(default)]
     pub upstream_proxy: String,
+    /// 远程 hosts 启动策略：strict（默认）/ fallback-cache。旧版应用无此字段 → serde default
+    /// 兜底为 strict（不破 CLI 兼容）
+    #[serde(default = "default_hosts_startup_policy")]
+    pub hosts_startup_policy: String,
+}
+
+fn default_hosts_startup_policy() -> String {
+    "strict".to_string()
 }
 
 /// 来源：POST /api/v1/instances/{id}/cdp/sessions（v2 远程接入）。
