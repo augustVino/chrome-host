@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import { copyText } from '../lib/clipboard';
 import { useStore } from '../store';
@@ -9,6 +9,7 @@ import { usePageEnter } from '../motion/hooks';
 /** 全局实例视图（轻量列表，非重表格） */
 export default function InstancesPage() {
   const { envs, instancesByEnv, fetchEnvs, fetchInstances, showToast } = useStore();
+  const navigate = useNavigate();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -93,20 +94,27 @@ export default function InstancesPage() {
                     {list.map((ins, idx) => (
                       <li
                         key={ins.id}
-                        className="flex items-center gap-3 border-b border-hairline-soft px-4 py-2 last:border-0"
+                        className="flex cursor-pointer items-center gap-3 border-b border-hairline-soft px-4 py-2 last:border-0 hover:bg-ink/5"
+                        onClick={(e) => {
+                          if ((e.target as HTMLElement).closest('a,button,select,input,textarea')) return;
+                          navigate(`/instances/${ins.id}`);
+                        }}
                       >
                         <StatusDot status={ins.status} className="w-24" />
                         <Link
-                          to={`/environments/${env.id}`}
+                          to={`/instances/${ins.id}`}
                           className="w-24 truncate text-sm text-ink hover:underline"
                         >
-                          Chrome #{idx + 1}
+                          {ins.name || `Chrome #${idx + 1}`}
                         </Link>
                         <span className="text-xs text-ink-3">{env.name}</span>
                         <span className="ml-auto font-mono text-xs text-ink-3">
                           {ins.cdpPort ?? '—'}
                         </span>
                         <span className="flex items-center gap-1">
+                          <Link to={`/instances/${ins.id}`} className={btnGhostSm}>
+                            打开
+                          </Link>
                           {ins.status === 'running' && (
                             <>
                               <button

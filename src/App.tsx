@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
-import { HashRouter, NavLink, Route, Routes, useLocation } from 'react-router-dom';
+import { HashRouter, Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom';
 import { getVersion } from '@tauri-apps/api/app';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useStore } from './store';
@@ -16,8 +16,8 @@ import { startSilentCheck } from './lib/updater';
 import EnvironmentsPage from './pages/EnvironmentsPage';
 import EnvironmentDetailPage from './pages/EnvironmentDetailPage';
 import InstancesPage from './pages/InstancesPage';
+import InstanceWorkbenchPage from './pages/InstanceWorkbenchPage';
 import SettingsPage from './pages/SettingsPage';
-import LoginProfilesPage from './pages/LoginProfilesPage';
 import ExtensionsPage from './pages/ExtensionsPage';
 import AgentApiPage from './pages/AgentApiPage';
 import PopoverPage from './pages/PopoverPage';
@@ -25,7 +25,6 @@ import PopoverPage from './pages/PopoverPage';
 const NAV: { to: string; label: string; icon: IconName; end?: boolean }[] = [
   { to: '/', label: 'Environments', icon: 'envs', end: true },
   { to: '/instances', label: 'Instances', icon: 'instances' },
-  { to: '/login-profiles', label: 'Login Profiles', icon: 'profiles' },
   { to: '/extensions', label: 'Extensions', icon: 'extensions' },
   { to: '/agent-api', label: 'Agent API', icon: 'api' },
   { to: '/settings', label: 'Settings', icon: 'settings' },
@@ -261,7 +260,8 @@ function Shell() {
                 <Route path="/" element={<EnvironmentsPage />} />
                 <Route path="/environments/:id" element={<EnvironmentDetailPage />} />
                 <Route path="/instances" element={<InstancesPage />} />
-                <Route path="/login-profiles" element={<LoginProfilesPage />} />
+                <Route path="/instances/:id" element={<InstanceWorkbenchPage />} />
+                <Route path="/login-profiles" element={<Navigate to="/" replace />} />
                 <Route path="/extensions" element={<ExtensionsPage />} />
                 <Route path="/agent-api" element={<AgentApiPage />} />
                 <Route path="/settings" element={<SettingsPage />} />

@@ -1,4 +1,19 @@
-import type { ApiError, Environment, ExtensionConfigView, HostsRefreshResult, HostsSourceType } from './types';
+import type {
+  ApiError,
+  AppEvent,
+  Environment,
+  ExtensionConfigView,
+  HostsRefreshResult,
+  HostsSourceType,
+  Instance,
+  InstanceConsoleEntry,
+  InstanceExtensionsView,
+  InstanceNetworkEntry,
+  LoginProfileView,
+  ProxyStatsView,
+  SessionCapture,
+  SessionStatusView,
+} from './types';
 
 const BASE = 'http://127.0.0.1:17890/api/v1';
 
@@ -123,6 +138,7 @@ export const api = {
       hostsSourceUrl: string | null;
       hostsLocalText: string | null;
       startupArgs: string | null;
+      sessionCapture: SessionCapture;
     }>,
   ) => request<Environment>(`/environments/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteEnvironment: (id: string) => request(`/environments/${id}`, { method: 'DELETE', timeoutMs: 120_000 }),
@@ -132,25 +148,47 @@ export const api = {
   refreshHosts: (id: string) => request<HostsRefreshResult>(`/environments/${id}/hosts/refresh`, { method: 'POST' }),
 
   // instances
-  listInstances: (envId: string) => request(`/environments/${envId}/instances`),
-  createInstance: (envId: string) => request(`/environments/${envId}/instances`, { method: 'POST', timeoutMs: 120_000 }),
-  getInstance: (id: string) => request(`/instances/${id}`),
+  listInstances: (envId: string) => request<Instance[]>(`/environments/${envId}/instances`),
+  createInstance: (envId: string) => request<Instance>(`/environments/${envId}/instances`, { method: 'POST', timeoutMs: 120_000 }),
+  getInstance: (id: string) => request<Instance>(`/instances/${id}`),
   startInstance: (id: string) => request(`/instances/${id}/start`, { method: 'POST', timeoutMs: 120_000 }),
   stopInstance: (id: string) => request(`/instances/${id}/stop`, { method: 'POST', timeoutMs: 120_000 }),
   restartInstance: (id: string) => request(`/instances/${id}/restart`, { method: 'POST', timeoutMs: 120_000 }),
   focusInstance: (id: string) => request(`/instances/${id}/focus`, { method: 'POST' }),
-  cdpEndpoint: (id: string) => request(`/instances/${id}/cdp`),
+  cdpEndpoint: (id: string) => request<{ httpUrl: string; webSocketUrl?: string | null }>(`/instances/${id}/cdp`),
+  openTab: (id: string, url: string) =>
+    request<{ id: string; url: string }>(`/instances/${id}/tabs`, { method: 'POST', body: JSON.stringify({ url }) }),
   deleteInstance: (id: string) => request(`/instances/${id}`, { method: 'DELETE', timeoutMs: 120_000 }),
+  getProxyStats: (id: string, limit = 200) =>
+    request<ProxyStatsView>(`/instances/${id}/proxy/stats?limit=${limit}`),
+  clearProxyLogs: (id: string) =>
+    request<{ ok: boolean }>(`/instances/${id}/proxy/logs/clear`, { method: 'POST' }),
+  getInstanceExtensions: (id: string) =>
+    request<InstanceExtensionsView>(`/instances/${id}/extensions`),
+  setInstanceExtensions: (id: string, extensionIds: string[] | null) =>
+    request<InstanceExtensionsView>(`/instances/${id}/extensions`, {
+      method: 'PATCH',
+      body: JSON.stringify({ extensionIds }),
+    }),
 
-  // login profile
-  getLoginProfile: (envId: string) => request(`/environments/${envId}/login-profile`),
-  captureLoginProfile: (envId: string) =>
-    request(`/environments/${envId}/login-profile/capture`, { method: 'POST' }),
+  // login profile / session
+  getLoginProfile: (envId: string) =>
+    request<LoginProfileView>(`/environments/${envId}/login-profile`),
+  captureLoginProfile: (envId: string, fromInstanceId?: string) =>
+    request<unknown>(
+      `/environments/${envId}/login-profile/capture`,
+      fromInstanceId
+        ? { method: 'POST', body: JSON.stringify({ fromInstanceId }) }
+        : { method: 'POST' },
+    ),
   resetLoginProfile: (envId: string) =>
-    request(`/environments/${envId}/login-profile/reset`, { method: 'POST' }),
-
-  // login profiles
-  listLoginProfiles: () => request('/login-profiles'),
+    request<unknown>(`/environments/${envId}/login-profile/reset`, { method: 'POST' }),
+  getSession: (envId: string) => request<SessionStatusView>(`/environments/${envId}/session`),
+  restoreSession: (envId: string, generation: number) =>
+    request<SessionStatusView>(`/environments/${envId}/session/restore`, {
+      method: 'POST',
+      body: JSON.stringify({ generation }),
+    }),
 
   // settings
   getSettings: () => request('/settings'),
@@ -163,7 +201,7 @@ export const api = {
 
   // activity
   getActivity: (envId: string, limit = 50) =>
-    request(`/environments/${envId}/activity?limit=${limit}`),
+    request<AppEvent[]>(`/environments/${envId}/activity?limit=${limit}`),
 
   // kernel（系统 Google Chrome 定位；0.8.0 起无下载/取消）
   kernelStatus: () => request('/kernel/status'),
@@ -185,15 +223,15 @@ export const api = {
   // 常驻诊断（M6，GUI 消费面 0.3.0 起）
   getInstanceConsole: (id: string, level?: string, limit?: number) => {
     const q = [level && `level=${level}`, limit && `limit=${limit}`].filter(Boolean).join('&');
-    return request<{ entries: { ts: number; level: string; text: string; source: string; targetUrl: string }[] }>(
+    return request<{ entries: InstanceConsoleEntry[] }>(
       `/instances/${id}/console${q ? `?${q}` : ''}`,
     );
   },
   getInstanceNetwork: (id: string, failedOnly?: boolean, limit?: number) => {
     const q = [failedOnly && 'failedOnly=true', limit && `limit=${limit}`].filter(Boolean).join('&');
-    return request<
-      { entries: { ts: number; method: string; url: string; status: number | null; error: string | null; durationMs: number | null; targetUrl: string }[] }
-    >(`/instances/${id}/network${q ? `?${q}` : ''}`);
+    return request<{ entries: InstanceNetworkEntry[] }>(
+      `/instances/${id}/network${q ? `?${q}` : ''}`,
+    );
   },
   getInstanceScreenshot: (id: string) =>
     request<{ instanceId: string; format: string; data: string }>(`/instances/${id}/screenshot`),

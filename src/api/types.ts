@@ -14,6 +14,8 @@ export interface Environment {
   icon: string | null;
   startupArgs: string | null;
   keepAlive: boolean;
+  /** 登录态回写策略（off / first-login / always） */
+  sessionCapture: SessionCapture;
   createdAt: number;
   updatedAt: number;
 }
@@ -70,7 +72,10 @@ export interface CdpEndpoint {
   webSocketUrl: string | null;
 }
 
-/** Login Profile 视图（0.3.0 起 launch 移除，无 browserRunning/cdpPort） */
+/** 登录态回写策略 */
+export type SessionCapture = 'off' | 'first-login' | 'always';
+
+/** 环境登录态文件快照视图 */
 export interface LoginProfileView {
   id: string;
   name: string;
@@ -78,6 +83,25 @@ export interface LoginProfileView {
   snapshotVersion: number;
   instancesUsing: number;
   lastCapturedAt: number | null;
+}
+
+/** 会话身份层历史代 */
+export interface SessionGenerationView {
+  generation: number;
+  exportedAt: number;
+  sourceInstanceId: string | null;
+  cookieCount: number;
+}
+
+/** GET /environments/:id/session 与 restore 响应 */
+export interface SessionStatusView {
+  environmentId: string;
+  policy: SessionCapture;
+  generation: number;
+  exportedAt: number | null;
+  sourceInstanceId: string | null;
+  cookieCount: number;
+  history: SessionGenerationView[];
 }
 
 /** 浏览器内核（系统 Google Chrome）定位结果（GET /kernel/status） */
@@ -150,17 +174,6 @@ export interface RemoteAccessStatus {
   landingReady: boolean;
 }
 
-/** Login Profiles 页行 */
-export interface LoginProfileRow {
-  id: string;
-  environmentId: string;
-  environmentName: string;
-  name: string;
-  status: 'not_configured' | 'ready' | 'capturing' | 'error';
-  snapshotVersion: number;
-  instancesUsing: number;
-  lastCapturedAt: number | null;
-}
 
 /** ：Extension 一级资源（status 由后端每次读取时惰性计算） */
 export interface Extension {
@@ -185,6 +198,47 @@ export interface Extension {
 export interface ExtensionConfigView {
   environmentId: string | null;
   config: unknown;
+}
+
+/** 实例级扩展配置项（GET/PATCH /instances/:id/extensions） */
+export interface InstanceExtensionItem {
+  id: string;
+  name: string;
+  version: string | null;
+  manifestVersion: number | null;
+  type: 'system' | 'user' | 'unknown';
+  enabled: boolean;
+  status: 'ready' | 'missing' | 'invalid';
+  configurable: boolean;
+  configDocsUrl: string[] | null;
+  selected: boolean;
+  locked: boolean;
+}
+
+export interface InstanceExtensionsView {
+  instanceId: string;
+  configured: boolean;
+  extensionIds: string[] | null;
+  extensions: InstanceExtensionItem[];
+}
+
+/** 常驻诊断条目（console / network / screenshot） */
+export interface InstanceConsoleEntry {
+  ts: number;
+  level: string;
+  text: string;
+  source: string;
+  targetUrl: string;
+}
+
+export interface InstanceNetworkEntry {
+  ts: number;
+  method: string;
+  url: string;
+  status: number | null;
+  error: string | null;
+  durationMs: number | null;
+  targetUrl: string;
 }
 
 /** 代理归因日志条目（GET /instances/:id/proxy/stats 的 logs[]） */

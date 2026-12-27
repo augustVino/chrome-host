@@ -68,7 +68,7 @@ export const API_CATALOG: CatalogGroup[] = [
       {
         method: 'GET',
         path: '/environments/:id/login-profile',
-        desc: 'Login Profile 视图（惰性创建）',
+        desc: '环境登录态视图（惰性创建）',
       },
       {
         method: 'POST',
@@ -82,7 +82,7 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/login-profiles',
         desc: '全部登录态快照列表（含环境名）',
-        note: '跨环境汇总视图（供列表页）；单环境视图用 GET /environments/:id/login-profile',
+        note: '跨环境汇总视图；单环境视图用 GET /environments/:id/login-profile',
       },
       {
         method: 'GET',
