@@ -8,6 +8,7 @@ import type {
   InstanceExtensionItem,
   InstanceExtensionsView,
   ProxyLogEntry,
+  ProxySetView,
   ProxyStatsView,
   SessionStatusView,
 } from '../api/types';
@@ -83,6 +84,8 @@ function methodClass(method: string): string {
 
 const KIND_CLASS: Record<ProxyLogEntry['kind'], string> = {
   hosts: 'badge on',
+  'local-map': 'rounded-full bg-mint/15 px-1.5 py-0.5 text-[10px] font-bold text-run-text',
+  'remote-map': 'rounded-full bg-amber/15 px-1.5 py-0.5 text-[10px] font-bold text-amber',
   error: 'badge err',
   direct: 'badge',
   upstream: 'rounded-full bg-brand/15 px-1.5 py-0.5 text-[10px] font-bold text-brand',
@@ -100,6 +103,8 @@ const KIND_OPTIONS = [
   ['interesting', '重点（不含直连）'],
   ['all', '全部'],
   ['hosts', 'hosts'],
+  ['local-map', '本地映射'],
+  ['remote-map', '远程映射'],
   ['upstream', 'upstream'],
   ['direct', 'direct'],
   ['error', 'error'],
@@ -538,6 +543,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
             环境登录态 {inherited ? (snapshotV > 0 ? `v${snapshotV}（继承）` : '（继承）') : '未继承'}
           </span>
           <span className="badge">扩展 {extSelectedCount} 个</span>
+          <span className={`badge ${ins.proxySetId ? 'on' : ''}`}>代理套组 {ins.proxySetId ? '已绑定' : '未绑'}</span>
           <span className={`badge ${ins.status === 'running' ? 'on' : ''}`}>
             网络日志 · {ins.status === 'running' ? '运行中' : '已停止'}
           </span>
@@ -591,6 +597,10 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
           extView={extView}
           activity={activity}
           onGoTab={setTab}
+          onProxySetSaved={async () => {
+            await fetchInstances(env.id);
+            fetchEnvs();
+          }}
         />
       )}
       {tab === 'network' && (
@@ -632,6 +642,124 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   );
 }
 
+/** 概览「绑定摘要」第三块：代理套组（下拉选 + 保存/清空；只读规则计数；规则编辑去 /proxy-sets） */
+function ProxySetCard({
+  ins,
+  onSaved,
+}: {
+  ins: Instance;
+  onSaved: () => Promise<void>;
+}) {
+  const showToast = useStore((s) => s.showToast);
+  const [sets, setSets] = useState<ProxySetView[] | null>(null);
+  const [draft, setDraft] = useState<string>(ins.proxySetId ?? '');
+  const [busy, setBusy] = useState(false);
+  const bound = (sets ?? []).find((s) => s.id === ins.proxySetId) ?? null;
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .listProxySets()
+      .then((l) => {
+        if (alive) setSets(l);
+      })
+      .catch((e) => showToast('err', errorText(e)));
+    return () => {
+      alive = false;
+    };
+  }, [showToast]);
+
+  // 实例绑定变化（保存/清空后 refresh）时同步草稿
+  useEffect(() => {
+    setDraft(ins.proxySetId ?? '');
+  }, [ins.proxySetId]);
+
+  const dirty = draft !== (ins.proxySetId ?? '');
+  const save = async () => {
+    setBusy(true);
+    try {
+      await api.setInstanceProxySet(ins.id, draft || null);
+      await onSaved();
+      showToast(
+        'ok',
+        draft
+          ? ins.status === 'running'
+            ? '已绑定代理套组，运行中实例已热更新（新连接生效，在途连接不重连）'
+            : '已绑定代理套组（下次启动生效）'
+          : '已解绑代理套组',
+      );
+    } catch (e) {
+      showToast('err', errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const clear = async () => {
+    setBusy(true);
+    try {
+      await api.setInstanceProxySet(ins.id, null);
+      await onSaved();
+      showToast('ok', ins.status === 'running' ? '已解绑代理套组，运行中实例已热更新' : '已解绑代理套组（下次启动生效）');
+    } catch (e) {
+      showToast('err', errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const running = ins.status === 'running';
+  return (
+    <div className="rounded-2xl bg-surface-inset p-3">
+      <p className="text-[11px] font-medium text-ink-2">代理套组</p>
+      {ins.proxySetId && !sets ? (
+        <p className="mt-1 text-[11px] text-ink-3">加载中…</p>
+      ) : ins.proxySetId && sets && !bound ? (
+        <p className="mt-1 text-xs text-coral">套组已删除（绑定已失效，运行中实例仍按已加载规则走，下次启动回直连）</p>
+      ) : bound ? (
+        <>
+          <p className="mt-1 truncate text-xs text-ink-2" title={bound.name}>
+            {bound.name}
+            {' · '}本地 {bound.localMaps.filter((r) => r.enabled).length} · 远程 {bound.remoteMaps.filter((r) => r.enabled).length}
+            {' · '}
+            {bound.upstream?.enabled ? `上游 ${bound.upstream.scheme}://${bound.upstream.host}${bound.upstream.port ? `:${bound.upstream.port}` : ''}` : '上游跟随全局'}
+          </p>
+        </>
+      ) : (
+        <p className="mt-1 text-xs text-ink-2">未绑定（已绑定的 hosts 仍生效）</p>
+      )}
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        <select
+          className="rounded-xl bg-surface-raised px-2.5 py-1.5 text-xs outline-none ring-1 ring-hairline"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          disabled={busy || sets === null}
+          aria-label="选择代理套组"
+        >
+          <option value="">不使用套组</option>
+          {(sets ?? []).map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+        <button className={btnGhostSm} disabled={busy || !dirty} onClick={() => void save()}>
+          保存
+        </button>
+        <button className={btnGhostSm} disabled={busy || !ins.proxySetId} onClick={() => void clear()}>
+          清空
+        </button>
+        <Link to="/proxy-sets" className={`${btnGhostSm} ml-auto`}>
+          修改规则去代理套组页
+        </Link>
+      </div>
+      <p className="mt-1.5 text-[11px] text-ink-3">
+        {running ? '保存即热更新（新连接生效，已在传输中的连接不重连）' : '下次启动生效'}
+        {' · '}本地/远程映射仅对明文 HTTP 生效
+      </p>
+    </div>
+  );
+}
+
 function OverviewTab({
   ins,
   env,
@@ -641,6 +769,7 @@ function OverviewTab({
   extView,
   activity,
   onGoTab,
+  onProxySetSaved,
 }: {
   ins: Instance;
   env: Environment;
@@ -650,6 +779,7 @@ function OverviewTab({
   extView: InstanceExtensionsView | null;
   activity: AppEvent[] | null;
   onGoTab: (tab: Tab) => void;
+  onProxySetSaved: () => Promise<void>;
 }) {
   const hostRulesText = useMemo(() => {
     if (!ins.hostRules) return '';
@@ -760,7 +890,7 @@ function OverviewTab({
 
       <section className="gcard p-5">
         <h2 className="text-sm font-medium text-ink">绑定摘要</h2>
-        <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
           <div className="rounded-2xl bg-surface-inset p-3">
             <p className="text-[11px] font-medium text-ink-2">环境登录态继承</p>
             <p className={`mt-1 text-xs ${ins.loginProfileId ? 'text-run-text' : 'text-ink-2'}`}>
@@ -794,6 +924,7 @@ function OverviewTab({
               <p className="mt-1 text-[11px] text-ink-3">加载中…</p>
             )}
           </div>
+          <ProxySetCard ins={ins} onSaved={onProxySetSaved} />
         </div>
       </section>
 

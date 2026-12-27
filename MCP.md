@@ -8,7 +8,7 @@
 
 - [连接配置](#连接配置)
 - [通用行为约定](#通用行为约定)
-- [工具总览（75 个）](#工具总览-75-个)
+- [工具总览（79 个）](#工具总览-79-个)
 - [内核](#内核)
 - [环境](#环境)
 - [实例](#实例)
@@ -16,6 +16,7 @@
 - [页面控制](#页面控制)
 - [登录态](#登录态)
 - [扩展](#扩展)
+- [代理套组](#代理套组)
 - [典型编排闭环](#典型编排闭环)
 
 ---
@@ -68,18 +69,19 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 5. 扩展库级 `enabled` 为「默认启用」（`set_extension_enabled`，仅影响未按实例配置的实例与新建实例）；实例级选择是唯一生效权威（`set_instance_extensions` 列入即生效，不受库默认启用影响）；两者与实例级选择均只影响**之后启动的实例**；实例创建非幂等（每次新增一个）。可选 `name` 在同环境内唯一——重名创建会得到 409，可先 `list_instances` 查名再建。
 6. **MCP 不暴露 Settings**（`upstreamProxy` / `chromePath` 等）：改上游代理请走 REST `PUT /api/v1/settings`、CLI `settings update` 或 GUI。hosts 文本的修改也只有 REST `PATCH /environments/{id}` / CLI `env update`（`refresh_hosts` 只重拉不改文本）。MCP 亦不暴露会话级 Fetch 拦截（REST `page/intercept` / CLI `page intercept-set/get`）：需要 mock / block / setHeaders 走 REST 或 CLI。
 
-## 工具总览（75 个）
+## 工具总览（79 个）
 
 | 分组 | 工具 |
 |---|---|
 | 内核（1） | `kernel_status` |
 | 环境（7） | `list_environments` · `create_environment` · `delete_environment` · `set_keep_alive` · `stop_all_for_environment` · `refresh_hosts` · `activity` |
-| 实例（12） | `create_instance` · `list_instances` · `get_instance` · `start_instance` · `stop_instance` · `restart_instance` · `delete_instance` · `get_cdp` · `create_cdp_session` · `get_instance_extensions` · `set_instance_extensions` · `set_instance_color` |
+| 实例（13） | `create_instance` · `list_instances` · `get_instance` · `start_instance` · `stop_instance` · `restart_instance` · `delete_instance` · `get_cdp` · `create_cdp_session` · `get_instance_extensions` · `set_instance_extensions` · `set_instance_color` · `set_instance_proxy_set` |
 | 常驻诊断（8） | `get_console` · `get_network` · `get_network_body` · `get_metrics` · `get_screenshot` · `get_har` · `get_proxy_stats` · `clear_proxy_logs` |
 | 标签页（3） | `list_tabs` · `open_tab` · `navigate` |
 | 页面控制（35） | `page_snap` · `page_click` · `page_fill` · `page_press` · `page_hover` · `page_scroll` · `page_drag` · `page_select` · `page_check` · `page_tap` · `page_wait` · `page_dialogs` · `page_eval` · `page_raw` · `page_html` · `page_clickxy` · `page_loadall` · `page_type` · `page_navigate` · `page_back` · `page_forward` · `page_reload` · `page_screenshot` · `page_pdf` · `page_diff` · `page_diff_shot` · `page_profiler_start` · `page_profiler_stop` · `page_record_start` · `page_record_stop` · `page_emulate` · `page_extract` · `page_download_wait` · `page_downloads` · `page_upload` |
 | 登录态（2） | `login_profile`（action: get / capture / reset） · `session_status` |
 | 扩展（7） | `list_extensions` · `get_extension` · `register_extension` · `set_extension_enabled` · `delete_extension` · `get_extension_config` · `set_extension_config` |
+| 代理套组（3） | `list_proxy_sets` · `save_proxy_set` · `delete_proxy_set` |
 
 ## 内核
 
@@ -112,6 +114,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `get_instance_extensions` | `instanceId` | 实例级扩展选择视图：`{ instanceId, configured, extensionIds, extensions[] }`。`configured=false`（`extensionIds=null`）= 未按实例配置、沿用库默认启用（`enabled=true`）的用户扩展；`configured=true` 时仅 `extensionIds` 列入的生效（不受库级 `enabled` 影响）；`extensionIds=[]` = 明确不装任何用户扩展；`extensions[]` 每项含 id/name/version/type/enabled/status/configurable/selected/locked（`enabled` = 库默认启用状态；`selected` = 下一次启动是否生效；system 恒 selected+locked）。未知实例 → 404 |
 | `set_instance_extensions` | `instanceId`；可选 `extensionIds`（字符串数组，列入即生效，含 `[]` = 明确不装任何用户扩展） | 设置实例级扩展选择（唯一生效权威）：列入的用户扩展即生效，**不受库级 `enabled`/默认启用影响**（库级禁用也可通过显式列入启用）；**省略或 `null` = 重置为未配置（沿用库默认启用的用户扩展）**。system 扩展锁定始终加载（id 可传入但恒生效）；未知 id → 400 `INVALID_REQUEST` 列出缺失 id；重复 id 去重保序。运行中实例不即时生效，下一次 `start_instance` / `restart_instance` 生效 |
 | `set_instance_color` | `instanceId`；可选 `color`（`g1`..`g8` 覆盖色；省略或 `null` = 清空覆盖、继承环境身份色） | 设置实例覆盖色（用于同环境多实例并行区分；有效色优先级：实例覆盖色 > 环境色 > 环境 id 哈希，驱动该实例的 Chrome 主题色/头像/系统色标与页面角标）。非法值（含空串/未知 key）→ 400 `INVALID_REQUEST` 列出 `g1..g8`；实例不存在 → 404 `INSTANCE_NOT_FOUND`；运行中实例不即时生效，下一次 `start_instance` / `restart_instance` 生效 |
+| `set_instance_proxy_set` | `instanceId`；可选 `proxySetId`（`ps_` 前缀套组 id；省略 / `null` / 空串 = 解绑） | 绑定 / 解绑实例的代理套组。运行中实例**立即热更新** maps + 套组级上游（新连接生效，已在传输中的连接不重连）；未运行实例下次 `start_instance` 生效。套组不存在 → 404 `PROXY_SET_NOT_FOUND`；实例不存在 → 404 `INSTANCE_NOT_FOUND`。返回更新后的完整 Instance（含 `proxySetId`） |
 | `start_instance` | `instanceId` | 启动已停止实例（重复 start → 409 INSTANCE_ALREADY_RUNNING） |
 | `stop_instance` | `instanceId` | 优雅终止 Chrome 进程 |
 | `restart_instance` | `instanceId` | stop + start，hosts 重新拉取 |
@@ -122,7 +125,7 @@ claude mcp add --transport http --header "Authorization: Bearer <token>" chrome-
 | `get_network` | `instanceId`；可选 `auto_start`（默认 false）、`failedOnly`、`tab`、`limit` | 常驻请求环（1000 条，完成/失败时入环，进行中不可见——meta `scope:"completed"`；`tab` 边界同 get_console）。条目含 `remoteAddress`（`ip:port`，来自 CDP responseReceived 的 remoteIPAddress/remotePort，缺失为 null，不编造）。完整时序用 `get_har` |
 | `get_network_body` | `instanceId`, `requestId`；可选 `auto_start`（默认 false）、`offset`、`limit` | 分页读响应体（脱敏后；UTF-16 单位计量不劈代理对，limit 缺省 8192/上限 65536，truncated=true 时 offset+=returned 续读）。仅 bodyState available/partial 可读：404 = requestId 不在环（进程内态重启即清）；409 = 状态不可读（message 携带 bodyState/bodyReason，如 mime/timeout/no-data/not-text/not-finished/redact-failed/evicted） |
 | `get_screenshot` | `instanceId`；可选 `auto_start`（默认 false） | 当前页面 png 截图（base64，复用常驻连接；已停止/错误/未就绪/无 http 页/后台页 5s 未渲染超时 → 409） |
-| `get_proxy_stats` | `instanceId`；可选 `limit`（缺省 200，范围 1–1000，超出被钳制）、`kind`（逗号分隔 `hosts`/`upstream`/`direct`/`error` 子集，如 `hosts,error`） | 实例本地代理的归因观测：`{instanceId, running, proxyPort, hostsHits[], logs[], meta}`。`hostsHits` 每项 `{host, configuredIp, lastPeerAddr, hits, lastHitAt}`（仅命中 hosts 映射 IP 的成功转发计数）；`logs` 每项 `{ts, kind, method, host, url, status, durationMs, upstream, error}`（`kind` 为 `hosts`/`upstream`/`direct`/`error`；`url` 只保留 `scheme://host[:port]/path`，去掉 query/fragment 防令牌泄漏；CONNECT 的 url 为 `https://host:port`、status 为 null）；`kind` 过滤在取尾部 `limit` 前应用（`hostsHits` 与 `meta` 仍反映全局；未知 kind → 400 `INVALID_REQUEST`）；`meta` 为证据边界 `{dropped, capacity, persisted, persistedLines, truncatedLines}`（环容量 2000 / 落盘文件裁剪上限 10000 行）。实例存在但代理未运行 → `running: false` + 从落盘 JSONL 回读尾部（`hostsHits` 为空、`dropped` 0、`persistedLines` 为文件总行数、`logs` 时间正序且跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 `INSTANCE_NOT_FOUND` |
+| `get_proxy_stats` | `instanceId`；可选 `limit`（缺省 200，范围 1–1000，超出被钳制）、`kind`（逗号分隔 `hosts`/`local-map`/`remote-map`/`upstream`/`direct`/`error` 子集，如 `hosts,error`） | 实例本地代理的归因观测：`{instanceId, running, proxyPort, hostsHits[], logs[], meta}`。`hostsHits` 每项 `{host, configuredIp, lastPeerAddr, hits, lastHitAt}`（仅命中 hosts 映射 IP 的成功转发计数）；`logs` 每项 `{ts, kind, method, host, url, status, durationMs, upstream, error}`（`kind` 为 `hosts`/`local-map`/`remote-map`/`upstream`/`direct`/`error`（`local-map` = 命中代理套组本地目录映射由本机文件响应；`remote-map` = 命中套组远程 URL 改写）；`url` 只保留 `scheme://host[:port]/path`，去掉 query/fragment 防令牌泄漏；CONNECT 的 url 为 `https://host:port`、status 为 null）；`kind` 过滤在取尾部 `limit` 前应用（`hostsHits` 与 `meta` 仍反映全局；未知 kind → 400 `INVALID_REQUEST`）；`meta` 为证据边界 `{dropped, capacity, persisted, persistedLines, truncatedLines}`（环容量 2000 / 落盘文件裁剪上限 10000 行）。实例存在但代理未运行 → `running: false` + 从落盘 JSONL 回读尾部（`hostsHits` 为空、`dropped` 0、`persistedLines` 为文件总行数、`logs` 时间正序且跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 `INSTANCE_NOT_FOUND` |
 | `clear_proxy_logs` | `instanceId` | 清空实例的代理归因日志（内存环 + 落盘 JSONL 文件，`dropped`/`persistedLines`/`truncatedLines` 归零）；返回 `{ok: true}`。实例不存在 → 404 `INSTANCE_NOT_FOUND`；实例未运行但有残留日志文件时同样清空 |
 | `get_har` | `instanceId`；可选 `auto_start`（默认 false） | 请求环生成 HAR 1.2 文档（`_targetUrl` 标注归属页面；未采集字段按规范占位，语义见顶层 `_meta.uncollected`） |
 | `get_metrics` | `instanceId`；可选 `auto_start`（默认 false）、`tab`（targetId） | 绘制/导航里程碑水位（`FirstContentfulPaint`/`LargestContentfulPaint`/`DomContentLoadedEventEnd`/`LoadEventEnd`，整数 ms，相对导航起点，未发生的键不出现；查询时经页内 Performance API 现查），按标签页分组返回 `tabs[]`（每项 `targetId/targetUrl/metrics`）；多页面全部返回，不臆造当前页。无 page 会话 → `tabs: []`；读取失败的会话数以 `meta.unreadable` 标注；已停止/错误 → 409 `DIAGNOSTICS_UNAVAILABLE` |
@@ -242,6 +245,29 @@ new+close 组合近似会丢历史）；等待 load 至多 25s，未证实 → �
 | `delete_extension` | `extensionId` | 移除注册项（不删源文件；system → 403） |
 | `get_extension_config` | `extensionId`；可选 `environmentId` | 读运行时配置（未配置 → `config: null`；省略 `environmentId` = 全局默认；未知 environmentId → 404）。仅 `configurable: true` 的扩展可读（见下） |
 | `set_extension_config` | `extensionId`, `config`（JSON 对象）；可选 `environmentId` | 写运行时配置（整体覆盖，对新启动实例生效）。仅内置 system 扩展且声明 `configFile` 才可配置——**当前内置扩展均未声明，暂无任何扩展可配置**；用户注册的扩展为 Direct Mode，`configurable` 恒为 `false`。非法 → 400 `EXTENSION_CONFIG_INVALID`（含对不可配置扩展调用） |
+
+## 代理套组
+
+套组 = 一组「本地目录映射 / 远程 URL 改写 / 套组级上游」规则，**按实例绑定**（一个实例至多一个套组），
+保存即对绑定的运行中实例热更新。与 REST `/proxy-sets`、CLI `proxy-set` 同源。
+
+**求值顺序**（对外契约）：`hosts 命中 > localMap > remoteMap > 套组 upstream > 全局 upstreamProxy > 直连`。
+hosts 永远优先于映射；remoteMap 改写后的目标 host 仍会查 hosts，但不再匹配 map（防环）。
+
+**当前边界**：localMap / remoteMap **只对明文 HTTP 生效**——HTTPS 走 CONNECT 隧道，代理看不到 path；
+套组级 upstream 对 HTTP 与 HTTPS 都生效。service worker / WebSocket 不经映射。
+
+| 工具 | 输入 | 说明 |
+|---|---|---|
+| `list_proxy_sets` | — | 全部套组（`[{id, name, localMaps[], remoteMaps[], upstream, createdAt, updatedAt}]`）。规则以规范形态回显（含 `enabled:false` 的条目） |
+| `save_proxy_set` | `name`；可选 `id`（省略 = 新建，有 = 整组替换且未给字段清空）、`localMaps[]`、`remoteMaps[]`、`upstream` | 保存。localMaps 每项 `{protocol?, host, path?, localDir, enabled?, caseSensitive?}`（`protocol` 空 = http/https 都匹配；`path` 尾部 `*` = 前缀通配、**最长前缀优先**、空 = `/*`；`host` 不支持通配；`localDir` 须 app 主机绝对路径，可为单文件；目录请求自动取 `index.html`）；remoteMaps 每项 `{protocol?, host, path?, targetProtocol?, targetHost, targetPath?, caseSensitive?}`（保留请求 query；`targetPath` 尾部 `*` 处替换请求余量；`targetProtocol` 空 → https）。两类都兼容 `{match, targetDir}` / `{match, target}`（含 `$1`）glob 形态输入，落库一律规范成结构化。`upstream` 为 `{enabled?, scheme: http\|socks5, host, port?}` 或 `"scheme://host[:port]"`；启用时覆盖全局，`enabled:false` / 省略 = 跟随全局。错误：规则非法 → 400 `INVALID_REQUEST`（message 列字段）；upstream 非法 → 400 `UPSTREAM_PROXY_INVALID`；重名 → 409 `PROXY_SET_NAME_CONFLICT`；带 id 但不存在 → 404 `PROXY_SET_NOT_FOUND`。响应 `{set, appliedTo}`，`appliedTo` = 实际热更新成功的运行中实例 id |
+| `delete_proxy_set` | `proxySetId` | 删除。仍被实例绑定 → 409 `PROXY_SET_IN_USE`（message 列出实例 id，先 `set_instance_proxy_set` 解绑）；不存在 → 404 `PROXY_SET_NOT_FOUND`。返回 `{deleted: true, id}` |
+| `set_instance_proxy_set` | `instanceId`；可选 `proxySetId` | 绑定 / 解绑（见上「实例」表）。运行中实例立即热更新；未运行下次 `start_instance` 生效 |
+
+典型闭环：`save_proxy_set(name="离线包", localMaps=[{protocol:"http", host:"example.com", path:"/app/*", localDir:"/abs/dist"}])` →
+`set_instance_proxy_set(instanceId, proxySetId)` → 在实例里打开 `http://example.com/app/index.html` →
+`get_proxy_stats(kind="local-map")` 看到 `status: 200` 的归因条目。排查「没走本地文件」先看 kind：
+`hosts` = 被 hosts 规则截胡（契约内优先级），`direct`/`upstream` = 没命中（检查 host/path 拼写与协议）。
 
 ## 典型编排闭环
 

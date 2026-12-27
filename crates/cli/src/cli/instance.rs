@@ -141,7 +141,7 @@ pub enum InstanceCommands {
         /// 日志尾部条数（缺省 200，有效范围 1–1000，超出被钳制）
         #[arg(long)]
         limit: Option<usize>,
-        /// 按 kind 过滤（逗号分隔：hosts,upstream,direct,error）；不本地校验，非法值服务端 400
+        /// 按 kind 过滤（逗号分隔：hosts,local-map,remote-map,upstream,direct,error）；不本地校验，非法值服务端 400
         #[arg(long, value_name = "KINDS")]
         kind: Option<String>,
     },
@@ -252,6 +252,18 @@ pub enum InstanceCommands {
         /// 覆盖色 g1..g8，或 auto（继承环境身份色；其它值透传服务端校验，非法 → exit 7）
         #[arg(long, value_name = "COLOR")]
         color: String,
+    },
+
+    /// 绑定 / 解绑实例的代理套组（运行中立即热更新；未运行下次启动生效）
+    #[command(
+        about = "绑定/解绑实例的代理套组：`instance proxy-set <ID|NAME> <SET_ID|none>`；none = 解绑。运行中实例立即热更新（新连接生效，在途连接不重连），未运行下次 start 生效"
+    )]
+    ProxySet {
+        /// 实例 id 或 name（name 全局唯一命中时自动解析）
+        id: String,
+        /// 代理套组 id（ps_ 前缀）或 none（解绑）
+        #[arg(value_name = "SET_ID|none")]
+        set: String,
     },
 
     /// 读写实例级扩展选择（system 扩展恒加载；user 扩展按实例选择，下一次 start/restart 生效）
@@ -369,6 +381,7 @@ pub fn run(
         InstanceCommands::CdpSession { id } => cdp_session(globals, client, id),
         InstanceCommands::Delete { id, yes } => delete(globals, client, id, *yes),
         InstanceCommands::SetColor { id, color } => set_color(globals, client, id, color),
+        InstanceCommands::ProxySet { id, set } => proxy_set(globals, client, id, set),
         InstanceCommands::Extensions { cmd, read } => extensions(globals, client, cmd.as_ref(), read.id.as_deref()),
     }
 }
@@ -394,6 +407,32 @@ fn set_color(
     let id = resolve_instance_ref(client, id)?;
     let instance = client.instance_set_color(&id, color_arg_to_api(color))?;
     render_mutated(globals, instance)
+}
+
+/// `instance proxy-set <ID|NAME> <SET_ID|none>`：`none` → body `{"proxySetId":null}`（解绑）；
+/// 其它值原样透传（存在性由服务端校验，不存在 → 404 exit 3）。quiet 输出实例 id；
+/// table/json 输出更新后的完整 Instance（与 set-color 同形状）
+fn proxy_set(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    id: &str,
+    set: &str,
+) -> Result<(), CliError> {
+    let id = resolve_instance_ref(client, id)?;
+    let set_id = proxy_set_arg_to_api(set);
+    let instance = client.instance_set_proxy_set(&id, set_id)?;
+    render_mutated(globals, instance)
+}
+
+/// `<SET_ID|none>` → REST body 值（纯函数）：`none`（大小写不敏感）→ None（解绑）；
+/// 空串拒绝（与 REST 的「空串 → 400」一致，不把拼写错误归一成解绑）；其它原样
+fn proxy_set_arg_to_api(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(t)
+    }
 }
 
 /// `instance extensions` 分发：有 set 子命令走写路径，否则读路径要求位置 id。
@@ -688,6 +727,10 @@ fn instance_kv_pairs(instance: &Instance) -> Vec<(String, String)> {
         (
             "color".into(),
             instance.color.clone().unwrap_or_else(|| "-".into()),
+        ),
+        (
+            "proxySetId".into(),
+            instance.proxy_set_id.clone().unwrap_or_else(|| "-".into()),
         ),
         (
             "browserVersion".into(),
@@ -1165,6 +1208,7 @@ mod tests {
                 cdp_port: None,
                 proxy_port: None,
                 color: None,
+                proxy_set_id: None,
                 status: crate::model::InstanceStatus::Stopped,
                 host_rules: None,
                 browser_version: None,

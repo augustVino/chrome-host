@@ -81,6 +81,30 @@ pub fn parse_color_patch_body(body: &[u8]) -> Result<Option<String>, AppError> {
     }
 }
 
+/// PATCH /api/v1/instances/{id} body 解析（纯函数，单测覆盖）：必须为 JSON 对象且含
+/// `proxySetId` 字段——缺失 → 400 INVALID_REQUEST（当前 PATCH 只认这一个字段，没有
+/// 「全空 = 什么都不改」的合法语义）；`null` → `Ok(None)`（解绑）；字符串原样透传
+/// （存在性校验在服务层，不存在 → 404 PROXY_SET_NOT_FOUND）；空串 → 400（与 null 双语义
+/// 混淆，拒绝而非归一）；其它类型 → 400。未知字段忽略（与 patch_color 只读 color 同风格）
+pub fn parse_proxy_set_patch_body(body: &[u8]) -> Result<Option<String>, AppError> {
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| AppError::invalid_request(format!("请求 body 不是合法 JSON: {e}")))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| AppError::invalid_request("请求 body 必须是 JSON 对象"))?;
+    let field = obj.get("proxySetId").ok_or_else(|| {
+        AppError::invalid_request("缺少 proxySetId 字段（代理套组 id 或 null；null = 解绑）")
+    })?;
+    match field {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) if s.trim().is_empty() => Err(AppError::invalid_request(
+            "proxySetId 不能为空串（解绑请传 null）",
+        )),
+        serde_json::Value::String(s) => Ok(Some(s.trim().to_string())),
+        _ => Err(AppError::invalid_request("proxySetId 必须是字符串或 null")),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct NavigateBody {
     #[serde(rename = "tabId")]
@@ -250,6 +274,25 @@ pub async fn patch_color(
         state
             .instance_service
             .set_instance_color(&id, color.as_deref())
+            .await?
+    )))
+}
+
+/// PATCH /api/v1/instances/{id}：部分更新实例（当前仅 `proxySetId`）。
+/// body `{"proxySetId": "ps_…" | null}`；缺失/空串/非字符串 → 400 INVALID_REQUEST；
+/// null = 解绑；套组不存在 → 404 PROXY_SET_NOT_FOUND；实例不存在 → 404 INSTANCE_NOT_FOUND。
+/// 绑定/解绑**立即热更新**到运行中实例（maps + 实例级上游；新连接生效，已在传输中的
+/// 连接不重连）；未运行实例只落库、下次 start 生效。返回更新后的完整 `Instance`
+pub async fn patch_proxy_set(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let set_id = parse_proxy_set_patch_body(&body)?;
+    Ok(Json(json!(
+        state
+            .instance_service
+            .set_instance_proxy_set(&id, set_id.as_deref())
             .await?
     )))
 }
@@ -489,7 +532,7 @@ pub async fn create_cdp_session(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_color_patch_body, parse_extensions_patch_body, parse_proxy_kind_filter};
+    use super::{parse_color_patch_body, parse_extensions_patch_body, parse_proxy_kind_filter, parse_proxy_set_patch_body};
     use crate::domain::proxy_log::ProxyKind;
 
     #[test]
@@ -555,6 +598,44 @@ mod tests {
         assert!(err.to_string().contains("g1"), "message 列出白名单: {err}");
         let err = parse_color_patch_body(b"{}").unwrap_err();
         assert!(err.to_string().contains("g1"), "缺失字段 message 说明允许值: {err}");
+    }
+
+    /// proxySetId：null → 解绑；字符串 trim 后透传（存在性在服务层校验）；缺失 / 空串 /
+    /// 非字符串 / 非对象 / 坏 JSON → 400。空串被拒而非归一成 null：两种写法表达同一
+    /// 意图会让 agent 误以为「传空串也安全」，掩盖拼写错误
+    #[test]
+    fn proxy_set_patch_body_null_string_and_rejections() {
+        assert_eq!(
+            parse_proxy_set_patch_body(br#"{"proxySetId":null}"#).unwrap(),
+            None,
+            "null = 解绑"
+        );
+        assert_eq!(
+            parse_proxy_set_patch_body(br#"{"proxySetId":" ps_abc "}"#).unwrap(),
+            Some("ps_abc".to_string()),
+            "字符串 trim 后透传"
+        );
+        // 未知字段忽略
+        assert_eq!(
+            parse_proxy_set_patch_body(br#"{"proxySetId":"ps_1","color":"g1"}"#).unwrap(),
+            Some("ps_1".to_string())
+        );
+        for bad in [
+            &b"{}"[..],
+            b"",
+            b"not-json",
+            b"[]",
+            br#"{"proxySetId":""}"#,
+            br#"{"proxySetId":"   "}"#,
+            br#"{"proxySetId":5}"#,
+            br#"{"proxySetId":["ps_1"]}"#,
+        ] {
+            let err = parse_proxy_set_patch_body(bad).unwrap_err();
+            assert_eq!(err.status(), 400, "{bad:?}");
+            assert_eq!(err.code(), "INVALID_REQUEST", "{bad:?}");
+        }
+        let err = parse_proxy_set_patch_body(br#"{"proxySetId":""}"#).unwrap_err();
+        assert!(err.to_string().contains("null"), "空串的 message 指引传 null: {err}");
     }
 
     #[test]

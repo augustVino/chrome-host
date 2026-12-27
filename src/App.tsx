@@ -19,6 +19,7 @@ import InstancesPage from './pages/InstancesPage';
 import InstanceWorkbenchPage from './pages/InstanceWorkbenchPage';
 import SettingsPage from './pages/SettingsPage';
 import ExtensionsPage from './pages/ExtensionsPage';
+import ProxySetsPage from './pages/ProxySetsPage';
 import AgentApiPage from './pages/AgentApiPage';
 import PopoverPage from './pages/PopoverPage';
 
@@ -26,6 +27,7 @@ const NAV: { to: string; label: string; icon: IconName; end?: boolean }[] = [
   { to: '/', label: 'Environments', icon: 'envs', end: true },
   { to: '/instances', label: 'Instances', icon: 'instances' },
   { to: '/extensions', label: 'Extensions', icon: 'extensions' },
+  { to: '/proxy-sets', label: 'Proxy Sets', icon: 'proxy' },
   { to: '/agent-api', label: 'Agent API', icon: 'api' },
   { to: '/settings', label: 'Settings', icon: 'settings' },
 ];
@@ -263,6 +265,7 @@ function Shell() {
                 <Route path="/instances/:id" element={<InstanceWorkbenchPage />} />
                 <Route path="/login-profiles" element={<Navigate to="/" replace />} />
                 <Route path="/extensions" element={<ExtensionsPage />} />
+                <Route path="/proxy-sets" element={<ProxySetsPage />} />
                 <Route path="/agent-api" element={<AgentApiPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
                 <Route path="*" element={<EnvironmentsPage />} />

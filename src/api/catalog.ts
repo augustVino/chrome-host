@@ -109,6 +109,13 @@ export const API_CATALOG: CatalogGroup[] = [
         note: 'Instance 平铺 + environmentName；环境视角用 GET /environments/:id/instances',
       },
       { method: 'GET', path: '/instances/:id', desc: '实例详情' },
+      {
+        method: 'PATCH',
+        path: '/instances/:id',
+        desc: '部分更新实例（当前仅 proxySetId：绑定代理套组或 null 解绑；运行中实例立即热更新 maps + 套组级上游，未运行下次启动生效）',
+        body: '{ "proxySetId": "ps_…" }',
+        note: '缺失 / 空串 / 非字符串 → 400 INVALID_REQUEST；套组不存在 → 404 PROXY_SET_NOT_FOUND；实例不存在 → 404 INSTANCE_NOT_FOUND；返回更新后的完整 Instance（含 proxySetId）。已在传输中的连接不重连',
+      },
       { method: 'DELETE', path: '/instances/:id', desc: '删除实例（运行中 → 409）' },
       { method: 'GET', path: '/instances/:id/status', desc: '状态摘要' },
       { method: 'POST', path: '/instances/:id/start', desc: '启动' },
@@ -188,8 +195,8 @@ export const API_CATALOG: CatalogGroup[] = [
       {
         method: 'GET',
         path: '/instances/:id/proxy/stats',
-        desc: '代理归因观测（?limit=，缺省 200 / 范围 1–1000；?kind= 逗号分隔 hosts,upstream,direct,error 过滤，过滤后取尾部 limit）',
-        note: '响应 { instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, truncatedLines} }；kind = hosts/upstream/direct/error；url 只保留 scheme://host[:port]/path（去掉 query/fragment，防令牌泄漏）；未知 kind → 400 INVALID_REQUEST；仅命中 hosts 映射 IP 的成功转发计入 hostsHits；实例未运行 → running=false 并从落盘 JSONL 回读尾部日志（hostsHits 为空、persistedLines=文件总行数、跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND',
+        desc: '代理归因观测（?limit=，缺省 200 / 范围 1–1000；?kind= 逗号分隔 hosts,local-map,remote-map,upstream,direct,error 过滤，过滤后取尾部 limit）',
+        note: '响应 { instanceId, running, proxyPort, hostsHits:[{host, configuredIp, lastPeerAddr, hits, lastHitAt}], logs:[{ts, kind, method, host, url, status, durationMs, upstream, error}], meta:{dropped, capacity, persisted, persistedLines, truncatedLines} }；kind = hosts/local-map/remote-map/upstream/direct/error（local-map = 命中代理套组本地目录映射由本机文件响应，remote-map = 命中套组远程 URL 改写）；url 只保留 scheme://host[:port]/path（去掉 query/fragment，防令牌泄漏）；未知 kind → 400 INVALID_REQUEST；仅命中 hosts 映射 IP 的成功转发计入 hostsHits；实例未运行 → running=false 并从落盘 JSONL 回读尾部日志（hostsHits 为空、persistedLines=文件总行数、跳过损坏行；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND',
       },
       {
         method: 'POST',
@@ -495,6 +502,29 @@ export const API_CATALOG: CatalogGroup[] = [
         method: 'GET',
         path: '/kernel/status',
         desc: '浏览器内核状态（系统 Google Chrome 定位结果：found/version/path/source）',
+      },
+    ],
+  },
+  {
+    group: 'Proxy Sets（代理套组）',
+    items: [
+      {
+        method: 'GET',
+        path: '/proxy-sets',
+        desc: '代理套组列表（localMaps / remoteMaps / upstream；规则以规范形态回显，含 enabled:false 的条目）',
+      },
+      {
+        method: 'PUT',
+        path: '/proxy-sets',
+        desc: '保存代理套组（id 缺 = 新建 201，有 = 整组替换 200；落库前规范化 + 校验；同名 → 409 PROXY_SET_NAME_CONFLICT；带 id 但不存在 → 404 PROXY_SET_NOT_FOUND）',
+        body: '{ "name": "离线包", "localMaps": [{ "protocol": "http", "host": "example.com", "path": "/app/*", "localDir": "/abs/dist" }], "remoteMaps": [{ "protocol": "https", "host": "api.example.com", "path": "/v1/*", "targetProtocol": "https", "targetHost": "staging.example.com", "targetPath": "/v1/*" }], "upstream": { "enabled": true, "scheme": "http", "host": "127.0.0.1", "port": 8899 } }',
+        note: '整组替换语义：未给的字段 = 清空。规则兼容 {match, targetDir} / {match, target}（含 $1）glob 形态输入，落库一律规范成结构化。path 尾部 * = 前缀通配（最长前缀优先）；host 不支持通配；localDir 须绝对路径；规则非法 → 400 INVALID_REQUEST 列字段；upstream 非法 → 400 UPSTREAM_PROXY_INVALID。响应 { set, appliedTo }，appliedTo = 实际热更新成功的运行中实例 id。优先级：hosts > localMap > remoteMap > 套组 upstream > 全局 upstream > 直连；localMap/remoteMap 当前仅对明文 HTTP 生效（HTTPS 走 CONNECT 隧道看不到 path）',
+      },
+      {
+        method: 'DELETE',
+        path: '/proxy-sets/:id',
+        desc: '删除代理套组（仍被实例绑定 → 409 PROXY_SET_IN_USE，message 列实例 id；不存在 → 404 PROXY_SET_NOT_FOUND）',
+        note: '返回 { deleted: true, id }；需先在各实例上 PATCH proxySetId: null 解绑',
       },
     ],
   },

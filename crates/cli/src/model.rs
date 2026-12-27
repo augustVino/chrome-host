@@ -113,6 +113,9 @@ pub struct Instance {
     /// 实例覆盖色（g1..g8）；缺省/null = 继承环境身份色（旧服务端无此字段 → None）
     #[serde(default)]
     pub color: Option<String>,
+    /// 绑定的代理套组 id；null = 未绑定（旧服务端无此字段 → None）
+    #[serde(default)]
+    pub proxy_set_id: Option<String>,
     pub status: InstanceStatus,
     /// 启动时固化的 hosts 映射快照 JSON（服务端原样字符串，CLI 不解析）
     pub host_rules: Option<String>,
@@ -482,4 +485,34 @@ pub struct SessionCaptureResult {
     pub instance_id: String,
     pub generation: i64,
     pub cookie_count: i64,
+}
+
+/// 来源：src-tauri/src/application/proxy_set_service.rs `ProxySetView`（GET /proxy-sets 元素、
+/// PUT /proxy-sets 响应的 set）。规则以规范形态回显；旧服务端无这些端点 → 请求 404（路由不存在）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxySetView {
+    pub id: String,
+    pub name: String,
+    /// 规范形态规则（CLI 只计数与 --json 回写，不解析字段）
+    pub local_maps: Vec<serde_json::Value>,
+    pub remote_maps: Vec<serde_json::Value>,
+    /// 套组级上游；null = 跟随全局 upstreamProxy
+    pub upstream: Option<ProxySetUpstream>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// 来源：src-tauri/src/domain/proxy_rules.rs `RemoteProxy`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxySetUpstream {
+    /// false = 配置了但关着（跟随全局）
+    pub enabled: bool,
+    /// http / socks5
+    pub scheme: String,
+    pub host: String,
+    /// 0 = 按缺省（http 80 / socks5 1080）
+    #[serde(default)]
+    pub port: u16,
 }

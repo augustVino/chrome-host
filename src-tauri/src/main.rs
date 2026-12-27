@@ -20,6 +20,7 @@ use application::instance_service::InstanceService;
 use application::keep_alive::KeepAliveWatcher;
 use application::page_service::PageService;
 use application::profile_service::ProfileService;
+use application::proxy_set_service::ProxySetService;
 use application::activity::Activity;
 use application::reconciler::Reconciler;
 use application::remote_cli::{self, RemoteCliService};
@@ -220,6 +221,9 @@ fn main() {
             let lp_repo = Arc::new(LoginProfileRepository::new(pool.clone()));
             let service_pool = pool.clone(); // Activity / SettingsService 共用
 
+            // 代理套组仓储：InstanceService（读绑定套组编译策略）与 ProxySetService（CRUD）共享
+            let proxy_set_repo = Arc::new(ProxySetRepository::new(service_pool.clone()));
+
             // 基础设施服务
             let process: Arc<dyn infrastructure::process::ProcessManager> =
                 Arc::new(DefaultProcessManager::new());
@@ -345,7 +349,7 @@ fn main() {
                 chrome.clone(),
                 process,
                 proxies,
-                Arc::new(ProxySetRepository::new(service_pool.clone())),
+                proxy_set_repo.clone(),
                 reconciler.clone(),
                 profile_service.clone(),
                 session_service.clone(),
@@ -480,6 +484,7 @@ fn main() {
                 session_service,
                 settings_service,
                 extension_service,
+                proxy_set_service: Arc::new(ProxySetService::new(proxy_set_repo)),
                 diagnostics,
                 page,
                 activity,

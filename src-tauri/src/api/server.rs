@@ -35,6 +35,7 @@ use crate::application::health_service::HealthService;
 use crate::application::instance_service::InstanceService;
 use crate::application::page_service::PageService;
 use crate::application::profile_service::ProfileService;
+use crate::application::proxy_set_service::ProxySetService;
 use crate::application::session_service::SessionService;
 use crate::application::settings_service::SettingsService;
 use crate::application::tunnel::TunnelService;
@@ -53,6 +54,8 @@ pub struct ApiState {
     pub session_service: Arc<SessionService>,
     pub settings_service: Arc<SettingsService>,
     pub extension_service: Arc<ExtensionService>,
+    /// 代理套组（localMaps / remoteMaps / 套组级上游）CRUD；热推送经 instance_service 编排
+    pub proxy_set_service: Arc<ProxySetService>,
     /// 常驻诊断：console/network/screenshot/har 查询面
     pub diagnostics: Arc<DiagnosticsService>,
     /// page 控制：snap/click/fill/press/wait/dialogs 工具面
@@ -343,7 +346,9 @@ fn routes(state: ApiState) -> Router {
         .route("/api/v1/instances", get(crate::api::instances::list_all))
         .route(
             "/api/v1/instances/{id}",
-            get(crate::api::instances::get).delete(crate::api::instances::delete),
+            get(crate::api::instances::get)
+                .patch(crate::api::instances::patch_proxy_set)
+                .delete(crate::api::instances::delete),
         )
         .route(
             "/api/v1/instances/{id}/status",
@@ -385,6 +390,15 @@ fn routes(state: ApiState) -> Router {
         .route(
             "/api/v1/instances/{id}/proxy/logs/clear",
             post(crate::api::instances::clear_proxy_logs),
+        )
+        // 代理套组：列表 / 新建或整组替换 / 删除（被实例绑定 → 409 PROXY_SET_IN_USE）
+        .route(
+            "/api/v1/proxy-sets",
+            get(crate::api::proxy_sets::list).put(crate::api::proxy_sets::save),
+        )
+        .route(
+            "/api/v1/proxy-sets/{id}",
+            axum::routing::delete(crate::api::proxy_sets::delete),
         )
         .route(
             "/api/v1/login-profiles",

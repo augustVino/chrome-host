@@ -35,7 +35,7 @@ mod model;
 
 use axum::extract::Query;
 use axum::http::StatusCode;
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 
@@ -116,6 +116,7 @@ fn canned_instance() -> serde_json::Value {
         "cdpPort": 9333,
         "proxyPort": 18222,
         "color": "g5",
+        "proxySetId": null,
         "status": "running",
         "hostRules": null,
         "browserVersion": "131.0.6778.204",
@@ -130,6 +131,20 @@ fn canned_instance_view() -> serde_json::Value {
     let mut v = canned_instance();
     v["environmentName"] = json!("测试环境");
     v
+}
+
+fn canned_proxy_set() -> serde_json::Value {
+    json!({
+        "id": "ps_1",
+        "name": "离线包",
+        "localMaps": [
+            { "id": "lm_1", "enabled": true, "protocol": "http", "host": "example.com", "path": "/app/*", "localDir": "/tmp/dist", "caseSensitive": true }
+        ],
+        "remoteMaps": [],
+        "upstream": { "enabled": true, "scheme": "http", "host": "127.0.0.1", "port": 8899 },
+        "createdAt": 1,
+        "updatedAt": 2
+    })
 }
 
 fn canned_cdp_endpoint() -> serde_json::Value {
@@ -411,6 +426,18 @@ fn fixture_router() -> Router {
         .route(
             "/api/v1/instances/ins_1",
             get(|| async { Json(canned_instance()) })
+                // PATCH 形状锁：body 必须含 proxySetId 键（null 也要显式发，不能缺键）；值原样回写
+                .patch(|Json(body): Json<serde_json::Value>| async move {
+                    let Some(pid) = body.get("proxySetId") else {
+                        return axum::response::IntoResponse::into_response((
+                            StatusCode::BAD_REQUEST,
+                            Json(error_body("ECHO_SHAPE_MISMATCH")),
+                        ));
+                    };
+                    let mut v = canned_instance();
+                    v["proxySetId"] = pid.clone();
+                    axum::response::IntoResponse::into_response(Json(v))
+                })
                 .delete(|| async { Json(json!({ "ok": true })) }),
         )
         .route("/api/v1/instances/ins_1/start", post(|| async { Json(canned_instance()) }))
@@ -422,6 +449,67 @@ fn fixture_router() -> Router {
                 let mut v = canned_instance();
                 v["color"] = body["color"].clone();
                 Json(v)
+            }),
+        )
+        // —— proxy-sets ——
+        .route(
+            "/api/v1/proxy-sets",
+            get(|| async { Json(json!([canned_proxy_set()])) })
+                // PUT 形状锁：五键恒发（id/localMaps/remoteMaps/upstream 的 None → null 不是缺键）；
+                // id 缺（null）→ 201 + 新套组；id 有 → 200 + 同 id
+                .put(|Json(body): Json<serde_json::Value>| async move {
+                    let ok = body.get("id").is_some()
+                        && body.get("name").and_then(|n| n.as_str()).is_some()
+                        && body.get("localMaps").is_some()
+                        && body.get("remoteMaps").is_some()
+                        && body.get("upstream").is_some();
+                    if !ok {
+                        return axum::response::IntoResponse::into_response((
+                            StatusCode::BAD_REQUEST,
+                            Json(error_body("ECHO_SHAPE_MISMATCH")),
+                        ));
+                    }
+                    let mut set = canned_proxy_set();
+                    match body["id"].as_str() {
+                        None | Some("") => {
+                            set["id"] = json!("ps_new");
+                            set["name"] = body["name"].clone();
+                            axum::response::IntoResponse::into_response((
+                                StatusCode::CREATED,
+                                Json(json!({ "set": set, "appliedTo": ["ins_1"] })),
+                            ))
+                        }
+                        Some(id) => {
+                            set["id"] = json!(id);
+                            set["name"] = body["name"].clone();
+                            axum::response::IntoResponse::into_response((
+                                StatusCode::OK,
+                                Json(json!({ "set": set, "appliedTo": [] })),
+                            ))
+                        }
+                    }
+                }),
+        )
+        .route(
+            "/api/v1/proxy-sets/ps_1",
+            delete(|| async { Json(json!({ "deleted": true, "id": "ps_1" })) }),
+        )
+        .route(
+            "/api/v1/proxy-sets/ps_in_use",
+            delete(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(error_body("PROXY_SET_IN_USE")),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/proxy-sets/ps_gone",
+            delete(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(error_body("PROXY_SET_NOT_FOUND")),
+                )
             }),
         )
         .route(
@@ -1520,6 +1608,16 @@ fn instance_endpoints_full_surface() {
         .instance_set_color("ins_1", None)
         .expect("instance_set_color null 应成功");
     assert!(inherited.color.is_none(), "null 回继承环境色");
+
+    // —— 代理套组：PATCH /instances/{id} 的 proxySetId 形状（null 显式发、不缺键）——
+    let bound = client
+        .instance_set_proxy_set("ins_1", Some("ps_1"))
+        .expect("instance_set_proxy_set Some 应成功");
+    assert_eq!(bound.proxy_set_id.as_deref(), Some("ps_1"), "响应回写绑定");
+    let unbound = client
+        .instance_set_proxy_set("ins_1", None)
+        .expect("instance_set_proxy_set None 应成功（body 发 null 而非缺键）");
+    assert!(unbound.proxy_set_id.is_none(), "null 解绑");
 
     for status in [
         client.instance_start("ins_1").expect("start 应成功"),
@@ -2816,4 +2914,224 @@ fn auto_start_flag_appends_query_to_supported_endpoints() {
         .instance_start("ins_auto")
         .expect("非支持端点不得附加 autoStart query");
     assert_eq!(started.id, "ins_1");
+}
+
+// ---------------------------------------------------------------------------
+// 代理套组（proxy-set 组 + instance proxy-set）：请求形状锁 + handler 分发 + exit 映射
+// 三态渲染的分 流逻辑在各 handler 内（output 走 println!，与既有 contract 测试同范式：
+// client 方法级 + run() 分发级断言，不起 bin 进程）
+// ---------------------------------------------------------------------------
+
+fn test_globals(json: bool, quiet: bool, yes: bool) -> cli::GlobalArgs {
+    cli::GlobalArgs {
+        json,
+        quiet,
+        verbose: false,
+        no_color: false,
+        auto_start: false,
+        yes,
+        api_url: None,
+        token: None,
+    }
+}
+
+/// `proxy-set list`：canned 数组 → DTO 反序列化（规则数组与 upstream 对象逐字段）+ 三态分发
+#[test]
+fn proxy_set_list_contract() {
+    let base = fixture_base_url();
+    let client = AgentClient::new(&base).unwrap();
+    let sets = client.proxy_set_list().expect("proxy_set_list 应成功");
+    assert_eq!(sets.len(), 1);
+    let s = &sets[0];
+    assert_eq!(s.id, "ps_1");
+    assert_eq!(s.name, "离线包", "CJK 套组名往返");
+    assert_eq!(s.local_maps.len(), 1);
+    assert_eq!(s.local_maps[0]["path"], "/app/*", "规则以规范形态回显");
+    assert_eq!(s.remote_maps.len(), 0);
+    let up = s.upstream.as_ref().expect("upstream 对象");
+    assert!(up.enabled && up.scheme == "http" && up.host == "127.0.0.1" && up.port == 8899);
+
+    for (json, quiet) in [(false, false), (true, false), (false, true)] {
+        let g = test_globals(json, quiet, false);
+        cli::proxy_set::run(&cli::proxy_set::ProxySetCommands::List, &g, &client)
+            .expect("list 三态分发都应成功");
+    }
+}
+
+/// `proxy-set save` 请求形状锁：五键恒发（None → null 不是缺键）；缺键 → 400 ECHO_SHAPE_MISMATCH；
+/// `--upstream none` → null；规则对象透传；本地校验先于请求（exit 2）
+#[test]
+fn proxy_set_save_contract() {
+    let base = fixture_base_url();
+    let client = AgentClient::new(&base).unwrap();
+    let rule = serde_json::json!({"protocol": "http", "host": "example.com", "path": "/app/*", "localDir": "/tmp/dist"});
+    let created = client
+        .proxy_set_save("离线包", None, &[rule.clone()], &[], None)
+        .expect("新建应成功");
+    assert_eq!(created["set"]["id"], "ps_new");
+    assert_eq!(created["appliedTo"], serde_json::json!(["ins_1"]));
+    let replaced = client
+        .proxy_set_save("改名", Some("ps_1"), &[], &[], Some(&serde_json::Value::Null))
+        .expect("替换应成功");
+    assert_eq!(replaced["set"]["id"], "ps_1");
+    assert_eq!(replaced["set"]["name"], "改名");
+    assert_eq!(replaced["appliedTo"], serde_json::json!([]), "无运行中绑定实例 → 空");
+
+    // handler 分发：--upstream none → null；glob 形态规则对象原样透传；三态都成功
+    for (json, quiet) in [(false, false), (true, false), (false, true)] {
+        let g = test_globals(json, quiet, false);
+        cli::proxy_set::run(
+            &cli::proxy_set::ProxySetCommands::Save {
+                name: "离线包".into(),
+                id: None,
+                local_map: vec![r#"{"match":"http://example.com/app/*","targetDir":"/tmp/dist"}"#.into()],
+                remote_map: vec![r#"{"match":"https://api.example.com/v1/*","target":"https://staging.example.com/v1/$1"}"#.into()],
+                upstream: Some("none".into()),
+            },
+            &g,
+            &client,
+        )
+        .expect("save 三态分发都应成功");
+    }
+    // 带 --id 的替换
+    cli::proxy_set::run(
+        &cli::proxy_set::ProxySetCommands::Save {
+            name: "改名".into(),
+            id: Some("ps_1".into()),
+            local_map: vec![],
+            remote_map: vec![],
+            upstream: Some(r#"{"scheme":"http","host":"127.0.0.1","port":8899}"#.into()),
+        },
+        &test_globals(false, false, false),
+        &client,
+    )
+    .expect("替换分发应成功");
+
+    // 本地校验先于请求：规则传数组 → Local（exit 2）；--name 空白 → Local
+    let err = cli::proxy_set::run(
+        &cli::proxy_set::ProxySetCommands::Save {
+            name: "x".into(),
+            id: None,
+            local_map: vec!["[{}]".into()],
+            remote_map: vec![],
+            upstream: None,
+        },
+        &test_globals(false, false, false),
+        &client,
+    )
+    .unwrap_err();
+    assert!(matches!(err, CliError::Local(_)), "数组规则本地拒绝: {err:?}");
+    assert!(exit::from_cli_error(&err) == exit::ExitCode::INVALID_ARGUMENT);
+    let err = cli::proxy_set::run(
+        &cli::proxy_set::ProxySetCommands::Save {
+            name: "   ".into(),
+            id: None,
+            local_map: vec![],
+            remote_map: vec![],
+            upstream: None,
+        },
+        &test_globals(false, false, false),
+        &client,
+    )
+    .unwrap_err();
+    assert!(matches!(err, CliError::Local(_)), "--name 空白本地拒绝");
+    // --upstream 非法 → Local
+    let err = cli::proxy_set::run(
+        &cli::proxy_set::ProxySetCommands::Save {
+            name: "x".into(),
+            id: None,
+            local_map: vec![],
+            remote_map: vec![],
+            upstream: Some("[1]".into()),
+        },
+        &test_globals(false, false, false),
+        &client,
+    )
+    .unwrap_err();
+    assert!(matches!(err, CliError::Local(_)));
+}
+
+/// `proxy-set delete`：409 PROXY_SET_IN_USE → exit 5；404 → exit 3；成功（需 --yes）三态
+#[test]
+fn proxy_set_delete_exit_codes() {
+    let base = fixture_base_url();
+    let client = AgentClient::new(&base).unwrap();
+    match client.proxy_set_delete("ps_in_use").unwrap_err() {
+        CliError::Api { status, code, .. } => assert_eq!((status, code.as_str()), (409, "PROXY_SET_IN_USE")),
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
+    assert_eq!(exit::from_cli_error(&client.proxy_set_delete("ps_in_use").unwrap_err()), exit::ExitCode::RUNTIME);
+    assert_eq!(
+        exit::from_cli_error(&client.proxy_set_delete("ps_gone").unwrap_err()),
+        exit::ExitCode::NOT_FOUND
+    );
+    for (json, quiet) in [(false, false), (true, false), (false, true)] {
+        cli::proxy_set::run(
+            &cli::proxy_set::ProxySetCommands::Delete { id: "ps_1".into(), yes: true },
+            &test_globals(json, quiet, false),
+            &client,
+        )
+        .expect("delete 三态分发都应成功");
+    }
+    // 409 经 handler 透出为 Api 错误（exit 5）
+    let err = cli::proxy_set::run(
+        &cli::proxy_set::ProxySetCommands::Delete { id: "ps_in_use".into(), yes: true },
+        &test_globals(false, false, false),
+        &client,
+    )
+    .unwrap_err();
+    assert_eq!(exit::from_cli_error(&err), exit::ExitCode::RUNTIME);
+    // 缺 --yes 且非 TTY（测试进程）→ Local（exit 2），请求不发
+    let err = cli::proxy_set::run(
+        &cli::proxy_set::ProxySetCommands::Delete { id: "ps_1".into(), yes: false },
+        &test_globals(false, false, false),
+        &client,
+    )
+    .unwrap_err();
+    assert!(matches!(err, CliError::Local(_)), "危险操作缺 --yes 不静默执行: {err:?}");
+}
+
+/// `instance proxy-set <ID> none` → body `{"proxySetId":null}`；ps_ id → 原样；响应为完整 Instance；
+/// name 引用经 resolve_instance_ref 解析
+#[test]
+fn instance_proxy_set_none_sends_null() {
+    let base = fixture_base_url();
+    let client = AgentClient::new(&base).unwrap();
+    let bound = client.instance_set_proxy_set("ins_1", Some("ps_1")).unwrap();
+    assert_eq!(bound.proxy_set_id.as_deref(), Some("ps_1"));
+    let unbound = client.instance_set_proxy_set("ins_1", None).unwrap();
+    assert_eq!(unbound.proxy_set_id, None, "fixture 把 null 回写 → 解绑");
+
+    for (json, quiet) in [(false, false), (true, false), (false, true)] {
+        cli::instance::run(
+            &cli::instance::InstanceCommands::ProxySet { id: "ins_1".into(), set: "ps_1".into() },
+            &test_globals(json, quiet, false),
+            &client,
+        )
+        .expect("绑定三态分发都应成功");
+    }
+    // none → null；name 引用（canned name=e2e-42）解析到 ins_1
+    cli::instance::run(
+        &cli::instance::InstanceCommands::ProxySet { id: "e2e-42".into(), set: "none".into() },
+        &test_globals(false, false, false),
+        &client,
+    )
+    .expect("name 引用 + none 解绑应成功");
+}
+
+/// 服务端新错误码的 exit 映射钉住：
+/// 409 PROXY_SET_IN_USE / PROXY_SET_NAME_CONFLICT → 5；404 PROXY_SET_NOT_FOUND → 3；
+/// 400 UPSTREAM_PROXY_INVALID → 7
+#[test]
+fn proxy_set_error_codes_map_to_exits() {
+    let cases = [
+        (409, "PROXY_SET_IN_USE", exit::ExitCode::RUNTIME),
+        (409, "PROXY_SET_NAME_CONFLICT", exit::ExitCode::RUNTIME),
+        (404, "PROXY_SET_NOT_FOUND", exit::ExitCode::NOT_FOUND),
+        (400, "UPSTREAM_PROXY_INVALID", exit::ExitCode::VALIDATION),
+    ];
+    for (status, code, want) in cases {
+        let e = CliError::Api { status, code: code.into(), message: String::new() };
+        assert_eq!(exit::from_cli_error(&e), want, "{code}");
+    }
 }

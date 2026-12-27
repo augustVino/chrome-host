@@ -1003,6 +1003,47 @@ struct PageUploadArgs {
     tab: Option<String>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct SaveProxySetArgs {
+    /// 有 id = 整组替换；省略 = 新建
+    #[schemars(description = "套组 id（ps_ 前缀）。省略 = 新建；有 = 整组替换该套组（未给的字段清空）")]
+    id: Option<String>,
+    #[schemars(description = "套组名（1-64 字符，全局唯一；重名 → 409 PROXY_SET_NAME_CONFLICT）")]
+    name: String,
+    #[schemars(
+        description = "本地目录映射数组（每项 {id?, enabled?, protocol?, host, path?, localDir, caseSensitive?}；也接受 {match, targetDir} 形态）。protocol 空 = http/https 都匹配；path 尾部 * = 前缀通配（最长前缀优先），空 = /*；host 不支持通配；localDir 须 app 主机绝对路径（可为单文件）。非法 → 400 INVALID_REQUEST 列字段；省略 = 该类无规则"
+    )]
+    local_maps: Option<Vec<serde_json::Value>>,
+    #[schemars(
+        description = "远程 URL 改写数组（每项 {id?, enabled?, protocol?, host, path?, targetProtocol?, targetHost, targetPath?, caseSensitive?}；也接受 {match, target} 形态，target 里的 $1 = 请求余量）。保留请求 query；targetPath 尾部 * 处替换余量。非法 → 400 INVALID_REQUEST"
+    )]
+    remote_maps: Option<Vec<serde_json::Value>>,
+    #[schemars(
+        description = "套组级上游代理 {enabled?, scheme: http|socks5, host, port?}（也接受 \"scheme://host[:port]\" 字符串）。启用时覆盖全局 upstreamProxy（命中 hosts 的流量仍直连不经上游）；enabled:false 或省略 = 跟随全局。非法 → 400 UPSTREAM_PROXY_INVALID"
+    )]
+    upstream: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ProxySetArgs {
+    #[schemars(description = "代理套组 id（ps_ 前缀）")]
+    proxy_set_id: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct SetInstanceProxySetArgs {
+    #[schemars(description = "实例 id（ins_ 前缀）")]
+    instance_id: String,
+    #[schemars(
+        description = "要绑定的代理套组 id（ps_ 前缀）；省略 / null / 空串 = 解绑（实例回到只走 hosts + 全局上游）。套组不存在 → 404 PROXY_SET_NOT_FOUND"
+    )]
+    proxy_set_id: Option<String>,
+}
+
+
 // ---------- MCP Server ----------
 
 #[derive(Clone)]
@@ -1220,6 +1261,55 @@ impl ChromeHostMcp {
         })
         .await
     }
+
+    #[tool(description = "列出全部代理套组（localMaps / remoteMaps / upstream，规则以规范形态回显）；无参数")]
+    async fn list_proxy_sets(&self) -> Result<CallToolResult, ErrorData> {
+        run_sync(|| self.state.proxy_set_service.list()).map_err(Into::into)
+    }
+
+    #[tool(description = "保存代理套组（省略 id = 新建；有 id = 整组替换，未给的字段清空）。语义同 REST PUT /proxy-sets：规则落库前规范化 + 校验（非法 → 400 INVALID_REQUEST 列字段；upstream 非法 → 400 UPSTREAM_PROXY_INVALID；重名 → 409 PROXY_SET_NAME_CONFLICT；带 id 但不存在 → 404 PROXY_SET_NOT_FOUND）。兼容 {match, targetDir} / {match, target}（含 $1）glob 形态输入。保存后对绑定该套组的运行中实例立即热更新（响应 appliedTo = 实际热更新成功的实例 id）。优先级：hosts > localMap > remoteMap > 套组 upstream > 全局 upstream > 直连；localMap/remoteMap 当前仅对明文 HTTP 生效")]
+    async fn save_proxy_set(
+        &self,
+        Parameters(a): Parameters<SaveProxySetArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = crate::application::proxy_set_service::SaveProxySetInput {
+            id: a.id,
+            name: a.name,
+            local_maps: a.local_maps,
+            remote_maps: a.remote_maps,
+            upstream: a.upstream,
+        };
+        // 与 REST handler 共用同一编排（保存 → 对绑定实例热推 → {set, appliedTo}）
+        run(|| async {
+            let result = self.state.proxy_set_service.save(&input)?;
+            let applied_to = self
+                .state
+                .instance_service
+                .push_proxy_policy_to_bound(&result.set.id)
+                .await?;
+            Ok(serde_json::json!({ "set": result.set, "appliedTo": applied_to }))
+        })
+        .await
+    }
+
+    #[tool(description = "删除代理套组。仍被实例绑定 → 409 PROXY_SET_IN_USE（message 列出实例 id，先用 set_instance_proxy_set 解绑）；不存在 → 404 PROXY_SET_NOT_FOUND。返回 { deleted: true, id }")]
+    async fn delete_proxy_set(
+        &self,
+        Parameters(a): Parameters<ProxySetArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_sync(|| self.state.proxy_set_service.delete(&a.proxy_set_id)).map_err(Into::into)
+    }
+
+    #[tool(description = "绑定 / 解绑实例的代理套组（proxySetId 省略 / null / 空串 = 解绑）。运行中实例立即热更新 maps + 套组级上游（新连接生效，已在传输中的连接不重连）；未运行实例下次 start_instance 生效。套组不存在 → 404 PROXY_SET_NOT_FOUND；实例不存在 → 404 INSTANCE_NOT_FOUND。返回更新后的完整 Instance（含 proxySetId）")]
+    async fn set_instance_proxy_set(
+        &self,
+        Parameters(a): Parameters<SetInstanceProxySetArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let set_id = a.proxy_set_id.filter(|s| !s.trim().is_empty());
+        run(|| self.state.instance_service.set_instance_proxy_set(&a.instance_id, set_id.as_deref()))
+            .await
+    }
+
 
     #[tool(description = "启动已停止的实例（重复 start → 409 INSTANCE_ALREADY_RUNNING）")]
     async fn start_instance(
@@ -2285,16 +2375,42 @@ impl ServerHandler for ChromeHostMcp {
 mod tests {
     use super::*;
 
-    /// 工具清单与参数默认：内含实例扩展读写两个工具与实例覆盖色工具；extensionIds 省略/null 均
-    /// 反序列化为 None（重置为未配置），数组（含 []）原样保留。
+    /// 工具清单与参数默认：内含实例扩展读写、实例覆盖色、代理套组四工具；extensionIds 省略/null 均
+    /// 反序列化为 None（重置为未配置），数组（含 []）原样保留；代理套组参数 camelCase 且可选字段缺省 None。
     #[test]
     fn tool_router_includes_instance_extensions_and_args_default() {
         let tools = ChromeHostMcp::tool_router().list_all();
-        assert_eq!(tools.len(), 75, "MCP 工具总数须与 MCP.md / skill 计数一致");
+        assert_eq!(tools.len(), 79, "MCP 工具总数须与 MCP.md / skill 计数一致");
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert!(names.contains(&"get_instance_extensions"), "{names:?}");
         assert!(names.contains(&"set_instance_extensions"), "{names:?}");
         assert!(names.contains(&"set_instance_color"), "{names:?}");
+        for t in ["list_proxy_sets", "save_proxy_set", "delete_proxy_set", "set_instance_proxy_set"] {
+            assert!(names.contains(&t), "{t} 须注册: {names:?}");
+        }
+        // 代理套组参数：camelCase；可选项缺省 / null 均 None（= 清空 / 解绑）
+        let save_min: SaveProxySetArgs = serde_json::from_value(json!({ "name": "离线包" })).unwrap();
+        assert!(save_min.id.is_none() && save_min.local_maps.is_none() && save_min.upstream.is_none());
+        let save_null: SaveProxySetArgs = serde_json::from_value(
+            json!({ "name": "x", "localMaps": null, "remoteMaps": null, "upstream": null }),
+        )
+        .unwrap();
+        assert!(save_null.local_maps.is_none() && save_null.remote_maps.is_none() && save_null.upstream.is_none());
+        let save_maps: SaveProxySetArgs = serde_json::from_value(json!({
+            "name": "x",
+            "localMaps": [{ "match": "http://example.com/app/*", "targetDir": "/d" }],
+            "upstream": { "scheme": "http", "host": "127.0.0.1", "port": 8899 }
+        }))
+        .unwrap();
+        assert_eq!(save_maps.local_maps.as_ref().map(Vec::len), Some(1), "glob 形态对象原样透传到 domain");
+        assert!(save_maps.upstream.is_some());
+        let unbind: SetInstanceProxySetArgs = serde_json::from_value(json!({ "instanceId": "ins_1" })).unwrap();
+        assert_eq!(unbind.proxy_set_id, None, "省略 proxySetId = 解绑");
+        let bind: SetInstanceProxySetArgs =
+            serde_json::from_value(json!({ "instanceId": "ins_1", "proxySetId": "ps_1" })).unwrap();
+        assert_eq!(bind.proxy_set_id.as_deref(), Some("ps_1"));
+        let del: ProxySetArgs = serde_json::from_value(json!({ "proxySetId": "ps_1" })).unwrap();
+        assert_eq!(del.proxy_set_id, "ps_1");
 
         let color_missing: SetInstanceColorArgs =
             serde_json::from_value(json!({ "instanceId": "ins_1" })).unwrap();
@@ -2403,8 +2519,8 @@ mod tests {
         let src = include_str!("mcp.rs");
         assert_eq!(
             src.matches("\n    #[tool(").count(),
-            75,
-            "MCP 工具总数：72 个既有工具 + 代理归因观测 get_proxy_stats/clear_proxy_logs + 实例扩展 get_instance_extensions/set_instance_extensions + 实例覆盖色 set_instance_color"
+            79,
+            "MCP 工具总数：72 个既有工具 + 代理归因观测 get_proxy_stats/clear_proxy_logs + 实例扩展 get_instance_extensions/set_instance_extensions + 实例覆盖色 set_instance_color + 代理套组 list_proxy_sets/save_proxy_set/delete_proxy_set/set_instance_proxy_set"
         );
         let tools = [
             "page_snap", "page_click", "page_fill", "page_press", "page_hover", "page_scroll",

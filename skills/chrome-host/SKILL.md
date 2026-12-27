@@ -166,8 +166,22 @@ chrome-host instance network-body <insId> <requestId> [--offset N]  # 读响应�
 chrome-host instance screenshot <insId> --out /tmp/now.png # 不动页面看当前现场（png）
 chrome-host instance har      <insId> --out /tmp/trace.har # 完整时序导出（HAR 1.2，可直接给 LLM 分析）
 chrome-host instance metrics <insId>                       # Performance 水位：LCP/FCP/DCL/Load（ms），按标签页分组
-chrome-host instance proxy-stats <insId>                   # 代理侧归因：hosts 命中统计 + 请求日志（kind=hosts/upstream/direct/error，URL 去 query/fragment；--kind 可按类别过滤）
+chrome-host instance proxy-stats <insId>                   # 代理侧归因：hosts 命中统计 + 请求日志（kind=hosts/local-map/remote-map/upstream/direct/error，URL 去 query/fragment；--kind 可按类别过滤）
 ```
+
+**代理套组**（本地目录映射 / 远程 URL 改写 / 套组级上游，按实例绑定、保存即热更新）——需要「线上页面加载本机构建产物」「把接口改写到另一台主机」「给某实例单独配上游」时用；优先级 `hosts > 本地映射 > 远程映射 > 套组上游 > 全局上游 > 直连`，本地/远程映射当前只对明文 HTTP 生效：
+
+```bash
+chrome-host proxy-set list                                # 全部套组（ID NAME LOCAL REMOTE UPSTREAM）
+chrome-host proxy-set save --name "本地联调" \
+  --local-map '{"protocol":"http","host":"example.com","path":"/app/*","localDir":"/abs/dist"}' \
+  --remote-map '{"match":"https://api.example.com/v1/*","target":"https://staging.example.com/v1/$1"}' \
+  --upstream http://127.0.0.1:8899 --quiet               # 新建 → ps_xxx；--id <ps_> 为整组替换
+chrome-host instance proxy-set <insId> ps_xxx            # 绑定（运行中立即热更新）；none 解绑
+chrome-host proxy-set delete ps_xxx --yes                # 被实例绑定 → 409 exit 5，先解绑
+```
+
+排查「没走本地文件 / 没改写」先看 `proxy-stats --kind local-map,remote-map,direct,hosts`：`hosts` = 被 hosts 规则截胡（契约内优先级，不是 bug）；`direct`/`upstream` = 没命中（核对 host 拼写、`protocol` 是否空串、path 前缀）；`local-map` + `status:404` + `upstream: rejected` = 路径穿越被拒或 `localDir` 下无该文件。
 
 选择顺序：console/network 先定位直接证据 → 怀疑 hosts 映射/上游出口/代理建连失败时看 `proxy-stats`（hosts 命中次数、实际出口 upstream、error 摘要；代理未运行返回空统计）→ 需要看接口返回内容时 `network-body`（requestId 从 network 输出拿；仅 bodyState=available/partial 可读，响应已自动脱敏——敏感字段值变 [redacted] 是安全特性不是 bug）→ screenshot 看视觉现场 → metrics 拿绘制里程碑（FCP/LCP/DCL/Load）→ har 导出做完整时序分析。
 
@@ -218,7 +232,7 @@ agent 的 shell 是非交互环境（非 TTY），缺 `--yes` 时这些命令直
 | page 命令族全量速查与 PAGE_* 错误码表 | references/cli.md「页面操控（page 命令族）」 |
 | 登录态自动保存 / 显式固化 / 回滚 | references/cli.md「登录态」 |
 | 远程接入原理与隧道排障 | references/cli.md「远程接入」 |
-| MCP 入口（75 个 tools，含 page_* 族）与安全边界 | references/cli.md 末尾两章 |
+| MCP 入口（79 个 tools，含 page_* 族）与安全边界 | references/cli.md 末尾两章 |
 
 ## 评估与回归（evals/）
 
