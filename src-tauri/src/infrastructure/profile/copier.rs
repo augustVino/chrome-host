@@ -100,7 +100,7 @@ fn is_blacklisted(rel: &Path) -> bool {
 }
 
 /// consolidate 原子换名区间（rename dir→old / rename tmp→dir / remove old）的
-/// 崩溃残留处置（P1）：
+/// 崩溃残留处置：
 /// · old 存在且 dir 缺失 = 崩在两次 rename 之间——old 是唯一完整母本，恢复回位；
 /// · old 存在且 dir 存在 = 固化已成功只是清理未完——old 为残留，删除；
 /// · tmp 残留两形态下都无价值，顺手清除。

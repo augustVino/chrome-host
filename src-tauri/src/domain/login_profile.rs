@@ -68,7 +68,7 @@ mod tests {
             id: "lp_x".into(),
             environment_id: "env_x".into(),
             name: "X".into(),
-            profile_dir: "/tmp/x".into(),
+            profile_dir: "/tmp/cem-login-profile-test".into(),
             snapshot_version: version,
             status,
             last_captured_at: None,

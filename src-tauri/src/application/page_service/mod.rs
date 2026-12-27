@@ -438,8 +438,8 @@ impl PageService {
     /// 在 `run` **之前**记下本次使用的连接 `before`；`run` 失败且 message 为
     /// ws.rs 内建超时的固定形态「CDP 命令 …超时（N ms）」（前缀 + 形态双条件，
     /// 覆盖 kit 路径——kit 把 AppError 抽成 String 再经 map_kit_error，错误码不是
-    /// CDP_COMMAND_FAILED，只剩文案可辨——与 cdp_send 直发路径；前缀条件为
-    /// P2 误判修复，见下方停滞计数注释），且错误码不是 `PAGE_EVAL_FAILED`（eval 的
+    /// CDP_COMMAND_FAILED，只剩文案可辨——与 cdp_send 直发路径；前缀条件见
+    /// 下方停滞计数注释），且错误码不是 `PAGE_EVAL_FAILED`（eval 的
     /// message 是页面抛出的任意文案，页面异常不是连接停滞）则连续计数 +1，成功
     /// 归零；连续达 [`TIMEOUT_STREAK_INVALIDATE`] 时，
     /// **仅当槽位仍是 `before`**（一条慢命令期间若已被他处重建，不得误清新
@@ -497,7 +497,7 @@ impl PageService {
             let run_result = run(Arc::clone(&watched), tid.clone(), sid).await;
             // 停滞计数：成功归零；失败且为 CDP 超时文案 +1 → 连续达阈值则失效
             // 本连接（仅在槽位仍是本次用的那条时）。只认 ws.rs 内建超时的固定形态
-            // 「CDP 命令 …超时（N ms）」（前缀双条件，P2 误判修复）：单靠「超时（…ms）」
+            // 「CDP 命令 …超时（N ms）」（前缀双条件）：单靠「超时（…ms）」
             // 可被页面可控文本误触发——PAGE_FILL_VALUE_MISMATCH 的回读值
             // 「got "…"」、PAGE_SELECT_NO_OPTION 透传的页面选项列表，都可能在
             // 页面恰含「连接超时（5000ms）」类文案时命中，连续 3 次会静默整清连接

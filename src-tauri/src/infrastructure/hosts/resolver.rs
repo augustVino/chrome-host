@@ -478,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn remote_body_over_limit_is_fetch_failed() {
         let mut body = vec![b'#'; MAX_SOURCE_BODY_BYTES + 1024];
-        body.extend_from_slice(b"\n10.0.0.1 over.example.com\n");
+        body.extend_from_slice(b"\n192.0.2.1 over.example.com\n");
         let url = serve_body(body).await;
         let err = fetch_remote_via(&url, None).await.unwrap_err();
         assert_eq!(err.code(), "HOSTS_FETCH_FAILED");

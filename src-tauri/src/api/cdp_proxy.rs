@@ -58,7 +58,7 @@ pub async fn proxy(
     let port = state.instance_service.require_cdp_port(&instance_id).await?;
 
     // Host 头改写：客户端拿到的 WS URL 自动指向自己可达的地址
-    // （经隧道时即 yun 侧的 127.0.0.1:17890）
+    // （经隧道时即云桌面侧的 127.0.0.1:17890）
     let host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())

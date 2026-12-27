@@ -267,7 +267,7 @@ fn is_capture_session(watched: &Watched, tid: &str, sid: &str) -> bool {
 /// type=iframe 登记 OOPIF 帧会话（enable 复用同一套——fill/press/
 /// eval 的 DOM/Runtime 命令将路由到 frame session）。best-effort：enable/
 /// 探测失败只缺对应能力，不影响命令路径。
-/// 已知边界（P3 诚实化）：enable 链（含探测 + 逐域 enable + 根帧补登记）在
+/// 已知边界：enable 链（含探测 + 逐域 enable + 根帧补登记）在
 /// 事件流内串行 await，单域最坏 15s 超时、整链最坏分钟级——renderer 挂死时
 /// 会拖住同实例其它 tab 的事件消费（对话框黄金窗口/intercept 放行延迟）。
 /// 不改造为锁外 spawn：enable 与 tabs 登记的顺序性是路由正确性的前提，

@@ -229,7 +229,7 @@ pub(crate) async fn record_start_tool(
                 slot.state.shared_screenshot_capture = Some(shared_screenshot);
                 slot.starting = false;
             } else {
-                // 槽位已被连接重建整清（P3 残留修复）：cancel_tx 随 drop 关闭，采集任务
+                // 槽位已被连接重建整清：cancel_tx 随 drop 关闭，采集任务
                 // select 对 rx 关闭即自撤——但响应不能谎报成功（此前返回 "recording
                 // started"，随后 stop 报 NOT_RUNNING）。诚实 409 + 清理豁免表条目。
                 // capture session 随旧连接死亡无需 detach（槽位整清只发生在 establish
