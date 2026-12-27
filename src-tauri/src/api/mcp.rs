@@ -41,6 +41,18 @@ fn tool_error(e: AppError) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::json(body).expect("序列化错误体必成功")])
 }
 
+/// MCP 工具的统一 auto_start 接线：false 时零开销直接通过；true 时自动拉起并等 CDP 就绪。
+async fn ensure_running_if(
+    state: &ApiState,
+    instance_id: &str,
+    auto_start: bool,
+) -> Result<(), AppError> {
+    if auto_start {
+        state.instance_service.ensure_running(instance_id).await?;
+    }
+    Ok(())
+}
+
 fn json_ok<T: serde::Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {
     let block = ContentBlock::json(value)?;
     Ok(CallToolResult::success(vec![block]))
@@ -100,6 +112,15 @@ struct SetInstanceExtensionsArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+struct ProxyStatsArgs {
+    #[schemars(description = "实例 id（ins_ 前缀）")]
+    instance_id: String,
+    #[schemars(description = "日志尾部条数（缺省 200，有效范围 1–1000，超出被钳制）")]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct CreateInstanceArgs {
     #[schemars(description = "环境 id（env_ 前缀）")]
     environment_id: String,
@@ -153,6 +174,9 @@ struct ActivityArgs {
 #[serde(rename_all = "camelCase")]
 struct OpenTabArgs {
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = "目标地址（须含协议）")]
     url: String,
 }
@@ -161,9 +185,22 @@ struct OpenTabArgs {
 #[serde(rename_all = "camelCase")]
 struct NavigateArgs {
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = "被替换的标签页 id")]
     tab_id: String,
     url: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ListTabsArgs {
+    #[schemars(description = "实例 id（ins_ 前缀）")]
+    instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -292,11 +329,18 @@ struct SetExtensionEnabledArgs {
 const TAB_ARG_DESC: &str =
     "目标标签页（targetId 或唯一前缀，由 list_tabs 获得）；省略 = 唯一页面标签自动选中，多标签时报错列出全部";
 
+/// auto_start 参数统一描述：默认关闭以保持既有行为，显式开启才自动 start 并等就绪。
+const AUTO_START_ARG_DESC: &str =
+    "auto_start: 默认 false；true 时自动拉起 stopped 实例并等 CDP 就绪（running 直接通过；starting 等待；失败返回 INSTANCE_START_FAILED）";
+
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct PageSnapArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
     #[schemars(description = "压缩输出（kit compact_tree：去掉空行/冗余层级），默认 false")]
@@ -318,6 +362,9 @@ struct PageSnapArgs {
 struct PageClickArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "点击目标：@eN 引用（上次 page_snap 产生，durable：同文档更新仍可用，报 409 PAGE_REF_STALE 时重 snap）或 CSS 选择器"
     )]
@@ -335,6 +382,9 @@ struct PageClickArgs {
 struct PageFillArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "填写目标：@eN 引用（上次 page_snap 产生，durable：同文档更新仍可用，报 409 PAGE_REF_STALE 时重 snap）或 CSS 选择器"
     )]
@@ -350,6 +400,9 @@ struct PageFillArgs {
 struct PagePressArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "键名：Enter/Tab/Escape/单字符/组合键（Control+A、Meta+V 等）；未知 → 400 PAGE_KEY_UNKNOWN"
     )]
@@ -365,6 +418,9 @@ struct PagePressArgs {
 struct PageHoverArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "悬停目标：@eN 引用（上次 page_snap 产生）或 CSS 选择器（菜单类页面的 hover 展开）"
     )]
@@ -378,6 +434,9 @@ struct PageHoverArgs {
 struct PageScrollArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "滚动目标：@eN 引用或 CSS 选择器；省略 = 整页滚动（window.scrollBy）"
     )]
@@ -395,6 +454,9 @@ struct PageScrollArgs {
 struct PageDragArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "拖拽起点：@eN 引用或 CSS 选择器（可见/启用/未被遮挡，否则 422/409）"
     )]
@@ -412,6 +474,9 @@ struct PageDragArgs {
 struct PageSelectArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "选择目标：@eN 引用或 CSS 选择器（原生 <select> 或 role=combobox/listbox 控件；非此类 → 422 PAGE_SELECT_NOT_SELECT）"
     )]
@@ -429,6 +494,9 @@ struct PageSelectArgs {
 struct PageCheckArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "勾选目标：@eN 引用或 CSS 选择器（input[type=checkbox/radio]、关联 label 或内嵌 input 的容器）"
     )]
@@ -446,6 +514,9 @@ struct PageCheckArgs {
 struct PageTapArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "轻点目标：@eN 引用或 CSS 选择器（触摸序列 touchStart/touchEnd——移动端仿真页面用 tap 而非 click）"
     )]
@@ -459,6 +530,9 @@ struct PageTapArgs {
 struct PageWaitArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = "CSS 选择器")]
     selector: String,
     #[schemars(description = "等待状态：visible（缺省）/ hidden / attached / detached")]
@@ -474,6 +548,9 @@ struct PageWaitArgs {
 struct PageDialogsArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
     #[schemars(
@@ -487,6 +564,9 @@ struct PageDialogsArgs {
 struct PageEvalArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "任意 JS 表达式（Runtime.evaluate，returnByValue + awaitPromise）。⚠ 高权限：可执行任意 JS——仅在 page 原语（snap/click/fill/press/wait/html）不够用时使用"
     )]
@@ -500,6 +580,9 @@ struct PageEvalArgs {
 struct PageRawArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "CDP 方法名（如 \"Emulation.setDeviceMetricsOverride\"、\"Target.getTargets\"）。⚠ 最高权限逃生舱：仅在 page 原语不够用时使用"
     )]
@@ -519,6 +602,9 @@ struct PageRawArgs {
 struct PageHtmlArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "CSS 选择器：命中元素的 outerHTML；省略 = 整文档 documentElement.outerHTML。未命中 → 404 PAGE_ELEMENT_NOT_FOUND"
     )]
@@ -532,6 +618,9 @@ struct PageHtmlArgs {
 struct PageClickxyArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = "视口 CSS 像素横坐标")]
     x: f64,
     #[schemars(description = "视口 CSS 像素纵坐标")]
@@ -545,6 +634,9 @@ struct PageClickxyArgs {
 struct PageLoadallArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "CSS 选择器：待循环点击的「加载更多」类按钮（每次点击前带可见性/遮挡校验）"
     )]
@@ -564,6 +656,9 @@ struct PageLoadallArgs {
 struct PageTypeArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "非空文本（空串 → 400）：直接输入到当前焦点元素（Input.insertText，无定位无校验）"
     )]
@@ -577,6 +672,9 @@ struct PageTypeArgs {
 struct PageNavigateArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = "目标 URL（http/https 白名单，非法 → 400）")]
     url: String,
     #[schemars(description = TAB_ARG_DESC)]
@@ -588,6 +686,9 @@ struct PageNavigateArgs {
 struct PageScreenshotArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "截图目标：@eN 引用（上次 page_snap 产生）或 CSS 选择器；省略 = 当前视口整幅。元素路径不滚动页面（文档坐标 clip + captureBeyondViewport 可截屏外元素）"
     )]
@@ -605,6 +706,9 @@ struct PageScreenshotArgs {
 struct PageNavHistoryArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
 }
@@ -614,6 +718,9 @@ struct PageNavHistoryArgs {
 struct PagePdfArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = "横向打印；缺省 false（纵向）")]
     landscape: Option<bool>,
     #[schemars(description = "打印背景色/背景图；缺省 true")]
@@ -631,6 +738,9 @@ struct PagePdfArgs {
 struct PageDiffArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
     #[schemars(description = "只快照该 CSS 选择器命中子树（与 page_snap 的 selector 同源）。只裁剪渲染输出：@eN 表仍为全树，子树外的引用保持可用")]
@@ -650,6 +760,9 @@ struct PageDiffArgs {
 struct PageDiffShotArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
     #[schemars(
@@ -665,6 +778,9 @@ struct PageDiffShotArgs {
 struct PageProfilerStartArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
     #[schemars(
@@ -678,6 +794,9 @@ struct PageProfilerStartArgs {
 struct PageProfilerStopArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "traceEvents JSON 落盘路径（app 主机；缺省 <实例id>-trace.json）。停止按 start 时的 tab 路由，无需 tab 参数；无运行中 profiler → 409 PAGE_PROFILER_NOT_RUNNING；收集超时 → 504 PAGE_TOOL_TIMEOUT 可重试（tracing 仍 active）；事件流溢出吞掉完成信号 → 504 PAGE_PROFILER_INCOMPLETE（本地状态已终结，重新 start 即可）；响应 warning?/lagged? 任一存在即 trace 残缺"
     )]
@@ -689,6 +808,9 @@ struct PageProfilerStopArgs {
 struct PageRecordStartArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
     #[schemars(
@@ -708,6 +830,9 @@ struct PageRecordStartArgs {
 struct PageRecordStopArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "附 kit 完整终态（capture 模式/设备缩放等披露字段）。停止按 start 锚点路由，无需 tab 参数；编码收尾可能数秒。无运行中录制 → 409 PAGE_RECORD_NOT_RUNNING"
     )]
@@ -719,6 +844,9 @@ struct PageRecordStopArgs {
 struct PageReloadArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = "true = 跳过缓存；缺省 false")]
     ignore_cache: Option<bool>,
     #[schemars(description = TAB_ARG_DESC)]
@@ -739,6 +867,9 @@ struct PageEmulateViewport {
 struct PageEmulateArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "预设名：iphone-14 / iphone-se / pixel-7 / galaxy-s23 / ipad-air / desktop-1080p；未知 → 422 PAGE_EMULATE_UNKNOWN_PRESET"
     )]
@@ -762,6 +893,9 @@ struct PageEmulateArgs {
 struct PageExtractArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "表格目标：@eN 引用（上次 page_snap 产生）或 CSS 选择器；省略 = 主文档内最大表格自动发现"
     )]
@@ -775,6 +909,9 @@ struct PageExtractArgs {
 struct PageDownloadWaitArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "等待窗口毫秒数；缺省 30000。命令式等待：先调本工具再触发点击（click 另行调用）"
     )]
@@ -788,6 +925,9 @@ struct PageDownloadWaitArgs {
 struct PageDownloadsArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(description = TAB_ARG_DESC)]
     tab: Option<String>,
 }
@@ -797,6 +937,9 @@ struct PageDownloadsArgs {
 struct PageUploadArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
+    #[schemars(description = AUTO_START_ARG_DESC)]
+    #[serde(rename = "auto_start", alias = "autoStart")]
+    auto_start: Option<bool>,
     #[schemars(
         description = "file input 目标：@eN 引用（上次 page_snap 产生）或 CSS 选择器（input[type=file]）"
     )]
@@ -1075,9 +1218,13 @@ impl ChromeHostMcp {
     #[tool(description = "列出实例的全部页面标签（id/url/title，仅 page 类型）")]
     async fn list_tabs(
         &self,
-        Parameters(a): Parameters<InstanceArgs>,
+        Parameters(a): Parameters<ListTabsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| self.state.instance_service.list_tabs(&a.instance_id)).await
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            self.state.instance_service.list_tabs(&a.instance_id).await
+        })
+        .await
     }
 
     #[tool(description = "在实例中新开标签页并导航到指定 URL")]
@@ -1085,7 +1232,11 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<OpenTabArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| self.state.instance_service.open_tab(&a.instance_id, &a.url)).await
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            self.state.instance_service.open_tab(&a.instance_id, &a.url).await
+        })
+        .await
     }
 
     #[tool(description = "导航既有标签页到新 URL（new+close 组合近似：丢失旧页历史）")]
@@ -1093,10 +1244,12 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<NavigateArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .instance_service
                 .navigate(&a.instance_id, &a.tab_id, &a.url)
+            .await
         })
         .await
     }
@@ -1179,6 +1332,33 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<MetricsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| self.state.diagnostics.metrics(&a.instance_id, a.tab.as_deref())).await
+    }
+
+    #[tool(
+        description = "实例本地代理的归因观测：hosts 命中统计（host/configuredIp/lastPeerAddr/hits/lastHitAt，仅命中 hosts 映射 IP 的成功转发计数）+ 请求日志尾部（ts/kind/method/host/url/status/durationMs/upstream/error；kind 为 hosts/upstream/direct/error；url 已脱敏）+ 证据边界 meta（dropped/capacity/persisted/persistedLines/truncatedLines）。可选 limit（缺省 200，范围 1–1000）；实例存在但代理未运行 → running=false，并从落盘 JSONL 回读尾部日志（hostsHits 为空、dropped=0、persistedLines=文件总行数；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND。完整证据面请配合 get_network/get_har 使用"
+    )]
+    async fn get_proxy_stats(
+        &self,
+        Parameters(a): Parameters<ProxyStatsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| self.state.instance_service.proxy_stats(&a.instance_id, a.limit)).await
+    }
+
+    #[tool(
+        description = "清空实例的代理归因日志（内存环 + 落盘 JSONL 文件，计数归零）；实例不存在 → 404 INSTANCE_NOT_FOUND。实例未运行但存在残留日志文件时也会清空"
+    )]
+    async fn clear_proxy_logs(
+        &self,
+        Parameters(a): Parameters<InstanceArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| async {
+            self.state
+                .instance_service
+                .clear_proxy_logs(&a.instance_id)
+                .await
+                .map(|_| serde_json::json!({ "ok": true }))
+        })
+        .await
     }
 
     // ── 登录态 ──────────────────────────────────────────────────────────
@@ -1310,7 +1490,8 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageSnapArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             let params = crate::application::page_service::SnapParams {
                 compact: a.compact.unwrap_or(false),
                 interactive: a.interactive.unwrap_or(false),
@@ -1321,6 +1502,7 @@ impl ChromeHostMcp {
             self.state
                 .page
                 .snap(&a.instance_id, a.tab.as_deref().unwrap_or(""), params)
+            .await
         })
         .await
     }
@@ -1332,7 +1514,8 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageClickArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.click(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1340,6 +1523,7 @@ impl ChromeHostMcp {
                 a.double.unwrap_or(false),
                 a.right.unwrap_or(false),
             )
+            .await
         })
         .await
     }
@@ -1351,13 +1535,15 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageFillArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.fill(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 &a.target,
                 &a.value,
             )
+            .await
         })
         .await
     }
@@ -1369,13 +1555,15 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PagePressArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.press(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 &a.key,
                 a.target.as_deref(),
             )
+            .await
         })
         .await
     }
@@ -1387,10 +1575,12 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageHoverArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .page
                 .hover(&a.instance_id, a.tab.as_deref().unwrap_or(""), &a.target)
+            .await
         })
         .await
     }
@@ -1402,7 +1592,8 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageScrollArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.scroll(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1410,6 +1601,7 @@ impl ChromeHostMcp {
                 a.dx,
                 a.dy,
             )
+            .await
         })
         .await
     }
@@ -1421,13 +1613,15 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageDragArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.drag(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 &a.from,
                 &a.to,
             )
+            .await
         })
         .await
     }
@@ -1439,13 +1633,15 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageSelectArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.select(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 &a.target,
                 &a.value,
             )
+            .await
         })
         .await
     }
@@ -1457,13 +1653,15 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageCheckArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.check(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 &a.target,
                 a.uncheck.unwrap_or(false),
             )
+            .await
         })
         .await
     }
@@ -1475,10 +1673,12 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageTapArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .page
                 .tap(&a.instance_id, a.tab.as_deref().unwrap_or(""), &a.target)
+            .await
         })
         .await
     }
@@ -1490,7 +1690,8 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageWaitArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.wait(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1498,6 +1699,7 @@ impl ChromeHostMcp {
                 a.state.as_deref(),
                 a.timeout.as_deref(),
             )
+            .await
         })
         .await
     }
@@ -1509,10 +1711,12 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageDialogsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .page
                 .dialogs(&a.instance_id, a.tab.as_deref().unwrap_or(""), a.since)
+            .await
         })
         .await
     }
@@ -1524,12 +1728,14 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageEvalArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.eval(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 &a.expression,
             )
+            .await
         })
         .await
     }
@@ -1541,7 +1747,8 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageRawArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.raw(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1549,6 +1756,7 @@ impl ChromeHostMcp {
                 a.params.clone().unwrap_or(serde_json::json!({})),
                 a.browser.unwrap_or(false),
             )
+            .await
         })
         .await
     }
@@ -1560,12 +1768,14 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageHtmlArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.html(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 a.selector.as_deref(),
             )
+            .await
         })
         .await
     }
@@ -1577,10 +1787,12 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageClickxyArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .page
                 .clickxy(&a.instance_id, a.tab.as_deref().unwrap_or(""), a.x, a.y)
+            .await
         })
         .await
     }
@@ -1592,7 +1804,8 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageLoadallArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.loadall(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1600,6 +1813,7 @@ impl ChromeHostMcp {
                 a.interval.as_deref(),
                 a.max_clicks,
             )
+            .await
         })
         .await
     }
@@ -1611,10 +1825,12 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageTypeArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .page
                 .r#type(&a.instance_id, a.tab.as_deref().unwrap_or(""), &a.text)
+            .await
         })
         .await
     }
@@ -1626,10 +1842,12 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageNavigateArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .page
                 .navigate(&a.instance_id, a.tab.as_deref().unwrap_or(""), &a.url)
+            .await
         })
         .await
     }
@@ -1641,13 +1859,15 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageScreenshotArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.screenshot(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 a.target.as_deref(),
                 a.full.unwrap_or(false),
             )
+            .await
         })
         .await
     }
@@ -1659,10 +1879,12 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageNavHistoryArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .page
                 .back(&a.instance_id, a.tab.as_deref().unwrap_or(""))
+            .await
         })
         .await
     }
@@ -1674,10 +1896,12 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageNavHistoryArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .page
                 .forward(&a.instance_id, a.tab.as_deref().unwrap_or(""))
+            .await
         })
         .await
     }
@@ -1689,12 +1913,14 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageReloadArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.reload(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 a.ignore_cache.unwrap_or(false),
             )
+            .await
         })
         .await
     }
@@ -1706,7 +1932,8 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PagePdfArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.pdf(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1715,6 +1942,7 @@ impl ChromeHostMcp {
                 a.paper_width,
                 a.paper_height,
             )
+            .await
         })
         .await
     }
@@ -1733,13 +1961,15 @@ impl ChromeHostMcp {
             urls: false,
             selector: a.selector,
         };
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.diff(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 params,
                 a.baseline,
             )
+            .await
         })
         .await
     }
@@ -1751,13 +1981,15 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageDiffShotArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.diff_shot(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 a.full.unwrap_or(false),
                 &a.baseline,
             )
+            .await
         })
         .await
     }
@@ -1769,12 +2001,14 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageProfilerStartArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.profiler_start(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 a.categories,
             )
+            .await
         })
         .await
     }
@@ -1786,7 +2020,11 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageProfilerStopArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| self.state.page.profiler_stop(&a.instance_id, a.out)).await
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            self.state.page.profiler_stop(&a.instance_id, a.out).await
+        })
+        .await
     }
 
     #[tool(
@@ -1796,7 +2034,8 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageRecordStartArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.record_start(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1804,6 +2043,7 @@ impl ChromeHostMcp {
                 a.fps,
                 a.cursor.unwrap_or(false),
             )
+            .await
         })
         .await
     }
@@ -1815,10 +2055,12 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageRecordStopArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .page
                 .record_stop(&a.instance_id, a.status.unwrap_or(false))
+            .await
         })
         .await
     }
@@ -1841,10 +2083,12 @@ impl ChromeHostMcp {
             touch: a.touch,
             off: a.off.unwrap_or(false),
         };
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .page
                 .emulate(&a.instance_id, a.tab.as_deref().unwrap_or(""), req)
+            .await
         })
         .await
     }
@@ -1856,12 +2100,14 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageExtractArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.extract(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 a.target.as_deref(),
             )
+            .await
         })
         .await
     }
@@ -1873,12 +2119,14 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageDownloadWaitArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.download_wait(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 a.timeout_ms,
             )
+            .await
         })
         .await
     }
@@ -1890,10 +2138,12 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageDownloadsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state
                 .page
                 .downloads_list(&a.instance_id, a.tab.as_deref().unwrap_or(""))
+            .await
         })
         .await
     }
@@ -1905,13 +2155,15 @@ impl ChromeHostMcp {
         &self,
         Parameters(a): Parameters<PageUploadArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        run(|| {
+        run(|| async {
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
             self.state.page.upload(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
                 &a.target,
                 &a.file_path,
             )
+            .await
         })
         .await
     }
@@ -1943,7 +2195,7 @@ mod tests {
     #[test]
     fn tool_router_includes_instance_extensions_and_args_default() {
         let tools = ChromeHostMcp::tool_router().list_all();
-        assert_eq!(tools.len(), 72, "MCP 工具总数须与 MCP.md / skill 计数一致");
+        assert_eq!(tools.len(), 74, "MCP 工具总数须与 MCP.md / skill 计数一致");
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert!(names.contains(&"get_instance_extensions"), "{names:?}");
         assert!(names.contains(&"set_instance_extensions"), "{names:?}");
@@ -1964,6 +2216,76 @@ mod tests {
         assert_eq!(
             subset.extension_ids,
             Some(vec!["ext_a".to_string(), "ext_b".to_string()])
+        );
+    }
+
+    #[test]
+    fn auto_start_arg_accepts_snake_and_camel_and_defaults_off() {
+        let a: PageSnapArgs =
+            serde_json::from_value(serde_json::json!({"instanceId": "ins_1", "auto_start": true}))
+                .unwrap();
+        assert_eq!(a.auto_start, Some(true), "JSON 字段 auto_start 必须生效");
+
+        let a: PageSnapArgs =
+            serde_json::from_value(serde_json::json!({"instanceId": "ins_1", "autoStart": true}))
+                .unwrap();
+        assert_eq!(a.auto_start, Some(true), "兼容 camelCase 别名");
+
+        let a: OpenTabArgs =
+            serde_json::from_value(serde_json::json!({"instanceId": "ins_1", "url": "https://example.com"}))
+                .unwrap();
+        assert_eq!(a.auto_start, None, "未传 auto_start 默认关闭");
+
+        let a: NavigateArgs = serde_json::from_value(serde_json::json!({
+            "instanceId": "ins_1", "tabId": "tab_1", "url": "https://example.com", "auto_start": false
+        }))
+        .unwrap();
+        assert_eq!(a.auto_start, Some(false));
+
+        assert!(
+            serde_json::from_value::<ListTabsArgs>(
+                serde_json::json!({"instanceId": "ins_1", "auto_start": 1})
+            )
+            .is_err(),
+            "非 bool 值必须被拒绝而不是静默 false"
+        );
+    }
+
+    /// 接线守卫：35 个 page 工具 + list_tabs/open_tab/navigate 都必须在执行原操作前
+    /// 调用 ensure_running_if；工具总数为 74（代理观测与实例扩展工具不涉及 autoStart）。
+    #[test]
+    fn auto_start_is_wired_into_all_page_and_tab_tools() {
+        let src = include_str!("mcp.rs");
+        assert_eq!(
+            src.matches("\n    #[tool(").count(),
+            74,
+            "MCP 工具总数：72 个既有工具 + 代理归因观测 get_proxy_stats/clear_proxy_logs + 实例扩展 get_instance_extensions/set_instance_extensions"
+        );
+        let tools = [
+            "page_snap", "page_click", "page_fill", "page_press", "page_hover", "page_scroll",
+            "page_drag", "page_select", "page_check", "page_tap", "page_wait", "page_dialogs",
+            "page_eval", "page_raw", "page_html", "page_clickxy", "page_loadall", "page_type",
+            "page_navigate", "page_back", "page_forward", "page_reload", "page_screenshot",
+            "page_pdf", "page_diff", "page_diff_shot", "page_profiler_start",
+            "page_profiler_stop", "page_record_start", "page_record_stop", "page_emulate",
+            "page_extract", "page_download_wait", "page_downloads", "page_upload",
+            "list_tabs", "open_tab", "navigate",
+        ];
+        for tool in tools {
+            let sig = format!("async fn {tool}(");
+            let start = src.find(&sig).unwrap_or_else(|| panic!("{tool} 存在"));
+            let rest = &src[start..];
+            let end = rest.find("\n    #[tool").unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(
+                body.contains("ensure_running_if(&self.state, &a.instance_id")
+                    && body.contains("a.auto_start.unwrap_or(false)"),
+                "{tool} 必须在执行原操作前调用 ensure_running_if"
+            );
+        }
+        assert!(
+            AUTO_START_ARG_DESC.contains("默认 false") && AUTO_START_ARG_DESC.contains("自动拉起"),
+            "参数描述需写明默认关闭与自动拉起语义"
         );
     }
 }

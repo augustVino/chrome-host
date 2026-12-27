@@ -323,6 +323,33 @@ pub async fn har(
     Ok(Json(view))
 }
 
+#[derive(Deserialize)]
+pub struct ProxyStatsQuery {
+    /// 日志尾部条数（缺省 200，clamp 1..1000）
+    pub limit: Option<usize>,
+}
+
+/// GET /api/v1/instances/{id}/proxy/stats：代理归因观测（hosts 命中统计 + 请求日志尾部
+/// + 证据边界 meta）。实例不存在 → 404 INSTANCE_NOT_FOUND；实例存在但代理未运行 →
+/// running=false + 空统计（不报错）
+pub async fn proxy_stats(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    AppQuery(q): AppQuery<ProxyStatsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let view = state.instance_service.proxy_stats(&id, q.limit).await?;
+    Ok(Json(json!(view)))
+}
+
+/// POST /api/v1/instances/{id}/proxy/logs/clear：清空实例代理日志（内存环 + 落盘文件）
+pub async fn clear_proxy_logs(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    state.instance_service.clear_proxy_logs(&id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 /// GET /api/v1/instances/{id}/tabs
 pub async fn tabs(
     State(state): State<ApiState>,

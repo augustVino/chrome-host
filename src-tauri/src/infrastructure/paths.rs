@@ -25,6 +25,26 @@ impl AppPaths {
         self.log_dir().join("chrome-host.log")
     }
 
+    /// 代理归因日志目录：`<root>/logs/proxy`
+    pub fn proxy_log_dir(&self) -> std::path::PathBuf {
+        self.log_dir().join("proxy")
+    }
+
+    /// 单实例代理日志：`<root>/logs/proxy/<ins_id>.jsonl`（一行一条 JSON）
+    pub fn proxy_log_file(&self, ins_id: &str) -> std::path::PathBuf {
+        self.proxy_log_dir().join(format!("{ins_id}.jsonl"))
+    }
+
+    /// 删除实例的代理日志文件（best-effort，NotFound 容忍）
+    pub fn remove_proxy_log(&self, ins_id: &str) {
+        let path = self.proxy_log_file(ins_id);
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("清理实例代理日志失败（继续）: {} - {e}", path.display());
+            }
+        }
+    }
+
     pub fn environments_root(&self) -> std::path::PathBuf {
         self.root.join("environments")
     }
@@ -192,6 +212,21 @@ mod tests {
 
         let none = std::env::temp_dir().join(format!("cem-paths-{}", uuid::Uuid::new_v4()));
         assert_eq!(AppPaths::new(none).prune_orphan_generated_extensions(&[]), 0, "根目录不存在 → 0");
+    }
+
+    /// 代理日志路径：`<root>/logs/proxy/<ins_id>.jsonl`；删除幂等（NotFound 容忍）
+    #[test]
+    fn proxy_log_path_and_remove() {
+        let paths = temp_paths("proxy-log");
+        let file = paths.proxy_log_file("ins_a");
+        assert_eq!(file, paths.root.join("logs").join("proxy").join("ins_a.jsonl"));
+        assert_eq!(paths.proxy_log_dir(), paths.root.join("logs").join("proxy"));
+        std::fs::create_dir_all(paths.proxy_log_dir()).unwrap();
+        std::fs::write(&file, "{\"kind\":\"hosts\"}\n").unwrap();
+        paths.remove_proxy_log("ins_a");
+        assert!(!file.exists());
+        paths.remove_proxy_log("ins_a"); // 幂等
+        paths.remove_proxy_log("never_existed");
     }
 
     fn temp_paths(tag: &str) -> AppPaths {

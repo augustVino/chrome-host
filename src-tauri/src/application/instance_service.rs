@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,7 +26,8 @@ use crate::infrastructure::paths::AppPaths;
 use crate::infrastructure::platform;
 use crate::infrastructure::process::port_allocator;
 use crate::infrastructure::process::{LaunchSpec, ProcessManager};
-use crate::infrastructure::proxy::ProxyManager;
+use crate::domain::proxy_log::ProxyLogEntry;
+use crate::infrastructure::proxy::{HostHitView, ProxyLogMeta, ProxyManager};
 use crate::infrastructure::session_vault;
 
 use super::activity::Activity;
@@ -38,6 +41,9 @@ use super::session_service::SessionService;
 use super::settings_service::{HostsStartupPolicy, SettingsService};
 
 const CDP_READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// 代理日志查询默认尾部条数 / 上限（与 console/network 的 limit 口径一致）
+const PROXY_LOG_DEFAULT_LIMIT: usize = 200;
+const PROXY_LOG_MAX_LIMIT: usize = 1000;
 
 /// 优雅关闭：CDP `Browser.close` 的等待上限（通常几百 ms 内断连），超时即降级 TERM/KILL
 const CDP_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -166,6 +172,19 @@ struct RuntimeExtensionSync {
     load_failed: Vec<(String, PathBuf, String)>,
     /// 加载连接级失败（CDP 不可达/超时）
     load_connection_error: Option<String>,
+}
+
+/// 代理归因观测视图（GET /api/v1/instances/{id}/proxy/stats 的对外契约）：
+/// 实例上下文 + 代理运行态 + hosts 命中统计 + 日志尾部 + 证据边界 meta
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStatsResponse {
+    pub instance_id: String,
+    pub running: bool,
+    pub proxy_port: Option<u16>,
+    pub hosts_hits: Vec<HostHitView>,
+    pub logs: Vec<ProxyLogEntry>,
+    pub meta: ProxyLogMeta,
 }
 
 pub struct InstanceService {
@@ -493,6 +512,19 @@ impl InstanceService {
         Ok(running)
     }
 
+    /// 确保实例处于运行中：已运行直接返回；启动中等待 CDP 就绪；停止/失败态自动拉起。
+    /// 并发调用依赖 start 的 CAS（mark_starting）：只有一个请求真正 spawn，竞争失败方
+    /// 收到 409 INSTANCE_ALREADY_RUNNING 后回退重查并等待同一个启动流程完成。
+    pub async fn ensure_running(&self, id: &str) -> Result<Instance, AppError> {
+        ensure_running_with(
+            self,
+            id,
+            ENSURE_RUNNING_POLL_INTERVAL,
+            ENSURE_RUNNING_TIMEOUT,
+        )
+        .await
+    }
+
     /// 公共启动流程：内核定位 → hosts 解析注入 → spawn → 等 CDP。
     /// 调用方保证实例记录已存在（starting 状态），失败路径由本方法统一置 error
     /// 并把原因落到日志与 Activity（`instance-error`，error 级，`CODE: message`）。
@@ -692,8 +724,22 @@ impl InstanceService {
                 );
             }
         }
-        if !resolved_exts.is_empty() {
-            // loadUnpacked 的前置开关（无此开关 Chrome 拒绝 Extensions.loadUnpacked）
+        // 上一轮装入 Chrome 的扩展映射：既用于步骤 5b 的差集卸载，也决定是否必须
+        // 提前开启扩展调试开关——即使本轮 resolved_exts 为空（例如实例选择设为 [] /
+        // 全部禁用），只要上一轮有已装映射就需要在本轮通过 CDP Extensions.uninstall
+        // 卸载，新进程同样需要该开关（Chrome 会拒绝未开启时的 Extensions 命令）。
+        let previous_installed = match self.instances.installed_chrome_ids(&ins.id) {
+            Ok(map) => map,
+            Err(e) => {
+                tracing::warn!(
+                    "[extensions] 实例 {} 读取上一轮扩展映射失败（按空映射处理）: {e}",
+                    ins.id
+                );
+                BTreeMap::new()
+            }
+        };
+        if needs_extension_debugging_flag(&resolved_exts, &previous_installed) {
+            // loadUnpacked / uninstall 的前置开关（无此开关 Chrome 拒绝 Extensions 命令）
             extra_args.push("--enable-unsafe-extension-debugging".to_string());
         }
 
@@ -814,16 +860,6 @@ impl InstanceService {
         // 先按上一轮 installed_chrome_ids 差集卸载本轮不再生效的扩展，再加载本轮
         // 生效扩展并写回新映射。单条/连接级失败只告警 + Activity，不阻断启动
         // （个别扩展坏不应让实例起不来）；写回映射失败也仅 warn（记录用途）。
-        let previous_installed = match self.instances.installed_chrome_ids(&ins.id) {
-            Ok(map) => map,
-            Err(e) => {
-                tracing::warn!(
-                    "[extensions] 实例 {} 读取上一轮扩展映射失败（按空映射处理）: {e}",
-                    ins.id
-                );
-                BTreeMap::new()
-            }
-        };
         let sync = reconcile_runtime_extensions(cdp_port, &previous_installed, &resolved_exts).await;
         if let Some(reason) = &sync.uninstall_unsupported {
             tracing::warn!(
@@ -1341,6 +1377,36 @@ impl InstanceService {
         Ok(new)
     }
 
+    /// 代理归因观测：先对账（读端点统一纪律），实例不存在 → 404；
+    /// 实例存在但代理未运行/无代理 → running=false + 从落盘 JSONL 回读尾部日志
+    /// （文件不存在为空），hostsHits 为空（内存态），不报错。
+    pub async fn proxy_stats(
+        &self,
+        id: &str,
+        limit: Option<usize>,
+    ) -> Result<ProxyStatsResponse, AppError> {
+        let ins = self.reconciler.reconciled(id).await?;
+        let limit = limit
+            .unwrap_or(PROXY_LOG_DEFAULT_LIMIT)
+            .clamp(1, PROXY_LOG_MAX_LIMIT);
+        let view = self.proxies.instance_stats(&ins.id, limit);
+        Ok(ProxyStatsResponse {
+            instance_id: ins.id.clone(),
+            running: view.running,
+            // 未运行时 manager 不知端口，回退实例表登记的代理端口（历史分配值）
+            proxy_port: view.proxy_port.or(ins.proxy_port),
+            hosts_hits: view.hosts_hits,
+            logs: view.logs,
+            meta: view.meta,
+        })
+    }
+
+    /// 清空实例代理日志（内存环 + 落盘文件）；实例不存在 → 404
+    pub async fn clear_proxy_logs(&self, id: &str) -> Result<(), AppError> {
+        let ins = self.reconciler.reconciled(id).await?;
+        self.proxies.clear_logs(&ins.id).await
+    }
+
     /// 删除：运行中 → 409 必须先 stop；清理 profile 目录 + 记录。
     pub async fn delete(&self, id: &str) -> Result<(), AppError> {
         let ins = self.reconciler.reconciled(id).await?;
@@ -1353,6 +1419,8 @@ impl InstanceService {
         self.keep_alive.cancel(id);
         // 代理随实例删除（停实例时已 shutdown；此处兼底 error/stopped 残留）
         self.proxies.shutdown(id).await;
+        // 代理日志文件与实例同生命周期：shutdown 已刷盘，这里删文件
+        self.paths.remove_proxy_log(id);
         // 删 profile 之前等在途登录态保存完成（P1 竞态修复，方案 D）：promote 正从本目录
         // 同步复制到母本，抢先 remove_dir_all 会让 copier 中途 NotFound → 固化早退 → profile 置 error
         self.sessions.wait_idle().await;
@@ -1765,6 +1833,16 @@ impl InstanceService {
 /// - `Strict`（默认）→ None（保留原错误，失败即失败）；
 /// - `FallbackCache` → 仅当实例 DB 的 host_rules 快照非空且可解析时返回 Some(快照规则)；
 ///   无快照/空快照/损坏快照 → None（仍按原错误失败，不静默起"缺环境"实例）。
+/// 是否为本轮启动追加 `--enable-unsafe-extension-debugging`：本轮有扩展要加载，
+/// 或上一轮已装映射非空（本轮要通过 CDP `Extensions.uninstall` 卸载不再生效的扩展，
+/// 包括实例选择置空/全部禁用导致本轮 resolved 为空的场景）。
+fn needs_extension_debugging_flag(
+    resolved: &[RuntimeExtension],
+    previous_installed: &BTreeMap<String, String>,
+) -> bool {
+    !resolved.is_empty() || !previous_installed.is_empty()
+}
+
 /// 一轮扩展同步（差集卸载 → 加载本轮 → 产出新映射）。独立成函数便于 mock CDP 单测。
 /// 映射策略（写清并测试）：
 /// - 本轮生效集合 = `resolved` 的 registry id（过滤/物化失败的不在列，其上一轮映射按已移除处理）；
@@ -1898,6 +1976,121 @@ async fn open_start_page(port: u16, start_url: &str) -> Result<(), AppError> {
         let _ = cdp::client::close_target(port, &id).await;
     }
     Ok(())
+}
+
+/// 自动拉起等待 CDP 就绪的轮询间隔与总上限
+const ENSURE_RUNNING_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const ENSURE_RUNNING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// ensure_running 的最小依赖面（对账 + 启动）：真实实现走 InstanceService，
+/// 单测用脚本化的 Fake 覆盖 Running/Starting/Stopped/并发 409 等状态分支。
+trait EnsureOps {
+    fn reconcile<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>>;
+    fn start<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>>;
+}
+
+impl EnsureOps for InstanceService {
+    fn reconcile<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>> {
+        Box::pin(async move { self.reconciler.reconciled(id).await })
+    }
+
+    fn start<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>> {
+        Box::pin(async move { InstanceService::start(self, id).await })
+    }
+}
+
+fn auto_start_failed(id: &str, status: InstanceStatus) -> AppError {
+    AppError::business(
+        500,
+        "INSTANCE_START_FAILED",
+        format!(
+            "实例 {id} 自动拉起失败：等待 CDP 就绪期间状态变为 {}",
+            status.as_str()
+        ),
+    )
+}
+
+fn auto_start_timeout(id: &str, timeout: Duration) -> AppError {
+    AppError::business(
+        500,
+        "INSTANCE_START_FAILED",
+        format!(
+            "实例 {id} 自动拉起等待 CDP 就绪超时（{}s）",
+            timeout.as_secs()
+        ),
+    )
+}
+
+async fn wait_until_running<O: EnsureOps + ?Sized>(
+    ops: &O,
+    id: &str,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<Instance, AppError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let ins = ops.reconcile(id).await?;
+        match ins.status {
+            InstanceStatus::Running => return Ok(ins),
+            InstanceStatus::Starting => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(auto_start_timeout(id, timeout));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                tokio::time::sleep(poll_interval.min(remaining)).await;
+            }
+            other => return Err(auto_start_failed(id, other)),
+        }
+    }
+}
+
+async fn ensure_running_with<O: EnsureOps + ?Sized>(
+    ops: &O,
+    id: &str,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<Instance, AppError> {
+    let ins = ops.reconcile(id).await?;
+    match ins.status {
+        InstanceStatus::Running => Ok(ins),
+        InstanceStatus::Starting => wait_until_running(ops, id, poll_interval, timeout).await,
+        InstanceStatus::Stopped
+        | InstanceStatus::Created
+        | InstanceStatus::Error
+        | InstanceStatus::Crashed => match ops.start(id).await {
+            Ok(ins) => Ok(ins),
+            Err(e) if e.code() == "INSTANCE_ALREADY_RUNNING" => {
+                // 并发请求已拿到启动权：重新对账，Running 直接返回，Starting 等同一个
+                // 启动流程完成；其他状态按自动拉起失败上抛，不把竞争当失败
+                let fresh = ops.reconcile(id).await?;
+                match fresh.status {
+                    InstanceStatus::Running => Ok(fresh),
+                    InstanceStatus::Starting => {
+                        wait_until_running(ops, id, poll_interval, timeout).await
+                    }
+                    other => Err(auto_start_failed(id, other)),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        InstanceStatus::Stopping => Err(AppError::conflict(
+            "INSTANCE_NOT_RUNNING",
+            format!("实例 {id} 正在停止，无法自动拉起"),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -2287,6 +2480,42 @@ mod tests {
         assert!(
             body.contains("if let Some(start_url) = &start_url"),
             "仅新 profile（start_url=Some）才 open_start_page"
+        );
+    }
+
+    /// 启动参数守卫：只要本轮有扩展要加载，或上一轮有已装映射需要差集卸载
+    /// （含 resolved 为空的选择置空/全禁用场景），都必须追加扩展调试开关；
+    /// 且 launch_and_wait 中必须在组装 extra_args 前读取上一轮映射。
+    #[test]
+    fn extension_debugging_flag_covers_uninstall_only_launch() {
+        let none_resolved: Vec<RuntimeExtension> = vec![];
+        let empty_prev = BTreeMap::new();
+        assert!(!needs_extension_debugging_flag(&none_resolved, &empty_prev));
+
+        let resolved = vec![rt_ext("ext_a", "ok")];
+        assert!(needs_extension_debugging_flag(&resolved, &empty_prev));
+
+        let prev = BTreeMap::from([("ext_old".to_string(), "chrome-old".to_string())]);
+        assert!(
+            needs_extension_debugging_flag(&none_resolved, &prev),
+            "选择置空/全部禁用：resolved 为空但上一轮有映射，需开关支持 Extensions.uninstall"
+        );
+        assert!(needs_extension_debugging_flag(&resolved, &prev));
+
+        let src = include_str!("instance_service.rs");
+        let s = src.find("async fn launch_and_wait(").unwrap();
+        let e = src[s..].find("pub async fn get(").unwrap() + s;
+        let body = &src[s..e];
+        let read_prev = body
+            .find("installed_chrome_ids(&ins.id)")
+            .expect("launch 内读取上一轮映射");
+        let push_flag = body
+            .find("--enable-unsafe-extension-debugging")
+            .expect("追加扩展调试开关");
+        assert!(read_prev < push_flag, "必须先读上一轮映射再组装 extra_args 开关");
+        assert!(
+            body.contains("needs_extension_debugging_flag(&resolved_exts, &previous_installed)"),
+            "开关条件必须覆盖 resolved 为空但上一轮有映射的场景"
         );
     }
 
@@ -2709,5 +2938,210 @@ mod tests {
         assert!(sync.uninstall_connection_error.is_some());
         assert!(sync.load_connection_error.is_some());
         assert!(sync.installed.is_empty());
+    }
+
+    /// ensure_running 的可编程假实现：按脚本依次返回对账/启动结果，
+    /// sticky 用于「一直保持 starting 直到超时」场景。
+    struct FakeEnsureOps {
+        reconciles: std::sync::Mutex<std::collections::VecDeque<Result<Instance, AppError>>>,
+        starts: std::sync::Mutex<std::collections::VecDeque<Result<Instance, AppError>>>,
+        sticky: Option<Instance>,
+        reconcile_calls: std::sync::atomic::AtomicUsize,
+        start_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeEnsureOps {
+        fn new(
+            reconciles: Vec<Result<Instance, AppError>>,
+            starts: Vec<Result<Instance, AppError>>,
+        ) -> Self {
+            Self {
+                reconciles: std::sync::Mutex::new(reconciles.into()),
+                starts: std::sync::Mutex::new(starts.into()),
+                sticky: None,
+                reconcile_calls: std::sync::atomic::AtomicUsize::new(0),
+                start_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn with_sticky(mut self, ins: Instance) -> Self {
+            self.sticky = Some(ins);
+            self
+        }
+
+        fn reconcile_calls(&self) -> usize {
+            self.reconcile_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn start_calls(&self) -> usize {
+            self.start_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl EnsureOps for FakeEnsureOps {
+        fn reconcile<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.reconcile_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(r) = self.reconciles.lock().unwrap().pop_front() {
+                    return r;
+                }
+                match &self.sticky {
+                    Some(ins) => Ok(ins.clone()),
+                    None => panic!("reconcile 调用次数超出脚本"),
+                }
+            })
+        }
+
+        fn start<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.start_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.starts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| panic!("start 调用次数超出脚本"))
+            })
+        }
+    }
+
+    fn ensure_test_ins(status: InstanceStatus) -> Instance {
+        let mut ins = sample_ins("ins_test", "env_test", 1);
+        ins.status = status;
+        ins
+    }
+
+    #[tokio::test]
+    async fn ensure_running_returns_running_without_starting() {
+        let ops = FakeEnsureOps::new(
+            vec![Ok(ensure_test_ins(InstanceStatus::Running))],
+            vec![],
+        );
+        let ins = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(ins.status, InstanceStatus::Running);
+        assert_eq!(ops.start_calls(), 0, "已运行不得重复 start");
+        assert_eq!(ops.reconcile_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn ensure_running_starts_stopped_and_propagates_start_errors() {
+        let ops = FakeEnsureOps::new(
+            vec![Ok(ensure_test_ins(InstanceStatus::Stopped))],
+            vec![Ok(ensure_test_ins(InstanceStatus::Running))],
+        );
+        let ins = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(ins.status, InstanceStatus::Running);
+        assert_eq!(ops.start_calls(), 1, "停止态必须拉起");
+
+        let ops = FakeEnsureOps::new(
+            vec![Ok(ensure_test_ins(InstanceStatus::Error))],
+            vec![Err(AppError::business(500, "HOSTS_FETCH_FAILED", "源不可达"))],
+        );
+        let err = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "HOSTS_FETCH_FAILED", "start 的既有错误原样上抛");
+    }
+
+    #[tokio::test]
+    async fn ensure_running_waits_for_starting_to_become_running() {
+        let ops = FakeEnsureOps::new(
+            vec![
+                Ok(ensure_test_ins(InstanceStatus::Starting)),
+                Ok(ensure_test_ins(InstanceStatus::Starting)),
+                Ok(ensure_test_ins(InstanceStatus::Running)),
+            ],
+            vec![],
+        );
+        let ins = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(ins.status, InstanceStatus::Running);
+        assert_eq!(ops.reconcile_calls(), 3, "启动中应轮询直到 running");
+        assert_eq!(ops.start_calls(), 0, "等待方不得重复 spawn");
+    }
+
+    #[tokio::test]
+    async fn ensure_running_starting_to_error_or_stopped_fails_explicitly() {
+        for bad in [InstanceStatus::Error, InstanceStatus::Crashed, InstanceStatus::Stopped] {
+            let ops = FakeEnsureOps::new(
+                vec![
+                    Ok(ensure_test_ins(InstanceStatus::Starting)),
+                    Ok(ensure_test_ins(bad)),
+                ],
+                vec![],
+            );
+            let err = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(200))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "INSTANCE_START_FAILED");
+            assert_eq!(err.status(), 500);
+            assert!(
+                err.to_string().contains(bad.as_str()),
+                "错误消息需说明自动拉起失败状态: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_running_times_out_waiting_for_cdp() {
+        let ops = FakeEnsureOps::new(vec![], vec![])
+            .with_sticky(ensure_test_ins(InstanceStatus::Starting));
+        let start = Instant::now();
+        let err = ensure_running_with(&ops, "ins_test", Duration::from_millis(2), Duration::from_millis(15))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "INSTANCE_START_FAILED");
+        assert!(err.to_string().contains("超时"), "超时消息需明示: {err}");
+        assert!(start.elapsed() < Duration::from_millis(500), "超时必须按上限退出");
+        assert_eq!(ops.start_calls(), 0, "等待路径不得重复 spawn");
+    }
+
+    #[tokio::test]
+    async fn ensure_running_concurrent_start_conflict_reconciles_and_waits() {
+        let ops = FakeEnsureOps::new(
+            vec![
+                Ok(ensure_test_ins(InstanceStatus::Stopped)),
+                Ok(ensure_test_ins(InstanceStatus::Starting)),
+                Ok(ensure_test_ins(InstanceStatus::Running)),
+            ],
+            vec![Err(AppError::conflict(
+                "INSTANCE_ALREADY_RUNNING",
+                "实例 ins_test 启动流程进行中，稍后重试",
+            ))],
+        );
+        let ins = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(ins.status, InstanceStatus::Running);
+        assert_eq!(ops.start_calls(), 1, "并发竞争只尝试一次 start");
+        assert_eq!(ops.reconcile_calls(), 3, "409 后回退重查并等待对方启动完成");
+    }
+
+    #[tokio::test]
+    async fn ensure_running_not_found_propagates_404() {
+        let ops = FakeEnsureOps::new(
+            vec![Err(AppError::not_found(
+                "INSTANCE_NOT_FOUND",
+                "实例 ins_missing 不存在",
+            ))],
+            vec![],
+        );
+        let err = ensure_running_with(&ops, "ins_missing", Duration::from_millis(1), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 404);
+        assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
     }
 }
