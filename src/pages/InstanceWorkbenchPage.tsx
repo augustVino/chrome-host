@@ -984,7 +984,7 @@ function NetworkTab({
                                   </span>
                                 </button>
                                 {agg.count > 1 && open && (
-                                  <ul className="bg-surface-card/50 px-3 pb-2 font-mono text-[10.5px] text-ink-3">
+                                  <ul className="bg-surface-card px-3 pb-2 font-mono text-[10.5px] text-ink-3">
                                     {agg.entries.map((e, i) => (
                                       <li
                                         key={`${e.ts}-${i}`}

@@ -12,7 +12,7 @@ export const SESSION_POLICY_LABEL: Record<SessionCapture, string> = {
   always: '每次退出',
 };
 
-export const SESSION_POLICY_EXPLAIN: Record<SessionCapture, string> = {
+const SESSION_POLICY_EXPLAIN: Record<SessionCapture, string> = {
   off: '不保存登录态：每个新实例都需要重新登录',
   'first-login': '环境尚无登录态时，首个退出的实例自动保存；此后不再自动更新',
   always: '每个实例退出时都保存（后关闭的实例覆盖前一个）',
