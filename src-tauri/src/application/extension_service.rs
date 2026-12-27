@@ -55,9 +55,10 @@ pub struct ExtensionService {
 
 /// 纯函数：实例生效扩展过滤（便于单测）。
 /// 规则：
-/// - System 扩展恒生效（锁定语义不变，不受实例选择/全局 enabled 影响）；
-/// - User 扩展需 enabled，且 selection=None（未配置）时全量生效，
-///   Some(list) 时仅列入的生效；未知/重复 id 自然忽略（按注册表顺序输出，不产生重复）。
+/// - System 扩展恒生效（锁定语义不变，不受实例选择/库级 enabled 影响）；
+/// - User 扩展：selection=None（未配置）时仅 enabled=true 的生效；
+///   Some(list) 时仅列入的生效（不受库级 enabled 约束）；
+///   未知/重复 id 自然忽略（按注册表顺序输出，不产生重复）。
 pub fn select_runtime_extensions<'a>(
     extensions: &'a [Extension],
     selection: Option<&[String]>,
@@ -68,12 +69,10 @@ pub fn select_runtime_extensions<'a>(
         .iter()
         .filter(|ext| match ext.extension_type {
             ExtensionType::System => true,
-            ExtensionType::User => {
-                ext.enabled
-                    && selected
-                        .as_ref()
-                        .map_or(true, |set| set.contains(ext.id.as_str()))
-            }
+            ExtensionType::User => match &selected {
+                Some(set) => set.contains(ext.id.as_str()),
+                None => ext.enabled,
+            },
         })
         .collect()
 }
@@ -298,7 +297,8 @@ impl ExtensionService {
         Ok(self.with_fresh_status(self.repo.get(id)?))
     }
 
-    /// 启用/禁用。System 扩展锁定：不可启停。
+    /// 设置用户扩展库级默认启用/禁用（仅作用于未按实例配置的实例与新建实例，
+    /// 实例显式选择列入即生效）。System 扩展锁定：不可启停。
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<Extension, AppError> {
         let ext = self.repo.get(id)?;
         if ext.extension_type == ExtensionType::System {
@@ -355,8 +355,8 @@ impl ExtensionService {
     }
 
     /// 实例启动时解析加载列表。
-    /// `selection`：实例级扩展选择（None = 未配置沿用全部 enabled 用户扩展；
-    /// Some(list) = 仅列入且 enabled 的用户扩展；system 扩展恒加载锁定语义不变）。
+    /// `selection`：实例级扩展选择（None = 未配置沿用库默认启用 enabled 用户扩展；
+    /// Some(list) = 仅列入的用户扩展，不受库级 enabled 约束；system 扩展恒加载锁定语义不变）。
     /// `chrome_index`：实例在环境内的序号（1 起，与 UI 命名一致，由持有 instances 仓储的
     /// 调用方计算——服务间不互相依赖仓储）；`configs`：extension_id → 生效配置 JSON
     /// （调用方查 extension_configs 表装配，读失败按空 map 不阻断启动）。
@@ -1045,7 +1045,7 @@ mod tests {
     }
 
     /// 纯函数过滤矩阵：System 恒生效（不受选择与 enabled 影响）；User 按
-    /// NULL（未配置=全部 enabled）/ [] / 子集 / 未知 id / disabled 过滤。
+    /// NULL（未配置=仅 enabled）/ [] / 子集 / 未知 id / 显式选中 disabled 判定。
     #[test]
     fn select_runtime_extensions_matrix() {
         let mk = |id: &str, ty: ExtensionType, enabled: bool| Extension {
@@ -1099,8 +1099,13 @@ mod tests {
         );
         assert_eq!(
             ids(Some(&s(&["ext_off"]))),
-            vec!["ext_sys"],
-            "列入但全局 disabled 的 user 扩展不生效"
+            vec!["ext_sys", "ext_off"],
+            "实例显式列入的 disabled 用户扩展生效（不再受库级 enabled 约束）"
+        );
+        assert_eq!(
+            ids(Some(&s(&["ext_a"]))),
+            vec!["ext_sys", "ext_a"],
+            "已配置实例未列入的 user 扩展不加载（无论 enabled）"
         );
     }
 

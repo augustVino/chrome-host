@@ -184,7 +184,7 @@ function ExtensionRow({ ext }: { ext: Extension }) {
           {ext.type === 'user' && (
             <>
               <button className={btnGhostSm} onClick={toggle}>
-                {ext.enabled ? '禁用' : '启用'}
+                {ext.enabled ? '设为默认禁用' : '设为默认启用'}
               </button>
               <button className={btnGhostSm} onClick={openFolder}>
                 Open Folder
@@ -247,7 +247,7 @@ export default function ExtensionsPage() {
     <div ref={root} className="mx-auto max-w-4xl">
       <PageHeader
         title="Extensions"
-        sub="启用的扩展会自动加载进每个新启动的 Chrome 实例；配置变化只影响之后启动的实例"
+        sub="默认启用的用户扩展会自动加载进未按实例配置的新启动实例；实例工作台里可显式勾选覆盖（列入即生效）；配置变化只影响之后启动的实例"
         right={
           <button className={`${btnPrimary} btn-lg`} onClick={add}>
             + Add Extension

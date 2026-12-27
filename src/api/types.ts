@@ -209,10 +209,12 @@ export interface InstanceExtensionItem {
   version: string | null;
   manifestVersion: number | null;
   type: 'system' | 'user' | 'unknown';
+  /** 库级默认启用状态（仅作用于未按实例配置的实例；已配置实例按 extensionIds 列入生效） */
   enabled: boolean;
   status: 'ready' | 'missing' | 'invalid';
   configurable: boolean;
   configDocsUrl: string[] | null;
+  /** 下一次启动是否生效（system 恒 true；user 已配置按列入 / 未配置按 enabled） */
   selected: boolean;
   locked: boolean;
 }

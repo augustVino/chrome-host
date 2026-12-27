@@ -105,7 +105,7 @@ struct SetInstanceExtensionsArgs {
     #[schemars(description = "实例 id（ins_ 前缀）")]
     instance_id: String,
     #[schemars(
-        description = "要启用的用户扩展 id 列表（ext_ 前缀）；[] = 明确不装任何用户扩展；省略或 null = 重置为未配置（沿用全部 enabled 用户扩展）。system 扩展锁定始终加载；未知 id → 400 INVALID_REQUEST 列出缺失 id。运行中实例不即时生效，下一次 start/restart 生效"
+        description = "要启用的用户扩展 id 列表（ext_ 前缀）；列入即生效（不受库级 enabled/默认启用影响）；[] = 明确不装任何用户扩展；省略或 null = 重置为未配置（沿用库默认启用的用户扩展）。system 扩展锁定始终加载；未知 id → 400 INVALID_REQUEST 列出缺失 id。运行中实例不即时生效，下一次 start/restart 生效"
     )]
     extension_ids: Option<Vec<String>>,
 }
@@ -357,7 +357,7 @@ struct RegisterExtensionArgs {
 #[serde(rename_all = "camelCase")]
 struct SetExtensionEnabledArgs {
     extension_id: String,
-    #[schemars(description = "启用/禁用；配置变化只影响之后启动的实例")]
+    #[schemars(description = "库级默认启用/禁用（仅影响未按实例配置的实例与新建实例；实例显式选择列入仍生效）；变化只影响之后启动的实例")]
     enabled: bool,
 }
 
@@ -1171,7 +1171,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "查询实例级扩展选择：返回 {instanceId, configured, extensionIds, extensions[]}；configured=false（extensionIds=null）= 未按实例配置、沿用全部 enabled 用户扩展；extensionIds=[] = 明确不装任何用户扩展；extensions 每项含 id/name/version/type/enabled/status/configurable/selected/locked（system 扩展恒 selected+locked）"
+        description = "查询实例级扩展选择：返回 {instanceId, configured, extensionIds, extensions[]}；configured=false（extensionIds=null）= 未按实例配置、沿用库默认启用（enabled=true）的用户扩展；configured=true 时仅 extensionIds 列入的生效（不受库级 enabled 影响）；extensionIds=[] = 明确不装任何用户扩展；extensions 每项含 id/name/version/type/enabled/status/configurable/selected/locked（enabled=库默认启用状态；system 扩展恒 selected+locked）"
     )]
     async fn get_instance_extensions(
         &self,
@@ -1181,7 +1181,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "设置实例级扩展选择（PATCH /instances/{id}/extensions）：extensionIds=字符串数组（仅列入且 enabled 的用户扩展生效，[] = 明确不装任何用户扩展）；省略或 null = 重置为未配置（沿用全部 enabled 用户扩展）。system 扩展锁定始终加载；未知 id → 400 INVALID_REQUEST 列出缺失 id；运行中实例不即时生效，下一次 start/restart 生效"
+        description = "设置实例级扩展选择（PATCH /instances/{id}/extensions）：extensionIds=字符串数组（列入即生效，不受库级 enabled/默认启用影响；[] = 明确不装任何用户扩展）；省略或 null = 重置为未配置（沿用库默认启用的用户扩展）。system 扩展锁定始终加载；未知 id → 400 INVALID_REQUEST 列出缺失 id；运行中实例不即时生效，下一次 start/restart 生效"
     )]
     async fn set_instance_extensions(
         &self,
@@ -1498,7 +1498,7 @@ impl ChromeHostMcp {
     }
 
     #[tool(
-        description = "启用/禁用扩展（system 内置 → 403 EXTENSION_SYSTEM_LOCKED；配置变化只影响之后启动的实例）"
+        description = "设置扩展库级默认启用/禁用（仅影响未按实例配置的实例与新建实例；实例显式选择列入仍生效；system 内置 → 403 EXTENSION_SYSTEM_LOCKED；变化只影响之后启动的实例）"
     )]
     async fn set_extension_enabled(
         &self,

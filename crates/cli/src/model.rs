@@ -423,7 +423,7 @@ pub struct InstanceExtensionItem {
     pub configurable: bool,
     #[serde(default)]
     pub config_docs_url: Option<Vec<String>>,
-    /// 下一次启动是否生效（system 恒 true；user = enabled 且被选中/未配置全量）
+    /// 下一次启动是否生效（system 恒 true；user = 已配置按列入 / 未配置按库默认 enabled）
     pub selected: bool,
     /// system 扩展锁定：不可禁停/移除，始终加载
     pub locked: bool,
@@ -435,7 +435,7 @@ pub struct InstanceExtensionItem {
 #[serde(rename_all = "camelCase")]
 pub struct InstanceExtensionsView {
     pub instance_id: String,
-    /// false（extensionIds=null）= 未按实例配置，沿用全部 enabled 用户扩展；
+    /// false（extensionIds=null）= 未按实例配置，沿用库默认启用的用户扩展；
     /// true 且 extensionIds=[] = 明确不装任何用户扩展
     pub configured: bool,
     pub extension_ids: Option<Vec<String>>,

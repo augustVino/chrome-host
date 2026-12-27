@@ -169,6 +169,7 @@ export const api = {
     request<{ ok: boolean }>(`/instances/${id}/proxy/logs/clear`, { method: 'POST' }),
   getInstanceExtensions: (id: string) =>
     request<InstanceExtensionsView>(`/instances/${id}/extensions`),
+  // 列入即生效（不受库默认启用影响）；null = 重置为未配置（跟随库默认启用）
   setInstanceExtensions: (id: string, extensionIds: string[] | null) =>
     request<InstanceExtensionsView>(`/instances/${id}/extensions`, {
       method: 'PATCH',
