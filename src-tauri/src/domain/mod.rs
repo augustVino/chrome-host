@@ -9,5 +9,6 @@ pub mod hosts_source;
 pub mod instance;
 pub mod login_profile;
 pub mod page_control;
+pub mod proxy_log;
 pub mod table_extract;
 pub mod redact;

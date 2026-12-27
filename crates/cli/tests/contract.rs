@@ -592,6 +592,63 @@ fn fixture_router() -> Router {
                 }))
             }),
         )
+        // 代理归因观测：limit query 透传（缺省不传时回 null，验证 client 拼参形状）
+        .route(
+            "/api/v1/instances/ins_x/proxy/stats",
+            get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                Json(json!({
+                    "instanceId": "ins_x",
+                    "running": true,
+                    "proxyPort": 18222,
+                    "hostsHits": [
+                        {
+                            "host": "api.example.com",
+                            "configuredIp": "192.0.2.10",
+                            "lastPeerAddr": "192.0.2.10:443",
+                            "hits": 2,
+                            "lastHitAt": "2024-03-09T16:00:00.500Z"
+                        }
+                    ],
+                    "logs": [
+                        {
+                            "ts": "2024-03-09T16:00:00.500Z",
+                            "kind": "hosts",
+                            "method": "CONNECT",
+                            "host": "api.example.com",
+                            "url": "https://api.example.com:443",
+                            "status": null,
+                            "durationMs": 12,
+                            "upstream": "192.0.2.10:443",
+                            "error": null
+                        }
+                    ],
+                    "meta": {
+                        "dropped": 0,
+                        "capacity": 1000,
+                        "persisted": true,
+                        "persistedLines": 1,
+                        "truncatedLines": 0,
+                        "requestedLimit": q.get("limit").and_then(|v| v.parse::<usize>().ok())
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_x/proxy/logs/clear",
+            post(|| async { Json(json!({ "ok": true })) }),
+        )
+        .route(
+            "/api/v1/instances/ins_gone/proxy/stats",
+            get(|| async {
+                (StatusCode::NOT_FOUND, Json(error_body("INSTANCE_NOT_FOUND")))
+            }),
+        )
+        .route(
+            "/api/v1/instances/ins_gone/proxy/logs/clear",
+            post(|| async {
+                (StatusCode::NOT_FOUND, Json(error_body("INSTANCE_NOT_FOUND")))
+            }),
+        )
         // tab 透传 echo（同 console/network 的 ins_tab 先例）；无快照样本：tabs 空数组 + live 区分原因
         .route(
             "/api/v1/instances/ins_tab/metrics",
@@ -2482,6 +2539,62 @@ fn unreachable_when_no_server_listening() {
         "连接拒绝应得 Unreachable，实际 {err:?}"
     );
     assert_eq!(exit::from_cli_error(&err).as_u8(), 8, "不可达 → exit 8");
+}
+
+/// 代理归因观测契约：stats 形状解码（hostsHits/logs/meta camelCase）、limit query 透传、
+/// clear 返回 {ok:true}、实例不存在走既有 404 INSTANCE_NOT_FOUND（exit 3，无新错误码）
+#[test]
+fn proxy_stats_and_clear_logs_contract() {
+    let client = test_client();
+    let stats = client
+        .instance_proxy_stats("ins_x", Some(50))
+        .expect("proxy stats 应成功");
+    assert_eq!(stats["instanceId"], "ins_x");
+    assert_eq!(stats["running"], true);
+    assert_eq!(stats["proxyPort"], 18222);
+    assert_eq!(stats["hostsHits"][0]["host"], "api.example.com");
+    assert_eq!(stats["hostsHits"][0]["configuredIp"], "192.0.2.10");
+    assert_eq!(stats["hostsHits"][0]["lastPeerAddr"], "192.0.2.10:443");
+    assert_eq!(stats["hostsHits"][0]["hits"], 2);
+    assert_eq!(stats["logs"][0]["kind"], "hosts");
+    assert_eq!(stats["logs"][0]["method"], "CONNECT");
+    assert_eq!(stats["logs"][0]["durationMs"], 12);
+    assert_eq!(stats["logs"][0]["status"], serde_json::Value::Null);
+    assert_eq!(stats["meta"]["capacity"], 1000);
+    assert_eq!(stats["meta"]["persisted"], true);
+    assert_eq!(stats["meta"]["dropped"], 0);
+    assert_eq!(stats["meta"]["requestedLimit"], 50, "limit 经 query 透传");
+
+    let no_limit = client
+        .instance_proxy_stats("ins_x", None)
+        .expect("无 limit 应成功");
+    assert_eq!(no_limit["meta"]["requestedLimit"], serde_json::Value::Null);
+
+    let cleared = client
+        .instance_proxy_logs_clear("ins_x")
+        .expect("清日志应成功");
+    assert_eq!(cleared["ok"], true);
+
+    let err = client
+        .instance_proxy_stats("ins_gone", None)
+        .unwrap_err();
+    match &err {
+        CliError::Api { status, code, .. } => {
+            assert_eq!(*status, 404);
+            assert_eq!(code, "INSTANCE_NOT_FOUND");
+        }
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
+    assert_eq!(exit::from_cli_error(&err).as_u8(), 3);
+
+    let err = client.instance_proxy_logs_clear("ins_gone").unwrap_err();
+    match &err {
+        CliError::Api { status, code, .. } => {
+            assert_eq!(*status, 404);
+            assert_eq!(code, "INSTANCE_NOT_FOUND");
+        }
+        other => panic!("应为 Api 变体: {other:?}"),
+    }
 }
 
 /// --auto-start：page 族与 instance tabs/navigate/open 请求附带 `autoStart=true`，

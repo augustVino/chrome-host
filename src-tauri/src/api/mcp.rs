@@ -101,6 +101,15 @@ struct InstanceArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+struct ProxyStatsArgs {
+    #[schemars(description = "实例 id（ins_ 前缀）")]
+    instance_id: String,
+    #[schemars(description = "日志尾部条数（缺省 200，有效范围 1–1000，超出被钳制）")]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct CreateInstanceArgs {
     #[schemars(description = "环境 id（env_ 前缀）")]
     environment_id: String,
@@ -1289,6 +1298,33 @@ impl ChromeHostMcp {
         run(|| self.state.diagnostics.metrics(&a.instance_id, a.tab.as_deref())).await
     }
 
+    #[tool(
+        description = "实例本地代理的归因观测：hosts 命中统计（host/configuredIp/lastPeerAddr/hits/lastHitAt，仅命中 hosts 映射 IP 的成功转发计数）+ 请求日志尾部（ts/kind/method/host/url/status/durationMs/upstream/error；kind 为 hosts/upstream/direct/error；url 已脱敏）+ 证据边界 meta（dropped/capacity/persisted/persistedLines/truncatedLines）。可选 limit（缺省 200，范围 1–1000）；实例存在但代理未运行 → running=false，并从落盘 JSONL 回读尾部日志（hostsHits 为空、dropped=0、persistedLines=文件总行数；文件不存在为空，不报错）；实例不存在 → 404 INSTANCE_NOT_FOUND。完整证据面请配合 get_network/get_har 使用"
+    )]
+    async fn get_proxy_stats(
+        &self,
+        Parameters(a): Parameters<ProxyStatsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| self.state.instance_service.proxy_stats(&a.instance_id, a.limit)).await
+    }
+
+    #[tool(
+        description = "清空实例的代理归因日志（内存环 + 落盘 JSONL 文件，计数归零）；实例不存在 → 404 INSTANCE_NOT_FOUND。实例未运行但存在残留日志文件时也会清空"
+    )]
+    async fn clear_proxy_logs(
+        &self,
+        Parameters(a): Parameters<InstanceArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| async {
+            self.state
+                .instance_service
+                .clear_proxy_logs(&a.instance_id)
+                .await
+                .map(|_| serde_json::json!({ "ok": true }))
+        })
+        .await
+    }
+
     // ── 登录态 ──────────────────────────────────────────────────────────
 
     #[tool(
@@ -2151,11 +2187,15 @@ mod tests {
     }
 
     /// 接线守卫：35 个 page 工具 + list_tabs/open_tab/navigate 都必须在执行原操作前
-    /// 调用 ensure_running_if；工具总数不变（只加参数，不加工具）。
+    /// 调用 ensure_running_if；工具总数为 72（新增的两个代理观测工具不涉及 autoStart）。
     #[test]
     fn auto_start_is_wired_into_all_page_and_tab_tools() {
         let src = include_str!("mcp.rs");
-        assert_eq!(src.matches("\n    #[tool(").count(), 70, "MCP 工具总数不得变化");
+        assert_eq!(
+            src.matches("\n    #[tool(").count(),
+            72,
+            "MCP 工具总数：70 个既有工具 + 代理归因观测 get_proxy_stats/clear_proxy_logs"
+        );
         let tools = [
             "page_snap", "page_click", "page_fill", "page_press", "page_hover", "page_scroll",
             "page_drag", "page_select", "page_check", "page_tap", "page_wait", "page_dialogs",

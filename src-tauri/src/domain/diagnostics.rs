@@ -199,6 +199,10 @@ pub struct NetworkEntry {
     pub url: String,
     pub status: Option<i64>,
     pub mime_type: Option<String>,
+    /// 上游服务器地址（`ip:port`，来自 CDP responseReceived 的
+    /// `remoteIPAddress` + `remotePort`；缺失或未采集为 None，不编造）。
+    /// HAR 的 `response.serverIPAddress` 取其中 IP 部分
+    pub remote_address: Option<String>,
     /// 重定向跳（由 redirectResponse 结算入环）的 Location 头（已脱敏）；
     /// 非重定向条目为 None。HAR `response.redirectURL` 的数据源
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -690,6 +694,7 @@ impl DiagBuffer {
                             ),
                             status: None,
                             mime_type: None,
+                            remote_address: None,
                             redirect_url: None,
                             failed: false,
                             error: None,
@@ -716,6 +721,7 @@ impl DiagBuffer {
                         .get("mimeType")
                         .and_then(Value::as_str)
                         .map(str::to_string);
+                    req.entry.remote_address = remote_address_of(&response);
                     // 回填 pending（响应到达≠请求结束，仍待 finished/failed 结算）
                     self.pending
                         .insert((session_id, req.entry.request_id.clone()), req);
@@ -1005,6 +1011,38 @@ impl DiagBuffer {
     }
 }
 
+/// 从 CDP response 对象提取上游地址：`remoteIPAddress` 存在则用，`remotePort`
+/// 存在（数值且 u16 范围）则拼 `ip:port`；IP 缺失 → None（不编造）
+fn remote_address_of(response: &Value) -> Option<String> {
+    let ip = response
+        .get("remoteIPAddress")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    match response
+        .get("remotePort")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+    {
+        Some(port) => Some(format!("{ip}:{port}")),
+        None => Some(ip.to_string()),
+    }
+}
+
+/// HAR serverIPAddress 取值：从 `ip:port` / `[v6]:port` 去端口得纯 IP；
+/// 裸 IPv4 / 裸 IPv6 原样返回
+fn ip_only(addr: &str) -> &str {
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &rest[..end];
+        }
+    }
+    match addr.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host,
+        _ => addr,
+    }
+}
+
 /// HAR 1.2 组装（纯函数，锁外执行；har-recorder 的正式落地点）。未捕获的
 /// 字段按规范以 -1/空集占位；`_targetUrl` 为自定义字段标注条目归属的页面
 /// 目标（CDP session 归属）；body 可用（available/partial）时
@@ -1036,6 +1074,20 @@ pub fn build_har(entries: &[NetworkEntry], creator_version: &str) -> Value {
                     content["encoding"] = json!("base64");
                 }
             }
+            let mut response = json!({
+                "status": e.status.unwrap_or(0),
+                "statusText": if e.failed { e.error.clone().unwrap_or_default() } else { String::new() },
+                "httpVersion": "unknown",
+                "headers": [],
+                "content": content,
+                "redirectURL": e.redirect_url.clone().unwrap_or_default(),
+                "headersSize": -1,
+                "bodySize": -1,
+            });
+            // 仅采集到上游地址时写入 IP（去端口）；缺失保持 HAR 可选字段缺省
+            if let Some(addr) = &e.remote_address {
+                response["serverIPAddress"] = json!(ip_only(addr));
+            }
             json!({
                 "startedDateTime": iso_ms(e.ts),
                 "time": e.duration_ms.unwrap_or(0),
@@ -1049,16 +1101,7 @@ pub fn build_har(entries: &[NetworkEntry], creator_version: &str) -> Value {
                     "headersSize": -1,
                     "bodySize": -1,
                 },
-                "response": {
-                    "status": e.status.unwrap_or(0),
-                    "statusText": if e.failed { e.error.clone().unwrap_or_default() } else { String::new() },
-                    "httpVersion": "unknown",
-                    "headers": [],
-                    "content": content,
-                    "redirectURL": e.redirect_url.clone().unwrap_or_default(),
-                    "headersSize": -1,
-                    "bodySize": -1,
-                },
+                "response": response,
                 "cache": {},
                 "timings": {
                     "send": -1, "wait": -1, "receive": e.duration_ms.unwrap_or(-1),
@@ -2582,5 +2625,84 @@ mod tests {
         let har = buf.har_snapshot();
         assert_eq!(har.len(), 1, "仅清空后登记的请求入环");
         assert_eq!(har[0].url, "https://cap.example.com/");
+    }
+
+    /// 上游地址归因：responseReceived 的 remoteIPAddress + remotePort 拼 `ip:port`；
+    /// 缺端口只留 IP；缺 IP 为 None（不编造）；HAR response.serverIPAddress 去端口
+    #[test]
+    fn remote_address_attribution_and_har_server_ip() {
+        let mut buf = DiagBuffer::default();
+        buf.apply(&attached("https://app.example.com/"), 0);
+
+        // 1) 完整 ip:port
+        buf.apply(&req("r1", "https://a/one"), 0);
+        buf.apply(
+            &json!({
+                "method": "Network.responseReceived", "sessionId": SESS,
+                "params": { "requestId": "r1", "response": {
+                    "status": 200, "mimeType": "text/plain",
+                    "remoteIPAddress": "192.0.2.7", "remotePort": 443
+                } }
+            }),
+            0,
+        );
+        buf.apply(
+            &json!({ "method": "Network.loadingFinished", "sessionId": SESS,
+                "params": { "requestId": "r1", "timestamp": 1.0 } }),
+            0,
+        );
+
+        // 2) 只有 IP（无端口）
+        buf.apply(&req("r2", "https://a/two"), 0);
+        buf.apply(
+            &json!({
+                "method": "Network.responseReceived", "sessionId": SESS,
+                "params": { "requestId": "r2", "response": {
+                    "status": 200, "mimeType": "text/plain",
+                    "remoteIPAddress": "198.51.100.9"
+                } }
+            }),
+            0,
+        );
+        buf.apply(
+            &json!({ "method": "Network.loadingFinished", "sessionId": SESS,
+                "params": { "requestId": "r2", "timestamp": 1.0 } }),
+            0,
+        );
+
+        // 3) 未给 remoteIPAddress → None（不编造）
+        buf.apply(&req("r3", "https://a/three"), 0);
+        buf.apply(
+            &json!({
+                "method": "Network.responseReceived", "sessionId": SESS,
+                "params": { "requestId": "r3", "response": { "status": 204, "mimeType": "text/plain" } }
+            }),
+            0,
+        );
+        buf.apply(
+            &json!({ "method": "Network.loadingFinished", "sessionId": SESS,
+                "params": { "requestId": "r3", "timestamp": 1.0 } }),
+            0,
+        );
+
+        let entries = buf.network_entries(false, None, 10).entries;
+        assert_eq!(entries[0].remote_address.as_deref(), Some("192.0.2.7:443"));
+        assert_eq!(entries[1].remote_address.as_deref(), Some("198.51.100.9"));
+        assert_eq!(entries[2].remote_address, None, "未采集不编造");
+        let v = serde_json::to_value(&entries[0]).unwrap();
+        assert_eq!(v["remoteAddress"], "192.0.2.7:443", "camelCase 线上字段");
+
+        let har = build_har(&buf.har_snapshot(), "t");
+        let hs = har["log"]["entries"].as_array().unwrap();
+        assert_eq!(hs[0]["response"]["serverIPAddress"], "192.0.2.7", "HAR 去端口只填 IP");
+        assert_eq!(hs[1]["response"]["serverIPAddress"], "198.51.100.9");
+        assert!(
+            hs[2]["response"].get("serverIPAddress").is_none(),
+            "未采集时缺省可选字段，不编造"
+        );
+
+        // IPv6 形态：HAR 去方括号与端口
+        assert_eq!(ip_only("[2001:db8::1]:8443"), "2001:db8::1");
+        assert_eq!(ip_only("2001:db8::1"), "2001:db8::1", "裸 IPv6 原样");
     }
 }

@@ -221,7 +221,7 @@ fn main() {
                 Arc::new(DefaultProcessManager::new());
             // 实例本地正向代理注册表（进程内态；启动对账后为存活实例重挂）
             let proxies: Arc<dyn infrastructure::proxy::ProxyManager> =
-                Arc::new(ProxyRegistry::new());
+                Arc::new(ProxyRegistry::with_log_dir(paths.proxy_log_dir()));
             let settings_service = Arc::new(SettingsService::new(service_pool.clone()));
             // Chrome 定位器：覆盖路径读 Settings.chromePath（空 → None 自动探测）。
             // 须在 SettingsService 之后构造。覆盖路径为启动期一次读取：保存新 chromePath

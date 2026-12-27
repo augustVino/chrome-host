@@ -131,6 +131,25 @@ pub enum InstanceCommands {
         limit: Option<usize>,
     },
 
+    /// 代理归因观测（hosts 命中统计 + 请求日志尾部）
+    #[command(
+        about = "代理归因观测：hosts 命中统计 + 请求日志尾部（kind/method/host/url/status/durationMs/upstream）；未运行时回读落盘日志；--limit 默认 200"
+    )]
+    ProxyStats {
+        /// 实例 id 或 name（name 全局唯一命中时自动解析）
+        id: String,
+        /// 日志尾部条数（缺省 200，有效范围 1–1000，超出被钳制）
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
+    /// 清空实例代理日志（内存环 + 落盘文件）
+    #[command(about = "清空实例代理日志（内存环 + 落盘 JSONL 文件）")]
+    ProxyLogs {
+        #[command(subcommand)]
+        action: ProxyLogsCommands,
+    },
+
     /// 创建实例（创建即启动；需拉起本机 Google Chrome，稍慢属正常，无下载）
     #[command(about = "创建实例（创建即启动；需拉起本机 Google Chrome，稍慢属正常，无下载）")]
     Create {
@@ -221,6 +240,20 @@ pub enum InstanceCommands {
     },
 }
 
+/// `instance proxy-logs` 子命令树
+#[derive(Debug, Subcommand)]
+pub enum ProxyLogsCommands {
+    /// 清空指定实例的代理日志
+    #[command(about = "清空指定实例的代理日志（内存环 + 落盘文件）；非交互环境需 --yes")]
+    Clear {
+        /// 实例 id 或 name（name 全局唯一命中时自动解析）
+        id: String,
+        /// 跳过确认（非交互环境必需）
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 /// instance 组分发入口（main.rs dispatch 的唯一调用点）。
 pub fn run(
     cmd: &InstanceCommands,
@@ -259,6 +292,10 @@ pub fn run(
             offset,
             limit,
         } => network_body(globals, client, id, request_id, *offset, *limit),
+        InstanceCommands::ProxyStats { id, limit } => proxy_stats(globals, client, id, *limit),
+        InstanceCommands::ProxyLogs { action } => match action {
+            ProxyLogsCommands::Clear { id, yes } => proxy_logs_clear(globals, client, id, *yes),
+        },
         InstanceCommands::Create { env_id, name } => create(globals, client, env_id, name.as_deref()),
         InstanceCommands::Start { id } => start(globals, client, id),
         InstanceCommands::Stop { id } => stop(globals, client, id),
@@ -1132,6 +1169,118 @@ mod tests {
         let legacy = json!({ "instanceId": "x" });
         assert!(metrics_pairs(&legacy)[0].1.contains("旧服务端"));
     }
+
+    /// proxy-stats 三态：json 保留完整响应（含 meta/logs/hostsHits）；quiet 逐行
+    /// `ts\tkind\tmethod\tstatus\thost\turl`（字段级清洗，分列不被破坏）；table 含摘要与两张表
+    #[test]
+    fn proxy_stats_out_three_modes_and_sanitization() {
+        let resp = json!({
+            "instanceId": "ins_x",
+            "running": true,
+            "proxyPort": 18222,
+            "hostsHits": [
+                { "host": "api.example.com", "configuredIp": "192.0.2.10",
+                  "lastPeerAddr": "192.0.2.10:443", "hits": 3,
+                  "lastHitAt": "2024-03-09T16:00:00.500Z" }
+            ],
+            "logs": [
+                { "ts": "2024-03-09T16:00:00.500Z", "kind": "hosts", "method": "CONNECT",
+                  "host": "api.example.com", "url": "https://api.example.com:443",
+                  "status": null, "durationMs": 12, "upstream": "192.0.2.10:443", "error": null },
+                { "ts": "2024-03-09T16:00:01.000Z", "kind": "error", "method": "GET",
+                  "host": "bad.example.com", "url": "http://bad.example.com/x\t??\u{001b}[2J",
+                  "status": null, "durationMs": 3, "upstream": "", "error": "连接失败" }
+            ],
+            "meta": { "dropped": 2, "capacity": 1000, "persisted": true,
+                      "persistedLines": 5, "truncatedLines": 1 }
+        });
+        let json_mode = OutputCtx { json: true, quiet: false };
+        let quiet_mode = OutputCtx { json: false, quiet: true };
+        let table_mode = OutputCtx { json: false, quiet: false };
+
+        match proxy_stats_out(&resp, &json_mode) {
+            PageOut::Json(v) => {
+                assert_eq!(v, resp, "json = 服务端完整响应");
+                assert_eq!(v["meta"]["dropped"], 2);
+                assert_eq!(v["hostsHits"][0]["configuredIp"], "192.0.2.10");
+            }
+            other => panic!("{other:?}"),
+        }
+        match proxy_stats_out(&resp, &quiet_mode) {
+            PageOut::Quiet(lines) => {
+                let rows: Vec<&str> = lines.split('\n').collect();
+                assert_eq!(rows.len(), 2);
+                assert!(rows[0].starts_with("2024-03-09T16:00:00.500Z\thosts\tCONNECT\t-\tapi.example.com\thttps://api.example.com:443"), "{lines:?}");
+                assert!(rows[1].contains("\terror\tGET\t-\tbad.example.com\t"), "分列保留：{lines:?}");
+                assert!(!rows[1].contains('\u{1b}'), "ESC 被剥离");
+                assert!(rows[1].split('\t').count() == 6, "字段内 \\t 清洗后仍是 6 列: {lines:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match proxy_stats_out(&resp, &table_mode) {
+            PageOut::Text(text) => {
+                assert!(text.contains("instanceId: ins_x"));
+                assert!(text.contains("running: true"));
+                assert!(text.contains("proxyPort: 18222"));
+                assert!(text.contains("dropped=2") && text.contains("truncatedLines=1"));
+                assert!(text.contains("HOSTS HITS") && text.contains("LOGS"));
+                assert!(text.contains("api.example.com") && text.contains("192.0.2.10"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // 未运行（空统计）：table 仍显式 running=false 与空表占位
+        let empty = json!({
+            "instanceId": "ins_x", "running": false, "proxyPort": null,
+            "hostsHits": [], "logs": [],
+            "meta": { "dropped": 0, "capacity": 1000, "persisted": false,
+                      "persistedLines": 0, "truncatedLines": 0 }
+        });
+        match proxy_stats_out(&empty, &table_mode) {
+            PageOut::Text(text) => {
+                assert!(text.contains("running: false") && text.contains("proxyPort: -"));
+                assert!(text.contains("(empty)"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match proxy_stats_out(&empty, &quiet_mode) {
+            PageOut::Quiet(s) => assert!(s.is_empty(), "空日志不输出空行"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// 命令解析：proxy-stats（--limit 可省）与 proxy-logs clear（--yes）落在正确变体
+    #[test]
+    fn proxy_commands_parse() {
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from([
+            "chrome-host", "instance", "proxy-stats", "ins_x", "--limit", "50",
+        ])
+        .expect("proxy-stats 应可解析");
+        match cli.command {
+            Some(crate::cli::Commands::Instance {
+                command: InstanceCommands::ProxyStats { id, limit },
+            }) => {
+                assert_eq!(id, "ins_x");
+                assert_eq!(limit, Some(50));
+            }
+            other => panic!("{other:?}"),
+        }
+        let cli = crate::cli::Cli::try_parse_from([
+            "chrome-host", "instance", "proxy-logs", "clear", "ins_y", "--yes",
+        ])
+        .expect("proxy-logs clear 应可解析");
+        match cli.command {
+            Some(crate::cli::Commands::Instance {
+                command: InstanceCommands::ProxyLogs {
+                    action: ProxyLogsCommands::Clear { id, yes },
+                },
+            }) => {
+                assert_eq!(id, "ins_y");
+                assert!(yes);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 /// status 的单对象 kv：键名与 `InstanceStatusView` JSON 字段一致（两模式无信息差）。
@@ -1376,6 +1525,162 @@ fn cdp_kv_pairs(endpoint: &CdpEndpoint) -> Vec<(String, String)> {
                 .unwrap_or_else(|| "-".into()),
         ),
     ]
+}
+
+/// `chrome-host instance proxy-stats <ID|NAME> [--limit N]`：代理归因观测。
+/// quiet：每行 `ts\tkind\tmethod\tstatus\thost\turl`；json：服务端完整响应；
+/// table：运行态/证据边界摘要 + HOSTS HITS 表 + LOGS 表（URL 截断 60 列）。
+fn proxy_stats(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    id: &str,
+    limit: Option<usize>,
+) -> Result<(), CliError> {
+    let out = OutputCtx::from(globals);
+    let id = resolve_instance_ref(client, id)?;
+    let resp = client.instance_proxy_stats(&id, limit)?;
+    print_out(&out, proxy_stats_out(&resp, &out));
+    Ok(())
+}
+
+/// proxy-stats 三态纯函数（单测直接断言）
+fn proxy_stats_out(resp: &serde_json::Value, out: &OutputCtx) -> PageOut {
+    let logs = resp
+        .get("logs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if out.quiet {
+        return PageOut::Quiet(
+            logs.iter()
+                .map(|e| {
+                    let field = |k: &str| {
+                        crate::cli::output::sanitize_line(
+                            e.get(k).and_then(|v| v.as_str()).unwrap_or("-"),
+                        )
+                    };
+                    let status = e
+                        .get("status")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into());
+                    format!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        field("ts"),
+                        field("kind"),
+                        field("method"),
+                        status,
+                        field("host"),
+                        field("url")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    if out.json {
+        return PageOut::Json(resp.clone());
+    }
+    let meta = resp.get("meta").cloned().unwrap_or(serde_json::Value::Null);
+    let meta_line = format!(
+        "meta: dropped={} capacity={} persisted={} persistedLines={} truncatedLines={}",
+        meta.get("dropped").and_then(|v| v.as_u64()).unwrap_or(0),
+        meta.get("capacity").and_then(|v| v.as_u64()).unwrap_or(0),
+        meta.get("persisted").and_then(|v| v.as_bool()).unwrap_or(false),
+        meta.get("persistedLines").and_then(|v| v.as_u64()).unwrap_or(0),
+        meta.get("truncatedLines").and_then(|v| v.as_u64()).unwrap_or(0),
+    );
+    let summary = format!(
+        "instanceId: {}\nrunning: {}\nproxyPort: {}\n{}",
+        resp.get("instanceId").and_then(|v| v.as_str()).unwrap_or("-"),
+        resp.get("running").and_then(|v| v.as_bool()).unwrap_or(false),
+        resp.get("proxyPort")
+            .and_then(|v| v.as_u64())
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".into()),
+        meta_line,
+    );
+    let hit_rows: Vec<TableRow> = resp
+        .get("hostsHits")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| TableRow {
+            id: h.get("host").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+            cells: vec![
+                h.get("host").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                h.get("configuredIp").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                h.get("lastPeerAddr").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                h.get("hits").and_then(|v| v.as_u64()).unwrap_or(0).to_string(),
+                h.get("lastHitAt").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+            ],
+            json: h,
+        })
+        .collect();
+    let log_rows: Vec<TableRow> = logs
+        .iter()
+        .map(|e| TableRow {
+            id: e.get("ts").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+            cells: vec![
+                e.get("ts").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                e.get("kind").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                e.get("method").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                e.get("status")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                e.get("host").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+                truncate(e.get("url").and_then(|v| v.as_str()).unwrap_or("-"), 60),
+                e.get("durationMs")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                e.get("error").and_then(|v| v.as_str()).unwrap_or("-").to_string(),
+            ],
+            json: e.clone(),
+        })
+        .collect();
+    let text = format!(
+        "{summary}\nHOSTS HITS\n{}\nLOGS\n{}",
+        super::output::list_table_string(
+            &["HOST", "CONFIGURED_IP", "PEER_ADDR", "HITS", "LAST_HIT"],
+            &hit_rows
+        ),
+        super::output::list_table_string(
+            &["TS", "KIND", "METHOD", "STATUS", "HOST", "URL", "MS", "ERROR"],
+            &log_rows
+        ),
+    );
+    PageOut::Text(text)
+}
+
+/// `chrome-host instance proxy-logs clear <ID|NAME> [--yes]`：清空实例代理日志。
+/// 动作前确认（遵循危险操作闸门：非交互环境需 --yes；先解析 name 再确认）
+fn proxy_logs_clear(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    id: &str,
+    sub_yes: bool,
+) -> Result<(), CliError> {
+    let out = OutputCtx::from(globals);
+    let yes = sub_yes || globals.yes;
+    let id = resolve_instance_ref(client, id)?;
+    if !yes {
+        confirm_or_yes(
+            globals,
+            &format!("清空实例 {id} 的代理日志（内存环 + 落盘文件），继续?"),
+        )?;
+    }
+    let resp = client.instance_proxy_logs_clear(&id)?;
+    if out.quiet {
+        out.print_id(&id);
+    } else if out.json {
+        out.render_kv(&[], resp);
+    } else {
+        out.render_text("ok".to_string());
+    }
+    Ok(())
 }
 
 /// `chrome-host instance delete <id> [--yes]`：确认流 + 409 复合编排。

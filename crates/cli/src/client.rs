@@ -842,6 +842,33 @@ impl AgentClient {
         ))
     }
 
+    /// GET /api/v1/instances/{id}/proxy/stats —— 代理归因观测（hosts 命中统计 +
+    /// 请求日志尾部 + 证据边界 meta）；limit 可选 query（缺省 200，服务端 clamp 1..1000）
+    pub fn instance_proxy_stats(
+        &self,
+        id: &str,
+        limit: Option<usize>,
+    ) -> Result<serde_json::Value, CliError> {
+        let query = join_query([limit.map(|n| format!("limit={n}")), None, None]);
+        Self::decode(self.send(
+            Method::GET,
+            &format!("/api/v1/instances/{id}/proxy/stats{query}"),
+            None,
+            false,
+        ))
+    }
+
+    /// POST /api/v1/instances/{id}/proxy/logs/clear —— 清空实例代理日志
+    /// （内存环 + 落盘 JSONL 文件；返回 `{ok:true}`）
+    pub fn instance_proxy_logs_clear(&self, id: &str) -> Result<serde_json::Value, CliError> {
+        Self::decode(self.send(
+            Method::POST,
+            &format!("/api/v1/instances/{id}/proxy/logs/clear"),
+            None,
+            false,
+        ))
+    }
+
     /// GET /api/v1/instances/{id}/tabs —— 当前标签页列表（与 POST 同路径不同 method）。
     pub fn instance_tabs(&self, id: &str) -> Result<Vec<CdpTarget>, CliError> {
         Self::decode(self.send(

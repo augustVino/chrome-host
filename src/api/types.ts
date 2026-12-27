@@ -186,3 +186,46 @@ export interface ExtensionConfigView {
   environmentId: string | null;
   config: unknown;
 }
+
+/** 代理归因日志条目（GET /instances/:id/proxy/stats 的 logs[]） */
+export interface ProxyLogEntry {
+  /** ISO 8601 UTC 毫秒（条目结束时刻） */
+  ts: string;
+  kind: 'hosts' | 'upstream' | 'direct' | 'error';
+  method: string;
+  /** 归一化后的请求主机（与 hosts 查表同口径） */
+  host: string;
+  /** 已脱敏 URL（敏感 query 值为 [redacted]） */
+  url: string;
+  /** 明文 HTTP 响应状态；CONNECT 隧道为 null */
+  status: number | null;
+  durationMs: number | null;
+  /** 实际出口：映射 IP:端口 / 上游地址 / 直连为空串 */
+  upstream: string;
+  error: string | null;
+}
+
+/** hosts 命中统计（仅命中 hosts 映射 IP 的成功转发计数） */
+export interface ProxyHostHit {
+  host: string;
+  configuredIp: string;
+  lastPeerAddr: string;
+  hits: number;
+  lastHitAt: string;
+}
+
+/** GET /instances/:id/proxy/stats 响应 */
+export interface ProxyStatsView {
+  instanceId: string;
+  running: boolean;
+  proxyPort: number | null;
+  hostsHits: ProxyHostHit[];
+  logs: ProxyLogEntry[];
+  meta: {
+    dropped: number;
+    capacity: number;
+    persisted: boolean;
+    persistedLines: number;
+    truncatedLines: number;
+  };
+}
