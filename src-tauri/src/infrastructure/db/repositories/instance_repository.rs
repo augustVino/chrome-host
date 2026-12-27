@@ -23,8 +23,8 @@ impl InstanceRepository {
     pub fn insert(&self, ins: &Instance) -> Result<(), AppError> {
         let conn = self.pool.get()?;
         conn.execute(
-            "INSERT INTO instances (id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name, proxy_port)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO instances (id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name, proxy_port, color)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 ins.id,
                 ins.environment_id,
@@ -41,6 +41,7 @@ impl InstanceRepository {
                 ins.created_at,
                 ins.name,
                 ins.proxy_port,
+                ins.color,
             ],
         )?;
         Ok(())
@@ -236,6 +237,24 @@ impl InstanceRepository {
         Ok(())
     }
 
+    /// 写入实例覆盖色列（None = 置 NULL 继承环境色；Some = g1..g8 覆盖）。
+    /// 专用方法的原因同 set_extension_selection：update_runtime 的 Option 语义是「不更新」，
+    /// 无法表达「置 NULL」。实例不存在 → 404。
+    pub fn set_instance_color(&self, id: &str, color: Option<&str>) -> Result<(), AppError> {
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE instances SET color = ?1, updated_at = ?2 WHERE id = ?3",
+            params![color, chrono::Utc::now().timestamp_millis(), id],
+        )?;
+        if n == 0 {
+            return Err(AppError::not_found(
+                "INSTANCE_NOT_FOUND",
+                format!("实例不存在: {id}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// 读取上一轮装入 Chrome 的扩展映射 `{registry_id: chrome_id}`。
     /// NULL / 损坏 JSON / 非对象一律按空对象处理（记录用途，不阻断启动）。实例不存在 → 404。
     pub fn installed_chrome_ids(&self, id: &str) -> Result<BTreeMap<String, String>, AppError> {
@@ -396,7 +415,7 @@ impl InstanceRepository {
     }
 
     const SELECT: &'static str =
-        "SELECT id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name, proxy_port
+        "SELECT id, environment_id, login_profile_id, profile_dir, pid, cdp_port, status, host_rules, browser_version, started_at, stopped_at, created_at, updated_at, name, proxy_port, color
          FROM instances";
 
     fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Instance> {
@@ -412,6 +431,7 @@ impl InstanceRepository {
             pid: pid.map(|p| p as u32),
             cdp_port: cdp_port.map(|p| p as u16),
             proxy_port: proxy_port.map(|p| p as u16),
+            color: row.get(15)?,
             status: InstanceStatus::from_db(&row.get::<_, String>(6)?),
             host_rules: row.get(7)?,
             browser_version: row.get(8)?,
@@ -529,6 +549,7 @@ mod tests {
             created_at: 100,
             updated_at: 100,
             proxy_port: None,
+            color: None,
         }
     }
 
@@ -837,6 +858,27 @@ mod tests {
         let err = instances.set_extension_selection("ins_missing", None).unwrap_err();
         assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
         let err = instances.extension_selection("ins_missing").unwrap_err();
+        assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
+    }
+
+    /// color 列：默认 NULL（继承环境色）；insert 写入可往返；set_instance_color 支持
+    /// Some 覆盖 / None 置空；实例不存在 → 404。
+    #[test]
+    fn color_roundtrip_and_set_instance_color() {
+        let (_pool, envs, instances) = setup();
+        insert_env(&envs, "env_a");
+        let mut ins = sample_instance("env_a", "ins_1", 9222);
+        ins.color = Some("g5".into());
+        instances.insert(&ins).unwrap();
+        assert_eq!(instances.get("ins_1").unwrap().color.as_deref(), Some("g5"));
+
+        instances.set_instance_color("ins_1", None).unwrap();
+        assert_eq!(instances.get("ins_1").unwrap().color, None, "None 置空回继承");
+        instances.set_instance_color("ins_1", Some("g2")).unwrap();
+        assert_eq!(instances.get("ins_1").unwrap().color.as_deref(), Some("g2"));
+
+        let err = instances.set_instance_color("ins_missing", None).unwrap_err();
+        assert_eq!(err.status(), 404);
         assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
     }
 

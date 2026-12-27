@@ -52,6 +52,8 @@ export interface Instance {
   environmentId: string;
   /** 实例本地代理端口（hosts 注入通道，0.8.0）；环境无 hosts / 旧版应用 → null/缺失 */
   proxyPort?: number | null;
+  /** 实例覆盖色（g1..g8）；null = 继承环境身份色（同环境多实例并行区分用） */
+  color: string | null;
   loginProfileId: string | null;
   profileDir: string;
   pid: number | null;
@@ -140,7 +142,6 @@ export interface AppEvent {
 export interface AppSettings {
   developerMode: boolean;
   envLabelPosition: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
-  envLabelColor: 'red' | 'blue' | 'green' | 'purple';
   /** 全局默认起始页（空 = about:blank） */
   defaultStartUrl: string;
   /** 远程接入：开启 = 应用守护 SSH 隧道（仅转发 17890） */

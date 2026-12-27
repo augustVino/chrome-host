@@ -115,6 +115,7 @@ fn canned_instance() -> serde_json::Value {
         "pid": 4321,
         "cdpPort": 9333,
         "proxyPort": 18222,
+        "color": "g5",
         "status": "running",
         "hostRules": null,
         "browserVersion": "131.0.6778.204",
@@ -199,7 +200,8 @@ fn canned_instance_status() -> serde_json::Value {
         "status": "running",
         "pid": 123,
         "cdpPort": 9333,
-        "browserVersion": "131.0.6778.204"
+        "browserVersion": "131.0.6778.204",
+        "color": null
     })
 }
 
@@ -236,7 +238,6 @@ fn canned_settings() -> serde_json::Value {
     json!({
         "developerMode": false,
         "envLabelPosition": "top-left",
-        "envLabelColor": "red",
         "defaultStartUrl": "https://example.com/"
     })
 }
@@ -415,6 +416,14 @@ fn fixture_router() -> Router {
         .route("/api/v1/instances/ins_1/start", post(|| async { Json(canned_instance()) }))
         .route("/api/v1/instances/ins_1/stop", post(|| async { Json(canned_instance()) }))
         .route("/api/v1/instances/ins_1/restart", post(|| async { Json(canned_instance()) }))
+        .route(
+            "/api/v1/instances/ins_1/color",
+            patch(|Json(body): Json<serde_json::Value>| async move {
+                let mut v = canned_instance();
+                v["color"] = body["color"].clone();
+                Json(v)
+            }),
+        )
         .route(
             "/api/v1/instances/ins_1/tabs",
             post(|| async { (StatusCode::CREATED, Json(canned_target())) }),
@@ -1471,6 +1480,7 @@ fn instance_endpoints_full_surface() {
     assert_eq!(views[0].instance.status, InstanceStatus::Running);
     assert_eq!(views[0].instance.cdp_port, Some(9333));
     assert_eq!(views[0].instance.proxy_port, Some(18222), "proxyPort 解码（0.8.0 代理端口）");
+    assert_eq!(views[0].instance.color.as_deref(), Some("g5"), "color 覆盖色解码");
     assert_eq!(views[0].instance.pid, Some(4321));
 
     let by_env = client.instance_list_by_env("env_1").expect("应成功");
@@ -1499,6 +1509,17 @@ fn instance_endpoints_full_surface() {
 
     let got = client.instance_get("ins_1").expect("instance_get 应成功");
     assert_eq!(got.profile_dir, "/tmp/chrome-host/env_1/ins_1");
+    assert_eq!(got.color.as_deref(), Some("g5"));
+
+    // PATCH /instances/{id}/color：Some 覆盖与原样落位；None 序列化为 null（回继承）
+    let colored = client
+        .instance_set_color("ins_1", Some("g5"))
+        .expect("instance_set_color 应成功");
+    assert_eq!(colored.color.as_deref(), Some("g5"));
+    let inherited = client
+        .instance_set_color("ins_1", None)
+        .expect("instance_set_color null 应成功");
+    assert!(inherited.color.is_none(), "null 回继承环境色");
 
     for status in [
         client.instance_start("ins_1").expect("start 应成功"),
@@ -1834,6 +1855,7 @@ fn instance_status_tabs_navigate_focus_contract() {
     assert_eq!(status.pid, Some(123));
     assert_eq!(status.cdp_port, Some(9333));
     assert_eq!(status.browser_version.as_deref(), Some("131.0.6778.204"));
+    assert_eq!(status.color, None, "null color 解码为 None（继承环境色）");
 
     // tabs 正常数组
     let tabs = client.instance_tabs("ins_x").expect("instance_tabs 应成功");
@@ -1911,7 +1933,6 @@ fn settings_get_and_update_contract() {
     let view = client.settings_get().expect("settings_get 应成功");
     assert!(!view.developer_mode);
     assert_eq!(view.env_label_position, "top-left");
-    assert_eq!(view.env_label_color, "red");
     assert_eq!(view.default_start_url, "https://example.com/");
     // 0.8.0 新增字段：服务端未返回时 serde default 兜底为空（不破 decode）
     assert_eq!(view.chrome_path, "");

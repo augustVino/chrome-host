@@ -1,6 +1,9 @@
 // 环境标签角标：document_start 立即渲染（不等 load——慢页面/白屏期间即可区分环境）。
 // 配置由 chrome-host 物化管道写入同目录 config.js（先于本文件执行）：
-//   { text: "环境名 · Chrome #N", titlePrefix: "[环境名 #N] ", position: "top-right", color: "red" }
+//   { text: "环境名 · Chrome #N", titlePrefix: "[环境名 #N] ", position: "top-right", color: "g1" }
+// color 是实例有效身份色 key（g1..g8：实例覆盖色 > 环境色 > 环境 id 哈希），
+// 与环境卡片/Chrome 主题色/头像/系统色标同源（见 src/lib/envColor.ts 与
+// src-tauri/src/domain/env_color.rs）。
 // 已知边界（产品决策接受）：错误页/崩溃页/about:blank 不运行 content script，无标签。
 
 // 标题前缀：窗口级的环境区分。角标只在页面内可见，多实例并行时窗口层（标签栏每个标签、
@@ -12,7 +15,7 @@ const cfg = self.__CHROME_HOST_CONFIG__ || {};
 const environmentName = cfg.text || '';
 const titlePrefix = cfg.titlePrefix || '';
 const labelPosition = cfg.position || 'bottom-left';
-const labelColor = cfg.color || 'red';
+const labelColor = cfg.color || 'g1';
 
 /** 给当前标题加前缀；空标题（加载中）等有了再加，已带前缀不动（幂等，SPA 改标题后再触发） */
 function applyTitlePrefix() {
@@ -48,11 +51,18 @@ function getPositionStyle(pos) {
     return `${v}: 10px; ${h}: 10px;`;
 }
 
+// g1..g8 色板（与 src/main.css `.g1-.g8` / envColor.ts ENV_COLOR_SWATCHES 首色一致，
+// 顺序不可改）。这些首色均为浅色调（亮度高），角标文字固定用深色并降低不透明度到
+// rgba(15,23,42,.95) 以保证对比度（WCAG 对比度远高于原先白字配深色底的反向组合）。
 const COLOR_MAP = {
-    red: 'rgb(239,68,68)',
-    blue: 'rgb(37,99,235)',
-    green: 'rgb(34,197,94)',
-    purple: 'rgb(168,85,247)',
+    g1: '#6c71e0',
+    g2: '#62a3e0',
+    g3: '#dd97ab',
+    g4: '#5bb3c0',
+    g5: '#d283a2',
+    g6: '#e0a67f',
+    g7: '#84b6e0',
+    g8: '#8591b0',
 };
 
 let labelEl = null;
@@ -70,8 +80,8 @@ function createLabel() {
     el.style.cssText = `
         position: fixed;
         ${getPositionStyle(labelPosition)}
-        background-color: ${COLOR_MAP[labelColor] || COLOR_MAP.red};
-        color: white;
+        background-color: ${COLOR_MAP[labelColor] || COLOR_MAP.g1};
+        color: rgba(15, 23, 42, 0.95);
         padding: 5px 10px;
         border-radius: 4px;
         font-weight: bold;

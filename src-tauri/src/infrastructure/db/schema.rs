@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS instances (
     name             TEXT,
     proxy_port       INTEGER,
     extension_ids    TEXT,
-    installed_chrome_ids TEXT
+    installed_chrome_ids TEXT,
+    color            TEXT
 );
 
 -- 注意：instances 的同环境 name 唯一索引（partial，NULL 不参与）不在本 batch 内
@@ -124,6 +125,7 @@ pub fn init_schema(pool: &DbPool) -> Result<(), AppError> {
     ensure_instances_name(&conn)?;
     ensure_instances_proxy_port(&conn)?;
     ensure_instances_extension_columns(&conn)?;
+    ensure_instances_color_column(&conn)?;
     ensure_extensions_source_path_unique(&conn);
     Ok(())
 }
@@ -290,6 +292,22 @@ fn ensure_instances_extension_columns(
             [],
         )?;
         tracing::info!("[schema] 已为 instances 增加 installed_chrome_ids 列（上一轮加载映射）");
+    }
+    Ok(())
+}
+
+/// 迁移：为旧库的 instances 补 color 列（实例覆盖色，g1..g8；NULL = 继承环境色）。
+/// 与 ensure_instances_extension_columns 同款 pragma 检查 + 幂等；列固定追加在末尾
+/// （installed_chrome_ids 之后），保证新库（CREATE 内联）与旧库（ALTER 追加）列序一致。
+fn ensure_instances_color_column(conn: &PooledConnection<SqliteConnectionManager>) -> Result<(), AppError> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('instances') WHERE name = 'color'",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        conn.execute("ALTER TABLE instances ADD COLUMN color TEXT", [])?;
+        tracing::info!("[schema] 已为 instances 增加 color 列（可空，NULL=继承环境色）");
     }
     Ok(())
 }
@@ -714,10 +732,14 @@ mod tests {
         let cols = column_names(&conn, "instances");
         assert!(cols.contains(&"proxy_port".to_string()), "旧库自动补 proxy_port 列: {cols:?}");
         assert_eq!(
-            &cols[cols.len() - 3..],
-            ["proxy_port", "extension_ids", "installed_chrome_ids"],
-            "列固定按序加在末尾（proxy_port → extension_ids → installed_chrome_ids）: {cols:?}"
+            &cols[cols.len() - 4..],
+            ["proxy_port", "extension_ids", "installed_chrome_ids", "color"],
+            "列固定按序加在末尾（proxy_port → extension_ids → installed_chrome_ids → color）: {cols:?}"
         );
+        let color: Option<String> = conn
+            .query_row("SELECT color FROM instances WHERE id = 'ins_old'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(color, None, "存量行 color 为 NULL（继承环境色）");
         let (status, name, cdp, proxy): (String, Option<String>, Option<i64>, Option<i64>) = conn
             .query_row(
                 "SELECT status, name, cdp_port, proxy_port FROM instances WHERE id = 'ins_old'",

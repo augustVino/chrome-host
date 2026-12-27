@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::Router;
 use tauri::AppHandle;
 use tower_http::cors::CorsLayer;
@@ -368,6 +368,10 @@ fn routes(state: ApiState) -> Router {
         .route(
             "/api/v1/instances/{id}/cdp",
             get(crate::api::instances::cdp),
+        )
+        .route(
+            "/api/v1/instances/{id}/color",
+            patch(crate::api::instances::patch_color),
         )
         .route(
             "/api/v1/instances/{id}/extensions",

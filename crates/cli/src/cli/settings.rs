@@ -6,10 +6,10 @@
 //! id」契约在此退化为固定字面量（见 update 的 quiet 分支注释）。
 //!
 //! 校验边界：`--env-label-position` /
-//! `--env-label-color` / `--start-url` / `--chrome-path` / `--upstream-proxy` /
+//! `--start-url` / `--chrome-path` / `--upstream-proxy` /
 //! `--instance-theme-color` / `--hosts-startup-policy` 一律透传，
 //! CLI 不做本地校验。服务端是唯一校验源（src-tauri/src/application/
-//! settings_service.rs：position / color 白名单 + start URL 空值合法、非空须 http(s)
+//! settings_service.rs：position 白名单 + start URL 空值合法、非空须 http(s)
 //! 前缀 + chromePath 须为已存在文件 + upstreamProxy 须 http/socks5 且不指向运行中
 //! 实例的代理端口），非法 → 400（INVALID_REQUEST / CHROME_PATH_INVALID /
 //! UPSTREAM_PROXY_INVALID）→ exit 7。理由：CLI 重复实现校验会形成双源规则漂移 ——
@@ -45,9 +45,6 @@ pub enum SettingsCommands {
         /// 环境标签位置（取值白名单由服务端定义，非法 → exit 7）
         #[arg(long, value_name = "POSITION")]
         env_label_position: Option<String>,
-        /// 环境标签颜色（取值白名单由服务端定义，非法 → exit 7）
-        #[arg(long, value_name = "COLOR")]
-        env_label_color: Option<String>,
         /// 全局默认起始页；空串合法（= 未配置，启动打开 about:blank）
         #[arg(long, value_name = "URL")]
         start_url: Option<String>,
@@ -80,7 +77,6 @@ pub fn run(
         SettingsCommands::Update {
             developer_mode,
             env_label_position,
-            env_label_color,
             start_url,
             chrome_path,
             upstream_proxy,
@@ -91,7 +87,6 @@ pub fn run(
             client,
             *developer_mode,
             env_label_position.as_deref(),
-            env_label_color.as_deref(),
             start_url.as_deref(),
             chrome_path.as_deref(),
             upstream_proxy.as_deref(),
@@ -110,7 +105,6 @@ fn settings_kv_pairs(s: &AppSettingsView) -> Vec<(String, String)> {
     vec![
         ("developerMode".into(), s.developer_mode.to_string()),
         ("envLabelPosition".into(), s.env_label_position.clone()),
-        ("envLabelColor".into(), s.env_label_color.clone()),
         ("defaultStartUrl".into(), s.default_start_url.clone()),
         ("remoteAccessEnabled".into(), s.remote_access_enabled.to_string()),
         ("remoteAccessSshTarget".into(), s.remote_access_ssh_target.clone()),
@@ -157,7 +151,6 @@ fn update(
     client: &AgentClient,
     developer_mode: Option<bool>,
     env_label_position: Option<&str>,
-    env_label_color: Option<&str>,
     start_url: Option<&str>,
     chrome_path: Option<&str>,
     upstream_proxy: Option<&str>,
@@ -168,7 +161,6 @@ fn update(
     let body = build_update_body(
         developer_mode,
         env_label_position,
-        env_label_color,
         start_url,
         chrome_path,
         upstream_proxy,
@@ -199,7 +191,6 @@ fn update(
 fn build_update_body(
     developer_mode: Option<bool>,
     env_label_position: Option<&str>,
-    env_label_color: Option<&str>,
     start_url: Option<&str>,
     chrome_path: Option<&str>,
     upstream_proxy: Option<&str>,
@@ -208,7 +199,6 @@ fn build_update_body(
 ) -> Result<serde_json::Map<String, serde_json::Value>, CliError> {
     if developer_mode.is_none()
         && env_label_position.is_none()
-        && env_label_color.is_none()
         && start_url.is_none()
         && chrome_path.is_none()
         && upstream_proxy.is_none()
@@ -217,7 +207,7 @@ fn build_update_body(
     {
         return Err(CliError::Local(
             "至少提供一个要更新的字段：--developer-mode / --env-label-position / \
-             --env-label-color / --start-url / --chrome-path / --upstream-proxy / \
+             --start-url / --chrome-path / --upstream-proxy / \
              --instance-theme-color / --hosts-startup-policy"
                 .into(),
         ));
@@ -229,9 +219,6 @@ fn build_update_body(
     }
     if let Some(v) = env_label_position {
         body.insert("envLabelPosition".into(), str(v));
-    }
-    if let Some(v) = env_label_color {
-        body.insert("envLabelColor".into(), str(v));
     }
     if let Some(v) = start_url {
         body.insert("defaultStartUrl".into(), str(v));
@@ -264,7 +251,6 @@ mod tests {
         let mut view: AppSettingsView = serde_json::from_value(json!({
             "developerMode": false,
             "envLabelPosition": "top-left",
-            "envLabelColor": "red",
             "defaultStartUrl": "https://example.com/",
             "remoteAccessEnabled": true,
             "remoteAccessSshTarget": "user@cloud",
@@ -315,10 +301,10 @@ mod tests {
     /// `--upstream-proxy ""` 是「清空 = 直连」的合法路径，键必须在且为空串
     #[test]
     fn update_body_only_contains_passed_flags() {
-        assert!(build_update_body(None, None, None, None, None, None, None, None).is_err(), "空更新本地拦截");
+        assert!(build_update_body(None, None, None, None, None, None, None).is_err(), "空更新本地拦截");
 
-        let body = build_update_body(None, None, None, None, None, Some(""), None, None).unwrap();
-        let policy_only = build_update_body(None, None, None, None, None, None, None, Some("fallback-cache")).unwrap();
+        let body = build_update_body(None, None, None, None, Some(""), None, None).unwrap();
+        let policy_only = build_update_body(None, None, None, None, None, None, Some("fallback-cache")).unwrap();
         assert_eq!(policy_only["hostsStartupPolicy"], serde_json::json!("fallback-cache"), "策略键 camelCase 落位");
         assert_eq!(body.len(), 1, "只含传入字段: {body:?}");
         assert_eq!(body["upstreamProxy"], serde_json::json!(""), "空串 = 清空为直连，原样透传");
@@ -326,7 +312,6 @@ mod tests {
         let body = build_update_body(
             Some(true),
             Some("top-right"),
-            Some("red"),
             None,
             Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
             Some("socks5://127.0.0.1:1080"),
@@ -336,7 +321,6 @@ mod tests {
         .unwrap();
         assert_eq!(body["developerMode"], serde_json::json!(true));
         assert_eq!(body["envLabelPosition"], serde_json::json!("top-right"));
-        assert_eq!(body["envLabelColor"], serde_json::json!("red"));
         assert!(!body.contains_key("defaultStartUrl"), "未传的 flag 不出现");
         assert_eq!(body["chromePath"], serde_json::json!("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
         assert_eq!(body["upstreamProxy"], serde_json::json!("socks5://127.0.0.1:1080"));

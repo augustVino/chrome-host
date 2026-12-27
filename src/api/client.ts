@@ -175,6 +175,12 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ extensionIds }),
     }),
+  /** 设置实例覆盖色（g1..g8）；null = 清空覆盖、继承环境身份色。返回更新后的 Instance */
+  setInstanceColor: (id: string, color: string | null) =>
+    request<Instance>(`/instances/${id}/color`, {
+      method: 'PATCH',
+      body: JSON.stringify({ color }),
+    }),
 
   // login profile / session
   getLoginProfile: (envId: string) =>
@@ -197,7 +203,7 @@ export const api = {
 
   // settings
   getSettings: () => request('/settings'),
-  updateSettings: (body: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string; upstreamProxy?: string; instanceThemeColor?: 'on' | 'off'; hostsStartupPolicy?: string }) =>
+  updateSettings: (body: { developerMode?: boolean; envLabelPosition?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string; upstreamProxy?: string; instanceThemeColor?: 'on' | 'off'; hostsStartupPolicy?: string }) =>
     request('/settings', { method: 'PUT', body: JSON.stringify(body) }),
 
   // remote access

@@ -14,6 +14,8 @@ import type {
 import { useStore } from '../store';
 import { copyText } from '../lib/clipboard';
 import { confirm } from '../components/confirm';
+import { EnvColorPicker } from '../components/EnvColorPicker';
+import { envGradient, resolveInstanceGradient } from '../lib/envColor';
 import {
   EmptyState,
   Field,
@@ -527,6 +529,10 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
         </div>
 
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
+          <span className="badge">
+            颜色 g{resolveInstanceGradient(env.id, env.color, ins.color)}
+            {ins.color ? `（覆盖 ${ins.color}）` : '（继承环境）'}
+          </span>
           <span className="badge">Hosts 规则 {hostsCount} 条</span>
           <span className={`badge ${inherited ? 'on' : ''}`}>
             环境登录态 {inherited ? (snapshotV > 0 ? `v${snapshotV}（继承）` : '（继承）') : '未继承'}
@@ -654,6 +660,27 @@ function OverviewTab({
     }
   }, [ins.hostRules]);
 
+  const fetchInstances = useStore((s) => s.fetchInstances);
+  const showToast = useStore((s) => s.showToast);
+  const [colorBusy, setColorBusy] = useState(false);
+  const envColorIndex = envGradient(env.id, env.color);
+  const effectiveColorIndex = resolveInstanceGradient(env.id, env.color, ins.color);
+  const changeInstanceColor = async (next: string | null) => {
+    setColorBusy(true);
+    try {
+      await api.setInstanceColor(ins.id, next);
+      await fetchInstances(env.id);
+      showToast(
+        'ok',
+        next ? `实例颜色已覆盖为 ${next}（下次启动/重启生效）` : '已恢复继承环境色（下次启动/重启生效）',
+      );
+    } catch (e) {
+      showToast('err', errorText(e));
+    } finally {
+      setColorBusy(false);
+    }
+  };
+
   const selectedExts = extView ? extView.extensions.filter((e) => e.selected) : [];
   const systemExts = extView ? extView.extensions.filter((e) => e.type === 'system') : [];
   const userSelected = selectedExts.filter((e) => e.type !== 'system');
@@ -685,6 +712,27 @@ function OverviewTab({
           <InfoRow label="PID" value={<span className="font-mono">{ins.pid ?? '—'}</span>} />
           <InfoRow label="CDP 端口" value={<span className="font-mono">{ins.cdpPort ?? '—'}</span>} />
           <InfoRow label="代理端口" value={<span className="font-mono">{ins.proxyPort ?? '—'}</span>} />
+        </div>
+      </section>
+
+      <section className="gcard p-5">
+        <h2 className="text-sm font-medium text-ink">实例颜色</h2>
+        <p className="mt-1 text-xs text-ink-3">
+          当前：
+          {ins.color ? `覆盖 ${ins.color}` : `继承环境（g${envColorIndex}）`}
+          {' · '}有效色 g{effectiveColorIndex}（驱动 Chrome 主题色 / 头像 / 系统色标 / 页面角标）
+          {' · '}下次启动/重启生效
+        </p>
+        <div className="mt-3">
+          <EnvColorPicker
+            id={env.id}
+            name={env.name}
+            value={ins.color}
+            autoLabel="继承环境色"
+            autoIndex={envColorIndex}
+            onChange={(color) => void changeInstanceColor(color)}
+            disabled={colorBusy}
+          />
         </div>
       </section>
 

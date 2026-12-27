@@ -851,11 +851,11 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* 环境标识卡（位置/颜色可配） */}
+      {/* 环境标识卡（位置可配；颜色跟随环境/实例身份色） */}
       <section className="gcard row-in mb-4 p-5">
         <h2 className="text-sm font-medium text-ink">环境标识（Environment Label）</h2>
         <p className="mt-0.5 text-xs text-ink-3">
-          实例页面角落显示环境标签，便于区分多实例。修改后对新启动的实例生效。
+          实例页面角落显示环境标签，便于区分多实例。角标颜色跟随环境/实例身份色（在环境详情与实例工作台配置）。修改后对新启动的实例生效。
         </p>
         <div className="mt-3 space-y-3 text-xs">
           <div>
@@ -876,30 +876,6 @@ export default function SettingsPage() {
                   }`}
                   onClick={() => updateSettings({ envLabelPosition: value })}
                 >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div>
-            <p className="mb-1.5 text-ink-2">颜色</p>
-            <div className="flex gap-1.5">
-              {([
-                ['red', 'rgb(239,68,68)', '红'],
-                ['blue', 'rgb(37,99,235)', '蓝'],
-                ['green', 'rgb(34,197,94)', '绿'],
-                ['purple', 'rgb(168,85,247)', '紫'],
-              ] as const).map(([value, swatch, label]) => (
-                <button
-                  key={value}
-                  className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-semibold transition ${
-                    settings?.envLabelColor === value
-                      ? 'bg-gradient-to-br from-brand to-brand-2 text-white shadow-[0_8px_18px_-6px_rgb(var(--brand)/0.42)]'
-                      : 'bg-surface-inset text-ink-2 hover:text-ink'
-                  }`}
-                  onClick={() => updateSettings({ envLabelColor: value })}
-                >
-                  <span className="size-2.5 rounded-full" style={{ backgroundColor: swatch }} />
                   {label}
                 </button>
               ))}

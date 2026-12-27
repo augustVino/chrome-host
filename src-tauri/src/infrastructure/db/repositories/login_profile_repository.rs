@@ -301,6 +301,7 @@ mod tests {
                 pid: None,
                 cdp_port: Some(9400),
                 proxy_port: None,
+                color: None,
                 status: crate::domain::instance::InstanceStatus::Stopped,
                 host_rules: None,
                 browser_version: None,

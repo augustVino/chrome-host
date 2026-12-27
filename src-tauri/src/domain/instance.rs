@@ -88,6 +88,8 @@ pub struct Instance {
     pub cdp_port: Option<u16>,
     /// 实例本地代理端口（hosts 注入通道）：创建时分配，重启复用（与 CDP 端口同策略）
     pub proxy_port: Option<u16>,
+    /// 实例覆盖色（g1..g8）；NULL = 继承环境身份色（同环境多实例并行区分用）
+    pub color: Option<String>,
     pub status: InstanceStatus,
     /// 启动时固化的 hosts 映射快照 JSON
     pub host_rules: Option<String>,

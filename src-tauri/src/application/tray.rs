@@ -528,6 +528,7 @@ mod tests {
             pid: None,
             cdp_port: None,
             proxy_port: None,
+            color: None,
             status,
             host_rules: None,
             browser_version: None,

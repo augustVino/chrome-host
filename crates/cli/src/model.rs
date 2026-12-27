@@ -110,6 +110,9 @@ pub struct Instance {
     /// `--json` 形态与服务端一致（jq `has()` 与 `== null` 语义不分叉）
     #[serde(default)]
     pub proxy_port: Option<u16>,
+    /// 实例覆盖色（g1..g8）；缺省/null = 继承环境身份色（旧服务端无此字段 → None）
+    #[serde(default)]
+    pub color: Option<String>,
     pub status: InstanceStatus,
     /// 启动时固化的 hosts 映射快照 JSON（服务端原样字符串，CLI 不解析）
     pub host_rules: Option<String>,
@@ -302,7 +305,6 @@ pub struct EnvStatus {
 pub struct AppSettingsView {
     pub developer_mode: bool,
     pub env_label_position: String,
-    pub env_label_color: String,
     /// 全局默认起始页（空 = 打开 about:blank）
     pub default_start_url: String,
     /// 远程接入（v2 新增；旧版应用无此字段 → serde default 保证 CLI 兼容不破）
@@ -404,6 +406,9 @@ pub struct InstanceStatusView {
     pub pid: Option<u32>,
     pub cdp_port: Option<u16>,
     pub browser_version: Option<String>,
+    /// 实例覆盖色（g1..g8）；null/缺失 = 继承环境身份色（旧服务端无此字段 → None）
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 /// 来源：src-tauri/src/application/instance_service.rs `InstanceExtensionItem`

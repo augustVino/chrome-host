@@ -117,6 +117,13 @@ export const API_CATALOG: CatalogGroup[] = [
       { method: 'POST', path: '/instances/:id/focus', desc: '唤出窗口' },
       { method: 'GET', path: '/instances/:id/cdp', desc: 'CDP endpoint（含 WebSocket URL）' },
       {
+        method: 'PATCH',
+        path: '/instances/:id/color',
+        desc: '设置实例覆盖色（g1..g8 覆盖环境身份色；null = 清空回继承环境色；缺失/空串/未知值 → 400 INVALID_REQUEST；返回更新后的 Instance；下次启动/重启生效）',
+        body: '{ "color": "g5" }',
+        note: '实例覆盖色驱动该实例的 Chrome 主题色/头像/系统色标/页面角标；null 恢复继承环境身份色',
+      },
+      {
         method: 'GET',
         path: '/instances/:id/extensions',
         desc: '实例级扩展选择视图（configured/extensionIds + 每项 selected/locked）',

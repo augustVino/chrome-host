@@ -112,6 +112,18 @@ pub struct InstanceExtensionsView {
     pub extensions: Vec<InstanceExtensionItem>,
 }
 
+/// 实例覆盖色白名单校验：g1..g8（trim 后）；空串/未知值统一 400 INVALID_REQUEST，
+/// message 列出允许值（显式回继承环境色用 null）。与 environment_service::validate_color
+/// 同源领域白名单 `domain::env_color::normalize_color`，校验留在服务层。
+fn validate_instance_color(raw: &str) -> Result<String, AppError> {
+    crate::domain::env_color::normalize_color(raw).ok_or_else(|| {
+        AppError::invalid_request(format!(
+            "color 必须为 {} 之一（显式继承环境色请用 null），实际: {raw:?}",
+            crate::domain::env_color::COLOR_KEYS.join(" / ")
+        ))
+    })
+}
+
 /// 视图拼装纯函数：selection=None 未配置按库默认 enabled；Some(list) 仅列入生效
 /// （不受库级 enabled 约束）；system 恒 selected+locked。
 fn build_instance_extensions_view(
@@ -318,6 +330,7 @@ impl InstanceService {
             pid: None,
             cdp_port: Some(port),
             proxy_port: Some(proxy_port),
+            color: None,
             status: InstanceStatus::Starting,
             host_rules: None,
             browser_version: None,
@@ -644,10 +657,18 @@ impl InstanceService {
         // 与 environment-label 角标/标题前缀文本同源（Profile 名只在不改装 Chrome 的
         // 前提下多一处显示环境名的地方；窗口级区分主要靠标题前缀）
         let display_name = format!("{} · Chrome #{}", env.name, chrome_index);
-        // 环境色（显式 color 覆盖优先，未指定回退 id 哈希）：主题色 / 头像索引 / 色标图标同源
-        let env_rgb = crate::domain::env_color::rgb_for_override(&env.id, env.color.as_deref());
-        let avatar_index =
-            crate::domain::env_color::avatar_index_override(&env.id, env.color.as_deref());
+        // 实例有效身份色：实例覆盖色 > 环境色 > 环境 id 哈希（主题色 / 头像索引 /
+        // 色标图标同源；页面角标由 extension_service 用同一纯函数取色）
+        let env_rgb = crate::domain::env_color::rgb_for_instance(
+            &env.id,
+            env.color.as_deref(),
+            ins.color.as_deref(),
+        );
+        let avatar_index = crate::domain::env_color::avatar_index_for_instance(
+            &env.id,
+            env.color.as_deref(),
+            ins.color.as_deref(),
+        );
         // instanceThemeColor 设置：off 时不追加强制主题参数、不写 theme prefs（名字/头像照旧）
         let theme_on = self.settings.instance_theme_color_enabled().unwrap_or(true);
         let theme_rgb = theme_on.then_some(env_rgb);
@@ -1063,6 +1084,25 @@ impl InstanceService {
             }
         }
         self.instance_extensions(&ins.id).await
+    }
+
+    /// 设置实例覆盖色（PATCH /instances/{id}/color）：
+    /// `None` = 清空覆盖置 NULL（继承环境身份色）；`Some(raw)` = 校验 g1..g8 白名单
+    /// （未知/空串 → 400 INVALID_REQUEST 列出允许值）后落库。运行中实例不即时生效，
+    /// 下一次 start/restart 生效。实例不存在 → 404。返回更新后的 `Instance`。
+    pub async fn set_instance_color(
+        &self,
+        id: &str,
+        color: Option<&str>,
+    ) -> Result<Instance, AppError> {
+        let ins = self.reconciler.reconciled(id).await?;
+        let normalized = match color {
+            None => None,
+            Some(raw) => Some(validate_instance_color(raw)?),
+        };
+        self.instances
+            .set_instance_color(&ins.id, normalized.as_deref())?;
+        self.get(&ins.id).await
     }
 
     pub async fn list_by_env(&self, env_id: &str) -> Result<Vec<Instance>, AppError> {
@@ -2304,6 +2344,7 @@ mod tests {
             pid: None,
             cdp_port: Some(9333),
             proxy_port: None,
+            color: None,
             status: InstanceStatus::Stopped,
             host_rules: None,
             browser_version: None,
@@ -3224,6 +3265,21 @@ mod tests {
         assert_eq!(ins.status, InstanceStatus::Running);
         assert_eq!(ops.start_calls(), 1, "并发竞争只尝试一次 start");
         assert_eq!(ops.reconcile_calls(), 3, "409 后回退重查并等待对方启动完成");
+    }
+
+    /// 实例覆盖色服务层校验：g1..g8（允许首尾空白）通过并归一化；空串/未知值 400 列出白名单
+    #[test]
+    fn validate_instance_color_enforces_whitelist() {
+        for key in crate::domain::env_color::COLOR_KEYS {
+            assert_eq!(validate_instance_color(key).unwrap(), key);
+        }
+        assert_eq!(validate_instance_color("  g5 ").unwrap(), "g5", "trim 后落库规范 key");
+        for bad in ["", "   ", "g0", "g9", "G1", "auto", "red"] {
+            let err = validate_instance_color(bad).unwrap_err();
+            assert_eq!(err.status(), 400, "{bad:?}");
+            assert_eq!(err.code(), "INVALID_REQUEST", "{bad:?}");
+            assert!(err.to_string().contains("g1"), "message 列出白名单: {err}");
+        }
     }
 
     #[tokio::test]
