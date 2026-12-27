@@ -1175,7 +1175,7 @@ mod tests {
         assert!(connect_through(port, "127.0.0.1", up_port, b"via\n").await);
         assert_eq!(px_log.lock().unwrap().len(), 1, "切换后新连接立即走上游");
 
-        proxy.set_upstream(None);
+        proxy.set_upstream(None).unwrap();
         assert!(connect_through(port, "127.0.0.1", up_port, b"direct2\n").await);
         assert_eq!(px_log.lock().unwrap().len(), 1, "置 None 回直连，不再经上游");
         proxy.shutdown("ins_h").await;
