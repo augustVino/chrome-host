@@ -374,7 +374,7 @@ pub async fn har(
 pub struct ProxyStatsQuery {
     /// 日志尾部条数（缺省 200，clamp 1..1000）
     pub limit: Option<usize>,
-    /// 逗号分隔 kind 列表（hosts,upstream,direct,error 的子集）；未知值 → 400
+    /// 逗号分隔 kind 列表（hosts,local-map,remote-map,upstream,direct,error 的子集）；未知值 → 400
     pub kind: Option<String>,
 }
 
@@ -392,7 +392,7 @@ pub fn parse_proxy_kind_filter(
         let token = token.trim();
         let kind = ProxyKind::parse(token).ok_or_else(|| {
             AppError::invalid_request(format!(
-                "kind 参数不合法: {token:?}（支持 hosts/upstream/direct/error，逗号分隔）"
+                "kind 参数不合法: {token:?}（支持 hosts/local-map/remote-map/upstream/direct/error，逗号分隔）"
             ))
         })?;
         if !kinds.contains(&kind) {
@@ -401,7 +401,7 @@ pub fn parse_proxy_kind_filter(
     }
     if kinds.is_empty() {
         return Err(AppError::invalid_request(
-            "kind 参数不能为空（支持 hosts/upstream/direct/error，逗号分隔）",
+            "kind 参数不能为空（支持 hosts/local-map/remote-map/upstream/direct/error，逗号分隔）",
         ));
     }
     Ok(Some(kinds))

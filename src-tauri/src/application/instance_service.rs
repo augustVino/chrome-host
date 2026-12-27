@@ -19,6 +19,7 @@ use crate::infrastructure::cdp::ws::CdpConnection;
 use crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository;
 use crate::infrastructure::db::repositories::extension_config_repository::ExtensionConfigRepository;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
+use crate::infrastructure::db::repositories::proxy_set_repository::ProxySetRepository;
 use crate::infrastructure::hosts;
 use crate::infrastructure::profile::{branding, lock};
 use crate::infrastructure::kernel::ChromeLocator;
@@ -27,7 +28,10 @@ use crate::infrastructure::platform;
 use crate::infrastructure::process::port_allocator;
 use crate::infrastructure::process::{LaunchSpec, ProcessManager};
 use crate::domain::proxy_log::{ProxyKind, ProxyLogEntry};
-use crate::infrastructure::proxy::{HostHitView, ProxyLogMeta, ProxyManager};
+use crate::domain::proxy_rules::compile_set;
+use crate::infrastructure::proxy::{
+    HostHitView, InstanceProxyConfig, ProxyLogMeta, ProxyManager,
+};
 use crate::infrastructure::session_vault;
 
 use super::activity::Activity;
@@ -209,6 +213,8 @@ pub struct InstanceService {
     process: Arc<dyn ProcessManager>,
     /// 实例本地正向代理（hosts 注入通道，规则热更新即刻生效）
     proxies: Arc<dyn ProxyManager>,
+    /// 代理套组仓储（读绑定套组并编译成代理策略；CRUD 在 ProxySetService，本服务只读）
+    proxy_sets: Arc<ProxySetRepository>,
     reconciler: Arc<Reconciler>,
     profiles: Arc<ProfileService>,
     sessions: Arc<SessionService>,
@@ -243,6 +249,7 @@ impl InstanceService {
         chrome: Arc<ChromeLocator>,
         process: Arc<dyn ProcessManager>,
         proxies: Arc<dyn ProxyManager>,
+        proxy_sets: Arc<ProxySetRepository>,
         reconciler: Arc<Reconciler>,
         profiles: Arc<ProfileService>,
         sessions: Arc<SessionService>,
@@ -261,6 +268,7 @@ impl InstanceService {
             chrome,
             process,
             proxies,
+            proxy_sets,
             reconciler,
             profiles,
             sessions,
@@ -295,8 +303,8 @@ impl InstanceService {
         let used = self.instances.used_ports()?;
         let port = port_allocator::allocate(port_allocator::START_PORT, &used).await?;
         let mut used_proxy = self.instances.used_proxy_ports()?;
-        // 回环上游的端口不能分给实例代理（未命中流量会连回它形成回环）
-        used_proxy.extend(self.proxies.reserved_port());
+        // 回环上游的端口（全局 + 各实例套组级）不能分给实例代理（未命中流量会连回它形成回环）
+        used_proxy.extend(self.proxies.reserved_ports());
         let proxy_port =
             port_allocator::allocate(port_allocator::PROXY_START_PORT, &used_proxy).await?;
 
@@ -331,6 +339,7 @@ impl InstanceService {
             cdp_port: Some(port),
             proxy_port: Some(proxy_port),
             color: None,
+            proxy_set_id: None,
             status: InstanceStatus::Starting,
             host_rules: None,
             browser_version: None,
@@ -412,8 +421,8 @@ impl InstanceService {
         // 无代理端口的实例（旧库存量行）跳过
         if let Some(proxy_port) = ins.proxy_port {
             // 与回环上游端口相同：Chrome 的流量会连回自己，换端口（端口是内部实现，可变）
-            let reserved = self.proxies.reserved_port();
-            let mut taken = reserved == Some(proxy_port);
+            let reserved = self.proxies.reserved_ports();
+            let mut taken = reserved.contains(&proxy_port);
             if !taken && !port_allocator::is_free(proxy_port).await {
                 // 可能是本实例旧代理未退透：先停再等释放
                 if self.proxies.is_running(&ins.id) {
@@ -434,7 +443,7 @@ impl InstanceService {
             if taken {
                 // 被外部进程占用 / 并发 create 撞号 / 与上游冲突：重分配并落库，而不是让实例
                 // 永久 409（proxy_port 对用户不可见，没有"必须保留"的理由）
-                let reason = if reserved == Some(proxy_port) { "与上游代理端口冲突" } else { "被占用" };
+                let reason = if reserved.contains(&proxy_port) { "与上游代理端口冲突" } else { "被占用" };
                 let mut used = self.instances.used_proxy_ports()?;
                 used.insert(proxy_port); // 被占的旧代理端口未必登记在表里（外部进程），显式排除，否则 allocate 可能把它原样分回
                 used.extend(reserved);
@@ -490,7 +499,7 @@ impl InstanceService {
         // 排除 DB 已登记端口 + 回环上游端口 + 本机可绑定。不补则带 hosts 的环境必 500
         if ins.proxy_port.is_none() {
             let mut used_proxy = self.instances.used_proxy_ports()?;
-            used_proxy.extend(self.proxies.reserved_port());
+            used_proxy.extend(self.proxies.reserved_ports());
             let port =
                 port_allocator::allocate(port_allocator::PROXY_START_PORT, &used_proxy).await?;
             self.instances.update_runtime(
@@ -618,20 +627,45 @@ impl InstanceService {
                 &ins.id,
                 &format!("{} 条映射", rules.len()),
             );
-            // 启实例本地代理（hosts 注入通道）。端口在创建时已定，这里只 bind；
-            // bind 失败即失败（不起「缺 hosts」的实例，与 hosts 解析失败同纪律）。
-            // 先于 spawn：Chrome 带 --proxy-server 启动，代理必须已在监听
+        }
+        // 实例绑定的代理套组：读 → 编译（规则非法不阻断启动——落库前已校验过，损坏只可能
+        // 是外部改库；按「无套组」降级并 warn，与「套组不存在按空处理」同口径）
+        let bound_set = self.resolve_bound_proxy_set(ins);
+        // 代理是否必须起：有 hosts ‖ 有生效 maps ‖ 有套组级上游。三者皆无时完全维持现状
+        // （不启代理、Chrome 不带 --proxy-server）
+        let proxy_needed =
+            rules.is_some() || bound_set.as_ref().is_some_and(|s| !s.is_empty());
+        if proxy_needed {
+            // 端口在创建时已定，这里只 bind；bind 失败即失败（不起「缺 hosts」的实例，
+            // 与 hosts 解析失败同纪律）。先于 spawn：Chrome 带 --proxy-server 启动，代理必须已在监听
             let Some(proxy_port) = ins.proxy_port else {
-                let e = AppError::internal(format!("实例 {} 有 hosts 规则但缺少代理端口", ins.id));
+                let e = AppError::internal(format!("实例 {} 需要代理但缺少代理端口", ins.id));
                 self.mark_error(&ins.id, &e);
                 return Err(e);
             };
-            if let Err(e) = self.proxies.start(&ins.id, proxy_port, rules.clone()).await {
+            // 套组级上游：URL 串 → Upstream（缺省端口/合法性由 parse_upstream 兜底）
+            let upstream = match bound_set.as_ref().and_then(|s| s.upstream_url.as_deref()) {
+                None => None,
+                Some(raw) => match crate::infrastructure::proxy::parse_upstream(raw) {
+                    Ok(u) => u,
+                    Err(m) => {
+                        let e = AppError::business(400, "UPSTREAM_PROXY_INVALID", m);
+                        self.mark_error(&ins.id, &e);
+                        return Err(e);
+                    }
+                },
+            };
+            let config = InstanceProxyConfig {
+                hosts: rules.clone().unwrap_or_default(),
+                local_maps: bound_set.as_ref().map(|s| s.local_maps.clone()).unwrap_or_default(),
+                remote_maps: bound_set.as_ref().map(|s| s.remote_maps.clone()).unwrap_or_default(),
+                upstream,
+            };
+            if let Err(e) = self.proxies.start(&ins.id, proxy_port, config).await {
                 self.mark_error(&ins.id, &e);
                 return Err(e);
             }
         }
-
         // 3. 启动参数：hosts 注入改走本地代理（LaunchSpec.proxy_port），此处只剩
         //    startupArgs + 扩展调试开关。环境辨识由下方身份段统一装配：
         //    主题色（环境色，可经 instanceThemeColor 关）/ profile 名+头像 /
@@ -773,8 +807,8 @@ impl InstanceService {
             executable,
             user_data_dir: PathBuf::from(&ins.profile_dir),
             cdp_port: ins.cdp_port.unwrap_or_default(),
-            // 无 hosts 规则 → 不启代理、Chrome 不带 --proxy-server（按系统设置走）
-            proxy_port: if rules.is_some() { ins.proxy_port } else { None },
+            // 无 hosts 且无套组 → 不启代理、Chrome 不带 --proxy-server（按系统设置走）
+            proxy_port: if proxy_needed { ins.proxy_port } else { None },
             extra_args,
             theme_rgb,
             restore_session,
@@ -1103,6 +1137,131 @@ impl InstanceService {
         self.instances
             .set_instance_color(&ins.id, normalized.as_deref())?;
         self.get(&ins.id).await
+    }
+
+    /// 读实例绑定的套组并编译成代理可用的策略快照（`Result` 版本给绑定路径用：
+    /// 套组不存在/规则损坏对用户是可感知的错误，必须 404/400 而不是静默降级）。
+    /// 未绑定 → Ok(None)
+    fn compile_bound_set(&self, ins: &Instance) -> Result<Option<crate::domain::proxy_rules::CompiledSet>, AppError> {
+        let Some(set_id) = ins.proxy_set_id.as_deref() else {
+            return Ok(None);
+        };
+        let row = self.proxy_sets.get(set_id)?;
+        let local: Vec<serde_json::Value> = serde_json::from_str(&row.local_maps_json)
+            .map_err(|e| AppError::internal(format!("代理套组 {} 的 localMaps 损坏: {e}", row.id)))?;
+        let remote: Vec<serde_json::Value> = serde_json::from_str(&row.remote_maps_json)
+            .map_err(|e| AppError::internal(format!("代理套组 {} 的 remoteMaps 损坏: {e}", row.id)))?;
+        let upstream: Option<serde_json::Value> = row
+            .upstream_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| AppError::internal(format!("代理套组 {} 的 upstream 损坏: {e}", row.id)))?;
+        Ok(Some(compile_set(Some(&local), Some(&remote), upstream.as_ref())?))
+    }
+
+    /// 启动 / 重挂路径用的降级版：套组不存在或损坏 → None + warn（Chrome 要能起来，
+    /// 不因一条坏规则让实例永远启动失败；hosts 已在代理层生效，maps 降级为空）
+    fn resolve_bound_proxy_set(&self, ins: &Instance) -> Option<crate::domain::proxy_rules::CompiledSet> {
+        if ins.proxy_set_id.is_none() {
+            return None;
+        }
+        match self.compile_bound_set(ins) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(
+                    "[proxy] 实例 {} 绑定的代理套组不可用（{}: {}），本次按无套组启动",
+                    ins.id,
+                    e.code(),
+                    e
+                );
+                self.activity.record(
+                    "warn",
+                    "proxy-set-unavailable",
+                    Some(ins.environment_id.as_str()),
+                    Some(ins.id.as_str()),
+                    &format!("绑定的代理套组不可用（{}），本次按无套组启动: {}", e.code(), e),
+                );
+                None
+            }
+        }
+    }
+
+    /// 绑定 / 解绑实例的代理套组（PATCH /instances/{id}、MCP set_instance_proxy_set、
+    /// CLI instance proxy-set）。一次调用内完成：校验套组存在 → 落库 → 对运行中实例热推
+    /// （maps + 实例级上游）。`None` = 解绑。实例不存在 → 404 INSTANCE_NOT_FOUND；
+    /// 套组不存在 → 404 PROXY_SET_NOT_FOUND。返回更新后的 Instance
+    pub async fn set_instance_proxy_set(
+        &self,
+        id: &str,
+        set_id: Option<&str>,
+    ) -> Result<Instance, AppError> {
+        let ins = self.reconciler.reconciled(id).await?;
+        if let Some(sid) = set_id {
+            if !self.proxy_sets.exists(sid)? {
+                return Err(AppError::not_found(
+                    "PROXY_SET_NOT_FOUND",
+                    format!("代理套组不存在: {sid}"),
+                ));
+            }
+        }
+        self.instances.set_proxy_set_id(&ins.id, set_id)?;
+        if ins.status.is_alive_status() {
+            if let Err(e) = self.push_proxy_policy(&ins.id).await {
+                // 落库已成功、热推失败：对运行中实例本次不生效，但不回滚绑定——下次
+                // start 会按新绑定现编译。记 warn 让用户知道要 restart
+                tracing::warn!("[proxy] 实例 {} 代理套组已落库但热推送失败（下次启动生效）: {e}", ins.id);
+                self.activity.record(
+                    "warn",
+                    "proxy-set-push-failed",
+                    Some(ins.environment_id.as_str()),
+                    Some(ins.id.as_str()),
+                    &format!("代理套组已保存但热更新失败（下次启动生效）: {e}"),
+                );
+            }
+        }
+        self.get(&ins.id).await
+    }
+
+    /// 把实例当前绑定（套组 maps + 实例级上游）推到运行中的代理（hosts 不动——hosts 由
+    /// update_hosts_runtime 单独推）。代理未运行 → Ok(false)（下次 start 现编译）。
+    /// 调用点：绑定/解绑、套组内容保存（handler 遍历 bound_instance_ids 逐个调用）
+    pub async fn push_proxy_policy(&self, ins_id: &str) -> Result<bool, AppError> {
+        let ins = self.instances.get(ins_id)?;
+        let set = self.resolve_bound_proxy_set(&ins);
+        let maps_pushed = self.proxies.update_maps(
+            ins_id,
+            set.as_ref().map(|s| s.local_maps.as_slice()).unwrap_or(&[]),
+            set.as_ref().map(|s| s.remote_maps.as_slice()).unwrap_or(&[]),
+        );
+        let upstream = match set.as_ref().and_then(|s| s.upstream_url.as_deref()) {
+            None => None,
+            Some(raw) => crate::infrastructure::proxy::parse_upstream(raw)
+                .map_err(|m| AppError::business(400, "UPSTREAM_PROXY_INVALID", m))?,
+        };
+        let upstream_pushed = self.proxies.update_instance_upstream(ins_id, upstream)?;
+        if maps_pushed || upstream_pushed {
+            tracing::info!(
+                "[proxy] 实例 {ins_id} 代理套组策略已热更新（set={}，本地 {} 条 / 远程 {} 条 / 上游 {}）",
+                ins.proxy_set_id.as_deref().unwrap_or("none"),
+                set.as_ref().map(|s| s.local_maps.len()).unwrap_or(0),
+                set.as_ref().map(|s| s.remote_maps.len()).unwrap_or(0),
+                set.as_ref().and_then(|s| s.upstream_url.as_deref()).unwrap_or("跟随全局")
+            );
+        }
+        Ok(maps_pushed || upstream_pushed)
+    }
+
+    /// 套组保存后的批量热推送：对绑定该套组的**全部**实例推策略（未运行的推不动、返回
+    /// false 不算错）。返回实际热更新成功的实例 id（= 响应里的 appliedTo）
+    pub async fn push_proxy_policy_to_bound(&self, set_id: &str) -> Result<Vec<String>, AppError> {
+        let mut applied = Vec::new();
+        for id in self.proxy_sets.instance_ids_bound_to(set_id)? {
+            if self.push_proxy_policy(&id).await.unwrap_or(false) {
+                applied.push(id);
+            }
+        }
+        Ok(applied)
     }
 
     pub async fn list_by_env(&self, env_id: &str) -> Result<Vec<Instance>, AppError> {
@@ -1610,18 +1769,29 @@ impl InstanceService {
         let mut n = 0;
         let mut envs_to_refresh: Vec<String> = Vec::new();
         for ins in rows.iter().filter(|i| i.status.is_alive_status()) {
-            // 无 hosts 快照的实例从未启过代理（Chrome 不带 --proxy-server）
-            let Some(snapshot) = ins.host_rules.as_deref() else {
+            // 既无 hosts 快照又未绑定套组的实例从未启过代理（Chrome 不带 --proxy-server）
+            let snapshot = ins.host_rules.as_deref();
+            let bound_set = self.resolve_bound_proxy_set(ins);
+            if snapshot.is_none() && bound_set.is_none() {
                 continue;
-            };
+            }
             let Some(port) = ins.proxy_port else {
-                tracing::warn!("[proxy] 实例 {} 有 hosts 规则但无代理端口，跳过重挂", ins.id);
+                tracing::warn!("[proxy] 实例 {} 需要代理但无代理端口，跳过重挂", ins.id);
                 continue;
             };
-            match self
-                .proxies
-                .start(&ins.id, port, HostRules::from_snapshot_json(snapshot))
-                .await
+            let hosts = snapshot.map(HostRules::from_snapshot_json).unwrap_or_default();
+            let upstream = match bound_set.as_ref().and_then(|s| s.upstream_url.as_deref()) {
+                None => None,
+                // 落库前已校验；此处失败只可能是内部损坏 → 按无上游重挂（hosts 仍生效）
+                Some(raw) => crate::infrastructure::proxy::parse_upstream(raw).unwrap_or(None),
+            };
+            let config = InstanceProxyConfig {
+                hosts,
+                local_maps: bound_set.as_ref().map(|s| s.local_maps.clone()).unwrap_or_default(),
+                remote_maps: bound_set.as_ref().map(|s| s.remote_maps.clone()).unwrap_or_default(),
+                upstream,
+            };
+            match self.proxies.start(&ins.id, port, config).await
             {
                 Ok(()) => {
                     n += 1;
@@ -1738,7 +1908,7 @@ impl InstanceService {
         let mut out = HostsRuntimeUpdate::default();
         let snapshot = rules.to_snapshot_json();
         for i in list.iter().filter(|i| i.status.is_alive_status()) {
-            if self.proxies.update_rules(&i.id, rules) {
+            if self.proxies.update_hosts(&i.id, rules) {
                 out.updated.push(i.id.clone());
                 // 快照写回：启动重挂代理只认快照（见 reattach_proxies），热更新后不写回就会
                 // 在下次启动时用旧规则起代理；只在内容变化时写，避免每次刷新都落库
@@ -1754,7 +1924,7 @@ impl InstanceService {
                     }
                 }
             } else if !rules.is_empty() {
-                // 存活但没有代理 = 启动时环境没有 hosts（Chrome 不带 --proxy-server）：
+                // 存活但没有代理 = 启动时环境没有 hosts 且未绑定套组（Chrome 不带 --proxy-server）：
                 // 新规则对它不生效，必须点名——否则三条路径都会以为"运行中实例已全部热更新"
                 out.skipped.push(i.id.clone());
             }
@@ -2186,6 +2356,50 @@ mod tests {
         assert!(body.contains("spawn"), "刷新必须在后台任务里");
     }
 
+    /// 架构守卫：绑定/解绑代理套组的顺序不变量——① 套组存在性校验必须早于落库（不能把
+    /// 实例指向一个不存在的套组）；② 落库必须早于热推送（推送读的是 DB 里的绑定）；
+    /// ③ 热推送只在实例存活时做；④ 推送失败不回滚落库（记 warn，下次 start 现编译）。
+    /// 这些顺序靠 review 记性很容易被后续改动破坏，用源码文本锁住
+    #[test]
+    fn set_instance_proxy_set_orders_validation_persist_then_push() {
+        let src = include_str!("instance_service.rs");
+        let s = src.find("pub async fn set_instance_proxy_set(").expect("方法存在");
+        let body = &src[s..];
+        let e = body[1..].find("pub async fn push_proxy_policy(").map(|i| i + 1).expect("之后紧跟 push_proxy_policy");
+        let f = &body[..e];
+        let validate = f.find("self.proxy_sets.exists(sid)").expect("套组存在性校验");
+        let not_found = f.find("\"PROXY_SET_NOT_FOUND\"").expect("404 码");
+        let persist = f.find("set_proxy_set_id(&ins.id, set_id)").expect("落库");
+        let alive_gate = f.find("if ins.status.is_alive_status()").expect("存活门控");
+        let push = f.find("push_proxy_policy(&ins.id)").expect("热推送");
+        let warn = f.find("\"proxy-set-push-failed\"").expect("推送失败记 warn");
+        assert!(validate < not_found && not_found < persist, "校验早于落库");
+        assert!(persist < alive_gate && alive_gate < push, "落库早于推送，且推送受存活门控");
+        assert!(push < warn, "推送失败分支记 warn，不回滚（无 set_proxy_set_id 二次调用）");
+        assert_eq!(f.matches("set_proxy_set_id(").count(), 1, "失败不回滚绑定：只写一次");
+    }
+
+    /// 架构守卫：启动链路里「代理是否必须起」= 有 hosts ‖ 有套组；且 LaunchSpec.proxy_port
+    /// 与 proxies.start 必须用同一个判定，不能一个看 hosts 一个看套组（否则 Chrome 不带
+    /// --proxy-server 而代理在跑，或反之）
+    #[test]
+    fn launch_proxy_decision_is_single_sourced() {
+        let src = include_str!("instance_service.rs");
+        let s = src.find("async fn launch_and_wait(").expect("launch_and_wait 存在");
+        let body = &src[s..];
+        let e = body[1..].find("pub async fn get(").map(|i| i + 1).expect("函数边界");
+        let f = &body[..e];
+        let decision = f.find("let proxy_needed =").expect("单一判定");
+        assert!(f[decision..].contains("rules.is_some() || bound_set.as_ref().is_some_and(|s| !s.is_empty())"), "判定 = hosts ‖ 套组非空");
+        assert!(f.contains("proxy_port: if proxy_needed { ins.proxy_port } else { None }"), "LaunchSpec 用同一判定");
+        let gate = f.find("if proxy_needed {").expect("start 受同一判定门控");
+        let start = f.find("self.proxies.start(&ins.id, proxy_port, config)").expect("proxies.start");
+        assert!(decision < gate && gate < start, "start 在判定与门控之后");
+        // 代理先于 spawn：Chrome 带 --proxy-server 启动，代理必须已在监听
+        let spawn = f.find("self.process.launch(&spec)").expect("spawn");
+        assert!(start < spawn, "proxies.start 必须早于 process.launch");
+    }
+
     /// hosts 启动降级策略（纯函数分支）：strict 失败即失败；fallback-cache 用非空快照；
     /// 无快照 / 空快照 / 损坏快照仍失败（不静默起「缺环境」实例）
     #[test]
@@ -2345,6 +2559,7 @@ mod tests {
             cdp_port: Some(9333),
             proxy_port: None,
             color: None,
+            proxy_set_id: None,
             status: InstanceStatus::Stopped,
             host_rules: None,
             browser_version: None,

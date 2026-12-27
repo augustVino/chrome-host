@@ -33,6 +33,7 @@ use infrastructure::db::repositories::environment_repository::EnvironmentReposit
 use infrastructure::db::repositories::extension_config_repository::ExtensionConfigRepository;
 use infrastructure::db::repositories::extension_repository::ExtensionRepository;
 use infrastructure::db::repositories::instance_repository::InstanceRepository;
+use infrastructure::db::repositories::proxy_set_repository::ProxySetRepository;
 use infrastructure::db::repositories::login_profile_repository::LoginProfileRepository;
 use infrastructure::kernel::{ChromeLocator, prune_legacy_kernel_dir};
 use infrastructure::paths::AppPaths;
@@ -344,6 +345,7 @@ fn main() {
                 chrome.clone(),
                 process,
                 proxies,
+                Arc::new(ProxySetRepository::new(service_pool.clone())),
                 reconciler.clone(),
                 profile_service.clone(),
                 session_service.clone(),
