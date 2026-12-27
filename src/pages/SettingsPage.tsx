@@ -872,6 +872,28 @@ export default function SettingsPage() {
               ))}
             </div>
           </div>
+          <div>
+            <p className="mb-1.5 text-ink-2">实例主题色（Chrome 窗口按环境色着色）</p>
+            <div className="flex gap-1.5">
+              {([
+                ['on', '开启'],
+                ['off', '关闭'],
+              ] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
+                    (settings?.instanceThemeColor ?? 'on') === value
+                      ? 'bg-gradient-to-br from-brand to-brand-2 text-white shadow-[0_8px_18px_-6px_rgb(var(--brand)/0.42)]'
+                      : 'bg-surface-inset text-ink-2 hover:text-ink'
+                  }`}
+                  onClick={() => updateSettings({ instanceThemeColor: value })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-1 text-ink-3">修改后对新启动的实例生效；关闭仍保留 Profile 名/头像与系统色标。</p>
+          </div>
         </div>
       </section>
 

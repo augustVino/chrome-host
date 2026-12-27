@@ -3,6 +3,13 @@
 //!          + 开机自启 plist 自愈（autostart）
 
 mod autostart;
+pub mod badge_icon;
+
+#[cfg(target_os = "macos")]
+pub mod bundle_mac;
+
+#[cfg(target_os = "windows")]
+pub mod shortcut_win;
 
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;
@@ -80,6 +87,19 @@ end tell"#
     {
         let _ = pid;
         Err(AppError::internal("当前平台暂不支持窗口唤出"))
+    }
+}
+
+/// 实例短 ID（文件名/标识符安全）：取 ins_id 的字母数字字符，去掉 `ins` 前缀，取前 8 位。
+/// 用于 macOS `.app` 命名/bundle id 与 Windows 快捷方式 AUMID，确定性、无路径字符。
+pub fn instance_short_id(ins_id: &str) -> String {
+    let alnum: String = ins_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let body = alnum.strip_prefix("ins").unwrap_or(&alnum);
+    let short: String = body.chars().take(8).collect();
+    if short.is_empty() {
+        "instance".to_string()
+    } else {
+        short
     }
 }
 

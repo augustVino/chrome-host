@@ -154,7 +154,7 @@ export const api = {
 
   // settings
   getSettings: () => request('/settings'),
-  updateSettings: (body: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string; upstreamProxy?: string }) =>
+  updateSettings: (body: { developerMode?: boolean; envLabelPosition?: string; envLabelColor?: string; defaultStartUrl?: string; remoteAccessEnabled?: boolean; remoteAccessSshTarget?: string; chromePath?: string; upstreamProxy?: string; instanceThemeColor?: 'on' | 'off' }) =>
     request('/settings', { method: 'PUT', body: JSON.stringify(body) }),
 
   // remote access

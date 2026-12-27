@@ -33,6 +33,9 @@ pub struct UpdateSettingsBody {
     /// 上游代理（空 = 直连；`http://host[:port]` / `socks5://host[:port]`）
     #[serde(rename = "upstreamProxy")]
     pub upstream_proxy: Option<String>,
+    /// 实例主题色开关（"on" 默认 / "off"）
+    #[serde(rename = "instanceThemeColor")]
+    pub instance_theme_color: Option<String>,
 }
 
 /// PUT /api/v1/settings（部分更新：只更新传入字段）
@@ -63,6 +66,7 @@ pub async fn put(
         body.remote_access_ssh_target,
         body.chrome_path,
         body.upstream_proxy,
+        body.instance_theme_color,
     ) {
         Ok(v) => v,
         Err(e) => {
