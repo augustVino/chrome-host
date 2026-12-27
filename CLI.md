@@ -87,6 +87,7 @@ chrome-host env delete <env_id> --yes
 | `--quiet` | 安静模式：变更类命令仅输出主实体 id（每行一个），供 `$(...)` 捕获 |
 | `--verbose` | 向 stderr 追加请求诊断行（`→ GET /api/v1/... (23ms)`）。不含 query 与 body，不落任何敏感数据 |
 | `--no-color` | 禁用 ANSI 颜色。当前版本本就不输出颜色（纯文本 + 表格），管道/重定向下天然无转义符 |
+| `--auto-start` | 自动拉起实例（默认 false）。**适用范围**：`page` 全族命令与 `instance tabs/navigate/open`；实例未运行（含启动中等待）时先自动 start 并等 CDP 就绪（上限 30s），再执行原命令；其它命令忽略。开启时仅在上述命令请求 URL 附加 query `autoStart=true`，不传时请求形状不变。失败复用既有错误码（如 `500 INSTANCE_START_FAILED` → exit 5） |
 | `--yes` | 跳过危险操作确认。适用范围：`env/instance/extension delete(remove)`、`login-profile capture/reset`（覆盖已有快照/不可逆）等危险或覆盖性操作；非 TTY 环境（CI/脚本）执行此类操作时缺失则 exit 2，绝不静默执行。子命令级 `--yes` 与全局 `--yes` 等效，任一放行即跳过确认流 |
 | `--api-url <URL>` | Agent API 基地址（隐藏参数）；环境变量 `CHROME_HOST_API_URL` 是其回退，优先级低于 flag |
 | `--token <TOKEN>` | 远程访问令牌（隐藏参数）：经 SSH 隧道接入（目标机 127.0.0.1:17890 → 本机 17891 鉴权监听器）时必需；环境变量 `CHROME_HOST_TOKEN` 是其回退，两者皆无时读 `~/.config/chrome-host/token`（桌面应用「远程接入 → 云桌面 CLI」一键写入）。本地直连无需 |
@@ -213,7 +214,7 @@ chrome-host env delete <id> --yes
 
 ### page 页面控制
 
-页面操作面（仅运行中实例，否则 409 exit 5）。**page 族 `<ID>` 仅接受实例 id**（`ins_` 前缀；name 引用仅 instance 族支持，传 name → 404 exit 3）。操作循环：`page snap` 拿
+页面操作面（默认仅运行中实例，否则 409 exit 5；全局 `--auto-start` 开启后先自动拉起/等待就绪，适用全部 `page` 命令与 `instance tabs/navigate/open`）。**page 族 `<ID>` 仅接受实例 id**（`ins_` 前缀；name 引用仅 instance 族支持，传 name → 404 exit 3）。操作循环：`page snap` 拿
 @eN 引用 → `page click/fill/press --target` 用引用操作 → 页面变化后重新 `snap`。
 引用是 **durable** 的（v0.7+）：SPA 同文档更新（局部刷新/pushState）后旧
 @eN 仍可用（同节点直接命中，节点失联时按 role/name 唯一匹配恢复）；只有解析

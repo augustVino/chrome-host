@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -392,6 +394,19 @@ impl InstanceService {
             self.keep_alive.register(&running.id);
         }
         Ok(running)
+    }
+
+    /// 确保实例处于运行中：已运行直接返回；启动中等待 CDP 就绪；停止/失败态自动拉起。
+    /// 并发调用依赖 start 的 CAS（mark_starting）：只有一个请求真正 spawn，竞争失败方
+    /// 收到 409 INSTANCE_ALREADY_RUNNING 后回退重查并等待同一个启动流程完成。
+    pub async fn ensure_running(&self, id: &str) -> Result<Instance, AppError> {
+        ensure_running_with(
+            self,
+            id,
+            ENSURE_RUNNING_POLL_INTERVAL,
+            ENSURE_RUNNING_TIMEOUT,
+        )
+        .await
     }
 
     /// 公共启动流程：内核定位 → hosts 解析注入 → spawn → 等 CDP。
@@ -1543,6 +1558,121 @@ async fn open_start_page(port: u16, start_url: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// 自动拉起等待 CDP 就绪的轮询间隔与总上限
+const ENSURE_RUNNING_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const ENSURE_RUNNING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// ensure_running 的最小依赖面（对账 + 启动）：真实实现走 InstanceService，
+/// 单测用脚本化的 Fake 覆盖 Running/Starting/Stopped/并发 409 等状态分支。
+trait EnsureOps {
+    fn reconcile<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>>;
+    fn start<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>>;
+}
+
+impl EnsureOps for InstanceService {
+    fn reconcile<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>> {
+        Box::pin(async move { self.reconciler.reconciled(id).await })
+    }
+
+    fn start<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>> {
+        Box::pin(async move { InstanceService::start(self, id).await })
+    }
+}
+
+fn auto_start_failed(id: &str, status: InstanceStatus) -> AppError {
+    AppError::business(
+        500,
+        "INSTANCE_START_FAILED",
+        format!(
+            "实例 {id} 自动拉起失败：等待 CDP 就绪期间状态变为 {}",
+            status.as_str()
+        ),
+    )
+}
+
+fn auto_start_timeout(id: &str, timeout: Duration) -> AppError {
+    AppError::business(
+        500,
+        "INSTANCE_START_FAILED",
+        format!(
+            "实例 {id} 自动拉起等待 CDP 就绪超时（{}s）",
+            timeout.as_secs()
+        ),
+    )
+}
+
+async fn wait_until_running<O: EnsureOps + ?Sized>(
+    ops: &O,
+    id: &str,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<Instance, AppError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let ins = ops.reconcile(id).await?;
+        match ins.status {
+            InstanceStatus::Running => return Ok(ins),
+            InstanceStatus::Starting => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(auto_start_timeout(id, timeout));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                tokio::time::sleep(poll_interval.min(remaining)).await;
+            }
+            other => return Err(auto_start_failed(id, other)),
+        }
+    }
+}
+
+async fn ensure_running_with<O: EnsureOps + ?Sized>(
+    ops: &O,
+    id: &str,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<Instance, AppError> {
+    let ins = ops.reconcile(id).await?;
+    match ins.status {
+        InstanceStatus::Running => Ok(ins),
+        InstanceStatus::Starting => wait_until_running(ops, id, poll_interval, timeout).await,
+        InstanceStatus::Stopped
+        | InstanceStatus::Created
+        | InstanceStatus::Error
+        | InstanceStatus::Crashed => match ops.start(id).await {
+            Ok(ins) => Ok(ins),
+            Err(e) if e.code() == "INSTANCE_ALREADY_RUNNING" => {
+                // 并发请求已拿到启动权：重新对账，Running 直接返回，Starting 等同一个
+                // 启动流程完成；其他状态按自动拉起失败上抛，不把竞争当失败
+                let fresh = ops.reconcile(id).await?;
+                match fresh.status {
+                    InstanceStatus::Running => Ok(fresh),
+                    InstanceStatus::Starting => {
+                        wait_until_running(ops, id, poll_interval, timeout).await
+                    }
+                    other => Err(auto_start_failed(id, other)),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        InstanceStatus::Stopping => Err(AppError::conflict(
+            "INSTANCE_NOT_RUNNING",
+            format!("实例 {id} 正在停止，无法自动拉起"),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2083,5 +2213,210 @@ mod tests {
             assert!(dir.join(name).exists(), "{name} 不得在进程仍存活时被删");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ensure_running 的可编程假实现：按脚本依次返回对账/启动结果，
+    /// sticky 用于「一直保持 starting 直到超时」场景。
+    struct FakeEnsureOps {
+        reconciles: std::sync::Mutex<std::collections::VecDeque<Result<Instance, AppError>>>,
+        starts: std::sync::Mutex<std::collections::VecDeque<Result<Instance, AppError>>>,
+        sticky: Option<Instance>,
+        reconcile_calls: std::sync::atomic::AtomicUsize,
+        start_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeEnsureOps {
+        fn new(
+            reconciles: Vec<Result<Instance, AppError>>,
+            starts: Vec<Result<Instance, AppError>>,
+        ) -> Self {
+            Self {
+                reconciles: std::sync::Mutex::new(reconciles.into()),
+                starts: std::sync::Mutex::new(starts.into()),
+                sticky: None,
+                reconcile_calls: std::sync::atomic::AtomicUsize::new(0),
+                start_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn with_sticky(mut self, ins: Instance) -> Self {
+            self.sticky = Some(ins);
+            self
+        }
+
+        fn reconcile_calls(&self) -> usize {
+            self.reconcile_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn start_calls(&self) -> usize {
+            self.start_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl EnsureOps for FakeEnsureOps {
+        fn reconcile<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.reconcile_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(r) = self.reconciles.lock().unwrap().pop_front() {
+                    return r;
+                }
+                match &self.sticky {
+                    Some(ins) => Ok(ins.clone()),
+                    None => panic!("reconcile 调用次数超出脚本"),
+                }
+            })
+        }
+
+        fn start<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Instance, AppError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.start_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.starts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| panic!("start 调用次数超出脚本"))
+            })
+        }
+    }
+
+    fn ensure_test_ins(status: InstanceStatus) -> Instance {
+        let mut ins = sample_ins("ins_test", "env_test", 1);
+        ins.status = status;
+        ins
+    }
+
+    #[tokio::test]
+    async fn ensure_running_returns_running_without_starting() {
+        let ops = FakeEnsureOps::new(
+            vec![Ok(ensure_test_ins(InstanceStatus::Running))],
+            vec![],
+        );
+        let ins = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(ins.status, InstanceStatus::Running);
+        assert_eq!(ops.start_calls(), 0, "已运行不得重复 start");
+        assert_eq!(ops.reconcile_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn ensure_running_starts_stopped_and_propagates_start_errors() {
+        let ops = FakeEnsureOps::new(
+            vec![Ok(ensure_test_ins(InstanceStatus::Stopped))],
+            vec![Ok(ensure_test_ins(InstanceStatus::Running))],
+        );
+        let ins = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(ins.status, InstanceStatus::Running);
+        assert_eq!(ops.start_calls(), 1, "停止态必须拉起");
+
+        let ops = FakeEnsureOps::new(
+            vec![Ok(ensure_test_ins(InstanceStatus::Error))],
+            vec![Err(AppError::business(500, "HOSTS_FETCH_FAILED", "源不可达"))],
+        );
+        let err = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "HOSTS_FETCH_FAILED", "start 的既有错误原样上抛");
+    }
+
+    #[tokio::test]
+    async fn ensure_running_waits_for_starting_to_become_running() {
+        let ops = FakeEnsureOps::new(
+            vec![
+                Ok(ensure_test_ins(InstanceStatus::Starting)),
+                Ok(ensure_test_ins(InstanceStatus::Starting)),
+                Ok(ensure_test_ins(InstanceStatus::Running)),
+            ],
+            vec![],
+        );
+        let ins = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(ins.status, InstanceStatus::Running);
+        assert_eq!(ops.reconcile_calls(), 3, "启动中应轮询直到 running");
+        assert_eq!(ops.start_calls(), 0, "等待方不得重复 spawn");
+    }
+
+    #[tokio::test]
+    async fn ensure_running_starting_to_error_or_stopped_fails_explicitly() {
+        for bad in [InstanceStatus::Error, InstanceStatus::Crashed, InstanceStatus::Stopped] {
+            let ops = FakeEnsureOps::new(
+                vec![
+                    Ok(ensure_test_ins(InstanceStatus::Starting)),
+                    Ok(ensure_test_ins(bad)),
+                ],
+                vec![],
+            );
+            let err = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(200))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "INSTANCE_START_FAILED");
+            assert_eq!(err.status(), 500);
+            assert!(
+                err.to_string().contains(bad.as_str()),
+                "错误消息需说明自动拉起失败状态: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_running_times_out_waiting_for_cdp() {
+        let ops = FakeEnsureOps::new(vec![], vec![])
+            .with_sticky(ensure_test_ins(InstanceStatus::Starting));
+        let start = Instant::now();
+        let err = ensure_running_with(&ops, "ins_test", Duration::from_millis(2), Duration::from_millis(15))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "INSTANCE_START_FAILED");
+        assert!(err.to_string().contains("超时"), "超时消息需明示: {err}");
+        assert!(start.elapsed() < Duration::from_millis(500), "超时必须按上限退出");
+        assert_eq!(ops.start_calls(), 0, "等待路径不得重复 spawn");
+    }
+
+    #[tokio::test]
+    async fn ensure_running_concurrent_start_conflict_reconciles_and_waits() {
+        let ops = FakeEnsureOps::new(
+            vec![
+                Ok(ensure_test_ins(InstanceStatus::Stopped)),
+                Ok(ensure_test_ins(InstanceStatus::Starting)),
+                Ok(ensure_test_ins(InstanceStatus::Running)),
+            ],
+            vec![Err(AppError::conflict(
+                "INSTANCE_ALREADY_RUNNING",
+                "实例 ins_test 启动流程进行中，稍后重试",
+            ))],
+        );
+        let ins = ensure_running_with(&ops, "ins_test", Duration::from_millis(1), Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(ins.status, InstanceStatus::Running);
+        assert_eq!(ops.start_calls(), 1, "并发竞争只尝试一次 start");
+        assert_eq!(ops.reconcile_calls(), 3, "409 后回退重查并等待对方启动完成");
+    }
+
+    #[tokio::test]
+    async fn ensure_running_not_found_propagates_404() {
+        let ops = FakeEnsureOps::new(
+            vec![Err(AppError::not_found(
+                "INSTANCE_NOT_FOUND",
+                "实例 ins_missing 不存在",
+            ))],
+            vec![],
+        );
+        let err = ensure_running_with(&ops, "ins_missing", Duration::from_millis(1), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 404);
+        assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
     }
 }

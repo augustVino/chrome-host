@@ -65,6 +65,9 @@ pub struct AgentClient {
     /// 远程访问令牌（`--token` / `CHROME_HOST_TOKEN`）：Some 时注入
     /// `Authorization: Bearer`。send() 此前无任何 header 注入路径，此为新增。
     token: Option<String>,
+    /// 自动拉起（`--auto-start`）：true 时仅对 page 族与 instance tabs/navigate/open
+    /// 请求附加 query `autoStart=true`；其余命令与默认 false 请求形状不变。
+    auto_start: bool,
     /// 常规操作客户端（30s 总超时）。
     default_http: reqwest::blocking::Client,
     /// 长操作客户端（10 分钟总上限兜底）。
@@ -85,6 +88,7 @@ impl AgentClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             verbose: false,
             token: None,
+            auto_start: false,
             default_http: Self::build_http(true)?,
             long_op_http: Self::build_http(false)?,
         })
@@ -110,6 +114,12 @@ impl AgentClient {
     /// 鉴权监听器要求）；None = 本地直连语义，不注入。
     pub fn with_token(mut self, token: Option<String>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// auto-start 开关：main.rs 以 `globals.auto_start` 注入；默认 false。
+    pub fn with_auto_start(mut self, auto_start: bool) -> Self {
+        self.auto_start = auto_start;
         self
     }
 
@@ -158,6 +168,13 @@ impl AgentClient {
         body: Option<serde_json::Value>,
         long: bool,
     ) -> Result<serde_json::Value, CliError> {
+        // --auto-start 仅作用于支持自动拉起的端点：在统一出口拼 query，
+        // 40+ 个 page 方法与默认关闭路径均不受影响
+        let path = if self.auto_start && supports_auto_start(path) {
+            with_auto_start_query(path)
+        } else {
+            path.to_string()
+        };
         let http = if long {
             &self.long_op_http
         } else {
@@ -187,7 +204,7 @@ impl AgentClient {
             // body —— 敏感信息（hosts 源、扩展路径等）不落日志。query 剥离在
             // verbose_line 内做（本行传入的 path 可能是 activity 的带 query 版本）。
             let elapsed = start.elapsed();
-            eprintln!("{}", verbose_line(&method_str, path, elapsed));
+            eprintln!("{}", verbose_line(&method_str, &path, elapsed));
         }
         let response = response.map_err(|e| CliError::Unreachable(transport_error_message(e)))?;
         let status = response.status().as_u16();
@@ -241,6 +258,34 @@ impl AgentClient {
 ///（`error sending request` / `connection refused` / `operation timed out`）。
 fn transport_error_message(e: reqwest::Error) -> String {
     e.without_url().to_string()
+}
+
+/// 判断请求路径是否属于支持 `autoStart` 的端点：实例级 page/* 与 tabs/navigate
+/// （CLI 的 instance open 复用 POST tabs）。其它端点不附加 query。
+fn supports_auto_start(path: &str) -> bool {
+    let clean = path.split('?').next().unwrap_or(path);
+    let Some(rest) = clean.strip_prefix("/api/v1/instances/") else {
+        return false;
+    };
+    let mut segs = rest.split('/');
+    let Some(id) = segs.next() else { return false };
+    if id.is_empty() {
+        return false;
+    }
+    match (segs.next(), segs.next()) {
+        (Some("page"), _) => true,
+        (Some("tabs") | Some("navigate"), None) => true,
+        _ => false,
+    }
+}
+
+/// 在已有 path（可能带 query）上追加 `autoStart=true`。
+fn with_auto_start_query(path: &str) -> String {
+    if path.contains('?') {
+        format!("{path}&autoStart=true")
+    } else {
+        format!("{path}?autoStart=true")
+    }
 }
 
 /// extension config 端点路径：可选 environmentId query（env id 为 `env_` 前缀安全字符集，
@@ -335,6 +380,26 @@ mod tests {
         // 非 ASCII 按 UTF-8 字节编码
         assert_eq!(q("错"), "%E9%94%99");
         assert_eq!(q(""), "");
+    }
+
+    #[test]
+    fn auto_start_scope_only_covers_page_tabs_navigate() {
+        assert!(supports_auto_start("/api/v1/instances/ins_1/page/snap"));
+        assert!(supports_auto_start("/api/v1/instances/ins_1/page/dialogs?tab=t"));
+        assert!(supports_auto_start("/api/v1/instances/ins_1/tabs"));
+        assert!(supports_auto_start("/api/v1/instances/ins_1/navigate"));
+        assert!(!supports_auto_start("/api/v1/instances/ins_1/start"));
+        assert!(!supports_auto_start("/api/v1/instances/ins_1/cdp"));
+        assert!(!supports_auto_start("/api/v1/environments/env_1/open"));
+        assert!(!supports_auto_start("/api/v1/instances"));
+        assert_eq!(
+            with_auto_start_query("/api/v1/instances/ins_1/page/snap"),
+            "/api/v1/instances/ins_1/page/snap?autoStart=true"
+        );
+        assert_eq!(
+            with_auto_start_query("/api/v1/instances/ins_1/page/dialogs?tab=t"),
+            "/api/v1/instances/ins_1/page/dialogs?tab=t&autoStart=true"
+        );
     }
 
     /// F-J-10：传输层失败的 Unreachable 文案不得含 URL（`--api-url` 可带 userinfo 密码）。
@@ -541,13 +606,14 @@ impl AgentClient {
     }
 
     /// POST /api/v1/instances/{id}/tabs —— body `{url}`，返回新建标签页 Target。
+    /// auto_start 开启时可能触发实例启动（含等 CDP 就绪），走长操作客户端。
     pub fn instance_open(&self, id: &str, url: &str) -> Result<CdpTarget, CliError> {
         let body = serde_json::json!({ "url": url });
         Self::decode(self.send(
             Method::POST,
             &format!("/api/v1/instances/{id}/tabs"),
             Some(body),
-            false,
+            self.auto_start,
         ))
     }
 
@@ -782,7 +848,7 @@ impl AgentClient {
             Method::GET,
             &format!("/api/v1/instances/{id}/tabs"),
             None,
-            false,
+            self.auto_start,
         ))
     }
 
@@ -799,7 +865,7 @@ impl AgentClient {
             Method::POST,
             &format!("/api/v1/instances/{id}/navigate"),
             Some(body),
-            false,
+            self.auto_start,
         ))
     }
 

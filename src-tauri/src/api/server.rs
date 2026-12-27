@@ -82,115 +82,8 @@ fn cors() -> CorsLayer {
 
 /// 全量业务路由（无鉴权层）：两个监听器共享，仅中间件差异。
 fn routes(state: ApiState) -> Router {
-    Router::new()
-        // MCP：rmcp Streamable HTTP，客户端配 http://127.0.0.1:17890/mcp 即用
-        .route_service(
-            crate::api::mcp::MCP_PATH,
-            crate::api::mcp::mcp_service(state.clone()),
-        )
-        .route(
-            "/api/v1/environments",
-            get(crate::api::environments::list).post(crate::api::environments::create),
-        )
-        .route(
-            "/api/v1/environments/{id}",
-            get(crate::api::environments::get)
-                .patch(crate::api::environments::patch)
-                .delete(crate::api::environments::delete),
-        )
-        .route(
-            "/api/v1/environments/{id}/status",
-            get(crate::api::environments::status),
-        )
-        .route(
-            "/api/v1/environments/{id}/hosts/refresh",
-            post(crate::api::environments::refresh_hosts),
-        )
-        .route(
-            "/api/v1/environments/{id}/login-profile",
-            get(crate::api::login_profiles::get),
-        )
-        .route(
-            "/api/v1/environments/{id}/login-profile/capture",
-            post(crate::api::login_profiles::capture),
-        )
-        .route(
-            "/api/v1/environments/{id}/login-profile/reset",
-            post(crate::api::login_profiles::reset),
-        )
-        .route(
-            "/api/v1/environments/{id}/session",
-            get(crate::api::session::status),
-        )
-        .route(
-            "/api/v1/environments/{id}/session/restore",
-            post(crate::api::session::restore),
-        )
-        .route(
-            "/api/v1/environments/{environment_id}/instances",
-            get(crate::api::instances::list_by_env).post(crate::api::instances::create),
-        )
-        .route(
-            "/api/v1/environments/{environment_id}/open",
-            post(crate::api::instances::open),
-        )
-        .route(
-            "/api/v1/environments/{environment_id}/stop-all",
-            post(crate::api::instances::stop_all),
-        )
-        .route("/api/v1/instances", get(crate::api::instances::list_all))
-        .route(
-            "/api/v1/instances/{id}",
-            get(crate::api::instances::get).delete(crate::api::instances::delete),
-        )
-        .route(
-            "/api/v1/instances/{id}/status",
-            get(crate::api::instances::status),
-        )
-        .route(
-            "/api/v1/instances/{id}/start",
-            post(crate::api::instances::start),
-        )
-        .route(
-            "/api/v1/instances/{id}/stop",
-            post(crate::api::instances::stop),
-        )
-        .route(
-            "/api/v1/instances/{id}/restart",
-            post(crate::api::instances::restart),
-        )
-        .route(
-            "/api/v1/instances/{id}/focus",
-            post(crate::api::instances::focus),
-        )
-        .route(
-            "/api/v1/instances/{id}/cdp",
-            get(crate::api::instances::cdp),
-        )
-        .route(
-            "/api/v1/instances/{id}/console",
-            get(crate::api::instances::console),
-        )
-        .route(
-            "/api/v1/instances/{id}/network",
-            get(crate::api::instances::network),
-        )
-        .route(
-            "/api/v1/instances/{id}/network/{request_id}/body",
-            get(crate::api::instances::network_body),
-        )
-        .route(
-            "/api/v1/instances/{id}/screenshot",
-            get(crate::api::instances::screenshot),
-        )
-        .route(
-            "/api/v1/instances/{id}/har",
-            get(crate::api::instances::har),
-        )
-        .route(
-            "/api/v1/instances/{id}/metrics",
-            get(crate::api::instances::metrics),
-        )
+    // 实例级 page / tabs / navigate：可选 ?autoStart=true 自动拉起（仅挂这些路由）
+    let auto_start_routes = Router::new()
         .route(
             "/api/v1/instances/{id}/tabs",
             get(crate::api::instances::tabs).post(crate::api::instances::open_tab),
@@ -359,6 +252,119 @@ fn routes(state: ApiState) -> Router {
             "/api/v1/instances/{id}/page/extract",
             post(crate::api::pages::extract),
         )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::api::auto_start::auto_start_middleware,
+        ));
+    Router::new()
+        // MCP：rmcp Streamable HTTP，客户端配 http://127.0.0.1:17890/mcp 即用
+        .route_service(
+            crate::api::mcp::MCP_PATH,
+            crate::api::mcp::mcp_service(state.clone()),
+        )
+        .route(
+            "/api/v1/environments",
+            get(crate::api::environments::list).post(crate::api::environments::create),
+        )
+        .route(
+            "/api/v1/environments/{id}",
+            get(crate::api::environments::get)
+                .patch(crate::api::environments::patch)
+                .delete(crate::api::environments::delete),
+        )
+        .route(
+            "/api/v1/environments/{id}/status",
+            get(crate::api::environments::status),
+        )
+        .route(
+            "/api/v1/environments/{id}/hosts/refresh",
+            post(crate::api::environments::refresh_hosts),
+        )
+        .route(
+            "/api/v1/environments/{id}/login-profile",
+            get(crate::api::login_profiles::get),
+        )
+        .route(
+            "/api/v1/environments/{id}/login-profile/capture",
+            post(crate::api::login_profiles::capture),
+        )
+        .route(
+            "/api/v1/environments/{id}/login-profile/reset",
+            post(crate::api::login_profiles::reset),
+        )
+        .route(
+            "/api/v1/environments/{id}/session",
+            get(crate::api::session::status),
+        )
+        .route(
+            "/api/v1/environments/{id}/session/restore",
+            post(crate::api::session::restore),
+        )
+        .route(
+            "/api/v1/environments/{environment_id}/instances",
+            get(crate::api::instances::list_by_env).post(crate::api::instances::create),
+        )
+        .route(
+            "/api/v1/environments/{environment_id}/open",
+            post(crate::api::instances::open),
+        )
+        .route(
+            "/api/v1/environments/{environment_id}/stop-all",
+            post(crate::api::instances::stop_all),
+        )
+        .route("/api/v1/instances", get(crate::api::instances::list_all))
+        .route(
+            "/api/v1/instances/{id}",
+            get(crate::api::instances::get).delete(crate::api::instances::delete),
+        )
+        .route(
+            "/api/v1/instances/{id}/status",
+            get(crate::api::instances::status),
+        )
+        .route(
+            "/api/v1/instances/{id}/start",
+            post(crate::api::instances::start),
+        )
+        .route(
+            "/api/v1/instances/{id}/stop",
+            post(crate::api::instances::stop),
+        )
+        .route(
+            "/api/v1/instances/{id}/restart",
+            post(crate::api::instances::restart),
+        )
+        .route(
+            "/api/v1/instances/{id}/focus",
+            post(crate::api::instances::focus),
+        )
+        .route(
+            "/api/v1/instances/{id}/cdp",
+            get(crate::api::instances::cdp),
+        )
+        .route(
+            "/api/v1/instances/{id}/console",
+            get(crate::api::instances::console),
+        )
+        .route(
+            "/api/v1/instances/{id}/network",
+            get(crate::api::instances::network),
+        )
+        .route(
+            "/api/v1/instances/{id}/network/{request_id}/body",
+            get(crate::api::instances::network_body),
+        )
+        .route(
+            "/api/v1/instances/{id}/screenshot",
+            get(crate::api::instances::screenshot),
+        )
+        .route(
+            "/api/v1/instances/{id}/har",
+            get(crate::api::instances::har),
+        )
+        .route(
+            "/api/v1/instances/{id}/metrics",
+            get(crate::api::instances::metrics),
+        )
         .route(
             "/api/v1/login-profiles",
             get(crate::api::login_profiles::list),
@@ -416,6 +422,7 @@ fn routes(state: ApiState) -> Router {
         .route("/api/v1/events", get(crate::api::events::events))
         // CLI status/doctor 共用健康快照
         .route("/api/v1/health", get(crate::api::health::get))
+        .merge(auto_start_routes)
         .layer(cors())
         .with_state(state)
 }
