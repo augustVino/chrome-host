@@ -254,9 +254,10 @@ pub enum InstanceCommands {
         color: String,
     },
 
-    /// 绑定 / 解绑实例的代理套组（带代理的运行中实例立即热更新；未经代理的需 restart；未运行下次启动生效）
+    /// 绑定 / 解绑实例的代理套组（带代理的运行中实例立即全部热更新；未经代理的 https 立即生效、
+    /// http 需 restart；未运行下次启动生效）
     #[command(
-        about = "绑定/解绑实例的代理套组：`instance proxy-set <ID|NAME> <SET_ID|none>`；none = 解绑。带代理的运行中实例立即热更新（新连接生效，在途连接不重连）；运行中但未经代理的实例需 instance restart 后生效（文本模式输出 proxySetApplied 行提示）；未运行下次 start 生效"
+        about = "绑定/解绑实例的代理套组：`instance proxy-set <ID|NAME> <SET_ID|none>`；none = 解绑。带代理的运行中实例立即热更新（新连接生效，在途连接不重连）；运行中但未经代理的实例 HTTPS 映射立即生效、明文 HTTP 映射与套组上游需 instance restart（文本模式输出 proxySetApplied 行提示）；未运行下次 start 生效"
     )]
     ProxySet {
         /// 实例 id 或 name（name 全局唯一命中时自动解析）
@@ -412,7 +413,8 @@ fn set_color(
 /// `instance proxy-set <ID|NAME> <SET_ID|none>`：`none` → body `{"proxySetId":null}`（解绑）；
 /// 其它值原样透传（存在性由服务端校验，不存在 → 404 exit 3）。响应 `{instance, proxySetApplied}`：
 /// quiet 输出实例 id；table = Instance kv 行（与 set-color 同形状）+ 一行生效状态——
-/// needs-restart 必须点名，否则 agent/用户会把运行中但未经代理的实例当成已热更新；json 原样回写
+/// https-only / needs-restart 必须点名，否则 agent/用户会把运行中但未经代理的实例当成已热更新；
+/// json 原样回写
 fn proxy_set(
     globals: &GlobalArgs,
     client: &AgentClient,
@@ -437,10 +439,13 @@ fn proxy_set(
     Ok(())
 }
 
-/// 生效状态行（纯函数）：三态各给一句可执行的话；键名与 `--json` 字段一致，便于 grep
+/// 生效状态行（纯函数）：四态各给一句可执行的话；键名与 `--json` 字段一致，便于 grep
 fn proxy_set_applied_line(applied: ProxySetApplied) -> &'static str {
     match applied {
         ProxySetApplied::Applied => "proxySetApplied: applied（运行中实例已热更新，新连接生效，在途连接不重连）",
+        ProxySetApplied::HttpsOnly => {
+            "proxySetApplied: https-only（HTTPS 映射已生效；实例运行中但未经代理，明文 HTTP 映射与套组上游需重启后生效：执行 instance restart）"
+        }
         ProxySetApplied::NeedsRestart => {
             "proxySetApplied: needs-restart（需重启后生效：实例运行中但未经代理，执行 instance restart）"
         }
@@ -1793,17 +1798,28 @@ mod tests {
         );
     }
 
-    /// `instance proxy-set` 的生效状态行：三态各有一句、键名与 `--json` 字段同名（grep 得到）；
-    /// needs-restart 必须含「需重启」与 restart 动作——这是本次修复要披露给 agent/用户的核心信息
+    /// `instance proxy-set` 的生效状态行：四态各有一句、键名与 `--json` 字段同名（grep 得到）；
+    /// needs-restart 必须含「需重启」与 restart 动作——这是要披露给 agent/用户的核心信息；
+    /// https-only 必须同时说清「HTTPS 已生效」与「明文 HTTP 需重启」，否则用户会拿 http 页面
+    /// 验证然后误判整套组没生效，或反过来以为 http 也生效了
     #[test]
-    fn proxy_set_applied_line_names_restart_for_needs_restart() {
+    fn proxy_set_applied_line_names_restart_for_partial_states() {
         let applied = proxy_set_applied_line(ProxySetApplied::Applied);
+        let https_only = proxy_set_applied_line(ProxySetApplied::HttpsOnly);
         let restart = proxy_set_applied_line(ProxySetApplied::NeedsRestart);
         let idle = proxy_set_applied_line(ProxySetApplied::NotRunning);
-        for line in [applied, restart, idle] {
+        for line in [applied, https_only, restart, idle] {
             assert!(line.starts_with("proxySetApplied: "), "键名与 --json 字段一致: {line}");
         }
         assert!(applied.contains("applied（") && applied.contains("已热更新") && !applied.contains("restart"));
+        assert!(
+            https_only.contains("https-only（")
+                && https_only.contains("HTTPS 映射已生效")
+                && https_only.contains("明文 HTTP")
+                && https_only.contains("需重启后生效")
+                && https_only.contains("instance restart"),
+            "https-only 必须同时点名已生效的一半与待重启的一半: {https_only}"
+        );
         assert!(
             restart.contains("needs-restart（") && restart.contains("需重启后生效") && restart.contains("instance restart"),
             "needs-restart 必须点名需重启与动作: {restart}"

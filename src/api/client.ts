@@ -192,8 +192,8 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ color }),
     }),
-  /** 绑定 / 解绑实例的代理套组（null = 解绑）。返回 { instance, proxySetApplied }：带代理的运行中实例立即热更新；
-   *  运行中但未经代理的实例 needs-restart（restart 后生效）；未运行 not-running（下次启动生效） */
+  /** 绑定 / 解绑实例的代理套组（null = 解绑）。返回 { instance, proxySetApplied }：带代理的运行中实例立即全部热更新；
+   *  运行中但未经代理的实例 https-only（HTTPS 映射已生效、明文 HTTP restart 后生效）或 needs-restart（restart 后生效）；未运行 not-running（下次启动生效） */
   setInstanceProxySet: (id: string, proxySetId: string | null) =>
     request<ProxySetBinding>(`/instances/${id}`, {
       method: 'PATCH',
@@ -202,7 +202,7 @@ export const api = {
 
   // proxy sets（本地目录映射 / 远程 URL 改写 / 套组级上游）
   listProxySets: () => request<ProxySetView[]>('/proxy-sets'),
-  /** 新建（无 id）或整组替换（有 id：未给字段清空）。返回 { set, appliedTo, needsRestart } */
+  /** 新建（无 id）或整组替换（有 id：未给字段清空）。返回 { set, appliedTo, httpsOnly, needsRestart } */
   saveProxySet: (body: {
     id?: string | null;
     name: string;

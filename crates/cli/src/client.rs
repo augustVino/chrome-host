@@ -983,8 +983,9 @@ impl AgentClient {
 
     /// PUT /api/v1/proxy-sets —— body `{id?, name, localMaps, remoteMaps, upstream}`；
     /// 三类字段恒发（None → null），与 REST「整组替换、未给即清空」语义一致。
-    /// 响应 `{set, appliedTo, needsRestart}` 原样 Value（appliedTo = 热更新成功的实例 id；
-    /// needsRestart = 运行中但未经代理、restart 后才生效的实例 id）
+    /// 响应 `{set, appliedTo, httpsOnly, needsRestart}` 原样 Value（appliedTo = 全部生效的实例 id；
+    /// httpsOnly = 运行中但未经代理、HTTPS 已生效而明文 HTTP 待 restart 的实例 id；
+    /// needsRestart = 本次不生效、restart 后才生效的实例 id）
     pub fn proxy_set_save(
         &self,
         name: &str,
@@ -1015,7 +1016,8 @@ impl AgentClient {
 
     /// PATCH /api/v1/instances/{id} —— body `{proxySetId: "ps_…" | null}`；
     /// None = 解绑（显式发 null，不是缺键）。响应 `{instance, proxySetApplied}`：更新后的完整
-    /// Instance + 本次是否真的对运行中实例生效（needs-restart = 未经代理，restart 后才生效）
+    /// Instance + 本次对运行中实例生效了多少（https-only = 未经代理：HTTPS 已生效、明文 HTTP
+    /// 待 restart；needs-restart = 不生效，restart 后才生效）
     pub fn instance_set_proxy_set(
         &self,
         id: &str,
