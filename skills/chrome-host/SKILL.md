@@ -217,7 +217,7 @@ agent 的 shell 是非交互环境（非 TTY），缺 `--yes` 时这些命令直
 | page 命令族全量速查与 PAGE_* 错误码表 | references/cli.md「页面操控（page 命令族）」 |
 | 登录态自动保存 / 显式固化 / 回滚 | references/cli.md「登录态」 |
 | 远程接入原理与隧道排障 | references/cli.md「远程接入」 |
-| MCP 入口（70 个 tools，含 page_* 族）与安全边界 | references/cli.md 末尾两章 |
+| MCP 入口（72 个 tools，含 page_* 族）与安全边界 | references/cli.md 末尾两章 |
 
 ## 评估与回归（evals/）
 

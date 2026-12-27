@@ -17,8 +17,8 @@ use super::GlobalArgs;
 use crate::client::AgentClient;
 use crate::error::CliError;
 use crate::model::{
-    CdpEndpoint, CdpSessionView, CdpTarget, Instance, InstanceStatus, InstanceStatusView,
-    InstanceView,
+    CdpEndpoint, CdpSessionView, CdpTarget, ExtensionType, Instance, InstanceExtensionsView,
+    InstanceStatus, InstanceStatusView, InstanceView,
 };
 
 /// instance 子命令树。
@@ -219,6 +219,48 @@ pub enum InstanceCommands {
         #[arg(long)]
         yes: bool,
     },
+
+    /// 读写实例级扩展选择（system 扩展恒加载；user 扩展按实例选择，下一次 start/restart 生效）
+    #[command(
+        about = "读写实例级扩展选择：`instance extensions <ID|NAME>` 读；`instance extensions set <ID|NAME> (--extension-id EXT_ID... | --reset | --none)` 写",
+        args_conflicts_with_subcommands = true
+    )]
+    Extensions {
+        #[command(subcommand)]
+        cmd: Option<InstanceExtensionsCommands>,
+        #[command(flatten)]
+        read: InstanceExtensionsReadArgs,
+    },
+}
+
+/// `instance extensions <ID|NAME>` 的读参数（与 set 子命令互斥：写了 id 即读模式，
+/// 写了 `set` 即写模式，二者不可混用）。
+#[derive(Debug, clap::Args)]
+pub struct InstanceExtensionsReadArgs {
+    /// 实例 id 或 name（name 全局唯一命中时自动解析）
+    id: Option<String>,
+}
+
+/// `instance extensions set` 子命令。
+#[derive(Debug, Subcommand)]
+pub enum InstanceExtensionsCommands {
+    /// 设置实例级扩展选择（--extension-id 可重复；--reset/--none/--extension-id 互斥且至少一个）
+    #[command(
+        about = "设置实例级扩展选择：--extension-id <EXT_ID> 可重复；--reset 重置未配置；--none 明确不装用户扩展（三选一互斥）"
+    )]
+    Set {
+        /// 实例 id 或 name（name 全局唯一命中时自动解析）
+        id: String,
+        /// 选中的用户扩展 id（可重复；服务端去重保序）
+        #[arg(long = "extension-id", value_name = "EXT_ID")]
+        extension_ids: Vec<String>,
+        /// 重置为未配置（沿用全部 enabled 用户扩展）
+        #[arg(long)]
+        reset: bool,
+        /// 明确不装任何用户扩展
+        #[arg(long)]
+        none: bool,
+    },
 }
 
 /// instance 组分发入口（main.rs dispatch 的唯一调用点）。
@@ -272,7 +314,154 @@ pub fn run(
         InstanceCommands::Cdp { id } => cdp(globals, client, id),
         InstanceCommands::CdpSession { id } => cdp_session(globals, client, id),
         InstanceCommands::Delete { id, yes } => delete(globals, client, id, *yes),
+        InstanceCommands::Extensions { cmd, read } => extensions(globals, client, cmd.as_ref(), read.id.as_deref()),
     }
+}
+
+/// `instance extensions` 分发：有 set 子命令走写路径，否则读路径要求位置 id。
+fn extensions(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    cmd: Option<&InstanceExtensionsCommands>,
+    read_id: Option<&str>,
+) -> Result<(), CliError> {
+    match cmd {
+        Some(InstanceExtensionsCommands::Set {
+            id,
+            extension_ids,
+            reset,
+            none,
+        }) => set_extensions(globals, client, id, *reset, *none, extension_ids),
+        None => {
+            let id = read_id.ok_or_else(|| {
+                CliError::Local(
+                    "缺少实例 id（读用 `instance extensions <ID|NAME>`，写用 `instance extensions set <ID|NAME> ...`）".into(),
+                )
+            })?;
+            show_extensions(globals, client, id)
+        }
+    }
+}
+
+/// `--reset` / `--none` / `--extension-id` 互斥且至少一个（纯函数，便于单测）：
+/// - `--reset` → `Ok(None)`（重置为未配置 = 全部 enabled 用户扩展）；
+/// - `--none` → `Ok(Some(vec![]))`（明确不装任何用户扩展）；
+/// - `--extension-id ...` → `Ok(Some(ids))`（子集，服务端校验存在性并去重保序）。
+fn extensions_selection_from_flags(
+    reset: bool,
+    none: bool,
+    extension_ids: &[String],
+) -> Result<Option<Vec<String>>, CliError> {
+    let modes = usize::from(reset) + usize::from(none) + usize::from(!extension_ids.is_empty());
+    if modes > 1 {
+        return Err(CliError::Local(
+            "--reset / --none / --extension-id 不能混用（三选一）".into(),
+        ));
+    }
+    if modes == 0 {
+        return Err(CliError::Local(
+            "需要指定 --extension-id <EXT_ID>（可重复）、--reset 或 --none 之一".into(),
+        ));
+    }
+    if reset {
+        Ok(None)
+    } else if none {
+        Ok(Some(Vec::new()))
+    } else {
+        Ok(Some(extension_ids.to_vec()))
+    }
+}
+
+/// `instance extensions <ID|NAME>`：table/json/quiet 三态渲染。
+fn show_extensions(globals: &GlobalArgs, client: &AgentClient, id: &str) -> Result<(), CliError> {
+    let out = OutputCtx::from(globals);
+    let id = resolve_instance_ref(client, id)?;
+    let view = client.instance_extensions(&id)?;
+    print_out(&out, extensions_out(&view, &out));
+    Ok(())
+}
+
+/// `instance extensions set <ID|NAME> ...`：本地互斥校验先于网络请求（exit 2）。
+fn set_extensions(
+    globals: &GlobalArgs,
+    client: &AgentClient,
+    id: &str,
+    reset: bool,
+    none: bool,
+    extension_ids: &[String],
+) -> Result<(), CliError> {
+    let selection = extensions_selection_from_flags(reset, none, extension_ids)?;
+    let id = resolve_instance_ref(client, id)?;
+    let view = client.instance_set_extensions(&id, selection.as_deref())?;
+    let out = OutputCtx::from(globals);
+    if out.quiet {
+        out.print_id(&view.instance_id);
+        return Ok(());
+    }
+    print_out(&out, extensions_out(&view, &out));
+    Ok(())
+}
+
+fn bool_cell(value: bool) -> String {
+    if value { "yes".into() } else { "no".into() }
+}
+
+fn extension_type_label(ty: ExtensionType) -> String {
+    match ty {
+        ExtensionType::System => "system".into(),
+        ExtensionType::User => "user".into(),
+        ExtensionType::Unknown => "unknown".into(),
+    }
+}
+
+/// 三态纯函数：quiet = 配置的 extensionIds 每行一个（未配置输出 `all`，`[]` 无输出）；
+/// json = 服务端响应原样；table = 配置状态行 + 扩展表（ID/NAME/TYPE/VERSION/
+/// ENABLED/SELECTED/LOCKED）。
+fn extensions_out(view: &InstanceExtensionsView, out: &OutputCtx) -> PageOut {
+    if out.quiet {
+        return PageOut::Quiet(match &view.extension_ids {
+            None => "all".to_string(),
+            Some(ids) => ids.join("\n"),
+        });
+    }
+    if out.json {
+        return PageOut::Json(
+            serde_json::to_value(view).expect("纯数据 DTO 的序列化不会失败"),
+        );
+    }
+    let state_line = match &view.extension_ids {
+        None => "configured: false（沿用全部 enabled 用户扩展）".to_string(),
+        Some(ids) => format!(
+            "configured: true；extensionIds: {}",
+            if ids.is_empty() {
+                "[]".to_string()
+            } else {
+                ids.join(", ")
+            }
+        ),
+    };
+    let rows: Vec<TableRow> = view
+        .extensions
+        .iter()
+        .map(|e| TableRow {
+            id: e.id.clone(),
+            cells: vec![
+                e.id.clone(),
+                e.name.clone(),
+                extension_type_label(e.extension_type),
+                e.version.clone().unwrap_or_else(|| "-".into()),
+                bool_cell(e.enabled),
+                bool_cell(e.selected),
+                bool_cell(e.locked),
+            ],
+            json: serde_json::to_value(e).expect("纯数据 DTO 的序列化不会失败"),
+        })
+        .collect();
+    let table = super::output::list_table_string(
+        &["ID", "NAME", "TYPE", "VERSION", "ENABLED", "SELECTED", "LOCKED"],
+        &rows,
+    );
+    PageOut::Text(format!("{state_line}\n{table}"))
 }
 
 /// 实例引用解析：ID 直达 / name 匹配（CLI 层解析，API 路径参数恒为 id）。
@@ -1132,6 +1321,165 @@ mod tests {
         let legacy = json!({ "instanceId": "x" });
         assert!(metrics_pairs(&legacy)[0].1.contains("旧服务端"));
     }
+
+
+    /// CLI 参数互斥校验：--reset / --none / --extension-id 只能三选一且至少一个，
+    /// 违规 → CliError::Local（exit 2）。
+    #[test]
+    fn extensions_selection_flags_mutex_and_semantics() {
+        let err = extensions_selection_from_flags(true, false, &[]).unwrap();
+        assert_eq!(err, None, "--reset = 重置未配置");
+
+        let none = extensions_selection_from_flags(false, true, &[]).unwrap();
+        assert_eq!(none, Some(vec![]), "--none = 明确不装任何用户扩展");
+
+        let ids = vec!["ext_a".to_string(), "ext_b".to_string()];
+        assert_eq!(
+            extensions_selection_from_flags(false, false, &ids).unwrap(),
+            Some(ids.clone())
+        );
+
+        for (reset, none, list) in [
+            (true, true, vec![]),
+            (true, false, ids.clone()),
+            (false, true, ids.clone()),
+            (true, true, ids.clone()),
+            (false, false, vec![]),
+        ] {
+            let err = extensions_selection_from_flags(reset, none, &list).unwrap_err();
+            assert!(matches!(err, CliError::Local(_)), "{err:?}");
+        }
+    }
+
+    /// clap 解析：`instance extensions <ID>`（读）与 `instance extensions set <ID> ...`
+    /// （写）两种形态都能解析；`set` 缺实例 id 报错；`--extension-id` 可重复。
+    #[test]
+    fn extensions_command_parses_read_and_set_forms() {
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from([
+            "chrome-host",
+            "instance",
+            "extensions",
+            "task-1",
+        ])
+        .expect("读形态可解析");
+        match cli.command {
+            Some(crate::cli::Commands::Instance {
+                command: InstanceCommands::Extensions { cmd, read },
+            }) => {
+                assert!(cmd.is_none());
+                assert_eq!(read.id.as_deref(), Some("task-1"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let cli = crate::cli::Cli::try_parse_from([
+            "chrome-host",
+            "instance",
+            "extensions",
+            "set",
+            "ins_1",
+            "--extension-id",
+            "ext_a",
+            "--extension-id",
+            "ext_b",
+        ])
+        .expect("写形态可解析");
+        match cli.command {
+            Some(crate::cli::Commands::Instance {
+                command: InstanceCommands::Extensions { cmd, .. },
+            }) => match cmd {
+                Some(InstanceExtensionsCommands::Set {
+                    id,
+                    extension_ids,
+                    reset,
+                    none,
+                }) => {
+                    assert_eq!(id, "ins_1");
+                    assert_eq!(extension_ids, vec!["ext_a", "ext_b"]);
+                    assert!(!reset && !none);
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+
+        assert!(crate::cli::Cli::try_parse_from([
+            "chrome-host",
+            "instance",
+            "extensions",
+            "set",
+        ])
+        .is_err());
+    }
+
+    /// 三态渲染：quiet 对未配置输出 `all`、`[]` 无输出、子集逐行；table 带配置状态行
+    /// 与扩展表；json 原样返回响应。
+    #[test]
+    fn extensions_out_three_modes() {
+        use crate::model::{ExtensionStatus, InstanceExtensionItem};
+        let mk_item = |id: &str, ty: ExtensionType, selected: bool, locked: bool| {
+            InstanceExtensionItem {
+                id: id.into(),
+                name: format!("Name {id}"),
+                version: Some("1.0.0".into()),
+                manifest_version: Some(3),
+                extension_type: ty,
+                enabled: true,
+                status: ExtensionStatus::Ready,
+                configurable: false,
+                config_docs_url: None,
+                selected,
+                locked,
+            }
+        };
+        let mut view = InstanceExtensionsView {
+            instance_id: "ins_1".into(),
+            configured: false,
+            extension_ids: None,
+            extensions: vec![
+                mk_item("ext_sys", ExtensionType::System, true, true),
+                mk_item("ext_a", ExtensionType::User, true, false),
+            ],
+        };
+        let quiet = OutputCtx { json: false, quiet: true };
+        let json_mode = OutputCtx { json: true, quiet: false };
+        let table = OutputCtx { json: false, quiet: false };
+
+        match extensions_out(&view, &quiet) {
+            PageOut::Quiet(s) => assert_eq!(s, "all"),
+            other => panic!("{other:?}"),
+        }
+        match extensions_out(&view, &table) {
+            PageOut::Text(t) => {
+                assert!(t.starts_with("configured: false"), "{t}");
+                assert!(t.contains("ext_sys") && t.contains("system"), "{t}");
+                assert!(t.contains("SELECTED") && t.contains("LOCKED"), "{t}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match extensions_out(&view, &json_mode) {
+            PageOut::Json(v) => assert_eq!(v["instanceId"], "ins_1", "json 原样"),
+            other => panic!("{other:?}"),
+        }
+
+        view.configured = true;
+        view.extension_ids = Some(vec!["ext_a".into()]);
+        match extensions_out(&view, &quiet) {
+            PageOut::Quiet(s) => assert_eq!(s, "ext_a"),
+            other => panic!("{other:?}"),
+        }
+        view.extension_ids = Some(vec![]);
+        match extensions_out(&view, &quiet) {
+            PageOut::Quiet(s) => assert!(s.is_empty(), "[] 无输出"),
+            other => panic!("{other:?}"),
+        }
+        match extensions_out(&view, &table) {
+            PageOut::Text(t) => assert!(t.contains("extensionIds: []"), "{t}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
 }
 
 /// status 的单对象 kv：键名与 `InstanceStatusView` JSON 字段一致（两模式无信息差）。

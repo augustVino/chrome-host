@@ -23,6 +23,7 @@ use crate::infrastructure::db::repositories::extension_config_repository::{
     ExtensionConfigRepository, GLOBAL_ENV_ID,
 };
 use crate::infrastructure::db::repositories::extension_repository::ExtensionRepository;
+use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
 use crate::infrastructure::extension;
 
 use super::settings_service::SettingsService;
@@ -30,10 +31,20 @@ use super::settings_service::SettingsService;
 /// 扩展配置体大小上限（防滥用；扩展运行时配置实际场景几 KB 足够）
 const CONFIG_MAX_BYTES: usize = 64 * 1024;
 
+/// 运行时解析出的单个扩展：注册表 id（供 Chrome id 映射/差集卸载）+ 实际加载目录
+/// （System 物化产物目录或 User 源目录）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeExtension {
+    pub registry_id: String,
+    pub path: PathBuf,
+}
+
 pub struct ExtensionService {
     repo: Arc<ExtensionRepository>,
     /// config 写入时的 envId 存在性校验（防拼写错误静默落库永不生效）
     envs: Arc<EnvironmentRepository>,
+    /// 扩展删除时清理实例 extension_ids 引用（保持引用一致）
+    instances: Arc<InstanceRepository>,
     config_repo: Arc<ExtensionConfigRepository>,
     settings: Arc<SettingsService>,
     /// app_data 根（generated-extensions 输出位置）
@@ -42,16 +53,50 @@ pub struct ExtensionService {
     resource_root: PathBuf,
 }
 
+/// 纯函数：实例生效扩展过滤（便于单测）。
+/// 规则：
+/// - System 扩展恒生效（锁定语义不变，不受实例选择/全局 enabled 影响）；
+/// - User 扩展需 enabled，且 selection=None（未配置）时全量生效，
+///   Some(list) 时仅列入的生效；未知/重复 id 自然忽略（按注册表顺序输出，不产生重复）。
+pub fn select_runtime_extensions<'a>(
+    extensions: &'a [Extension],
+    selection: Option<&[String]>,
+) -> Vec<&'a Extension> {
+    let selected: Option<HashSet<&str>> = selection
+        .map(|ids| ids.iter().map(|id| id.as_str()).collect());
+    extensions
+        .iter()
+        .filter(|ext| match ext.extension_type {
+            ExtensionType::System => true,
+            ExtensionType::User => {
+                ext.enabled
+                    && selected
+                        .as_ref()
+                        .map_or(true, |set| set.contains(ext.id.as_str()))
+            }
+        })
+        .collect()
+}
+
 impl ExtensionService {
     pub fn new(
         repo: Arc<ExtensionRepository>,
         envs: Arc<EnvironmentRepository>,
+        instances: Arc<InstanceRepository>,
         config_repo: Arc<ExtensionConfigRepository>,
         settings: Arc<SettingsService>,
         data_root: PathBuf,
         resource_root: PathBuf,
     ) -> Self {
-        ExtensionService { repo, envs, config_repo, settings, data_root, resource_root }
+        ExtensionService {
+            repo,
+            envs,
+            instances,
+            config_repo,
+            settings,
+            data_root,
+            resource_root,
+        }
     }
 
     /// 启动同步（自动发现 + prune，幂等）：扫描 `resources/extensions/*/manifest.json`
@@ -264,31 +309,69 @@ impl ExtensionService {
     }
 
     /// 移除注册项。System 锁定；绝不删除用户源文件（Direct Mode 只删引用）。
+    /// 同时清理各实例 extension_ids 中的该 id 引用（幂等，保持引用一致避免悬空 id）。
     pub fn delete(&self, id: &str) -> Result<(), AppError> {
         let ext = self.repo.get(id)?;
         if ext.extension_type == ExtensionType::System {
             return Err(AppError::business(403, "EXTENSION_SYSTEM_LOCKED", "系统扩展不可移除"));
         }
+        // 先清理实例引用再删注册行：任一步失败都由调用方感知，不产生「已删除但实例仍引用」的静默脏态
+        let cleaned = self.instances.remove_extension_reference(id)?;
         self.repo.delete(id)?;
-        tracing::info!("扩展注册项已移除（源文件保留）: {}", ext.source_path);
+        tracing::info!(
+            "扩展注册项已移除（源文件保留）: {}（清理 {cleaned} 个实例引用）",
+            ext.source_path
+        );
         Ok(())
     }
 
+    /// 校验并规范化实例扩展选择（去重保序）。未知 id → 400 INVALID_REQUEST
+    /// 并在 message 列出全部缺失 id；system 扩展 id 允许传入（解析时始终生效）。
+    pub fn validate_selection(&self, extension_ids: &[String]) -> Result<Vec<String>, AppError> {
+        let rows = self.repo.list()?;
+        let known: HashSet<&str> = rows.iter().map(|e| e.id.as_str()).collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut normalized = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        let mut missing_seen: HashSet<&str> = HashSet::new();
+        for id in extension_ids {
+            if !known.contains(id.as_str()) {
+                if missing_seen.insert(id.as_str()) {
+                    missing.push(id.clone());
+                }
+                continue;
+            }
+            if seen.insert(id.as_str()) {
+                normalized.push(id.clone());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(AppError::invalid_request(format!(
+                "未知扩展 id: {}",
+                missing.join(", ")
+            )));
+        }
+        Ok(normalized)
+    }
+
     /// 实例启动时解析加载列表。
+    /// `selection`：实例级扩展选择（None = 未配置沿用全部 enabled 用户扩展；
+    /// Some(list) = 仅列入且 enabled 的用户扩展；system 扩展恒加载锁定语义不变）。
     /// `chrome_index`：实例在环境内的序号（1 起，与 UI 命名一致，由持有 instances 仓储的
     /// 调用方计算——服务间不互相依赖仓储）；`configs`：extension_id → 生效配置 JSON
     /// （调用方查 extension_configs 表装配，读失败按空 map 不阻断启动）。
     /// 加载方式按目录元数据分派：static（缺省）直引；materialize 统一走
     /// config.js 哑管道（物化器无 per-consumer 分支，配置组装的少量分派见
-    /// [`Self::assemble_config`]）。返回目录路径列表，调用方决定加载方式
+    /// [`Self::assemble_config`]）。返回 `{registry_id, path}` 列表，调用方决定加载方式
     /// （经 CDP Extensions.loadUnpacked 逐个加载）；个别扩展失败不阻断启动（仅告警跳过）。
     pub fn resolve_for_runtime(
         &self,
         env: &Environment,
         ins: &Instance,
+        selection: Option<&[String]>,
         chrome_index: usize,
         configs: &HashMap<String, String>,
-    ) -> Vec<PathBuf> {
+    ) -> Vec<RuntimeExtension> {
         let mut paths = Vec::new();
         let rows = match self.repo.list() {
             Ok(rows) => rows,
@@ -298,10 +381,7 @@ impl ExtensionService {
             }
         };
 
-        for row in rows {
-            if !row.enabled {
-                continue;
-            }
+        for row in select_runtime_extensions(&rows, selection) {
             let dir = PathBuf::from(&row.source_path);
             // 元数据仅对内置（system）扩展生效；user 扩展恒为 Direct Mode
             let meta = if row.extension_type == ExtensionType::System {
@@ -317,7 +397,10 @@ impl ExtensionService {
             };
             match meta.mode {
                 extension::ExtensionLoadMode::Static => match extension::read_manifest(&dir) {
-                    Ok(_) => paths.push(dir),
+                    Ok(_) => paths.push(RuntimeExtension {
+                        registry_id: row.id.clone(),
+                        path: dir,
+                    }),
                     Err(e) => tracing::warn!("扩展 {} 不可加载（跳过）: {e}", row.name),
                 },
                 extension::ExtensionLoadMode::Materialize => {
@@ -335,7 +418,10 @@ impl ExtensionService {
                             extension::materialize_with_config(&dir, &out, config_file, &config)
                         });
                     match result {
-                        Ok(p) => paths.push(p),
+                        Ok(path) => paths.push(RuntimeExtension {
+                            registry_id: row.id.clone(),
+                            path,
+                        }),
                         Err(e) => tracing::warn!("扩展 {} 物化失败（跳过）: {e}", row.name),
                     }
                 }
@@ -528,6 +614,8 @@ mod tests {
         settings: Arc<SettingsService>,
         templates: PathBuf,
         config_repo: Arc<ExtensionConfigRepository>,
+        instances: Arc<InstanceRepository>,
+        pool: crate::infrastructure::db::client::DbPool,
         /// 用户扩展目录的父目录（不能在 resource_root/extensions 下，否则被判为内置目录）
         user_root: PathBuf,
     }
@@ -571,17 +659,27 @@ mod tests {
         .insert(&sample_env())
         .unwrap();
         let config_repo = Arc::new(ExtensionConfigRepository::new(pool.clone()));
+        let instances = Arc::new(InstanceRepository::new(pool.clone()));
         let svc = ExtensionService::new(
             Arc::new(ExtensionRepository::new(pool.clone())),
             Arc::new(
                 crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository::new(pool.clone()),
             ),
+            instances.clone(),
             config_repo.clone(),
             settings.clone(),
             dir.clone(),
             dir.join("templates"),
         );
-        Ctx { svc, settings, templates, config_repo, user_root: dir.clone() }
+        Ctx {
+            svc,
+            settings,
+            templates,
+            config_repo,
+            instances,
+            pool,
+            user_root: dir.clone(),
+        }
     }
 
     fn sample_ins(env_id: &str) -> Instance {
@@ -832,7 +930,8 @@ mod tests {
         let env = sample_env();
         let ins = sample_ins(&env.id);
         let configs = ctx.config_repo.resolve_map_for_env(&env.id).unwrap();
-        let paths = ctx.svc.resolve_for_runtime(&env, &ins, 1, &configs);
+        let resolved = ctx.svc.resolve_for_runtime(&env, &ins, None, 1, &configs);
+        let paths: Vec<PathBuf> = resolved.iter().map(|r| r.path.clone()).collect();
         let strs: Vec<String> =
             paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
 
@@ -942,5 +1041,147 @@ mod tests {
         );
         // 拒绝后表内无脏数据
         assert_eq!(ctx.config_repo.get("", &env_label_id).unwrap(), None);
+    }
+
+    /// 纯函数过滤矩阵：System 恒生效（不受选择与 enabled 影响）；User 按
+    /// NULL（未配置=全部 enabled）/ [] / 子集 / 未知 id / disabled 过滤。
+    #[test]
+    fn select_runtime_extensions_matrix() {
+        let mk = |id: &str, ty: ExtensionType, enabled: bool| Extension {
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            version: None,
+            manifest_version: Some(3),
+            extension_type: ty,
+            source_path: format!("/tmp/{id}"),
+            enabled,
+            status: ExtensionStatus::Ready,
+            configurable: false,
+            config_docs_url: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let exts = vec![
+            mk("ext_sys", ExtensionType::System, false),
+            mk("ext_a", ExtensionType::User, true),
+            mk("ext_b", ExtensionType::User, true),
+            mk("ext_off", ExtensionType::User, false),
+        ];
+        let ids = |sel: Option<&[String]>| -> Vec<String> {
+            select_runtime_extensions(&exts, sel)
+                .into_iter()
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            ids(None),
+            vec!["ext_sys", "ext_a", "ext_b"],
+            "NULL = system 恒加载 + 全部 enabled user"
+        );
+        assert_eq!(
+            ids(Some(&s(&[]))),
+            vec!["ext_sys"],
+            "[] = 明确不装任何用户扩展，system 仍锁定生效"
+        );
+        assert_eq!(
+            ids(Some(&s(&["ext_b", "ext_sys"]))),
+            vec!["ext_sys", "ext_b"],
+            "子集：保持注册表顺序、system 去重（不会重复加载）"
+        );
+        assert_eq!(
+            ids(Some(&s(&["ext_missing", "ext_a", "ext_a"]))),
+            vec!["ext_sys", "ext_a"],
+            "未知 id 忽略、重复 id 不重复"
+        );
+        assert_eq!(
+            ids(Some(&s(&["ext_off"]))),
+            vec!["ext_sys"],
+            "列入但全局 disabled 的 user 扩展不生效"
+        );
+    }
+
+    /// 选择校验：未知 id → 400 INVALID_REQUEST 列出缺失项；重复去重保序；
+    /// system id 允许传入（解析恒生效）。
+    #[test]
+    fn validate_selection_rejects_unknown_and_dedups() {
+        let ctx = setup();
+        ctx.svc.sync_system_extensions_with(TPL_LIST).unwrap();
+        let system_id = ctx.svc.list().unwrap()[0].id.clone();
+        let on = ctx.user_root.join("val-on");
+        write_user_ext(&on, "Val On");
+        let user = ctx.svc.register(on.to_str().unwrap()).unwrap();
+
+        let normalized = ctx
+            .svc
+            .validate_selection(&[
+                user.id.clone(),
+                system_id.clone(),
+                user.id.clone(),
+            ])
+            .unwrap();
+        assert_eq!(normalized, vec![user.id.clone(), system_id.clone()], "去重保序，system 原样存放");
+
+        let err = ctx
+            .svc
+            .validate_selection(&["ext_missing_1".into(), user.id.clone(), "ext_missing_2".into()])
+            .unwrap_err();
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "INVALID_REQUEST");
+        let msg = err.to_string();
+        assert!(msg.contains("ext_missing_1") && msg.contains("ext_missing_2"), "{msg}");
+    }
+
+    /// 扩展删除清理各实例 extension_ids 引用：保留其它 id 顺序、NULL 不动、
+    /// `[]` 保持配置态；重复删除幂等。
+    #[test]
+    fn delete_cleans_instance_extension_references() {
+        let ctx = setup();
+        let ext_a = ctx.user_root.join("del-a");
+        let ext_b = ctx.user_root.join("del-b");
+        write_user_ext(&ext_a, "Del A");
+        write_user_ext(&ext_b, "Del B");
+        let a = ctx.svc.register(ext_a.to_str().unwrap()).unwrap();
+        let b = ctx.svc.register(ext_b.to_str().unwrap()).unwrap();
+
+        let mut ins1 = sample_ins("env_test");
+        ins1.id = "ins_ref_1".into();
+        let mut ins2 = sample_ins("env_test");
+        ins2.id = "ins_ref_2".into();
+        let mut ins3 = sample_ins("env_test");
+        ins3.id = "ins_ref_3".into();
+        for ins in [&ins1, &ins2, &ins3] {
+            ctx.instances.insert(ins).unwrap();
+        }
+        let sel = vec![a.id.clone(), b.id.clone()];
+        ctx.instances
+            .set_extension_selection("ins_ref_1", Some(&sel))
+            .unwrap();
+        ctx.instances
+            .set_extension_selection("ins_ref_2", Some(&[a.id.clone()]))
+            .unwrap();
+        // ins3 保持 NULL 未配置
+
+        ctx.svc.delete(&a.id).unwrap();
+        assert_eq!(
+            ctx.instances.extension_selection("ins_ref_1").unwrap(),
+            Some(vec![b.id.clone()]),
+            "删 a 保留 b（保序）"
+        );
+        assert_eq!(
+            ctx.instances.extension_selection("ins_ref_2").unwrap(),
+            Some(vec![]),
+            "删空后仍是明确配置的 []，不回落 NULL"
+        );
+        assert_eq!(
+            ctx.instances.extension_selection("ins_ref_3").unwrap(),
+            None,
+            "未配置行不受影响"
+        );
+        // 幂等：再次清理不再改行
+        assert_eq!(ctx.instances.remove_extension_reference(&a.id).unwrap(), 0);
+        let _ = ctx.pool;
     }
 }

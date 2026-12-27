@@ -188,7 +188,7 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 
 | 端点 | 说明 |
 |---|---|
-| `POST /api/v1/environments/{envId}/instances` | **创建并启动**（非幂等）。流程：校验 name（可选）→ 分配 CDP/代理端口 → 克隆登录态 → hosts 现拉 → 起实例本地代理 → spawn → 等 CDP 就绪（≤10s）→ 扩展 loadUnpacked → 开启动页。内核即本机 Google Chrome，无下载。`201` 返回实例。可选 body `{ "name": "..." }`（1-64 字符、同环境唯一，重名 → `409 INSTANCE_NAME_CONFLICT`；NULL 不参与唯一约束） |
+| `POST /api/v1/environments/{envId}/instances` | **创建并启动**（非幂等）。流程：校验 name（可选）→ 分配 CDP/代理端口 → 克隆登录态 → hosts 现拉 → 起实例本地代理 → spawn → 等 CDP 就绪（≤10s）→ 扩展同步（按上一轮映射差集 `Extensions.uninstall` → 本轮生效扩展 `Extensions.loadUnpacked` → 写回映射）→ 开启动页。内核即本机 Google Chrome，无下载。`201` 返回实例。可选 body `{ "name": "..." }`（1-64 字符、同环境唯一，重名 → `409 INSTANCE_NAME_CONFLICT`；NULL 不参与唯一约束） |
 | `POST /api/v1/environments/{envId}/instances` + `GET` | 同路径 GET = 按环境列实例 |
 | `GET /api/v1/instances` | **全量实例列表**（v0.1.5+）：`Instance` 平铺 + `environmentName` |
 | `GET /api/v1/instances/{id}` | 详情 |
@@ -197,6 +197,8 @@ hosts 源三字段（0.8.0）：`hostsSourceType`（`local` / `remote`；缺省�
 | `POST /api/v1/instances/{id}/restart` | stop + start |
 | `POST /api/v1/instances/{id}/focus` | 唤出窗口（CDP 激活优先，回退平台 API；未运行 → 409） |
 | `DELETE /api/v1/instances/{id}` | 删除（运行中 → `409 INSTANCE_ALREADY_RUNNING`，须先 stop；清理 profile 目录） |
+| `GET /api/v1/instances/{id}/extensions` | 实例级扩展选择视图：`{ instanceId, configured, extensionIds, extensions[] }`。`configured=false`（`extensionIds=null`）= 未按实例配置、沿用全部 enabled 用户扩展；`extensionIds=[]` = 明确不装任何用户扩展；`extensions[]` 每项含 `id/name/version/manifestVersion/type/enabled/status/configurable/configDocsUrl/selected/locked`（system 恒 selected+locked）。实例不存在 → `404 INSTANCE_NOT_FOUND` |
+| `PATCH /api/v1/instances/{id}/extensions` | 设置实例级扩展选择。body `{ "extensionIds": ["ext_..."] }`：数组（可含 `[]` = 明确不装任何用户扩展）或 `null`（重置为未配置 = 全部 enabled 用户扩展）；**字段缺失**/非数组/非字符串元素 → `400 INVALID_REQUEST`；未知扩展 id → `400 INVALID_REQUEST` 列出缺失 id；重复 id 去重保序；system 扩展 id 可传入但加载时恒生效。运行中实例不即时生效，下一次 start/restart 生效。响应同 GET 视图 |
 
 创建可选 body（无 body / 空 / `name: null` = 不命名）：
 
@@ -583,7 +585,9 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 
 ## Extensions 扩展
 
-**加载方式（0.8.0）**：正式版 Chrome 已移除 `--load-extension`。实例带 `--enable-unsafe-extension-debugging` 启动，CDP 就绪后经 `Extensions.loadUnpacked` 逐个加载已启用扩展，再经 `Target.createTarget` 打开启动页（content script 对首屏生效）。单扩展失败仅 Activity `extension-load-failed` 告警，不阻断启动。**冲突告警**：扩展 manifest 声明了 `proxy` 权限（ZeroOmega / SwitchyOmega 等）时记 Activity `warn` 级 `extension-proxy-conflict`——这类扩展经 `chrome.proxy.settings` 接管实例代理，优先级高于 `--proxy-server`，实例的 hosts 注入对它失效、流量按扩展自己的代理设置走（旧 profile 还会保留 0.7.x 时期在实例内配好的代理模式）；只告警不拦。内置扩展现仅 `environment-label`（页面角标 + 标签页标题前缀 `[环境名 #N] `，窗口级直接看到环境名；`net-rules` / `page-diagnostics` 已退役；需要跨任务持久的 block/redirect/headers 可经 `startupArgs` 自行加载扩展）。
+**加载方式（0.8.0）**：正式版 Chrome 已移除 `--load-extension`。实例带 `--enable-unsafe-extension-debugging` 启动，CDP 就绪后经 `Extensions.loadUnpacked` 逐个加载已启用扩展，再经 `Target.createTarget` 打开启动页（content script 对首屏生效）。单扩展失败仅 Activity `extension-load-failed` 告警，不阻断启动。
+
+**实例级扩展选择与卸载闭环**：`system` 扩展始终加载（锁定语义不变，不受实例选择/全局 enabled 影响）；`user` 扩展按实例 `extension_ids` 解析——`NULL`（未配置）= 全部 enabled 用户扩展，`[]` = 不装任何用户扩展，`["ext_..."]` = 仅列入且 enabled 的子集。实例启动时先读上一轮记录的 `installed_chrome_ids` 映射 `{ registryId: chromeId }`，对本轮不再生效的扩展按 chrome id 调 CDP `Extensions.uninstall`（browser 级）：成功记 Activity `extension-uninstalled`（info，摘要数量）；单条失败记 `extension-uninstall-failed`（warn）；Chrome 不支持该方法（-32601 等）记 `extension-uninstall-unsupported`（warn）并跳过卸载；均不阻断启动。随后加载本轮生效扩展并写回新映射（加载成功记录返回的 chrome id；`already loaded` 仅在上一轮已有同 registry 映射时沿用，否则不猜 id 省略；加载失败不写入）。映射写回失败仅告警，不影响已启动实例。扩展删除时同步清理各实例 `extension_ids` 中的该 id 引用（保留子集顺序与明确 `[]` 配置态，幂等）。**冲突告警**：扩展 manifest 声明了 `proxy` 权限（ZeroOmega / SwitchyOmega 等）时记 Activity `warn` 级 `extension-proxy-conflict`——这类扩展经 `chrome.proxy.settings` 接管实例代理，优先级高于 `--proxy-server`，实例的 hosts 注入对它失效、流量按扩展自己的代理设置走（旧 profile 还会保留 0.7.x 时期在实例内配好的代理模式）；只告警不拦。内置扩展现仅 `environment-label`（页面角标 + 标签页标题前缀 `[环境名 #N] `，窗口级直接看到环境名；`net-rules` / `page-diagnostics` 已退役；需要跨任务持久的 block/redirect/headers 可经 `startupArgs` 自行加载扩展）。
 
 全局资源，不属于环境/实例。**启停/注册只影响之后启动的实例**，不热加载。两类：`system`（内置，锁定）与 `user`（注册本地目录，Direct Mode 只引用路径）。
 
@@ -593,7 +597,7 @@ FIFO。响应为服务层原样（与 console/network 等端点一致，无额�
 | `GET /api/v1/extensions/{id}` | 详情 |
 | `POST /api/v1/extensions` | 注册：`{ "path": "/abs/path/to/ext" }`（目录须为绝对路径且含合法 `manifest.json`，服务端读出元数据；`400` = 相对路径 / 目录不存在 / manifest 非法 / 内置目录；同目录已注册（含已禁用行）→ `409 EXTENSION_ALREADY_EXISTS`，message 携带既有 id；落库为规范化路径） |
 | `PATCH /api/v1/extensions/{id}` | `{ "enabled": false }` 启停。system → `403 EXTENSION_SYSTEM_LOCKED` |
-| `DELETE /api/v1/extensions/{id}` | 移除注册项（**不删源文件**）。system → 403 |
+| `DELETE /api/v1/extensions/{id}` | 移除注册项（**不删源文件**；同时清理各实例 `extension_ids` 中的该 id 引用，保留其余顺序与 `[]` 配置态）。system → 403 |
 | `GET /api/v1/extensions/{id}/config?environmentId=` | 读运行时配置 → `{ environmentId, config }`（未配置 → `config: null`；省略 query = 全局默认；未知 environmentId → 404）。仅 `configurable: true` 的扩展可读（见下） |
 | `PUT /api/v1/extensions/{id}/config?environmentId=` | 写运行时配置（body 即 JSON 对象，整体覆盖；体 ≤64KB；未知 environmentId → 404）。**对新启动实例生效**。仅 `configurable: true` 的扩展可写（见下） |
 

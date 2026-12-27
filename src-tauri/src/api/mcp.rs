@@ -89,6 +89,17 @@ struct InstanceArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+struct SetInstanceExtensionsArgs {
+    #[schemars(description = "实例 id（ins_ 前缀）")]
+    instance_id: String,
+    #[schemars(
+        description = "要启用的用户扩展 id 列表（ext_ 前缀）；[] = 明确不装任何用户扩展；省略或 null = 重置为未配置（沿用全部 enabled 用户扩展）。system 扩展锁定始终加载；未知 id → 400 INVALID_REQUEST 列出缺失 id。运行中实例不即时生效，下一次 start/restart 生效"
+    )]
+    extension_ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct CreateInstanceArgs {
     #[schemars(description = "环境 id（env_ 前缀）")]
     environment_id: String,
@@ -973,6 +984,31 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<InstanceArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| self.state.instance_service.get(&a.instance_id)).await
+    }
+
+    #[tool(
+        description = "查询实例级扩展选择：返回 {instanceId, configured, extensionIds, extensions[]}；configured=false（extensionIds=null）= 未按实例配置、沿用全部 enabled 用户扩展；extensionIds=[] = 明确不装任何用户扩展；extensions 每项含 id/name/version/type/enabled/status/configurable/selected/locked（system 扩展恒 selected+locked）"
+    )]
+    async fn get_instance_extensions(
+        &self,
+        Parameters(a): Parameters<InstanceArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| self.state.instance_service.instance_extensions(&a.instance_id)).await
+    }
+
+    #[tool(
+        description = "设置实例级扩展选择（PATCH /instances/{id}/extensions）：extensionIds=字符串数组（仅列入且 enabled 的用户扩展生效，[] = 明确不装任何用户扩展）；省略或 null = 重置为未配置（沿用全部 enabled 用户扩展）。system 扩展锁定始终加载；未知 id → 400 INVALID_REQUEST 列出缺失 id；运行中实例不即时生效，下一次 start/restart 生效"
+    )]
+    async fn set_instance_extensions(
+        &self,
+        Parameters(a): Parameters<SetInstanceExtensionsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run(|| {
+            self.state
+                .instance_service
+                .set_instance_extensions(&a.instance_id, a.extension_ids)
+        })
+        .await
     }
 
     #[tool(description = "启动已停止的实例（重复 start → 409 INSTANCE_ALREADY_RUNNING）")]
@@ -1895,5 +1931,39 @@ impl ServerHandler for ChromeHostMcp {
                  需要登录态时在实例里人工登录后关闭实例即自动保存。\
                  业务错误以 isError + {code,message,status} 结构化返回，可据此重试或换路径。",
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 工具清单与参数默认：新增实例扩展读写两个工具；extensionIds 省略/null 均
+    /// 反序列化为 None（重置为未配置），数组（含 []）原样保留。
+    #[test]
+    fn tool_router_includes_instance_extensions_and_args_default() {
+        let tools = ChromeHostMcp::tool_router().list_all();
+        assert_eq!(tools.len(), 72, "MCP 工具总数须与 MCP.md / skill 计数一致");
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        assert!(names.contains(&"get_instance_extensions"), "{names:?}");
+        assert!(names.contains(&"set_instance_extensions"), "{names:?}");
+
+        let missing: SetInstanceExtensionsArgs =
+            serde_json::from_value(json!({ "instanceId": "ins_1" })).unwrap();
+        assert_eq!(missing.extension_ids, None, "省略 extensionIds = 重置未配置");
+        let null: SetInstanceExtensionsArgs =
+            serde_json::from_value(json!({ "instanceId": "ins_1", "extensionIds": null })).unwrap();
+        assert_eq!(null.extension_ids, None, "null = 重置未配置");
+        let empty: SetInstanceExtensionsArgs =
+            serde_json::from_value(json!({ "instanceId": "ins_1", "extensionIds": [] })).unwrap();
+        assert_eq!(empty.extension_ids, Some(vec![]), "[] 是明确不装（非 None）");
+        let subset: SetInstanceExtensionsArgs = serde_json::from_value(
+            json!({ "instanceId": "ins_1", "extensionIds": ["ext_a", "ext_b"] }),
+        )
+        .unwrap();
+        assert_eq!(
+            subset.extension_ids,
+            Some(vec!["ext_a".to_string(), "ext_b".to_string()])
+        );
     }
 }

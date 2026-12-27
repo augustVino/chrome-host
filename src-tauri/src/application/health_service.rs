@@ -385,6 +385,7 @@ mod tests {
         let extension_service = Arc::new(ExtensionService::new(
             Arc::new(ExtensionRepository::new(pool.clone())),
             Arc::new(EnvironmentRepository::new(pool.clone())),
+            Arc::new(InstanceRepository::new(pool.clone())),
             Arc::new(ExtensionConfigRepository::new(pool.clone())),
             Arc::new(SettingsService::new(pool.clone())),
             dir.clone(),

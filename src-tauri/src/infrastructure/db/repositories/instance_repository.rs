@@ -1,5 +1,5 @@
-use rusqlite::params;
-use std::collections::BTreeSet;
+use rusqlite::{params, OptionalExtension};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::instance::{Instance, InstanceStatus, RuntimeUpdate};
 use crate::error::AppError;
@@ -184,6 +184,138 @@ impl InstanceRepository {
         Ok(n > 0)
     }
 
+    /// 读取实例级扩展选择列：`Ok(None)` = 未配置（NULL，沿用全部 enabled 用户扩展），
+    /// `Ok(Some(vec))` = 明确子集（`[]` = 不装任何用户扩展）。损坏 JSON 按未配置
+    /// 降级并告警，避免脏数据阻断启动。实例不存在 → 404。
+    pub fn extension_selection(&self, id: &str) -> Result<Option<Vec<String>>, AppError> {
+        let conn = self.pool.get()?;
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT extension_ids FROM instances WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let raw = raw.ok_or_else(|| {
+            AppError::not_found("INSTANCE_NOT_FOUND", format!("实例不存在: {id}"))
+        })?;
+        match raw.as_deref() {
+            None => Ok(None),
+            Some(text) => match decode_extension_selection_json(text) {
+                Ok(ids) => Ok(Some(ids)),
+                Err(e) => {
+                    tracing::warn!(
+                        "[instances] 实例 {id} 的 extension_ids 非法 JSON，按未配置处理: {e}"
+                    );
+                    Ok(None)
+                }
+            },
+        }
+    }
+
+    /// 写入实例级扩展选择列（None = 置 NULL 重置未配置；Some = 明确子集）。
+    /// 专用方法的原因同 mark_starting：update_runtime 的 Option 语义是「不更新」，
+    /// 无法表达「置 NULL」。实例不存在 → 404。
+    pub fn set_extension_selection(
+        &self,
+        id: &str,
+        selection: Option<&[String]>,
+    ) -> Result<(), AppError> {
+        let encoded = selection.map(encode_extension_selection_json);
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE instances SET extension_ids = ?1, updated_at = ?2 WHERE id = ?3",
+            params![encoded, chrono::Utc::now().timestamp_millis(), id],
+        )?;
+        if n == 0 {
+            return Err(AppError::not_found(
+                "INSTANCE_NOT_FOUND",
+                format!("实例不存在: {id}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 读取上一轮装入 Chrome 的扩展映射 `{registry_id: chrome_id}`。
+    /// NULL / 损坏 JSON / 非对象一律按空对象处理（记录用途，不阻断启动）。实例不存在 → 404。
+    pub fn installed_chrome_ids(&self, id: &str) -> Result<BTreeMap<String, String>, AppError> {
+        let conn = self.pool.get()?;
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT installed_chrome_ids FROM instances WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let raw = raw.ok_or_else(|| {
+            AppError::not_found("INSTANCE_NOT_FOUND", format!("实例不存在: {id}"))
+        })?;
+        Ok(raw
+            .as_deref()
+            .map(decode_installed_chrome_ids_json)
+            .unwrap_or_default())
+    }
+
+    /// 写回上一轮装入 Chrome 的扩展映射（序列化为 JSON 对象）。
+    pub fn set_installed_chrome_ids(
+        &self,
+        id: &str,
+        map: &BTreeMap<String, String>,
+    ) -> Result<(), AppError> {
+        let encoded = serde_json::to_string(map).map_err(|e| {
+            AppError::internal(format!("installed_chrome_ids 序列化失败: {e}"))
+        })?;
+        let conn = self.pool.get()?;
+        let n = conn.execute(
+            "UPDATE instances SET installed_chrome_ids = ?1, updated_at = ?2 WHERE id = ?3",
+            params![encoded, chrono::Utc::now().timestamp_millis(), id],
+        )?;
+        if n == 0 {
+            return Err(AppError::not_found(
+                "INSTANCE_NOT_FOUND",
+                format!("实例不存在: {id}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 扩展删除时清理各实例 `extension_ids` 中的该扩展引用（幂等）。
+    /// 仅改写包含该 id 的行：保留子集顺序与配置态（`[]` 仍是 `[]`，不回落 NULL）；
+    /// 损坏 JSON 跳过（不破坏原值）。返回实际更新行数。
+    pub fn remove_extension_reference(&self, extension_id: &str) -> Result<usize, AppError> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, extension_ids FROM instances WHERE extension_ids IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+        drop(stmt);
+        let mut updated = 0usize;
+        for (instance_id, raw) in candidates {
+            match remove_id_from_selection_json(&raw, extension_id) {
+                Ok(Some(next)) => {
+                    conn.execute(
+                        "UPDATE instances SET extension_ids = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![next, chrono::Utc::now().timestamp_millis(), instance_id],
+                    )?;
+                    updated += 1;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "[instances] 实例 {instance_id} 的 extension_ids 非法 JSON，跳过扩展引用清理: {e}"
+                    );
+                }
+            }
+        }
+        Ok(updated)
+    }
+
     pub fn delete(&self, id: &str) -> Result<(), AppError> {
         let conn = self.pool.get()?;
         conn.execute("DELETE FROM instances WHERE id = ?1", params![id])?;
@@ -300,6 +432,66 @@ impl InstanceRepository {
         )?;
         Ok(n > 0)
     }
+}
+
+/// extension_ids 列解析（纯函数，单测覆盖）：仅接受 JSON 字符串数组。
+pub(crate) fn decode_extension_selection_json(raw: &str) -> Result<Vec<String>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("JSON 解析失败: {e}"))?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "extension_ids 不是 JSON 数组".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| "extension_ids 数组元素不是字符串".to_string())?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+/// extension_ids 列序列化（纯函数）：固定输出 JSON 数组字符串。
+pub(crate) fn encode_extension_selection_json(ids: &[String]) -> String {
+    serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// installed_chrome_ids 列解析（纯函数）：容忍缺省/损坏/非对象/非字符串值，
+/// 一律按可解析部分或空对象处理——它只是记录用途，不能阻断启动。
+pub(crate) fn decode_installed_chrome_ids_json(raw: &str) -> BTreeMap<String, String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        tracing::warn!("[instances] installed_chrome_ids 非法 JSON，按空映射处理");
+        return BTreeMap::new();
+    };
+    let Some(obj) = value.as_object() else {
+        tracing::warn!("[instances] installed_chrome_ids 不是 JSON 对象，按空映射处理");
+        return BTreeMap::new();
+    };
+    let mut map = BTreeMap::new();
+    for (k, v) in obj {
+        if let Some(s) = v.as_str() {
+            map.insert(k.clone(), s.to_string());
+        }
+    }
+    map
+}
+
+/// 从 extension_ids 原始 JSON 中移除一个 id（纯函数，幂等）。
+/// 返回 `Ok(Some(new_json))` = 有变更需写回；`Ok(None)` = 不包含该 id / 无需变更；
+/// `Err` = 原值损坏（调用方跳过，不破坏存量数据）。
+pub(crate) fn remove_id_from_selection_json(
+    raw: &str,
+    extension_id: &str,
+) -> Result<Option<String>, String> {
+    let ids = decode_extension_selection_json(raw)?;
+    if !ids.iter().any(|id| id == extension_id) {
+        return Ok(None);
+    }
+    let filtered: Vec<String> = ids
+        .into_iter()
+        .filter(|id| id != extension_id)
+        .collect();
+    Ok(Some(encode_extension_selection_json(&filtered)))
 }
 
 #[cfg(test)]
@@ -573,5 +765,144 @@ mod tests {
                 if e.code == rusqlite::ErrorCode::ConstraintViolation),
             "唯一约束错误原样上抛供 service 映射 409: {err:?}"
         );
+    }
+
+    fn insert_env(envs: &EnvironmentRepository, id: &str) {
+        envs.insert(&Environment {
+            id: id.into(),
+            name: id.into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
+            hosts_source_url: None,
+            icon: None,
+            startup_args: None,
+            keep_alive: false,
+            session_capture: Default::default(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+    }
+
+    /// extension_ids 列：默认 NULL（未配置），None/Some([])/Some(list) 往返；
+    /// 损坏 JSON / 非数组 / 非字符串元素按未配置降级；实例不存在 → 404。
+    #[test]
+    fn extension_selection_roundtrip_and_corrupt_fallback() {
+        let (pool, envs, instances) = setup();
+        insert_env(&envs, "env_a");
+        instances.insert(&sample_instance("env_a", "ins_1", 9222)).unwrap();
+
+        assert_eq!(instances.extension_selection("ins_1").unwrap(), None, "新实例默认未配置");
+
+        let ids = vec!["ext_a".to_string(), "ext_b".to_string()];
+        instances
+            .set_extension_selection("ins_1", Some(&ids))
+            .unwrap();
+        assert_eq!(instances.extension_selection("ins_1").unwrap(), Some(ids.clone()));
+
+        instances.set_extension_selection("ins_1", Some(&[])).unwrap();
+        assert_eq!(
+            instances.extension_selection("ins_1").unwrap(),
+            Some(vec![]),
+            "[] 是明确不装（不能回落 NULL）"
+        );
+
+        instances.set_extension_selection("ins_1", None).unwrap();
+        assert_eq!(instances.extension_selection("ins_1").unwrap(), None, "重置置 NULL");
+
+        // 损坏数据：直接改裸列值模拟脏库
+        let conn = pool.get().unwrap();
+        for bad in ["not-json", "{}", "[1,2]", "\"ext_a\""] {
+            conn.execute(
+                "UPDATE instances SET extension_ids = ?1 WHERE id = 'ins_1'",
+                params![bad],
+            )
+            .unwrap();
+            assert_eq!(
+                instances.extension_selection("ins_1").unwrap(),
+                None,
+                "损坏值 {bad} 按未配置降级"
+            );
+        }
+        drop(conn);
+
+        let err = instances.set_extension_selection("ins_missing", None).unwrap_err();
+        assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
+        let err = instances.extension_selection("ins_missing").unwrap_err();
+        assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
+    }
+
+    /// installed_chrome_ids 列：NULL/损坏/非对象/非字符串元素一律按空映射/可解析部分；
+    /// 映射写入往返；实例不存在 → 404。
+    #[test]
+    fn installed_chrome_ids_roundtrip_and_corrupt_fallback() {
+        let (pool, envs, instances) = setup();
+        insert_env(&envs, "env_a");
+        instances.insert(&sample_instance("env_a", "ins_1", 9222)).unwrap();
+
+        assert!(instances.installed_chrome_ids("ins_1").unwrap().is_empty(), "默认 NULL = 空");
+
+        let mut map = BTreeMap::new();
+        map.insert("ext_a".to_string(), "chrome-aaa".to_string());
+        map.insert("ext_b".to_string(), "chrome-bbb".to_string());
+        instances.set_installed_chrome_ids("ins_1", &map).unwrap();
+        assert_eq!(instances.installed_chrome_ids("ins_1").unwrap(), map);
+
+        let conn = pool.get().unwrap();
+        for bad in ["not-json", "[]", "\"x\"", "42"] {
+            conn.execute(
+                "UPDATE instances SET installed_chrome_ids = ?1 WHERE id = 'ins_1'",
+                params![bad],
+            )
+            .unwrap();
+            assert!(
+                instances.installed_chrome_ids("ins_1").unwrap().is_empty(),
+                "损坏/非对象值 {bad} 按空映射处理"
+            );
+        }
+        conn.execute(
+            "UPDATE instances SET installed_chrome_ids = '{\"ext_a\":\"chrome-aaa\",\"ext_b\":7}' WHERE id = 'ins_1'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let partial = instances.installed_chrome_ids("ins_1").unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial.get("ext_a").map(String::as_str), Some("chrome-aaa"));
+
+        let err = instances.set_installed_chrome_ids("ins_missing", &map).unwrap_err();
+        assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
+        let err = instances.installed_chrome_ids("ins_missing").unwrap_err();
+        assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
+    }
+
+    /// extension_ids 纯函数解析/序列化/移除引用：合法往返、损坏报错、移除保序且幂等。
+    #[test]
+    fn extension_selection_pure_helpers() {
+        assert_eq!(decode_extension_selection_json("[]").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            decode_extension_selection_json("[\"a\",\"b\"]").unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert!(decode_extension_selection_json("{}").unwrap_err().contains("不是 JSON 数组"));
+        assert!(decode_extension_selection_json("[1]").unwrap_err().contains("不是字符串"));
+        assert!(decode_extension_selection_json("oops").is_err());
+
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let encoded = encode_extension_selection_json(&ids);
+        assert_eq!(encoded, "[\"a\",\"b\"]");
+
+        // 移除引用：保留其它 id 顺序；不包含 → None；空数组不误报；损坏值返回 Err
+        assert_eq!(
+            remove_id_from_selection_json("[\"a\",\"b\",\"c\"]", "b").unwrap(),
+            Some("[\"a\",\"c\"]".to_string())
+        );
+        assert_eq!(
+            remove_id_from_selection_json("[\"a\",\"b\",\"a\"]", "a").unwrap(),
+            Some("[\"b\"]".to_string())
+        );
+        assert_eq!(remove_id_from_selection_json("[\"a\"]", "b").unwrap(), None);
+        assert_eq!(remove_id_from_selection_json("[]", "a").unwrap(), None);
+        assert!(remove_id_from_selection_json("bad", "a").is_err());
     }
 }

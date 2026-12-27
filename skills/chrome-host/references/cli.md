@@ -59,6 +59,8 @@ chrome-host instance har <id> [--out F]         请求环生成 HAR 1.2（缺省
 chrome-host instance metrics <id> [--tab T]    绘制里程碑（LCP/FCP/DCL/Load，ms，查询时现查），按标签页分组
 chrome-host env hosts refresh <envId>           重拉 remote hosts 并热更新运行中实例
 chrome-host instance delete <id> --yes      删除（运行中自动 stop→delete）
+chrome-host instance extensions <id>        实例级扩展选择（configured/extensionIds + 每项 selected/locked；quiet：extensionIds 每行或 all）
+chrome-host instance extensions set <id> (--extension-id EXT... | --reset | --none)  设置实例级用户扩展选择（互斥三选一，至少一个；下一次 start/restart 生效；system 恒加载）
 ```
 
 ### 页面操控（page 命令族）
@@ -243,7 +245,7 @@ CLI 错误行格式 `[CODE] message（HTTP status）`。exit 3/6/8 已被退出�
 
 ## MCP 入口
 
-应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，70 个 tools，能力为 CLI 子集——无 settings、无 intercept）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
+应用内嵌 MCP server（`http://127.0.0.1:17890/mcp`，Streamable HTTP，72 个 tools，能力为 CLI 子集——无 settings、无 intercept）。已配置 MCP 的会话可直接用 tools；本 skill 默认走 CLI，因为退出码契约与确认闸门对 agent 更安全。两者调用同一服务层，状态一致。
 
 ## 安全与边界
 

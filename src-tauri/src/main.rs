@@ -285,6 +285,7 @@ fn main() {
             let extension_service = Arc::new(ExtensionService::new(
                 Arc::new(ExtensionRepository::new(service_pool.clone())),
                 env_repo.clone(),
+                ins_repo.clone(),
                 Arc::new(ExtensionConfigRepository::new(service_pool.clone())),
                 settings_service.clone(),
                 paths.root.clone(),

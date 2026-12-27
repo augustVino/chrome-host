@@ -117,6 +117,19 @@ export const API_CATALOG: CatalogGroup[] = [
       { method: 'POST', path: '/instances/:id/focus', desc: '唤出窗口' },
       { method: 'GET', path: '/instances/:id/cdp', desc: 'CDP endpoint（含 WebSocket URL）' },
       {
+        method: 'GET',
+        path: '/instances/:id/extensions',
+        desc: '实例级扩展选择视图（configured/extensionIds + 每项 selected/locked）',
+        note: 'configured=false（extensionIds=null）表示未按实例配置、沿用全部 enabled 用户扩展；[] = 明确不装任何用户扩展；system 扩展恒 selected+locked；未知实例 → 404 INSTANCE_NOT_FOUND',
+      },
+      {
+        method: 'PATCH',
+        path: '/instances/:id/extensions',
+        desc: '设置实例级扩展选择（[] = 不装用户扩展，null = 重置未配置）',
+        body: '{ "extensionIds": ["ext_..."] }',
+        note: '字段缺失/非数组/非字符串 → 400 INVALID_REQUEST；未知扩展 id → 400 列出缺失 id；重复 id 去重保序；system 扩展 id 可传入但始终加载；运行中实例不即时生效，下一次 start/restart 生效',
+      },
+      {
         method: 'POST',
         path: '/instances/:id/cdp/sessions',
         desc: '发放 CDP 会话（远程/代理访问用，201）',

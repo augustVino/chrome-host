@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6,6 +7,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::domain::environment::Environment;
+use crate::domain::extension::{Extension, ExtensionStatus, ExtensionType};
 use crate::domain::hosts::HostRules;
 use crate::domain::instance::{self as instance_domain, Instance, InstanceStatus, RuntimeUpdate};
 use crate::domain::page_control::validate_http_url;
@@ -27,7 +29,7 @@ use crate::infrastructure::session_vault;
 
 use super::activity::Activity;
 use super::diagnostics_service::DiagnosticsService;
-use super::extension_service::ExtensionService;
+use super::extension_service::{ExtensionService, RuntimeExtension};
 use super::keep_alive::KeepAliveWatcher;
 use super::page_service::PageService;
 use super::profile_service::ProfileService;
@@ -67,6 +69,103 @@ pub struct InstanceView {
     #[serde(flatten)]
     pub instance: Instance,
     pub environment_name: String,
+}
+
+/// 实例级扩展视图的单个扩展项（对齐 Extension DTO 精简，附实例生效态）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceExtensionItem {
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub manifest_version: Option<i64>,
+    #[serde(rename = "type")]
+    pub extension_type: ExtensionType,
+    pub enabled: bool,
+    pub status: ExtensionStatus,
+    pub configurable: bool,
+    pub config_docs_url: Option<Vec<String>>,
+    /// 下一次启动是否生效（system 恒 true；user = enabled 且被选中/未配置全量）
+    pub selected: bool,
+    /// system 扩展锁定：不可禁停/移除，始终加载
+    pub locked: bool,
+}
+
+/// GET/PATCH /instances/{id}/extensions 响应视图：
+/// `configured=false`（extensionIds=null）= 未按实例配置，沿用全部 enabled 用户扩展；
+/// `configured=true` 且 `extensionIds=[]` = 明确不装任何用户扩展。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceExtensionsView {
+    pub instance_id: String,
+    pub configured: bool,
+    pub extension_ids: Option<Vec<String>>,
+    pub extensions: Vec<InstanceExtensionItem>,
+}
+
+/// 视图拼装纯函数：selection=None 未配置全量生效；Some(list) 子集生效；
+/// system 恒 selected+locked，user 需 enabled 且（未配置或列入）。
+fn build_instance_extensions_view(
+    instance_id: &str,
+    selection: Option<Vec<String>>,
+    extensions: &[Extension],
+) -> InstanceExtensionsView {
+    let configured = selection.is_some();
+    let selected_ids: Option<HashSet<&str>> = selection
+        .as_ref()
+        .map(|ids| ids.iter().map(|id| id.as_str()).collect());
+    let items = extensions
+        .iter()
+        .map(|ext| {
+            let locked = ext.extension_type == ExtensionType::System;
+            let selected = if locked {
+                true
+            } else {
+                ext.enabled
+                    && selected_ids
+                        .as_ref()
+                        .map_or(true, |set| set.contains(ext.id.as_str()))
+            };
+            InstanceExtensionItem {
+                id: ext.id.clone(),
+                name: ext.name.clone(),
+                version: ext.version.clone(),
+                manifest_version: ext.manifest_version,
+                extension_type: ext.extension_type,
+                enabled: ext.enabled,
+                status: ext.status,
+                configurable: ext.configurable,
+                config_docs_url: ext.config_docs_url.clone(),
+                selected,
+                locked,
+            }
+        })
+        .collect();
+    InstanceExtensionsView {
+        instance_id: instance_id.to_string(),
+        configured,
+        extension_ids: selection,
+        extensions: items,
+    }
+}
+
+/// 一轮扩展同步的结果（纯数据；Activity/日志由 launch 调用方按字段落点）
+#[derive(Debug, Default)]
+struct RuntimeExtensionSync {
+    /// 本轮实际装入 Chrome 的映射 `{registry_id: chrome_id}`（写回 DB 供下一轮差集卸载）
+    installed: BTreeMap<String, String>,
+    /// 成功卸载的 chrome 扩展 id
+    uninstalled: Vec<String>,
+    /// 单条卸载失败：(chrome_id, error)
+    uninstall_failed: Vec<(String, String)>,
+    /// Chrome 不支持 Extensions.uninstall 的明确标记
+    uninstall_unsupported: Option<String>,
+    /// 卸载连接级失败（CDP 不可达/超时）
+    uninstall_connection_error: Option<String>,
+    /// 单条加载失败：(registry_id, path, error)
+    load_failed: Vec<(String, PathBuf, String)>,
+    /// 加载连接级失败（CDP 不可达/超时）
+    load_connection_error: Option<String>,
 }
 
 pub struct InstanceService {
@@ -559,25 +658,41 @@ impl InstanceService {
                 tracing::warn!("扩展配置读取失败（按空配置继续）: {e}");
                 Default::default()
             });
-        let ext_paths = self
-            .extensions
-            .resolve_for_runtime(env, ins, chrome_index, &ext_configs);
+        // 实例级扩展选择：NULL（未配置）= 全部 enabled 用户扩展；Some(list)=子集；
+        // system 扩展恒加载（锁定语义由 select_runtime_extensions 统一给出）
+        let extension_selection = match self.instances.extension_selection(&ins.id) {
+            Ok(selection) => selection,
+            Err(e) => {
+                tracing::warn!(
+                    "[extensions] 实例 {} 读取扩展选择失败（按未配置处理）: {e}",
+                    ins.id
+                );
+                None
+            }
+        };
+        let resolved_exts = self.extensions.resolve_for_runtime(
+            env,
+            ins,
+            extension_selection.as_deref(),
+            chrome_index,
+            &ext_configs,
+        );
         // 冲突告警：声明 proxy 权限的扩展（ZeroOmega / SwitchyOmega 等）经 chrome.proxy.settings
         // 接管实例代理，优先级高于 --proxy-server——实例的 hosts 注入对它失效、流量按扩展
         // 自己的代理设置走（旧 profile 还会保留 0.7.x 时期在实例内配好的代理模式）。只告警
         // 不拦：用户可能有意让扩展接管；Activity 留痕供排查「hosts 不生效」
-        for path in &ext_paths {
-            if crate::infrastructure::extension::declares_proxy_permission(path) {
+        for ext in &resolved_exts {
+            if crate::infrastructure::extension::declares_proxy_permission(&ext.path) {
                 self.activity.record(
                     "warn",
                     "extension-proxy-conflict",
                     Some(ins.environment_id.as_str()),
                     Some(ins.id.as_str()),
-                    &format!("{} 声明了 proxy 权限，将覆盖实例代理（hosts 注入对该实例失效）", path.display()),
+                    &format!("{} 声明了 proxy 权限，将覆盖实例代理（hosts 注入对该实例失效）", ext.path.display()),
                 );
             }
         }
-        if !ext_paths.is_empty() {
+        if !resolved_exts.is_empty() {
             // loadUnpacked 的前置开关（无此开关 Chrome 拒绝 Extensions.loadUnpacked）
             extra_args.push("--enable-unsafe-extension-debugging".to_string());
         }
@@ -695,43 +810,117 @@ impl InstanceService {
             );
         }
 
-        // 5b. 扩展加载（在启动页之前，content script 才能作用于首屏）。
-        // 单路径失败只告警 + Activity 事件，不阻断启动（与原 --load-extension
-        // 纪律一致：个别扩展坏不应让实例起不来）；连接级失败同理降级
-        if !ext_paths.is_empty() {
-            match cdp::extensions::load_unpacked(cdp_port, &ext_paths).await {
-                Ok(results) => {
-                    for r in &results {
-                        if let Some(err) = &r.error {
-                            tracing::warn!(
-                                "[extensions] 实例 {} 扩展加载失败（跳过）: {} - {err}",
-                                ins.id,
-                                r.path.display()
-                            );
-                            self.activity.record(
-                                "warn",
-                                "extension-load-failed",
-                                Some(ins.environment_id.as_str()),
-                                Some(ins.id.as_str()),
-                                &format!("{}: {err}", r.path.display()),
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[extensions] 实例 {} 扩展加载连接失败（全部跳过）: {e}",
-                        ins.id
-                    );
-                    self.activity.record(
-                        "warn",
-                        "extension-load-failed",
-                        Some(ins.environment_id.as_str()),
-                        Some(ins.id.as_str()),
-                        &format!("CDP: {e}"),
-                    );
-                }
+        // 5b. 扩展同步（在启动页之前，content script 才能作用于首屏）：
+        // 先按上一轮 installed_chrome_ids 差集卸载本轮不再生效的扩展，再加载本轮
+        // 生效扩展并写回新映射。单条/连接级失败只告警 + Activity，不阻断启动
+        // （个别扩展坏不应让实例起不来）；写回映射失败也仅 warn（记录用途）。
+        let previous_installed = match self.instances.installed_chrome_ids(&ins.id) {
+            Ok(map) => map,
+            Err(e) => {
+                tracing::warn!(
+                    "[extensions] 实例 {} 读取上一轮扩展映射失败（按空映射处理）: {e}",
+                    ins.id
+                );
+                BTreeMap::new()
             }
+        };
+        let sync = reconcile_runtime_extensions(cdp_port, &previous_installed, &resolved_exts).await;
+        if let Some(reason) = &sync.uninstall_unsupported {
+            tracing::warn!(
+                "[extensions] 实例 {} 当前 Chrome 不支持 Extensions.uninstall（跳过卸载，继续启动）: {reason}",
+                ins.id
+            );
+            self.activity.record(
+                "warn",
+                "extension-uninstall-unsupported",
+                Some(ins.environment_id.as_str()),
+                Some(ins.id.as_str()),
+                reason,
+            );
+        }
+        if let Some(err) = &sync.uninstall_connection_error {
+            tracing::warn!(
+                "[extensions] 实例 {} 扩展卸载连接失败（跳过卸载，继续启动）: {err}",
+                ins.id
+            );
+            self.activity.record(
+                "warn",
+                "extension-uninstall-failed",
+                Some(ins.environment_id.as_str()),
+                Some(ins.id.as_str()),
+                &format!("CDP: {err}"),
+            );
+        }
+        if !sync.uninstall_failed.is_empty() {
+            for (chrome_id, err) in &sync.uninstall_failed {
+                tracing::warn!(
+                    "[extensions] 实例 {} 扩展卸载失败（跳过）: {chrome_id} - {err}",
+                    ins.id
+                );
+            }
+            let ids = sync
+                .uninstall_failed
+                .iter()
+                .map(|(chrome_id, _)| chrome_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.activity.record(
+                "warn",
+                "extension-uninstall-failed",
+                Some(ins.environment_id.as_str()),
+                Some(ins.id.as_str()),
+                &format!("{} 个扩展卸载失败: {ids}", sync.uninstall_failed.len()),
+            );
+        }
+        if !sync.uninstalled.is_empty() {
+            tracing::info!(
+                "[extensions] 实例 {} 已卸载 {} 个扩展",
+                ins.id,
+                sync.uninstalled.len()
+            );
+            self.activity.record(
+                "info",
+                "extension-uninstalled",
+                Some(ins.environment_id.as_str()),
+                Some(ins.id.as_str()),
+                &format!("已卸载 {} 个扩展", sync.uninstalled.len()),
+            );
+        }
+        for (_registry_id, path, err) in &sync.load_failed {
+            tracing::warn!(
+                "[extensions] 实例 {} 扩展加载失败（跳过）: {} - {err}",
+                ins.id,
+                path.display()
+            );
+            self.activity.record(
+                "warn",
+                "extension-load-failed",
+                Some(ins.environment_id.as_str()),
+                Some(ins.id.as_str()),
+                &format!("{}: {err}", path.display()),
+            );
+        }
+        if let Some(err) = &sync.load_connection_error {
+            tracing::warn!(
+                "[extensions] 实例 {} 扩展加载连接失败（全部跳过）: {err}",
+                ins.id
+            );
+            self.activity.record(
+                "warn",
+                "extension-load-failed",
+                Some(ins.environment_id.as_str()),
+                Some(ins.id.as_str()),
+                &format!("CDP: {err}"),
+            );
+        }
+        if let Err(e) = self
+            .instances
+            .set_installed_chrome_ids(&ins.id, &sync.installed)
+        {
+            tracing::warn!(
+                "[extensions] 实例 {} 写回已装扩展映射失败（忽略，不影响启动）: {e}",
+                ins.id
+            );
         }
 
         // 5c. 启动页：扩展就位后再开。失败即启动失败（不能让实例 running
@@ -777,6 +966,45 @@ impl InstanceService {
     /// 读路径统一走对账
     pub async fn get(&self, id: &str) -> Result<Instance, AppError> {
         self.reconciler.reconciled(id).await
+    }
+
+    /// 实例级扩展选择视图（GET /instances/{id}/extensions）：
+    /// 已注册扩展全集 + 每个扩展在下一轮启动是否生效（selected/locked），
+    /// 以及实例是否已配置子集（configured/extensionIds；null = 未配置全量）。
+    pub async fn instance_extensions(
+        &self,
+        id: &str,
+    ) -> Result<InstanceExtensionsView, AppError> {
+        let ins = self.reconciler.reconciled(id).await?;
+        let selection = self.instances.extension_selection(&ins.id)?;
+        let extensions = self.extensions.list()?;
+        Ok(build_instance_extensions_view(
+            &ins.id,
+            selection,
+            &extensions,
+        ))
+    }
+
+    /// 设置实例级扩展选择（PATCH /instances/{id}/extensions）：
+    /// `None` = 重置为未配置（全部 enabled 用户扩展）；`Some(vec)` = 校验 id 存在
+    /// （未知 → 400 INVALID_REQUEST 列出缺失 id）后去重保序写入。system 扩展 id
+    /// 允许传入并原样保存，但加载时始终生效（锁定语义）；运行中实例不即时生效，
+    /// 下一次 start/restart 生效。
+    pub async fn set_instance_extensions(
+        &self,
+        id: &str,
+        extension_ids: Option<Vec<String>>,
+    ) -> Result<InstanceExtensionsView, AppError> {
+        let ins = self.reconciler.reconciled(id).await?;
+        match extension_ids {
+            None => self.instances.set_extension_selection(&ins.id, None)?,
+            Some(ids) => {
+                let normalized = self.extensions.validate_selection(&ids)?;
+                self.instances
+                    .set_extension_selection(&ins.id, Some(&normalized))?;
+            }
+        }
+        self.instance_extensions(&ins.id).await
     }
 
     pub async fn list_by_env(&self, env_id: &str) -> Result<Vec<Instance>, AppError> {
@@ -1537,6 +1765,82 @@ impl InstanceService {
 /// - `Strict`（默认）→ None（保留原错误，失败即失败）；
 /// - `FallbackCache` → 仅当实例 DB 的 host_rules 快照非空且可解析时返回 Some(快照规则)；
 ///   无快照/空快照/损坏快照 → None（仍按原错误失败，不静默起"缺环境"实例）。
+/// 一轮扩展同步（差集卸载 → 加载本轮 → 产出新映射）。独立成函数便于 mock CDP 单测。
+/// 映射策略（写清并测试）：
+/// - 本轮生效集合 = `resolved` 的 registry id（过滤/物化失败的不在列，其上一轮映射按已移除处理）；
+/// - 上一轮有而本轮无的 registry id → 调 `Extensions.uninstall` 传对应 chrome id；
+/// - 加载成功（返回 chrome id）→ 写入新映射；
+/// - 已加载（Chrome 回 "already" 不给 id）→ 仅当上一轮映射里仍有该 registry id 时保留该 id，
+///   否则无法确认 chrome id 故省略（避免下次误卸载）；
+/// - 加载失败 → 不写入新映射（即便上一轮有也移除，避免下次误卸载）；
+/// - 卸载不支持/失败不影响加载与映射写回（仅记录字段供调用方告警）。
+async fn reconcile_runtime_extensions(
+    port: u16,
+    previous: &BTreeMap<String, String>,
+    resolved: &[RuntimeExtension],
+) -> RuntimeExtensionSync {
+    let mut sync = RuntimeExtensionSync::default();
+    let effective_ids: HashSet<&str> = resolved.iter().map(|e| e.registry_id.as_str()).collect();
+
+    // BTreeMap 按 registry id 排序 → 卸载顺序确定性
+    let to_uninstall: Vec<String> = previous
+        .iter()
+        .filter(|(registry_id, _)| !effective_ids.contains(registry_id.as_str()))
+        .map(|(_, chrome_id)| chrome_id.clone())
+        .collect();
+    if !to_uninstall.is_empty() {
+        match cdp::extensions::uninstall(port, &to_uninstall).await {
+            Ok(cdp::extensions::UninstallOutcome::Unsupported(reason)) => {
+                sync.uninstall_unsupported = Some(reason);
+            }
+            Ok(cdp::extensions::UninstallOutcome::Completed(results)) => {
+                for result in results {
+                    match result.error {
+                        None => sync.uninstalled.push(result.chrome_id),
+                        Some(err) => sync.uninstall_failed.push((result.chrome_id, err)),
+                    }
+                }
+            }
+            Err(e) => sync.uninstall_connection_error = Some(e.to_string()),
+        }
+    }
+
+    if !resolved.is_empty() {
+        let targets: Vec<cdp::extensions::LoadTarget> = resolved
+            .iter()
+            .map(|ext| cdp::extensions::LoadTarget {
+                registry_id: ext.registry_id.clone(),
+                path: ext.path.clone(),
+            })
+            .collect();
+        match cdp::extensions::load_unpacked(port, &targets).await {
+            Ok(results) => {
+                for result in results {
+                    if let Some(err) = result.error {
+                        sync.load_failed
+                            .push((result.registry_id, result.path, err));
+                        continue;
+                    }
+                    match result.extension_id {
+                        Some(chrome_id) => {
+                            sync.installed.insert(result.registry_id, chrome_id);
+                        }
+                        None => {
+                            // already loaded：Chrome 不回传 id，仅沿用上一轮同 registry 的映射
+                            if let Some(prev) = previous.get(&result.registry_id) {
+                                sync.installed
+                                    .insert(result.registry_id, prev.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => sync.load_connection_error = Some(e.to_string()),
+        }
+    }
+    sync
+}
+
 /// 快照字节来自本实例上次启动时解析并通过校验的规则（to_snapshot_json），
 /// 与 reattach_proxies 同源同用法，不额外重算
 fn fallback_snapshot_for(
@@ -2155,5 +2459,255 @@ mod tests {
             assert!(dir.join(name).exists(), "{name} 不得在进程仍存活时被删");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 实例级扩展视图拼装（纯函数）：未配置全量生效、`[]` 仅 system 生效、
+    /// 子集按 enabled 过滤、system 恒 selected+locked。
+    #[test]
+    fn instance_extensions_view_matrix() {
+        let mk = |id: &str, ty: ExtensionType, enabled: bool| Extension {
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            version: None,
+            manifest_version: Some(3),
+            extension_type: ty,
+            source_path: format!("/tmp/{id}"),
+            enabled,
+            status: ExtensionStatus::Ready,
+            configurable: false,
+            config_docs_url: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let exts = vec![
+            mk("ext_sys", ExtensionType::System, false),
+            mk("ext_a", ExtensionType::User, true),
+            mk("ext_b", ExtensionType::User, true),
+            mk("ext_off", ExtensionType::User, false),
+        ];
+        let ids = |v: &InstanceExtensionsView| -> Vec<(String, bool, bool)> {
+            v.extensions
+                .iter()
+                .map(|e| (e.id.clone(), e.selected, e.locked))
+                .collect()
+        };
+
+        let v = build_instance_extensions_view("ins_1", None, &exts);
+        assert!(!v.configured);
+        assert_eq!(v.extension_ids, None);
+        assert_eq!(
+            ids(&v),
+            vec![
+                ("ext_sys".into(), true, true),
+                ("ext_a".into(), true, false),
+                ("ext_b".into(), true, false),
+                ("ext_off".into(), false, false),
+            ]
+        );
+
+        let v = build_instance_extensions_view("ins_1", Some(vec![]), &exts);
+        assert!(v.configured);
+        assert_eq!(
+            ids(&v),
+            vec![
+                ("ext_sys".into(), true, true),
+                ("ext_a".into(), false, false),
+                ("ext_b".into(), false, false),
+                ("ext_off".into(), false, false),
+            ],
+            "[] = 仅 system 生效"
+        );
+
+        let v = build_instance_extensions_view(
+            "ins_1",
+            Some(vec!["ext_b".into(), "ext_off".into(), "ext_missing".into()]),
+            &exts,
+        );
+        assert_eq!(
+            ids(&v),
+            vec![
+                ("ext_sys".into(), true, true),
+                ("ext_a".into(), false, false),
+                ("ext_b".into(), true, false),
+                ("ext_off".into(), false, false),
+            ],
+            "列入但 disabled 的 user 仍不生效；未知 id 无副作用"
+        );
+    }
+
+    type ExtMockLog = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+    /// 最小 mock CDP：/json/version + /ws，支持 Extensions.loadUnpacked 与
+    /// Extensions.uninstall 分流（路径尾名 new/bad/dup；id 前缀 unsupported/ubad）。
+    async fn spawn_ext_mock_cdp() -> (u16, ExtMockLog) {
+        use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+        use axum::routing::get;
+        async fn socket(mut s: WebSocket, log: ExtMockLog) {
+            while let Some(Ok(msg)) = s.recv().await {
+                let Message::Text(text) = msg else { continue };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                let Some(id) = v.get("id").and_then(|x| x.as_u64()) else { continue };
+                log.lock().unwrap().push(v.clone());
+                let reply = match v["method"].as_str() {
+                    Some("Extensions.loadUnpacked") => {
+                        let path = v["params"]["path"].as_str().unwrap_or_default();
+                        match path.rsplit('/').next().unwrap_or_default() {
+                            "new" => serde_json::json!({ "id": id, "result": { "id": "chrome-new" } }),
+                            "dup" => serde_json::json!({ "id": id, "error": {
+                                "code": -32000, "message": "Extension is already loaded."
+                            }}),
+                            "bad" => serde_json::json!({ "id": id, "error": {
+                                "code": -32000, "message": "Failed to fetch manifest."
+                            }}),
+                            _ => continue,
+                        }
+                    }
+                    Some("Extensions.uninstall") => {
+                        let chrome_id = v["params"]["id"].as_str().unwrap_or_default();
+                        if chrome_id.starts_with("unsupported") {
+                            serde_json::json!({ "id": id, "error": {
+                                "code": -32601, "message": "'Extensions.uninstall' wasn't found"
+                            }})
+                        } else if chrome_id.starts_with("ubad") {
+                            serde_json::json!({ "id": id, "error": {
+                                "code": -32000, "message": "Failed to uninstall extension"
+                            }})
+                        } else {
+                            serde_json::json!({ "id": id, "result": {} })
+                        }
+                    }
+                    _ => continue,
+                };
+                let _ = s.send(Message::Text(reply.to_string().into())).await;
+            }
+        }
+        let log: ExtMockLog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log_ws = std::sync::Arc::clone(&log);
+        let app = axum::Router::new()
+            .route(
+                "/json/version",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "Browser": "Chrome/142",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/ws"),
+                    }))
+                }),
+            )
+            .route(
+                "/ws",
+                get(move |ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |s| socket(s, log_ws))
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (port, log)
+    }
+
+    fn rt_ext(registry_id: &str, path: &str) -> RuntimeExtension {
+        RuntimeExtension {
+            registry_id: registry_id.into(),
+            path: PathBuf::from("/x").join(path),
+        }
+    }
+
+    /// 差集卸载 → 加载本轮 → 新映射：上一轮有而本轮无的按 chrome id 卸载；本轮新加载
+    /// 记录返回 id；already 仅在上一轮已有映射时沿用（不猜 chrome id）；顺序先卸后装。
+    #[tokio::test]
+    async fn reconcile_uninstalls_removed_and_records_mapping() {
+        let (port, log) = spawn_ext_mock_cdp().await;
+        let mut previous = BTreeMap::new();
+        previous.insert("ext_old".to_string(), "chrome-old".to_string());
+        previous.insert("ext_keep".to_string(), "chrome-keep".to_string());
+        let resolved = vec![rt_ext("ext_keep", "dup"), rt_ext("ext_new", "new")];
+
+        let sync = reconcile_runtime_extensions(port, &previous, &resolved).await;
+        assert_eq!(sync.uninstalled, vec!["chrome-old"]);
+        assert!(sync.uninstall_failed.is_empty());
+        assert!(sync.uninstall_unsupported.is_none());
+        assert!(sync.load_failed.is_empty(), "{:?}", sync.load_failed);
+        let mut expected = BTreeMap::new();
+        expected.insert("ext_keep".to_string(), "chrome-keep".to_string());
+        expected.insert("ext_new".to_string(), "chrome-new".to_string());
+        assert_eq!(sync.installed, expected, "already 沿用上一轮、new 记录新 id");
+
+        let cmds = log.lock().unwrap().clone();
+        let methods: Vec<&str> = cmds.iter().map(|c| c["method"].as_str().unwrap()).collect();
+        assert_eq!(
+            methods,
+            ["Extensions.uninstall", "Extensions.loadUnpacked", "Extensions.loadUnpacked"],
+            "先卸载本轮不再生效的扩展，再加载本轮生效扩展"
+        );
+        assert_eq!(cmds[0]["params"]["id"], "chrome-old");
+    }
+
+    /// 不支持 Extensions.uninstall（-32601）→ 明确标记且不阻断后续加载；
+    /// 单条卸载失败不影响其它条。
+    #[tokio::test]
+    async fn reconcile_uninstall_unsupported_and_single_failure() {
+        let (port, _log) = spawn_ext_mock_cdp().await;
+        let mut previous = BTreeMap::new();
+        previous.insert("ext_a".to_string(), "unsupported-1".to_string());
+        let sync = reconcile_runtime_extensions(port, &previous, &[rt_ext("ext_new", "new")]).await;
+        assert!(
+            sync.uninstall_unsupported.as_deref().unwrap_or("").contains("-32601"),
+            "{:?}",
+            sync.uninstall_unsupported
+        );
+        assert_eq!(sync.installed.get("ext_new").map(String::as_str), Some("chrome-new"));
+
+        let (port, log) = spawn_ext_mock_cdp().await;
+        let mut previous = BTreeMap::new();
+        previous.insert("ext_a".to_string(), "ubad-1".to_string());
+        previous.insert("ext_b".to_string(), "chrome-b".to_string());
+        let sync = reconcile_runtime_extensions(port, &previous, &[]).await;
+        assert_eq!(sync.uninstalled, vec!["chrome-b"], "单条失败不影响后续条");
+        assert_eq!(sync.uninstall_failed.len(), 1);
+        assert_eq!(sync.uninstall_failed[0].0, "ubad-1");
+        assert!(sync.installed.is_empty(), "本轮无生效扩展 → 映射清空");
+        let cmds = log.lock().unwrap().clone();
+        let uninstalls: Vec<&serde_json::Value> = cmds
+            .iter()
+            .filter(|c| c["method"] == "Extensions.uninstall")
+            .collect();
+        assert_eq!(uninstalls.len(), 2, "两条卸载都发出");
+    }
+
+    /// 加载失败不入映射；already 且上一轮无映射时不猜 id（省略，避免下次误卸载）。
+    #[tokio::test]
+    async fn reconcile_load_failures_and_already_without_previous() {
+        let (port, _log) = spawn_ext_mock_cdp().await;
+        let previous = BTreeMap::new();
+        let resolved = vec![
+            rt_ext("ext_bad", "bad"),
+            rt_ext("ext_dup", "dup"),
+            rt_ext("ext_new", "new"),
+        ];
+        let sync = reconcile_runtime_extensions(port, &previous, &resolved).await;
+        assert_eq!(sync.load_failed.len(), 1);
+        assert_eq!(sync.load_failed[0].0, "ext_bad");
+        assert_eq!(
+            sync.installed,
+            BTreeMap::from([("ext_new".to_string(), "chrome-new".to_string())]),
+            "失败与无上一轮映射的 already 都不写入（不猜 chrome id）"
+        );
+    }
+
+    /// 连接级失败：卸载/加载各自记录错误字段，不 panic、不产生映射。
+    #[tokio::test]
+    async fn reconcile_connection_failure_is_recorded() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let previous = BTreeMap::from([("ext_old".to_string(), "chrome-old".to_string())]);
+        let sync =
+            reconcile_runtime_extensions(dead_port, &previous, &[rt_ext("ext_new", "new")]).await;
+        assert!(sync.uninstall_connection_error.is_some());
+        assert!(sync.load_connection_error.is_some());
+        assert!(sync.installed.is_empty());
     }
 }
