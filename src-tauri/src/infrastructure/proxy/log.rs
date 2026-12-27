@@ -5,7 +5,8 @@
 //! shutdown / clear / Drop 时尽力同步刷盘，保证不静默丢数据。
 //!
 //! 披露（不静默）：溢出丢最旧累计 `dropped`；文件超 `PROXY_LOG_FILE_MAX_LINES`
-//! 裁剪最旧行累计 `truncatedLines`；`persistedLines` 报告当前文件行数。
+//! 裁剪最旧行累计 `truncatedLines`；`persistedLines` 报告当前文件行数；落盘失败
+//! 的行累计到 `persistedFailedLines`（warn + 计数，三条落盘路径共用同一收口）。
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -21,6 +22,7 @@ use tokio::sync::watch;
 use crate::domain::proxy_log::{
     ProxyKind, ProxyLogEntry, ProxyLogRing, PROXY_LOG_CAPACITY, PROXY_LOG_FILE_MAX_LINES,
 };
+use crate::infrastructure::lock::lock_or_poison;
 
 /// 待写队列达到该条数立即触发一次异步落盘（否则由定时器兜底）
 const FLUSH_BATCH: usize = 20;
@@ -41,6 +43,10 @@ pub struct ProxyLogMeta {
     pub persisted_lines: u64,
     /// 因文件超过上限被裁剪掉的旧行数累计（清日志归零；回读历史文件无法还原 → 0）
     pub truncated_lines: u64,
+    /// 落盘失败累计行数（清日志归零）：非零 = 文件比内存环缺行，落盘证据不完整。
+    /// `persistedLines` 只计成功写入的行，两者相加才是本进程经手过的行数；
+    /// 代理未运行时的回读路径拿不到进程内计数，恒为 0
+    pub persisted_failed_lines: usize,
 }
 
 /// 落盘文件句柄与计数：所有写操作在同一把锁下串行，epoch 防「清空后旧批次回写」
@@ -49,6 +55,10 @@ struct FileSink {
     write_lock: Mutex<()>,
     persisted_lines: AtomicU64,
     truncated_lines: AtomicU64,
+    /// 落盘失败行数累计（见 [`ProxyLogMeta::persisted_failed_lines`]）
+    persisted_failed_lines: AtomicU64,
+    /// 最近一次落盘失败的原因摘要（关闭时的汇总日志用；成功写入后不清，保留最后现场）
+    last_write_error: Mutex<Option<String>>,
     /// clear 递增；批次携带入队时的 epoch，不匹配即丢弃（避免清空后被在途批次写脏）
     epoch: AtomicU64,
 }
@@ -61,6 +71,8 @@ impl FileSink {
             write_lock: Mutex::new(()),
             persisted_lines: AtomicU64::new(persisted_lines),
             truncated_lines: AtomicU64::new(0),
+            persisted_failed_lines: AtomicU64::new(0),
+            last_write_error: Mutex::new(None),
             epoch: AtomicU64::new(0),
         }
     }
@@ -69,7 +81,27 @@ impl FileSink {
         if lines.is_empty() {
             return Ok(());
         }
-        let _guard = self.write_lock.lock().unwrap();
+        let result = self.append_locked(epoch, lines);
+        if let Err(e) = &result {
+            self.note_write_failure(lines.len(), e);
+        }
+        result
+    }
+
+    /// 落盘失败的唯一收口（批量 spawn / 定时 flusher / Drop 三条路径都经
+    /// [`Self::append_blocking`] 到这里）：计数 + 记最近原因 + warn。不记的话磁盘满 /
+    /// 权限变更时文件缺行却毫无痕迹，证据边界失真
+    fn note_write_failure(&self, lines: usize, e: &std::io::Error) {
+        self.persisted_failed_lines
+            .fetch_add(lines as u64, Ordering::SeqCst);
+        *lock_or_poison(&self.last_write_error) = Some(e.to_string());
+        tracing::warn!(
+            "[proxy] 代理日志落盘失败 {lines} 行（内存环仍可读，文件缺行）: {e}"
+        );
+    }
+
+    fn append_locked(&self, epoch: u64, lines: &[String]) -> std::io::Result<()> {
+        let _guard = lock_or_poison(&self.write_lock);
         if self.epoch.load(Ordering::SeqCst) != epoch {
             return Ok(());
         }
@@ -95,7 +127,10 @@ impl FileSink {
             .fetch_add(lines.len() as u64, Ordering::SeqCst)
             + lines.len() as u64;
         if total > PROXY_LOG_FILE_MAX_LINES as u64 {
-            self.trim_locked()?;
+            // 行已落盘：裁剪失败只是文件暂超上限（下次追加再裁），不算落盘失败
+            if let Err(e) = self.trim_locked() {
+                tracing::warn!("[proxy] 代理日志超限裁剪失败（文件暂超上限，下次追加重试）: {e}");
+            }
         }
         Ok(())
     }
@@ -134,7 +169,7 @@ impl FileSink {
     }
 
     fn truncate_blocking(&self) -> std::io::Result<()> {
-        let _guard = self.write_lock.lock().unwrap();
+        let _guard = lock_or_poison(&self.write_lock);
         // 先推进 epoch：在途旧批次拿锁后看到不匹配即放弃，避免清空后被写回
         self.epoch.fetch_add(1, Ordering::SeqCst);
         if let Some(parent) = self.path.parent() {
@@ -149,6 +184,7 @@ impl FileSink {
             .open(&self.path)?;
         self.persisted_lines.store(0, Ordering::SeqCst);
         self.truncated_lines.store(0, Ordering::SeqCst);
+        self.persisted_failed_lines.store(0, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -200,7 +236,7 @@ impl ProxyLogStore {
             None => None,
         };
         {
-            let mut ring = self.ring.lock().unwrap();
+            let mut ring = lock_or_poison(&self.ring);
             ring.push(entry);
         }
         let Some(sink) = &self.sink else {
@@ -210,7 +246,7 @@ impl ProxyLogStore {
             return;
         };
         let batch = {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = lock_or_poison(&self.pending);
             pending.push(PendingLine {
                 epoch: sink.epoch.load(Ordering::SeqCst),
                 line,
@@ -226,7 +262,8 @@ impl ProxyLogStore {
         }
         let sink = Arc::clone(sink);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            // 转发热路径只做入队 + spawn，文件写入在 blocking 线程池完成
+            // 转发热路径只做入队 + spawn，文件写入在 blocking 线程池完成；
+            // 失败已在 flush_batch / sink 内告警并计数，这里无需再处理
             handle.spawn(async move {
                 let _ = flush_batch(sink, batch).await;
             });
@@ -241,7 +278,7 @@ impl ProxyLogStore {
             return Ok(());
         };
         let batch = {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = lock_or_poison(&self.pending);
             std::mem::take(&mut *pending)
         };
         if batch.is_empty() {
@@ -250,18 +287,30 @@ impl ProxyLogStore {
         flush_batch(Arc::clone(sink), batch).await
     }
 
-    /// 停止接收新条目并尽力刷盘（shutdown / destroy 调用）
+    /// 停止接收新条目并尽力刷盘（shutdown / destroy 调用）。关闭即定稿：有过落盘
+    /// 失败时把累计缺口与最近原因汇成一行 WARN，给「证据不完整」留排障入口
     pub async fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         if let Err(e) = self.flush().await {
             tracing::warn!("[proxy] 关闭时刷盘失败（已尽力）: {e}");
         }
+        if let Some(sink) = &self.sink {
+            let failed = sink.persisted_failed_lines.load(Ordering::SeqCst);
+            if failed > 0 {
+                let last = lock_or_poison(&sink.last_write_error).clone();
+                tracing::warn!(
+                    "[proxy] 代理日志关闭：累计 {failed} 行落盘失败（文件缺行），最近原因: {}",
+                    last.unwrap_or_else(|| "未知".into())
+                );
+            }
+        }
     }
 
-    /// 清空内存环、待写队列并截断日志文件（重置 dropped/truncatedLines/persistedLines）
+    /// 清空内存环、待写队列并截断日志文件（重置 dropped/truncatedLines/persistedLines/
+    /// persistedFailedLines）
     pub async fn clear(&self) -> std::io::Result<()> {
-        self.ring.lock().unwrap().clear();
-        self.pending.lock().unwrap().clear();
+        lock_or_poison(&self.ring).clear();
+        lock_or_poison(&self.pending).clear();
         let Some(sink) = &self.sink else {
             return Ok(());
         };
@@ -271,11 +320,11 @@ impl ProxyLogStore {
 
     /// 最新 `limit` 条（时间正序）；可选 kind 过滤在取尾部前应用
     pub fn snapshot(&self, limit: usize, kinds: Option<&[ProxyKind]>) -> Vec<ProxyLogEntry> {
-        self.ring.lock().unwrap().snapshot(limit, kinds)
+        lock_or_poison(&self.ring).snapshot(limit, kinds)
     }
 
     pub fn meta(&self) -> ProxyLogMeta {
-        let ring = self.ring.lock().unwrap();
+        let ring = lock_or_poison(&self.ring);
         ProxyLogMeta {
             dropped: ring.dropped(),
             capacity: ring.capacity(),
@@ -290,6 +339,11 @@ impl ProxyLogStore {
                 .as_ref()
                 .map(|s| s.truncated_lines.load(Ordering::SeqCst))
                 .unwrap_or(0),
+            persisted_failed_lines: self
+                .sink
+                .as_ref()
+                .map(|s| saturating_usize(s.persisted_failed_lines.load(Ordering::SeqCst)))
+                .unwrap_or(0),
         }
     }
 
@@ -300,8 +354,9 @@ impl ProxyLogStore {
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
+                    // IO 失败已在 sink 内告警并计数；这里只剩 blocking 任务异常退出
                     if let Err(e) = self.flush().await {
-                        tracing::debug!("[proxy] 日志定时刷盘失败（继续）: {e}");
+                        tracing::warn!("[proxy] 日志定时刷盘任务异常（继续下一轮）: {e}");
                     }
                 }
                 _ = cancel.changed() => {
@@ -315,14 +370,13 @@ impl ProxyLogStore {
 
 impl Drop for ProxyLogStore {
     fn drop(&mut self) {
-        // 进程退出 / 代理销毁时尽力把剩余待写条目同步落盘（忽略错误，不 panic）
+        // 进程退出 / 代理销毁时尽力把剩余待写条目同步落盘；失败已在 sink 内计数告警，
+        // 这里绝不 panic
         let Some(sink) = &self.sink else {
             return;
         };
-        let pending = match self.pending.lock() {
-            Ok(mut p) => std::mem::take(&mut *p),
-            Err(_) => return,
-        };
+        // 锁中毒也取回待写队列：丢掉它们等于静默丽数据
+        let pending = std::mem::take(&mut *lock_or_poison(&self.pending));
         for item in pending {
             let _ = sink.append_blocking(item.epoch, std::slice::from_ref(&item.line));
         }
@@ -338,18 +392,33 @@ fn write_batch_sync(sink: &FileSink, batch: &[PendingLine]) {
         }
     }
     for (epoch, lines) in by_epoch {
-        if let Err(e) = sink.append_blocking(epoch, &lines) {
-            tracing::warn!("[proxy] 代理日志落盘失败（忽略）: {e}");
-        }
+        // 失败由 append_blocking 统一计数告警
+        let _ = sink.append_blocking(epoch, &lines);
     }
 }
 
 async fn flush_batch(sink: Arc<FileSink>, batch: Vec<PendingLine>) -> std::io::Result<()> {
-    blocking_io(move || {
+    // blocking 任务异常退出（panic）= 整批未落盘：按失败记账告警后上抛；IO 失败在
+    // append_blocking 内已记账告警，不会走到这里
+    let for_failure = Arc::clone(&sink);
+    let lines = batch.len();
+    match blocking_io(move || {
         write_batch_sync(&sink, &batch);
         Ok(())
     })
     .await
+    {
+        Err(e) => {
+            for_failure.note_write_failure(lines, &e);
+            Err(e)
+        }
+        ok => ok,
+    }
+}
+
+/// u64 计数对外以 usize 披露（32 位目标饱和截断，不回绕）
+fn saturating_usize(v: u64) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
 }
 
 /// 在 blocking 线程池执行文件 IO；无 tokio runtime（同步单测）时退化为直接执行
@@ -669,6 +738,56 @@ mod tests {
         let (none, total) = read_log_tail(&path, 0, Some(&[ProxyKind::Hosts]));
         assert!(none.is_empty());
         assert_eq!(total, 4, "limit=0 仍披露物理总行数");
+    }
+
+    /// 落盘失败不静默：路径不可写时 `persistedFailedLines` 累计（显式 flush 与批量阈值
+    /// 触发的异步 spawn 两条路径），`persistedLines` 不虚增、内存环不受影响、
+    /// `persisted` 语义不变；恢复可写后 clear 归零并能继续落盘。用「父路径是普通
+    /// 文件」制造确定性失败（不依赖权限位，root / Windows 同样成立）
+    #[tokio::test]
+    async fn write_failures_are_counted_and_disclosed_in_meta() {
+        let dir = temp_dir("write-fail");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"").unwrap();
+        let store = ProxyLogStore::new(Some(blocker.join("logs").join("ins_fail.jsonl")));
+
+        // 显式 flush 路径
+        store.record(entry("a.example.com"));
+        store.record(entry("b.example.com"));
+        store.flush().await.unwrap();
+        let meta = store.meta();
+        assert!(meta.persisted, "配置了 sink 即 persisted=true（语义不变）");
+        assert_eq!(meta.persisted_lines, 0, "失败的行不计入 persistedLines");
+        assert_eq!(meta.persisted_failed_lines, 2, "失败行数可观测");
+        assert_eq!(store.snapshot(10, None).len(), 2, "失败只在落盘，内存环不受影响");
+        assert_eq!(
+            serde_json::to_value(&meta).unwrap()["persistedFailedLines"],
+            2,
+            "对外字段名固定为 persistedFailedLines"
+        );
+
+        // 批量阈值触发的异步 spawn 路径（此前 `let _ =` 整批吞掉）
+        for i in 0..FLUSH_BATCH {
+            store.record(entry(&format!("h{i}.example.com")));
+        }
+        let expected = 2 + FLUSH_BATCH;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while store.meta().persisted_failed_lines < expected && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(store.meta().persisted_failed_lines, expected, "异步路径的失败同样计数");
+
+        // 不落盘模式恒为 0
+        assert_eq!(ProxyLogStore::new(None).meta().persisted_failed_lines, 0);
+
+        // 恢复可写：clear 把失败计数与其它账本一起归零，之后恢复正常落盘
+        std::fs::remove_file(&blocker).unwrap();
+        store.clear().await.unwrap();
+        assert_eq!(store.meta().persisted_failed_lines, 0, "清日志归零");
+        store.record(entry("c.example.com"));
+        store.flush().await.unwrap();
+        let meta = store.meta();
+        assert_eq!((meta.persisted_lines, meta.persisted_failed_lines), (1, 0), "恢复后正常落盘");
     }
 
     /// 无代理时清空日志文件；文件不存在也成功
