@@ -22,6 +22,13 @@ use serde_json::{json, Value};
 /// 标注 truncated。收集层同值提前停止（EXTRACT_COLLECT_FN 的 BUDGET），
 /// 两侧常量必须一致。
 pub const CELL_BUDGET: usize = 10_000;
+/// 单个单元格 rowspan/colspan 上限：一份逻辑表预算 10_000 格，单格跨度超过
+/// 1000 无实际意义（超大表最终也会被 CELL_BUDGET 整行截断）；先在此钳制，
+/// 避免非表格元素伪造 role=gridcell + 巨大 span 把展开阶段放大成 OOM / 长卡死
+pub const MAX_SPAN: usize = 1000;
+/// 全表 rowspan/colspan 覆盖面积上限（覆盖位置登记表大小）：与 CELL_BUDGET
+/// 联动，越界单元格按 1×1 处理（不再展开覆盖），避免多格叠加放大
+const MAX_SPAN_AREA: usize = CELL_BUDGET * 4;
 
 // ============================================================================
 // 事实层类型（收集器 wire 格式，serde 宽松反序列化：未知字段忽略、缺省容错）
@@ -336,6 +343,8 @@ fn expand_grid(rows: &[&RowFacts], keep_header_only_label: bool) -> Grid {
     let covered_by: std::collections::HashMap<(usize, usize), (usize, usize)> =
         std::collections::HashMap::new();
     let mut grid = Grid { rows: Vec::new(), width: 0, spans: Vec::new(), covered_by };
+    // 已登记的覆盖面积累计（防多格叠加放大）：上限见 MAX_SPAN_AREA
+    let mut span_area = 0usize;
 
     for (r, row) in rows.iter().enumerate() {
         let mut cells: Vec<Option<String>> = Vec::new();
@@ -359,8 +368,16 @@ fn expand_grid(rows: &[&RowFacts], keep_header_only_label: bool) -> Grid {
             while covered.contains(&(r, c)) {
                 c += 1; // 声明位被覆盖（稀疏声明 + rowspan 交叠）→ 顺延
             }
-            let rowspan = cell.row_span.max(1) as usize;
-            let colspan = cell.col_span.max(1) as usize;
+            let mut rowspan = (cell.row_span.max(1) as usize).min(MAX_SPAN);
+            let mut colspan = (cell.col_span.max(1) as usize).min(MAX_SPAN);
+            let area = rowspan.saturating_mul(colspan);
+            if span_area.saturating_add(area) > MAX_SPAN_AREA {
+                // 总覆盖面积超上限：越界按截断处理，该单元格不再展开覆盖
+                rowspan = 1;
+                colspan = 1;
+            } else {
+                span_area += area;
+            }
             let label = if keep_header_only_label && !cell.header {
                 None // thead 里的 td：占宽不贡献列名（数据网格不筛，全采）
             } else {
@@ -372,8 +389,8 @@ fn expand_grid(rows: &[&RowFacts], keep_header_only_label: bool) -> Grid {
                 grid.spans.push(SpanAnchor {
                     row: r,
                     col: c,
-                    rowspan: cell.row_span.max(1),
-                    colspan: cell.col_span.max(1),
+                    rowspan: rowspan as u64,
+                    colspan: colspan as u64,
                 });
                 for dr in 0..rowspan {
                     for dc in 0..colspan {
@@ -794,5 +811,48 @@ mod tests {
         assert_eq!(out["rows"].as_array().unwrap().len(), 2500);
         assert_eq!(out["coverage"]["truncated"], false);
         assert_eq!(out["coverage"]["datasetComplete"], "unknown");
+    }
+
+    /// 巨大 rowspan/colspan（非表格 role=gridcell 可伪造）：钳制上限，毫秒级返回不 OOM
+    #[test]
+    fn huge_rowspan_colspan_is_clamped_and_fast() {
+        // 组合跨度过大 → 面积超上限退化为 1×1，不展开
+        let f = facts(json!([
+            { "kind": "flat", "rows": [
+                row([json!({ "text": "爆", "rowSpan": 1000000, "colSpan": 1000000000 })]),
+                row([cell("after")]),
+            ]},
+        ]));
+        let start = std::time::Instant::now();
+        let out = normalize(&f);
+        assert!(start.elapsed().as_millis() < 1000, "大 span 必须秒回: {:?}", start.elapsed());
+        let spans = out["meta"]["spans"].as_array().unwrap();
+        for s in spans {
+            assert!(s["colspan"].as_u64().unwrap() <= MAX_SPAN as u64);
+            assert!(s["rowspan"].as_u64().unwrap() <= MAX_SPAN as u64);
+        }
+        assert!(out["meta"]["columnCount"].as_u64().unwrap() <= MAX_SPAN as u64);
+
+        // 单方向超大：colspan=1e9 钳到 MAX_SPAN，仍不卡死
+        let f = facts(json!([
+            { "kind": "flat", "rows": [
+                row([json!({ "text": "宽", "rowSpan": 1, "colSpan": 1000000000 })]),
+            ]},
+        ]));
+        let start = std::time::Instant::now();
+        let out = normalize(&f);
+        assert!(start.elapsed().as_millis() < 1000, "大 colspan 必须秒回: {:?}", start.elapsed());
+        assert_eq!(out["meta"]["columnCount"], MAX_SPAN);
+        assert_eq!(out["meta"]["spans"][0]["colspan"], MAX_SPAN);
+        // rowspan=1e6 单方向：钳到 MAX_SPAN，覆盖面积在预算内
+        let f = facts(json!([
+            { "kind": "flat", "rows": [
+                row([json!({ "text": "高", "rowSpan": 1000000, "colSpan": 1 })]),
+            ]},
+        ]));
+        let start = std::time::Instant::now();
+        let out = normalize(&f);
+        assert!(start.elapsed().as_millis() < 1000, "大 rowspan 必须秒回: {:?}", start.elapsed());
+        assert_eq!(out["meta"]["spans"][0]["rowspan"], MAX_SPAN);
     }
 }
