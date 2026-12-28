@@ -526,6 +526,7 @@ async fn plain_http(
     // remoteMap：改写目标 URL；新 host 再做一次 hosts 查表（见 resolve_route_for），
     // 但不再匹配 map（防环）
     let mut rewritten: Option<(String, String, u16)> = None;
+    let mut non_http_target: Option<String> = None;
     if let Some(parsed) = &parsed {
         if policy.hosts.lookup(&host).is_none() {
             if let Some(rule) = first_remote_map(&policy.remote_maps, parsed) {
@@ -539,13 +540,42 @@ async fn plain_http(
                 .unwrap_or_default();
                 if let Some(target) = rewrite_remote(rule, &rest, parsed) {
                     if let Ok(t) = url::Url::parse(&target) {
-                        let t_host = t.host_str().unwrap_or_default().to_string();
-                        let t_port = t.port_or_known_default().unwrap_or(80);
-                        rewritten = Some((target, t_host, t_port));
+                        // 明文代理层没有 TLS：https 目标直连 443 发明文 HTTP 只会被
+                        // 服务端 alert/关闭，客户端看到的 502 还会被误归因到
+                        // remote-map（实际是本层无 TLS 能力）。运行时防御：明确 502
+                        // + 日志说明；此类 https 目标应由页面层 CDP 承接
+                        if t.scheme() != "http" {
+                            non_http_target = Some(t.scheme().to_string());
+                        } else {
+                            let t_host = t.host_str().unwrap_or_default().to_string();
+                            let t_port = t.port_or_known_default().unwrap_or(80);
+                            rewritten = Some((target, t_host, t_port));
+                        }
                     }
                 }
             }
         }
+    }
+    if let Some(scheme) = non_http_target {
+        let mut client = client;
+        let _ = client.write_all(BAD_GATEWAY).await;
+        let err = std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("remoteMap 目标协议 {scheme} 不能经明文代理转发（仅支持 http）"),
+        );
+        tracing::warn!("[proxy] {err}，host={host}");
+        record_entry(
+            ctx,
+            started,
+            ProxyKind::Error,
+            &method,
+            &host,
+            &url,
+            None,
+            "",
+            Some(err.to_string()),
+        );
+        return Err(err);
     }
     let route = match resolve_route_for(rewritten.as_ref(), &host, port, &policy, &ctx.upstream, Dial::PlainHttp, self_port) {
         Ok(r) => r,
@@ -587,7 +617,7 @@ async fn plain_http(
         }
     };
     if let Some(ip) = &route.mapped_ip {
-        record_hit(ctx, ip, &host, remote.stream.peer_addr());
+        record_hit(ctx, ip, &route.dial_host, remote.stream.peer_addr());
     }
     let via_http_upstream = remote.via_http_upstream;
     let (mut remote_rd, mut remote_wr) = remote.stream.into_split();
@@ -656,21 +686,16 @@ async fn plain_http(
     result.map(|_| ())
 }
 
-/// 读上游响应头直到 `\r\n\r\n`（上限同 MAX_HEAD），返回 (头部原始字节含结尾, 之后的 body 前缀)
+/// 读上游响应头直到 `\r\n\r\n`（上限同 MAX_HEAD），返回 (头部原始字节含结尾, 之后的 body 前缀)。
+/// `pending` = 上一轮 1xx 过渡响应后已经多读到的字节（下一轮响应可能就在其中），
+/// 必须先于 read 检查，否则会把已到达的最终响应头当阻塞等待
 async fn read_upstream_head<R: AsyncRead + Unpin>(
     upstream: &mut R,
+    pending: Vec<u8>,
 ) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
-    let mut buf = Vec::with_capacity(FIRST_CHUNK);
+    let mut buf = pending;
     let mut chunk = [0u8; FIRST_CHUNK];
     loop {
-        let n = upstream.read(&mut chunk).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "上游在响应头结束前关闭连接",
-            ));
-        }
-        buf.extend_from_slice(&chunk[..n]);
         if let Some(head_len) = find_head_end(&buf) {
             let body_prefix = buf.split_off(head_len);
             return Ok((buf, body_prefix));
@@ -681,6 +706,14 @@ async fn read_upstream_head<R: AsyncRead + Unpin>(
                 "响应头超过 64KiB 仍未结束",
             ));
         }
+        let n = upstream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "上游在响应头结束前关闭连接",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
     }
 }
 
@@ -692,8 +725,11 @@ async fn forward_response_head<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     upstream: &mut R,
     client: &mut W,
 ) -> std::io::Result<(Vec<u8>, u16)> {
+    // 1xx 头之后已读到的字节属于下一个响应，必须留给下一轮读取
+    let mut pending: Vec<u8> = Vec::new();
     loop {
-        let (raw, body_prefix) = read_upstream_head(upstream).await?;
+        let (raw, body_prefix) =
+            read_upstream_head(upstream, std::mem::take(&mut pending)).await?;
         let status = response_status(&raw);
         if status == 101 {
             client.write_all(&raw).await?;
@@ -701,6 +737,7 @@ async fn forward_response_head<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         if (100..200).contains(&status) {
             client.write_all(&raw).await?;
+            pending = body_prefix;
             continue;
         }
         client.write_all(&rewrite_response_head(&raw)).await?;
@@ -1210,5 +1247,230 @@ mod tests {
         let bare = head("GET http://a.test HTTP/1.1\r\nHost: a.test\r\n\r\n");
         assert!(String::from_utf8(rewrite_request(&bare, false)).unwrap().starts_with("GET / HTTP/1.1\r\n"));
         assert_eq!(request_path("/x"), "/x");
+    }
+
+    // ---------------- 整条连接（handle）级回归：1xx 过渡 / remoteMap https / hits 键 ----------------
+
+    use crate::domain::hosts::HostRules;
+    use crate::domain::proxy_rules::parse_remote_maps;
+    use crate::infrastructure::proxy::manager::InstancePolicy;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn test_ctx(policy: InstancePolicy) -> Arc<ProxyCtx> {
+        Arc::new(ProxyCtx {
+            policy: Arc::new(RwLock::new(policy)),
+            upstream: Arc::new(RwLock::new(None)),
+            hits: Arc::new(RwLock::new(HashMap::new())),
+            logs: ProxyLogStore::new(None),
+        })
+    }
+
+    /// 在回环临时端口上起一个最小代理（accept loop 直接复用 handle）
+    async fn spawn_test_proxy(ctx: Arc<ProxyCtx>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((client, _)) = listener.accept().await else {
+                    break;
+                };
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    handle(client, ctx, 0).await;
+                });
+            }
+        });
+        port
+    }
+
+    /// 经代理发一条明文 GET（absolute-form），限时读完全部响应字节
+    async fn proxy_get(proxy_port: u16, url: &str, host: &str) -> String {
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .unwrap();
+        c.write_all(format!("GET {url} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), c.read_to_end(&mut buf))
+            .await
+            .expect("代理响应超时（挂死）")
+            .unwrap();
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    /// mock 上游：接一条连接、读一把请求，然后把 `raw` 一次性写回并关闭
+    async fn mock_upstream_once(raw: Vec<u8>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(&raw).await;
+            }
+        });
+        port
+    }
+
+    /// 本地 HTTP 回显服务：记录请求头原文并回显 path
+    async fn echo_upstream() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    seen.lock().unwrap().push(req);
+                    let body = format!("echo {path}");
+                    let _ = sock
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// 1xx 过渡响应之后的 body_prefix 不得丢弃：上游一次写出 100/103 + 最终 200
+    /// 必须透传 1xx 并交付最终响应体（否则请求挂到上游关闭）
+    #[tokio::test]
+    async fn interim_1xx_keeps_prefetched_final_response() {
+        for (interim, label) in [
+            (&b"HTTP/1.1 100 Continue\r\n\r\n"[..], "100"),
+            (&b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>; rel=preload\r\n\r\n"[..], "103"),
+        ] {
+            let mut raw = interim.to_vec();
+            raw.extend_from_slice(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+            let up_port = mock_upstream_once(raw).await;
+            let mut policy = InstancePolicy::default();
+            policy.hosts = HostRules::from_map(BTreeMap::from([(
+                "expect.example".to_string(),
+                "127.0.0.1".to_string(),
+            )]));
+            let ctx = test_ctx(policy);
+            let px = spawn_test_proxy(ctx).await;
+            let resp = proxy_get(
+                px,
+                &format!("http://expect.example:{up_port}/x"),
+                &format!("expect.example:{up_port}"),
+            )
+            .await;
+            assert!(
+                resp.starts_with(&format!("HTTP/1.1 {label}")),
+                "{label}: 1xx 应透传: {resp}"
+            );
+            assert!(
+                resp.contains("HTTP/1.1 200 OK"),
+                "{label}: 最终响应头必须交付: {resp}"
+            );
+            assert!(resp.ends_with("ok"), "{label}: 最终响应体必须交付: {resp:?}");
+        }
+    }
+
+    /// remoteMap 目标是 https 时，明文代理层必须明确 502，不得直连目标端口发明文 HTTP
+    #[tokio::test]
+    async fn remote_map_https_target_is_rejected_in_plaintext_proxy() {
+        // 陷阱服务：任何明文请求到达都会被记录
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_port = listener.local_addr().unwrap().port();
+        let hits: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let hits2 = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits2.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n > 0 {
+                        hits.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    }
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrap",
+                        )
+                        .await;
+                });
+            }
+        });
+        let rules = parse_remote_maps(&[json!({
+            "protocol": "http", "host": "https-target.example", "path": "/*",
+            "targetProtocol": "https", "targetHost": format!("127.0.0.1:{trap_port}"), "targetPath": "/*"
+        })])
+        .unwrap();
+        let mut policy = InstancePolicy::default();
+        policy.remote_maps = rules;
+        let ctx = test_ctx(policy);
+        let px = spawn_test_proxy(ctx).await;
+        let resp = proxy_get(px, "http://https-target.example/x", "https-target.example").await;
+        assert!(resp.starts_with("HTTP/1.1 502"), "https 目标应明确 502: {resp}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            hits.lock().unwrap().is_empty(),
+            "不得向 https 目标端口发明文请求: {:?}",
+            hits.lock().unwrap()
+        );
+    }
+
+    /// remoteMap → hosts 链路：命中 hosts 的统计键用 route.dial_host（改写后目标 host），
+    /// 不用原始请求 host（否则与 hosts 查表键不同口径、统计归因错位）
+    #[tokio::test]
+    async fn hosts_hit_key_uses_dial_host_after_remote_map_rewrite() {
+        let (echo_port, seen) = echo_upstream().await;
+        let rules = parse_remote_maps(&[json!({
+            "protocol": "http", "host": "src.example", "path": "/*",
+            "targetProtocol": "http", "targetHost": format!("target.example:{echo_port}"), "targetPath": "/*"
+        })])
+        .unwrap();
+        let mut policy = InstancePolicy::default();
+        policy.hosts = HostRules::from_map(BTreeMap::from([(
+            "target.example".to_string(),
+            "127.0.0.1".to_string(),
+        )]));
+        policy.remote_maps = rules;
+        let ctx = test_ctx(policy);
+        let px = spawn_test_proxy(ctx.clone()).await;
+        let resp = proxy_get(px, "http://src.example/v1/ping", "src.example").await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.ends_with("echo /v1/ping"), "改写请求应打到目标: {resp}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let hits = ctx.hits.read().unwrap();
+        assert!(
+            hits.contains_key("target.example"),
+            "hit 键应为 dial_host，实际 {:?}",
+            hits.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !hits.contains_key("src.example"),
+            "不得用原始 host 归因，实际 {:?}",
+            hits.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(hits["target.example"].hits, 1);
     }
 }
