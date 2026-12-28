@@ -154,20 +154,104 @@ pub fn parse_match_url(raw: &str) -> Result<(String, String, String), AppError> 
     if !matches!(protocol.as_str(), "http" | "https") {
         return Err(invalid("match", format!("protocol 只支持 http / https（实际 {protocol}）")));
     }
-    let host = url
+    let host_raw = url
         .host_str()
         .ok_or_else(|| invalid("match", format!("缺少 host: {raw:?}")))?;
-    if host.contains('*') {
+    if host_raw.contains('*') {
         return Err(invalid("match", "host 不支持通配（* 只能出现在 path 尾部）"));
     }
+    // 端口必须随 host 保留：丢掉端口会让 `http://localhost:3000/*` 退化成全端口
+    // 命中，且与结构化 `{"host":"localhost:3000"}` 的语义不一致
+    let host_with_port = match url.port() {
+        Some(p) => format!("{host_raw}:{p}"),
+        None => host_raw.to_string(),
+    };
     let path = url.path().to_string();
     let path = if path.is_empty() { "/*".to_string() } else { path };
-    Ok((protocol, normalize_host(host), normalize_path(&path)))
+    Ok((protocol, normalize_host(&host_with_port), normalize_path(&path)))
 }
 
+/// 规则 host（可能带端口）拆成 (host 本体, 端口)。支持形态：`example.com` /
+/// `localhost:3000` / `[::1]:8080` / 裸 IPv6 `::1`（无端口）。括号或端口语法
+/// 不合法 → None（解析期据此 400）。
+fn split_authority(raw: &str) -> Option<(&str, Option<u16>)> {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        if host.is_empty() || host.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let tail = &rest[end + 1..];
+        if tail.is_empty() {
+            return Some((host, None));
+        }
+        let port = tail.strip_prefix(':')?.parse::<u16>().ok()?;
+        return (port > 0).then_some((host, Some(port)));
+    }
+    if raw.contains('[') || raw.contains(']') {
+        return None;
+    }
+    if raw.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((raw, None));
+    }
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = port.parse::<u16>().ok()?;
+        return (port > 0).then_some((host, Some(port)));
+    }
+    Some((raw, None))
+}
+
+fn validate_rule_host(host: &str, at: &str) -> Result<(), AppError> {
+    if split_authority(host).is_none() {
+        return Err(invalid(at, format!("host 端口/字面量语法不合法: {host:?}")));
+    }
+    Ok(())
+}
+
+/// 规则 host 规范化：小写、去尾点；IPv6 带端口时保留方括号（裸 `::1:3000`
+/// 与 IPv6 地址本身歧义），不带端口维持既有落库形态（去括号）。
 fn normalize_host(host: &str) -> String {
-    let host = host.trim().trim_matches(['[', ']']);
-    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+    let trimmed = host.trim();
+    let Some((host_only, port)) = split_authority(trimmed) else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let host_norm = host_only
+        .strip_suffix('.')
+        .unwrap_or(host_only)
+        .to_ascii_lowercase();
+    let shown = if host_norm.parse::<std::net::Ipv6Addr>().is_ok() && port.is_some() {
+        format!("[{host_norm}]")
+    } else {
+        host_norm
+    };
+    match port {
+        Some(p) => format!("{shown}:{p}"),
+        None => shown,
+    }
+}
+
+/// 规则 host 拼进 URL / CDP urlPattern 的 authority 形态：IPv6 字面量补方括号，
+/// 端口保留在括号外；非 IPv6 的 host:port 原样。
+fn authority_for_url(host: &str) -> String {
+    let trimmed = host.trim();
+    match split_authority(trimmed) {
+        Some((host_only, port)) => {
+            let shown = if host_only.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{host_only}]")
+            } else {
+                host_only.to_string()
+            };
+            match port {
+                Some(p) => format!("{shown}:{p}"),
+                None => shown,
+            }
+        }
+        None => trimmed.to_string(),
+    }
 }
 
 /// `path` 规范化：不以 `/` 开头补 `/`；去 fragment / query（匹配只看路径）
@@ -290,6 +374,7 @@ fn parse_local_map(v: &Value, at: &str) -> Result<LocalMapRule, AppError> {
     if host.contains('*') {
         return Err(invalid(at, "host 不支持通配（* 只能出现在 path 尾部）"));
     }
+    validate_rule_host(&host, at)?;
     let path = path.unwrap_or_else(|| "/*".to_string());
     check_wildcard_tail(&path, at)?;
     let local_dir = match opt_str(obj, "localDir", at)? {
@@ -341,6 +426,7 @@ fn parse_remote_map(v: &Value, at: &str) -> Result<RemoteMapRule, AppError> {
     if host.contains('*') {
         return Err(invalid(at, "host 不支持通配（* 只能出现在 path 尾部）"));
     }
+    validate_rule_host(&host, at)?;
     let path = effective_rule_path(&path.unwrap_or_default());
     check_wildcard_tail(&path, at)?;
     let (target_protocol, target_host, target_path) = if let Some(t) = opt_str(obj, "target", at)? {
@@ -361,6 +447,7 @@ fn parse_remote_map(v: &Value, at: &str) -> Result<RemoteMapRule, AppError> {
     if target_host.contains('*') {
         return Err(invalid(at, "targetHost 不支持通配"));
     }
+    validate_rule_host(&target_host, at)?;
     // glob 形态的 `$1` = 请求余量占位，等价于 targetPath 尾部 `*`；path 只有一个
     // 捕获段，`$2` 及以上无处可取
     if let Some(n) = capture_index(&target_path) {
@@ -494,9 +581,11 @@ pub fn prefix_len(path: &str) -> usize {
 // ---------------------------------------------------------------------------
 
 /// host 比较规则：host 恒不区分大小写（DNS 名字大小写不敏感，与 hosts 查表同口径）；
-/// `caseSensitive=false` 只放宽 path 比较
+/// `caseSensitive=false` 只放宽 path 比较。URL 的 `host_str()` 对 IPv6 返回带
+/// 方括号的 `[::1]`，规则侧归一化后是 `::1`：比较前两侧统一去方括号
 fn host_eq(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
+    a.trim_matches(['[', ']'])
+        .eq_ignore_ascii_case(b.trim_matches(['[', ']']))
 }
 
 fn protocol_match(rule_protocol: &str, request_protocol: &str) -> bool {
@@ -526,14 +615,22 @@ pub fn match_path<'a>(rule_path: &str, pathname: &'a str, case_sensitive: bool) 
     exact.then_some("")
 }
 
-/// 请求是否命中规则（protocol + host + path 三者都比较）
+/// 请求是否命中规则（protocol + host + path 三者都比较）。规则 host 显式带端口
+/// 时要求 URL 端口一致（`localhost:3000` 只命中 3000）；不带端口维持既有语义——
+/// 该 host 的任意端口都命中。
 pub fn rule_matches(rule_protocol: &str, rule_host: &str, rule_path: &str, case_sensitive: bool, url: &url::Url) -> Option<String> {
     if !protocol_match(rule_protocol, url.scheme()) {
         return None;
     }
-    let host = url.host_str()?;
-    if !host_eq(rule_host, host) {
+    let url_host = url.host_str()?;
+    let (rule_host_only, rule_port) = split_authority(rule_host)?;
+    if !host_eq(rule_host_only, url_host) {
         return None;
+    }
+    if let Some(want) = rule_port {
+        if url.port_or_known_default() != Some(want) {
+            return None;
+        }
     }
     match_path(rule_path, url.path(), case_sensitive).map(str::to_string)
 }
@@ -633,8 +730,16 @@ pub fn resolve_local_path(rule: &LocalMapRule, rest: &str) -> LocalResolution {
     }
     if candidate.is_dir() {
         let index = candidate.join("index.html");
-        return if index.exists() {
-            LocalResolution::Hit(index)
+        // 目录 index.html 与普通文件分支同口径：canonicalize 后必须仍在 localDir
+        // 内，否则 index.html -> /etc/passwd 的符号链接可绕过本地目录边界
+        let Ok(index_canon) = index.canonicalize() else {
+            return LocalResolution::Miss;
+        };
+        if !index_canon.starts_with(&root_canon) {
+            return LocalResolution::Rejected("目标路径超出 localDir".into());
+        }
+        return if index_canon.is_file() {
+            LocalResolution::Hit(index_canon)
         } else {
             LocalResolution::Miss
         };
@@ -694,11 +799,9 @@ pub fn mime_for_ext(path: &Path) -> &'static str {
 ///   `fetch_rules::collapse_wildcards`（CDP 对 `**` 行为未定义）。
 fn cdp_url_pattern(protocol: &str, host: &str, path: &str, case_sensitive: bool) -> String {
     let scheme = if protocol.is_empty() { "*" } else { protocol };
-    let host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
+    // 只在合法 IPv6 字面量加方括号（`localhost:3000` 的冒号是端口，不能包成
+    // `[localhost:3000]` 畸形 pattern）；端口原样跟在 host 后
+    let host = authority_for_url(host);
     let path_part = if !case_sensitive {
         "/*".to_string()
     } else if path.ends_with('*') {
@@ -752,13 +855,56 @@ pub fn rewrite_remote(rule: &RemoteMapRule, rest: &str, url: &url::Url) -> Optio
     };
     let target_path = if target_path.starts_with('/') { target_path } else { format!("/{target_path}") };
     // 余量是原始（未解码）路径切片：直接拼串再 parse，避免 set_path 的二次编码歧义；
-    // parse 同时承担「目标只允许 http/https」与非法字节的兜底校验
-    let mut out = url::Url::parse(&format!("{}://{}{}", rule.target_protocol, rule.target_host, target_path)).ok()?;
+    // 目标主机构建 authority 时对 IPv6 补方括号并保留端口（`[::1]:8080`），
+    // 否则 `http://::1/path` 解析失败恒放行；parse 同时承担「目标只允许
+    // http/https」与非法字节的兜底校验
+    let authority = authority_for_url(&rule.target_host);
+    let mut out = url::Url::parse(&format!("{}://{}{}", rule.target_protocol, authority, target_path)).ok()?;
     out.set_query(url.query());
     if !matches!(out.scheme(), "http" | "https") {
         return None;
     }
     Some(out.to_string())
+}
+
+/// 字符串形态 upstream 与对象形态同口径校验：scheme 仅 http / socks5、拒
+/// userinfo / 路径 / query / fragment、端口非 0，返回规范串 `scheme://host[:port]`。
+/// 不校验就会保存 200 而运行期读回对象形态报错 → 整套规则被降级丢弃
+fn upstream_url_from_string(raw: &str) -> Result<String, AppError> {
+    let invalid_up = |reason: String| AppError::business(400, "UPSTREAM_PROXY_INVALID", reason);
+    let url = url::Url::parse(raw)
+        .map_err(|_| invalid_up(format!("无法解析 upstream: {raw:?}")))?;
+    let scheme = url.scheme();
+    if !matches!(scheme, "http" | "socks5") {
+        return Err(invalid_up(format!(
+            "套组 upstream.scheme 只支持 http / socks5（实际 {scheme:?}）"
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid_up("套组 upstream 不支持带账号密码".into()));
+    }
+    let host = url
+        .host_str()
+        .map(|h| h.trim_matches(['[', ']']).to_string())
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| invalid_up("套组 upstream 缺少 host".into()))?;
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid_up(
+            "套组 upstream 只接受 scheme://host[:port]，不接受路径 / 查询串".into(),
+        ));
+    }
+    if url.port() == Some(0) {
+        return Err(invalid_up("套组 upstream 端口不能为 0".into()));
+    }
+    let host = if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    Ok(match url.port() {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    })
 }
 
 /// 套组 upstream 字段 → 规范 URL 串（`http://host:port`）。纯校验，不认识
@@ -773,7 +919,7 @@ pub fn upstream_url_from_json(v: Option<&Value>) -> Result<Option<String>, AppEr
             if s.is_empty() {
                 return Ok(None);
             }
-            Ok(Some(s.to_string()))
+            upstream_url_from_string(s).map(Some)
         }
         Value::Object(obj) => {
             if !opt_bool(obj, "enabled", "upstream")? {
@@ -845,7 +991,7 @@ mod tests {
 
         let r = remote(&json!({"match": "http://example.com/app/*", "target": "http://127.0.0.1:8899/$1"}));
         assert_eq!(r.target_protocol, "http");
-        assert_eq!(r.target_host, "127.0.0.1");
+        assert_eq!(r.target_host, "127.0.0.1:8899", "target 形态的端口必须保留（丢掉会改写到默认端口）");
         assert_eq!(r.target_path, "/*", "$1 等价于 targetPath 尾部 *");
         // `//host/path` 补 https；无 scheme 的裸 host.tld 形态被服务端拒绝
         let (p, h, path) = parse_match_url("//Example.com/app/x").unwrap();
@@ -1125,5 +1271,120 @@ mod tests {
         assert_eq!(percent_decode("100%"), "100%", "孤立 % 原样保留");
         assert_eq!(percent_decode("%zz"), "%zz", "非法序列原样保留");
         assert_eq!(percent_decode("%2"), "%2", "截断序列原样保留");
+    }
+
+    /// 目录分支的 index.html 符号链接必须同样受 localDir 边界约束：
+    /// index.html -> /etc/passwd 不得被读走
+    #[cfg(unix)]
+    #[test]
+    fn directory_index_html_symlink_escape_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("dist");
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("app/index.html"), b"<h1>ok</h1>").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.html");
+        std::fs::write(&secret, b"secret").unwrap();
+        std::fs::create_dir_all(root.join("leak")).unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("leak/index.html")).unwrap();
+        let rule = LocalMapRule {
+            id: String::new(), enabled: true, protocol: String::new(), host: "a.com".into(),
+            path: "/*".into(), local_dir: root.to_string_lossy().to_string(), case_sensitive: true,
+        };
+        // 正常目录 index.html 命中
+        assert_eq!(
+            resolve_local_path(&rule, "app/"),
+            LocalResolution::Hit(root.join("app/index.html").canonicalize().unwrap())
+        );
+        // 符号链接逃到 localDir 外 → Rejected（与普通文件分支同口径）
+        assert!(matches!(resolve_local_path(&rule, "leak/"), LocalResolution::Rejected(_)));
+        assert!(matches!(resolve_local_path(&rule, "leak"), LocalResolution::Rejected(_)));
+    }
+
+    /// 字符串形态 upstream 与对象形态同口径校验：非法输入保存期即 400
+    /// UPSTREAM_PROXY_INVALID（否则保存 200、运行期降级丢掉整套规则）
+    #[test]
+    fn upstream_string_form_validates_like_object_form() {
+        let bad = [
+            "https://proxy.example.com:8080",
+            "ftp://proxy.example.com:21",
+            "http://user:pw@proxy.example.com:8080",
+            "http://192.0.2.1:8080/path",
+            "http://192.0.2.1:8080/?q=1",
+            "http://192.0.2.1:8080/#frag",
+            "http://192.0.2.1:0",
+            "not-a-url",
+        ];
+        for raw in bad {
+            let err = upstream_url_from_json(Some(&json!(raw))).unwrap_err();
+            assert_eq!(err.status(), 400, "{raw}");
+            assert_eq!(err.code(), "UPSTREAM_PROXY_INVALID", "{raw}");
+        }
+        assert_eq!(
+            upstream_url_from_json(Some(&json!("http://192.0.2.1:8080"))).unwrap().as_deref(),
+            Some("http://192.0.2.1:8080")
+        );
+        assert_eq!(
+            upstream_url_from_json(Some(&json!("socks5://[::1]:1081"))).unwrap().as_deref(),
+            Some("socks5://[::1]:1081")
+        );
+    }
+
+    /// IPv6：规则命中（host_str 带方括号）、remoteMap 目标拼 URL（补方括号 + 保留端口）
+    #[test]
+    fn ipv6_rule_match_and_remote_rewrite() {
+        let r = remote(&json!({
+            "protocol": "http", "host": "[::1]", "path": "/*",
+            "targetHost": "[2001:db8::1]:8080", "targetProtocol": "http", "targetPath": "/m/*"
+        }));
+        assert_eq!(r.host, "::1", "规则 host 保持既有去括号落库形态");
+        assert_eq!(r.target_host, "[2001:db8::1]:8080", "带端口的 IPv6 目标保留方括号");
+        let u = url("http://[::1]/api/x");
+        let rest = rule_matches(&r.protocol, &r.host, &r.path, r.case_sensitive, &u).unwrap();
+        assert_eq!(rest, "api/x");
+        assert_eq!(
+            rewrite_remote(&r, &rest, &u).unwrap(),
+            "http://[2001:db8::1]:8080/m/api/x",
+            "IPv6 目标拼 URL 必须补方括号且保留端口"
+        );
+        // 裸 IPv6 目标（无端口）同样补方括号
+        let bare = remote(&json!({
+            "protocol": "http", "host": "::1", "path": "/*",
+            "targetHost": "::1", "targetPath": "/*"
+        }));
+        assert_eq!(
+            rewrite_remote(&bare, "p", &url("http://[::1]/p")).unwrap(),
+            "https://[::1]/p"
+        );
+        // cdp pattern 仅在合法 IPv6 补方括号
+        let v6 = parse_local_maps(&[json!({"protocol": "http", "host": "[::1]:3000", "path": "/x", "localDir": "/d"})]).unwrap();
+        assert_eq!(v6[0].host, "[::1]:3000");
+        assert_eq!(cdp_url_patterns(&v6, &[]), vec!["http://[::1]:3000/x*"]);
+    }
+
+    /// 规则 host 带端口：只命中该端口；不带端口保持「该 host 任意端口」既有语义
+    #[test]
+    fn rule_host_with_port_matches_only_that_port() {
+        // 结构化形态
+        let structured = local(&json!({"protocol": "http", "host": "localhost:3000", "path": "/*", "localDir": "/d"}));
+        assert_eq!(structured.host, "localhost:3000");
+        assert!(rule_matches(&structured.protocol, &structured.host, &structured.path, true, &url("http://localhost:3000/a")).is_some());
+        assert!(rule_matches(&structured.protocol, &structured.host, &structured.path, true, &url("http://localhost:8080/a")).is_none());
+        // match 形态同样保留端口（不再静默丢端口 → 全端口命中）
+        let matched = local(&json!({"match": "http://localhost:3000/*", "targetDir": "/d"}));
+        assert_eq!(matched.host, "localhost:3000");
+        assert!(rule_matches(&matched.protocol, &matched.host, &matched.path, true, &url("http://localhost:3000/a")).is_some());
+        assert!(rule_matches(&matched.protocol, &matched.host, &matched.path, true, &url("http://localhost:8080/a")).is_none());
+        // cdp pattern 合法（不包成 [localhost:3000]）
+        assert_eq!(cdp_url_patterns(&[structured], &[]), vec!["http://localhost:3000/*"]);
+        // 不带端口：保持任意端口命中的既有语义（跨层既有规则依赖）
+        let no_port = local(&json!({"protocol": "http", "host": "example.com", "path": "/*", "localDir": "/d"}));
+        assert!(rule_matches(&no_port.protocol, &no_port.host, &no_port.path, true, &url("http://example.com:8080/a")).is_some());
+        // 非法端口语法 → 400
+        for bad in ["localhost:abc", "localhost:0", "[::1]:x", "[localhost]:80"] {
+            let v = json!({"protocol": "http", "host": bad, "localDir": "/d"});
+            assert_eq!(parse_local_maps(&[v]).unwrap_err().status(), 400, "{bad}");
+        }
     }
 }
