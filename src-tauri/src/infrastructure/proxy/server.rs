@@ -547,7 +547,15 @@ async fn plain_http(
                         if t.scheme() != "http" {
                             non_http_target = Some(t.scheme().to_string());
                         } else {
-                            let t_host = t.host_str().unwrap_or_default().to_string();
+                            // dial_host 供 hosts 查表与 TcpStream::connect 使用，均要求裸主机
+                            // （IPv6 不带方括号）；url::Url::host_str() 对 IPv6 返回 "[::1]"，
+                            // 直接去查表/建连会 DNS 失败（"failed to lookup address information"）。
+                            // 请求行/Host 头仍由 rewritten_url（含方括号）另行改写。
+                            let t_host = t
+                                .host_str()
+                                .unwrap_or_default()
+                                .trim_matches(['[', ']'])
+                                .to_string();
                             let t_port = t.port_or_known_default().unwrap_or(80);
                             rewritten = Some((target, t_host, t_port));
                         }
@@ -1436,6 +1444,45 @@ mod tests {
             "不得向 https 目标端口发明文请求: {:?}",
             hits.lock().unwrap()
         );
+    }
+
+    /// remoteMap 的 IPv6 目标：rewrite_remote 产出 "[::1]:port"，代理必须用裸主机去
+    /// 建连（hosts 查表与 TcpStream::connect 不接受方括号），否则真实链路 DNS 失败
+    #[tokio::test]
+    async fn remote_map_ipv6_target_dials_bare_host() {
+        let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::from((
+            std::net::Ipv6Addr::LOCALHOST,
+            0,
+        )))
+        .await
+        .unwrap();
+        let v6_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nv6",
+                        )
+                        .await;
+                });
+            }
+        });
+        let rules = parse_remote_maps(&[json!({
+            "protocol": "http", "host": "v6target.example", "path": "/*",
+            "targetProtocol": "http",
+            "targetHost": format!("[::1]:{v6_port}"), "targetPath": "/*"
+        })])
+        .unwrap();
+        let mut policy = InstancePolicy::default();
+        policy.remote_maps = rules;
+        let ctx = test_ctx(policy);
+        let px = spawn_test_proxy(ctx).await;
+        let resp = proxy_get(px, "http://v6target.example/p", "v6target.example").await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.ends_with("v6"), "IPv6 目标须以裸主机建连成功: {resp:?}");
     }
 
     /// remoteMap → hosts 链路：命中 hosts 的统计键用 route.dial_host（改写后目标 host），

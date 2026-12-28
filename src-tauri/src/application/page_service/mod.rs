@@ -1166,10 +1166,16 @@ impl PageService {
             move |w, tid, sid| async move {
                 let conn = require_conn(&w)?;
                 let maps = w.proxy_maps.lock().unwrap().clone();
+                // 先做一次帧归属同步：事件流只覆盖增量，早于连接存在/尚未被
+                // frameAttached 认领的 OOPIF 会停在 orphan_frame_sessions（归属
+                // tab 未知）——不先认领会漏出并集下发，帧内请求绕过 agent 规则
+                if !tid.is_empty() {
+                    sync_frame_tree(&w, &conn, &tid, &sid).await;
+                }
                 // 该 tab 的 page session + 全部已挂接 OOPIF 帧会话：Fetch 的
                 // patterns 是 session 级整表状态，只发 page session 会让帧内
                 // 请求绕过 agent 规则/maps。
-                let mut sessions: Vec<String> = vec![sid];
+                let mut sessions: Vec<String> = vec![sid.clone()];
                 sessions.extend(iframe_sessions_view(&w, &tid).into_values());
                 sessions.sort();
                 sessions.dedup();

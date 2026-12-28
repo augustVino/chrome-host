@@ -9310,3 +9310,56 @@ async fn set_proxy_maps_continues_past_failed_session() {
     assert!(svc.proxy_maps.lock().unwrap().contains_key(INS));
     assert!(watched.proxy_maps.lock().unwrap().is_some());
 }
+
+/// OOPIF 归属澄清链路守卫：intercept_set 先 sync_frame_tree 认领孤儿帧再并集
+/// 下发；sync_frame_tree 在 enable_session_domains 之前先落 session_id，并对已登记
+/// 会话重下发；frameAttached 认领孤儿后也补下发（否则孤儿帧会话只拿到 maps）。
+#[test]
+fn intercept_and_attach_resync_fetch_for_frames_after_owner_clarified() {
+    let mod_src = include_str!("mod.rs");
+    let s = mod_src.find("sync_fetch_enable/resync").unwrap_or_else(|| {
+        mod_src
+            .find("sessions.extend(iframe_sessions_view")
+            .expect("intercept_set 并集下发")
+    });
+    let pre = &mod_src[..s];
+    let last_sync = pre.rfind("sync_frame_tree(&w, &conn, &tid, &sid)").expect(
+        "intercept_set 收集 sessions 前必须 sync_frame_tree 认领孤儿 OOPIF（否则 rules 漏下发）",
+    );
+    assert!(last_sync < s);
+
+    let snap_src = include_str!("snap.rs");
+    let snap_start = snap_src.find("pub(crate) async fn sync_frame_tree").unwrap();
+    let snap_end = snap_src[snap_start..]
+        .find("pub(crate) async fn resync_fetch_if_handshaken")
+        .map(|i| i + snap_start)
+        .unwrap();
+    let body = &snap_src[snap_start..snap_end];
+    let set_sid = body
+        .find("table.frames.entry(fid.clone()).or_default().session_id = Some(sid.clone())")
+        .expect("先落 session_id");
+    let enable = body
+        .find("enable_session_domains(watched, conn, tab_tid, sid, false)")
+        .expect("enable chain");
+    assert!(set_sid < enable, "session_id 必须先于 enable_session_domains 写入帧表");
+    assert!(body.contains("resync_fetch_if_handshaken"), "归属澄清后需重下发并集");
+
+    let ev_src = include_str!("events.rs");
+    let fa = ev_src.find("\"Page.frameAttached\"").unwrap();
+    let body = &ev_src[fa..fa + 2000.min(ev_src.len() - fa)];
+    assert!(body.contains("resync_fetch_if_handshaken"), "孤儿认领后需重下发并集");
+
+    // OOPIF attachedToTarget 归属判定：单 tab 快路径 + 多 tab getFrameOwner 探测，
+    // 且必须在 enable_session_domains 之前把 session_id 落表（否则链尾规则为空）
+    let att = ev_src.find("\"iframe\" => {").expect("iframe attach 分支");
+    let att_end = ev_src[att..]
+        .find("enable_session_domains(watched, &conn, &owner_tab, sid, false).await;")
+        .map(|i| i + att)
+        .expect("iframe attach enable 链");
+    let att_body = &ev_src[att..att_end];
+    assert!(att_body.contains("tabs_snapshot.len() == 1"), "单 tab 快路径归属");
+    assert!(att_body.contains("DOM.getFrameOwner"), "多 tab 归属探测");
+    assert!(att_body.contains("session_id = Some(sid.to_string())"), "归属即落 session_id");
+    // 且 enable_session_domains 之前就已把归属写入（调用点在这段逻辑之后）
+    assert!(ev_src[att..att_end].find("owner_tab").is_some());
+}

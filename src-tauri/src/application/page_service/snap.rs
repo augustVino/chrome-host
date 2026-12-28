@@ -296,7 +296,12 @@ fn is_bidi_control(ch: char) -> bool {
 /// 不做宿主主树 AX 校验：kit 管线对死帧天然容忍（快照
 /// 递归按 AX 树中的 Iframe 节点发起，死帧不在树中即不会被请求；解析链的
 /// frame_id 只来自快照条目），脏登记表现为惰性残留（targetDestroyed 摘除）。
-async fn sync_frame_tree(watched: &Watched, conn: &SharedPageConn, tab_tid: &str, main_sid: &str) {
+pub(crate) async fn sync_frame_tree(
+    watched: &Watched,
+    conn: &SharedPageConn,
+    tab_tid: &str,
+    main_sid: &str,
+) {
     let Ok(resp) = cdp_send(conn, "Target.getTargets", json!({}), None).await else {
         return;
     };
@@ -398,23 +403,62 @@ async fn sync_frame_tree(watched: &Watched, conn: &SharedPageConn, tab_tid: &str
                 },
             }
         };
+        // 先把 session_id 落进帧表再 enable_session_domains：链尾的 Fetch 下发
+        // 经 journal_home_tid（frame_session_lookup 扫帧表）解析归属 tab 的 agent
+        // 规则，未登记时会算成空规则（孤儿帧会话只拿到 maps）。
+        if let Some(sid) = &sid {
+            let mut tables = watched.frames.lock().unwrap();
+            let table = tables.entry(tab_tid.to_string()).or_default();
+            table.frames.entry(fid.clone()).or_default().session_id = Some(sid.clone());
+        }
         if let Some(sid) = &sid {
             enable_session_domains(watched, conn, tab_tid, sid, false).await;
         }
-        let mut tables = watched.frames.lock().unwrap();
-        let table = tables.entry(tab_tid.to_string()).or_default();
-        let info = table.frames.entry(fid.clone()).or_default();
-        if info.parent_frame_id.is_none() {
-            info.parent_frame_id = host_frame.clone();
+        let existing_sid = {
+            let mut tables = watched.frames.lock().unwrap();
+            let table = tables.entry(tab_tid.to_string()).or_default();
+            let info = table.frames.entry(fid.clone()).or_default();
+            if info.parent_frame_id.is_none() {
+                info.parent_frame_id = host_frame.clone();
+            }
+            info.owner_backend_node_id = Some(owner_bni);
+            if let Some(sid) = sid {
+                info.session_id = Some(sid);
+                tracing::debug!(
+                    "[page] OOPIF {fid} 同步登记（宿主 {:?}，owner bni {owner_bni}）",
+                    host_frame.as_deref().unwrap_or(main_sid)
+                );
+            }
+            info.session_id.clone()
+        };
+        // 已登记但此前为孤儿归属的会话：归属澄清后按当前 agent 规则 ∪ maps 重下发
+        // （原 chain 在 owner 未知时已按「空规则 + maps」武装过 Fetch）
+        if has_session {
+            if let Some(sid) = existing_sid {
+                resync_fetch_if_handshaken(watched, conn, &sid).await;
+            }
         }
-        info.owner_backend_node_id = Some(owner_bni);
-        if let Some(sid) = sid {
-            info.session_id = Some(sid);
-            tracing::debug!(
-                "[page] OOPIF {fid} 同步登记（宿主 {:?}，owner bni {owner_bni}）",
-                host_frame.as_deref().unwrap_or(main_sid)
-            );
-        }
+    }
+}
+
+/// 归属澄清（帧表登记完成）后按当前规则重下发 Fetch：仅对握手已完成的会话
+/// 操作（握手链中的会话由链尾自行武装，提前下发会触发 15s 自锁——见
+/// enable_session_domains 的不变量注释）；rules 与 maps 皆空时不动。
+pub(crate) async fn resync_fetch_if_handshaken(
+    watched: &Watched,
+    conn: &SharedPageConn,
+    sid: &str,
+) {
+    if !watched.handshake_done.lock().unwrap().contains(sid) {
+        return;
+    }
+    let rules = super::maps::agent_rules_of(watched, sid);
+    let maps = watched.proxy_maps.lock().unwrap().clone();
+    if maps.is_none() && rules.is_empty() {
+        return;
+    }
+    if let Err(e) = super::maps::sync_fetch_enable(conn, sid, &rules, maps.as_deref()).await {
+        tracing::warn!("[page] 归属澄清后重下发 session {sid} Fetch patterns 失败: {e}");
     }
 }
 

@@ -216,12 +216,25 @@ pub(crate) async fn handle_event(watched: &Watched, event: &Value) {
                     return;
                 }
                 let orphan = watched.orphan_frame_sessions.lock().unwrap().remove(fid);
-                let mut tables = watched.frames.lock().unwrap();
-                let table = tables.entry(tid).or_default();
-                let info = table.frames.entry(fid.to_string()).or_default();
-                info.parent_frame_id = Some(parent.to_string());
-                if orphan.is_some() {
-                    info.session_id = orphan;
+                let claimed_sid = {
+                    let mut tables = watched.frames.lock().unwrap();
+                    let table = tables.entry(tid).or_default();
+                    let info = table.frames.entry(fid.to_string()).or_default();
+                    info.parent_frame_id = Some(parent.to_string());
+                    if let Some(sid) = orphan {
+                        info.session_id = Some(sid.clone());
+                        Some(sid)
+                    } else {
+                        None
+                    }
+                };
+                // 孤儿会话拿到归属 tab：此前 attach 链按「空规则 + maps」武装过
+                // Fetch，这里补一次当前 agent 规则 ∪ maps 的下发（握手未完则跳过）
+                if let Some(sid) = claimed_sid {
+                    let conn = watched.conn.lock().unwrap().clone();
+                    if let Some(conn) = conn {
+                        super::snap::resync_fetch_if_handshaken(watched, &conn, &sid).await;
+                    }
                 }
             }
         }
@@ -317,6 +330,88 @@ async fn on_attached(watched: &Watched, params: &Value) {
                     }
                 }
                 owner
+            };
+            // 事件流可能尚未带出该帧的归属（frameAttached 缺失/晚到，真机实测
+            // 新 OOPIF 先 attachedToTarget 时常见）：不认领会让本会话在链尾按
+            // 「空 agent 规则 + maps」武装 Fetch，且 requestPaused 记录因归属
+            // 未知被丢弃。先做归属判定并把 session_id 落帧表，再走 enable 链。
+            let owner_tab = match owner_tab {
+                Some(tab) => Some(tab),
+                None => {
+                    let tabs_snapshot: Vec<(String, String)> =
+                        watched.tabs.lock().unwrap().rows.clone();
+                    if tabs_snapshot.len() == 1 {
+                        // 单 tab 快路径：唯一 page tab 必为其宿主
+                        let tab_tid = tabs_snapshot[0].0.clone();
+                        let mut tables = watched.frames.lock().unwrap();
+                        let table = tables.entry(tab_tid.clone()).or_default();
+                        table
+                            .frames
+                            .entry(tid.to_string())
+                            .or_default()
+                            .session_id = Some(sid.to_string());
+                        Some(tab_tid)
+                    } else if tabs_snapshot.is_empty() {
+                        None
+                    } else {
+                        // 多 tab：用 DOM.getFrameOwner 探测宿主文档（哪条候选会话
+                        // 认领成功即该 tab）；探测期页面导航等失败 → 退回孤儿登记
+                        let mut candidates: Vec<(String, Option<String>, String)> = Vec::new();
+                        let frames_snapshot: Vec<(String, Vec<(String, String)>)> = watched
+                            .frames
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(tab, table)| {
+                                (
+                                    tab.clone(),
+                                    table
+                                        .frames
+                                        .iter()
+                                        .filter_map(|(fid, info)| {
+                                            info.session_id.clone().map(|s| (fid.clone(), s))
+                                        })
+                                        .collect(),
+                                )
+                            })
+                            .collect();
+                        for (tab_tid, page_sid) in &tabs_snapshot {
+                            candidates.push((tab_tid.clone(), None, page_sid.clone()));
+                            if let Some((_, known)) =
+                                frames_snapshot.iter().find(|(t, _)| t == tab_tid)
+                            {
+                                for (fid, fsid) in known {
+                                    candidates.push((tab_tid.clone(), Some(fid.clone()), fsid.clone()));
+                                }
+                            }
+                        }
+                        let mut claimed = None;
+                        for (tab_tid, host_frame, cand_sid) in candidates {
+                            if let Ok(r) = cdp_send(
+                                &conn,
+                                "DOM.getFrameOwner",
+                                json!({ "frameId": tid }),
+                                Some(&cand_sid),
+                            )
+                            .await
+                            {
+                                if let Some(bni) = r.get("backendNodeId").and_then(Value::as_i64) {
+                                    let mut tables = watched.frames.lock().unwrap();
+                                    let table = tables.entry(tab_tid.clone()).or_default();
+                                    let info = table.frames.entry(tid.to_string()).or_default();
+                                    info.session_id = Some(sid.to_string());
+                                    info.owner_backend_node_id = Some(bni);
+                                    if info.parent_frame_id.is_none() {
+                                        info.parent_frame_id = host_frame;
+                                    }
+                                    claimed = Some(tab_tid);
+                                    break;
+                                }
+                            }
+                        }
+                        claimed
+                    }
+                }
             };
             let owner_tab = match owner_tab {
                 Some(tab) => tab,
