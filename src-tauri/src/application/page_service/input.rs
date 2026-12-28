@@ -983,10 +983,8 @@ pub(crate) async fn select_tool(
 
 /// `page check <ID> <sel|@eN> [--uncheck]`：kit check/uncheck（已处于目标
 /// 态 = no-op 成功；目标不可指针点击时走 kit 的 DOM click 回退，文案明示
-/// via DOM click）。已知边界：kit check/uncheck 内部的 click 若被对话框
-/// 打断，其 pending_release 不外露（kit 返回值丢弃了 ClickResult），无法
-/// 补发补偿——对话框仍会被自动 accept 且 dialogs_seen 可见，按钮逻辑态
-/// 可能滞留至下一次点击。
+/// via DOM click）。kit 内部已在 click 被对话框打断时补发 mouseReleased（不
+/// 再滞留按下态），并把 dialog_opened 回传——文案追加与 click 同口径披露。
 pub(crate) async fn check_tool(
     watched: &Watched,
     tid: &str,
@@ -1002,28 +1000,71 @@ pub(crate) async fn check_tool(
     let subject = target_subject(watched, tid, target)?;
     let client = kit_client(watched)?;
     let (ref_map, iframe_sessions) = ref_maps(watched, tid);
-    let (position, js_fallback) = if uncheck {
+    let (position, js_fallback, dialog_opened) = if uncheck {
         interaction::uncheck(&client, sid, &ref_map, target, &iframe_sessions).await
     } else {
         interaction::check(&client, sid, &ref_map, target, &iframe_sessions).await
     }
     .map_err(|e| map_kit_error(&e, "check"))?;
+    Ok(json!({
+        "result": check_result_text(&subject, uncheck, position.is_some(), js_fallback, dialog_opened)
+    }))
+}
+
+/// check/uncheck 结果文案（纯函数，便于单测）：三态 note + 对话框披露。
+/// - js_fallback 优先判定：坐标点击“成功”但 verify 未变、实际靠后续
+///   js_click_checkbox 生效的路径，position 仍是 Some（kit 返回坐标）——
+///   先判 position 会丢「via DOM click」披露，agent 误以为状态变更来自坐标点击
+/// - dialog_opened：点击被对话框打断（已自动 accept），文案与 click_tool 同口径
+fn check_result_text(
+    subject: &str,
+    uncheck: bool,
+    position_present: bool,
+    js_fallback: bool,
+    dialog_opened: bool,
+) -> String {
     let verb = if uncheck { "Unchecked" } else { "Checked" };
-    // 三态文案：真实坐标点击生效 / 已处于目标态（no-op）/ DOM click 兜底。
-    // js_fallback 优先判定：坐标点击“成功”但 verify 未变、实际靠
-    // 后续 js_click_checkbox 生效的路径，position 仍是 Some（kit 返回坐标）——
-    // 先判 position 会丢「via DOM click」披露，agent 误以为状态变更来自坐标点击
-    let note = if js_fallback {
-        " (via DOM click — element not pointer-visible)".to_string()
-    } else if position.is_some() {
-        String::new()
-    } else {
-        format!(
-            " (already {})",
-            if uncheck { "unchecked" } else { "checked" }
-        )
-    };
-    Ok(json!({ "result": format!("{verb} {subject}{note}") }))
+    let mut text = format!("{verb} {subject}");
+    if js_fallback {
+        text.push_str(" (via DOM click — element not pointer-visible)");
+    } else if !position_present {
+        text.push_str(if uncheck {
+            " (already unchecked)"
+        } else {
+            " (already checked)"
+        });
+    }
+    if dialog_opened {
+        text.push_str(" — a dialog opened and was auto-accepted (see dialogs_seen)");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_result_text;
+
+    /// check/uncheck 文案：按钮态 note 与 dialog 披露可叠加，且与历史文案逐字一致
+    #[test]
+    fn check_result_text_covers_states_and_dialog_note() {
+        assert_eq!(check_result_text("\"#cb\"", false, true, false, false), "Checked \"#cb\"");
+        assert_eq!(
+            check_result_text("\"#cb\"", true, false, false, false),
+            "Unchecked \"#cb\" (already unchecked)"
+        );
+        assert_eq!(
+            check_result_text("\"#cb\"", false, true, true, false),
+            "Checked \"#cb\" (via DOM click — element not pointer-visible)"
+        );
+        assert_eq!(
+            check_result_text("\"#cb\"", false, true, false, true),
+            "Checked \"#cb\" — a dialog opened and was auto-accepted (see dialogs_seen)"
+        );
+        assert_eq!(
+            check_result_text("\"#cb\"", true, true, true, true),
+            "Unchecked \"#cb\" (via DOM click — element not pointer-visible) — a dialog opened and was auto-accepted (see dialogs_seen)"
+        );
+    }
 }
 
 /// `page tap <ID> <sel|@eN>`：kit tap_touch（resolve + touchStart/touchEnd

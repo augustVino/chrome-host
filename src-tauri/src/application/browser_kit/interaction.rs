@@ -658,16 +658,16 @@ pub async fn select_option(
 
 /// check/uncheck 复用 click_element 的结果收尾：若对话框在 mousePressed 之后
 /// 弹出，click 会返回 pending_release（按钮滞留按下态）——此前 check/uncheck
-/// 丢弃整个 ClickResult，导致后续点击被识别为拖拽/双击；这里补发 release。
-/// dialog_opened 本身由事件流侧记录（dialogs_seen），不随返回值丢失。
+/// 丢弃整个 ClickResult，导致后续点击被识别为拖拽/双击；这里补发 release，
+/// 并把 dialog_opened 一并回传，供工具层文案披露（与 click 口径一致）。
 async fn settle_check_click(
     client: &CdpClient,
     result: ClickResult,
-) -> Result<(f64, f64), String> {
+) -> Result<((f64, f64), bool), String> {
     if let Some(release) = &result.pending_release {
         dispatch_pending_release(client, release).await?;
     }
-    Ok(result.position)
+    Ok((result.position, result.dialog_opened))
 }
 
 pub async fn check(
@@ -676,9 +676,10 @@ pub async fn check(
     ref_map: &RefMap,
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
-) -> Result<(Option<(f64, f64)>, bool), String> {
+) -> Result<(Option<(f64, f64)>, bool, bool), String> {
     let mut position = None;
     let mut js_fallback = false;
+    let mut dialog_opened = false;
     let is_checked = super::element::is_element_checked(
         client,
         session_id,
@@ -700,7 +701,9 @@ pub async fn check(
         .await
         {
             Ok(result) => {
-                position = Some(settle_check_click(client, result).await?)
+                let (pos, dialog) = settle_check_click(client, result).await?;
+                position = Some(pos);
+                dialog_opened = dialog;
             }
             // chrome-host: 目标不可指针点击（自定义复选框常把原生 input
             // display:none，坐标点击会落到 (0,0)）→ 走 DOM click 回退；视口外
@@ -735,7 +738,7 @@ pub async fn check(
             js_fallback = true;
         }
     }
-    Ok((position, js_fallback))
+    Ok((position, js_fallback, dialog_opened))
 }
 
 pub async fn uncheck(
@@ -744,9 +747,10 @@ pub async fn uncheck(
     ref_map: &RefMap,
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
-) -> Result<(Option<(f64, f64)>, bool), String> {
+) -> Result<(Option<(f64, f64)>, bool, bool), String> {
     let mut position = None;
     let mut js_fallback = false;
+    let mut dialog_opened = false;
     let is_checked = super::element::is_element_checked(
         client,
         session_id,
@@ -768,7 +772,9 @@ pub async fn uncheck(
         .await
         {
             Ok(result) => {
-                position = Some(settle_check_click(client, result).await?)
+                let (pos, dialog) = settle_check_click(client, result).await?;
+                position = Some(pos);
+                dialog_opened = dialog;
             }
             Err(e) if checkbox_click_falls_back_to_dom(&e) => {
                 js_fallback = true;
@@ -797,7 +803,7 @@ pub async fn uncheck(
             js_fallback = true;
         }
     }
-    Ok((position, js_fallback))
+    Ok((position, js_fallback, dialog_opened))
 }
 
 /// check/uncheck 的 DOM click 回退判据（chrome-host）：kit `not_actionable_error`
@@ -1721,8 +1727,9 @@ mod tests {
             y: 34.5,
             button_pressed: true,
         };
-        let pos = settle_check_click(&client, result).await.unwrap();
+        let (pos, dialog) = settle_check_click(&client, result).await.unwrap();
         assert_eq!(pos, (12.5, 34.5));
+        assert!(dialog, "dialog_opened 必须随返回值回传（工具层文案披露）");
         let recorded = calls.lock().unwrap().clone();
         assert_eq!(recorded.len(), 1, "应补发一条 mouseReleased: {recorded:?}");
         assert_eq!(recorded[0].0, "Input.dispatchMouseEvent");
@@ -1732,7 +1739,9 @@ mod tests {
 
         // 无 pending_release：不发任何命令
         let clean = ClickResult { position: (1.0, 2.0), ..Default::default() };
-        assert_eq!(settle_check_click(&client, clean).await.unwrap(), (1.0, 2.0));
+        let (pos, dialog) = settle_check_click(&client, clean).await.unwrap();
+        assert_eq!(pos, (1.0, 2.0));
+        assert!(!dialog, "无对话框时不误报 dialog_opened");
         assert_eq!(calls.lock().unwrap().len(), 1);
     }
 
