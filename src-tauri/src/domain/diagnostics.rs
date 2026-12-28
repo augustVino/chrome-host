@@ -1019,13 +1019,20 @@ fn remote_address_of(response: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
+    // IPv6 字面量带端口时必须加方括号（`[2001:db8::1]:443`），否则拼成
+    // `2001:db8::1:443` 既非纯 IP 也与 IPv6 地址本身歧义
+    let host = if ip.contains(':') && !ip.starts_with('[') {
+        format!("[{ip}]")
+    } else {
+        ip.to_string()
+    };
     match response
         .get("remotePort")
         .and_then(Value::as_u64)
         .and_then(|p| u16::try_from(p).ok())
     {
-        Some(port) => Some(format!("{ip}:{port}")),
-        None => Some(ip.to_string()),
+        Some(port) => Some(format!("{host}:{port}")),
+        None => Some(host),
     }
 }
 
@@ -1037,8 +1044,19 @@ fn ip_only(addr: &str) -> &str {
             return &rest[..end];
         }
     }
+    // 先把整串是合法 IPv6 的当纯 IP（裸地址无端口，不能按最后一段强拆）
+    if addr.parse::<std::net::Ipv6Addr>().is_ok() {
+        return addr;
+    }
     match addr.rsplit_once(':') {
         Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host,
+        Some((host, port))
+            if !host.is_empty()
+                && port.parse::<u16>().is_ok()
+                && host.parse::<std::net::Ipv6Addr>().is_ok() =>
+        {
+            host
+        }
         _ => addr,
     }
 }
@@ -2704,5 +2722,37 @@ mod tests {
         // IPv6 形态：HAR 去方括号与端口
         assert_eq!(ip_only("[2001:db8::1]:8443"), "2001:db8::1");
         assert_eq!(ip_only("2001:db8::1"), "2001:db8::1", "裸 IPv6 原样");
+
+        // IPv6 上游：remoteAddress 必须带方括号，HAR serverIPAddress 去括号/端口得纯 IP
+        assert_eq!(
+            remote_address_of(&json!({"remoteIPAddress": "2001:db8::1", "remotePort": 443})).as_deref(),
+            Some("[2001:db8::1]:443")
+        );
+        let mut buf = DiagBuffer::default();
+        buf.apply(&attached("https://app.example.com/"), 0);
+        buf.apply(&req("rv6", "https://app.example.com/v6"), 0);
+        buf.apply(
+            &json!({
+                "method": "Network.responseReceived", "sessionId": SESS,
+                "params": { "requestId": "rv6", "response": {
+                    "status": 200, "mimeType": "text/plain",
+                    "remoteIPAddress": "2001:db8::1", "remotePort": 443
+                } }
+            }),
+            0,
+        );
+        buf.apply(
+            &json!({ "method": "Network.loadingFinished", "sessionId": SESS,
+                "params": { "requestId": "rv6", "timestamp": 1.0 } }),
+            0,
+        );
+        let entries = buf.network_entries(false, None, 10).entries;
+        assert_eq!(entries[0].remote_address.as_deref(), Some("[2001:db8::1]:443"));
+        let har = build_har(&buf.har_snapshot(), "t");
+        assert_eq!(
+            har["log"]["entries"][0]["response"]["serverIPAddress"],
+            "2001:db8::1",
+            "HAR serverIPAddress 为纯 IP（无方括号无端口）"
+        );
     }
 }
