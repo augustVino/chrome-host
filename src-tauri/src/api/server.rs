@@ -40,6 +40,11 @@ use crate::application::settings_service::SettingsService;
 use crate::application::tunnel::TunnelService;
 use crate::infrastructure::kernel::ChromeLocator;
 
+/// 大 body 路由上限（32 MiB）：baseline base64 PNG（4/3 膨胀）+ 大页 Retina
+/// 全页截图会远超 axum 默认 2 MiB；32 MiB 覆盖 ~24 MiB 原始 PNG，同时仍是
+/// 内存有界（整个 body 进 Json extractor）。挂载点见 routes()。
+const LARGE_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
 pub const API_PORT: u16 = 17890;
 /// 隧道落地监听端口（ssh -R 的本地目标，与应用层 FORWARD_SPEC 一致）
 pub const REMOTE_API_PORT: u16 = 17891;
@@ -208,11 +213,13 @@ fn routes(state: ApiState) -> Router {
         // 语义在 page_service（diff_tool / profiler）
         .route(
             "/api/v1/instances/{id}/page/diff",
-            post(crate::api::pages::diff),
+            post(crate::api::pages::diff)
+                .layer(axum::extract::DefaultBodyLimit::max(LARGE_BODY_LIMIT)),
         )
         .route(
             "/api/v1/instances/{id}/page/diff-shot",
-            post(crate::api::pages::diff_shot),
+            post(crate::api::pages::diff_shot)
+                .layer(axum::extract::DefaultBodyLimit::max(LARGE_BODY_LIMIT)),
         )
         .route(
             "/api/v1/instances/{id}/page/profiler/start",
@@ -293,7 +300,9 @@ fn routes(state: ApiState) -> Router {
         )
         .route(
             "/api/v1/environments",
-            get(crate::api::environments::list).post(crate::api::environments::create),
+            get(crate::api::environments::list)
+                .post(crate::api::environments::create)
+                .layer(axum::extract::DefaultBodyLimit::max(LARGE_BODY_LIMIT)),
         )
         .route(
             "/api/v1/environments/{id}",
@@ -524,4 +533,66 @@ pub async fn serve_remote(state: ApiState) -> bool {
     // health/状态行不再把「隧道已连但落地口已失守」误报为正常
     tunnel.set_landing_ready(false);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+    use axum::extract::DefaultBodyLimit;
+    use axum::routing::post;
+
+    /// 路由层大 body 上限：超过 axum 默认 2 MiB、低于 LARGE_BODY_LIMIT 的
+    /// 请求必须进 handler（413 回归探针；实际三条路由见下方源码守卫）。
+    #[tokio::test]
+    async fn large_body_limit_accepts_body_over_axum_default() {
+        async fn echo(body: Bytes) -> String {
+            body.len().to_string()
+        }
+        async fn probe(limit: Option<usize>) -> u16 {
+            // 路径放变量：避免被 check-api-catalog 的 .route("<path>" 正则当成真实路由
+            let probe_path = String::from("/probe");
+            let mut router = Router::new().route(&probe_path, post(echo));
+            if let Some(limit) = limit {
+                router = router.layer(DefaultBodyLimit::max(limit));
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            let body = vec![b'a'; 3 * 1024 * 1024];
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let resp = client
+                .post(format!("http://{addr}/probe"))
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            if status == 200 {
+                assert_eq!(resp.text().await.unwrap(), (3 * 1024 * 1024).to_string());
+            }
+            server.abort();
+            status
+        }
+        assert_eq!(probe(None).await, 413, "axum 默认 2 MiB 拦截");
+        assert_eq!(
+            probe(Some(LARGE_BODY_LIMIT)).await,
+            200,
+            "显式放宽后大 body 进入 handler"
+        );
+    }
+
+    /// 三条大 body 路由必须挂上 LARGE_BODY_LIMIT（防止日后误删 layer 回归）。
+    #[test]
+    fn oversized_routes_attach_large_body_limit() {
+        let src = include_str!("server.rs");
+        let mounted = concat!("DefaultBodyLimit::max(", "LARGE_BODY_LIMIT)");
+        assert_eq!(
+            src.matches(mounted).count(),
+            3,
+            "diff / diff-shot / POST environments 三条路由各自挂载"
+        );
+    }
 }

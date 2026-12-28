@@ -3,7 +3,7 @@ use crate::application::browser_kit::recording;
 use crate::application::page_service::dialogs::on_dialog_opening;
 use crate::application::page_service::downloads::{on_download_begin, on_download_progress};
 use crate::application::page_service::intercept::on_request_paused;
-use crate::application::page_service::maps::{ensure_journal_home, sync_fetch_enable};
+use crate::application::page_service::maps::{agent_rules_of, ensure_journal_home, sync_fetch_enable};
 use crate::application::page_service::snap::reset_sheet_registry;
 use crate::application::page_service::state::{ProfilerState, Watched};
 use crate::domain::page_control::{DialogBuffer, DialogInfo};
@@ -411,15 +411,16 @@ pub(crate) async fn enable_session_domains(
     if is_page && !tid.is_empty() {
         register_root_frame(watched, conn, tid, sid).await;
     }
-    // 代理套组的 Fetch 拦截随 session 建立武装（新 tab / 重连 / 按需 attach 的帧会话
-    // 同一入口）。**不变量：Fetch.enable 必须是本链的最后一条命令，不得提前到任何
-    // renderer 依赖命令（Page/DOM/CSS.enable、Page.getFrameTree）之前。** 会话正处在
-    // 导航中时（重启后恢复的标签、release 后的 popup、新 tab 的首个导航），Fetch 一武装
-    // 其 document / 子资源请求即被 pause，renderer 在文档提交前不处理 inspector 命令 →
+    // Fetch 拦截随 session 建立武装（新 tab / 重连 / 按需 attach 的帧会话同一入口）：
+    // 下发的 patterns = 归属 tab 的 agent 规则 ∪ 实例 maps（与 intercept_set /
+    // push_maps 同源并集）——新加入的 iframe 也继承该 tab 已设的拦截规则。
+    // **不变量：Fetch.enable 必须是本链的最后一条命令，不得提前到任何 renderer 依赖
+    // 命令（Page/DOM/CSS.enable、Page.getFrameTree）之前。** 会话正处在导航中时
+    // （重启后恢复的标签、release 后的 popup、新 tab 的首个导航），Fetch 一武装其
+    // document / 子资源请求即被 pause，renderer 在文档提交前不处理 inspector 命令 →
     // 这些命令逐个挂到 15s 超时，而能解开 pause 的 Fetch.requestPaused 又排在本串行
-    // 事件循环之后——自锁 15s × 标签数（真机 restart 实测：恢复标签挂起、新开 tab 13～28s
-    // 内不可寻址）。agent 规则在 establish 后恒空（连接重建即失效）、新 tab 亦无 per-tab
-    // 状态，这里只并 maps 的 patterns。失败只 warn：该会话请求不经映射，不阻塞 attach 链。
+    // 事件循环之后——自锁 15s × 标签数（真机 restart 实测：恢复标签挂起、新开 tab
+    // 13～28s 内不可寻址）。失败只 warn：该会话请求不经映射/拦截，不阻塞 attach 链。
     // 代价：武装前（毫秒级）已发出的请求逃逸——但 Target.createTarget 的首个 document
     // 本就早于 attachedToTarget，逃逸不是本顺序引入的，不构成劣化。
     // 先标记握手完成、再读状态：push_maps 反向「先写状态、再读标记」，两边任意交错下
@@ -427,12 +428,13 @@ pub(crate) async fn enable_session_domains(
     watched.handshake_done.lock().unwrap().insert(sid.to_string());
     // 锁内 clone 出 Arc 再放锁（锁内不 await 的模块纪律；if let 直接持临时 guard 会跨 await）
     let maps = watched.proxy_maps.lock().unwrap().clone();
-    if let Some(maps) = maps {
-        match sync_fetch_enable(conn, sid, &[], Some(&maps)).await {
+    let agent_rules = agent_rules_of(watched, sid);
+    if maps.is_some() || !agent_rules.is_empty() {
+        match sync_fetch_enable(conn, sid, &agent_rules, maps.as_deref()).await {
             Ok(_) if !tid.is_empty() => ensure_journal_home(watched, tid),
             Ok(_) => {}
             Err(e) => tracing::warn!(
-                "[page] session {sid} 下发代理套组 Fetch patterns 失败（该会话请求不经映射）: {e}"
+                "[page] session {sid} 下发 Fetch patterns 失败（该会话请求不经映射/拦截）: {e}"
             ),
         }
     }

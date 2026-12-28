@@ -121,10 +121,12 @@ pub(crate) async fn call_fn(
     )
     .await?;
     if let Some(d) = resp.get("exceptionDetails") {
+        // description 优先（与 eval_remote_object 同口径：Chrome 的 text 恒为
+        // "Uncaught"，异常原文在 exception.description）；text 仅兜底
         let text = d
-            .get("text")
+            .pointer("/exception/description")
             .and_then(Value::as_str)
-            .or_else(|| d.pointer("/exception/description").and_then(Value::as_str))
+            .or_else(|| d.get("text").and_then(Value::as_str))
             .unwrap_or("unknown error");
         return Err(AppError::business(
             500,

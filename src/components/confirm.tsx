@@ -54,7 +54,7 @@ export function ConfirmDialog() {
   const options = last.current;
   if (!options) return null;
   return (
-    <ModalShell open={!!st} onBackdrop={() => st?.resolve?.(false)} width="min(400px, 100%)">
+    <ModalShell open={!!st} onBackdrop={() => answer(false)} width="min(400px, 100%)">
       <svg className="m-ic" viewBox="0 0 24 24" aria-hidden>
         <path d="M12 3.5l9.5 16.5h-19z" />
         <path d="M12 10v4.5M12 17.4v.1" />

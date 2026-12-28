@@ -501,6 +501,20 @@ pub(crate) async fn press_tool(
     Ok(json!({ "result": format!("Pressed {}{where_on}", kp.display()) }))
 }
 
+/// eval 失败文案是否明确表示「执行上下文失效」（导航导致文档/上下文销毁）。
+/// 只有这种页面侧上下文异常才可等价 detached（元素所在文档已不存在）；
+/// 其余 PAGE_EVAL_FAILED 与元素是否脱离无关。
+fn eval_failure_is_context_invalid(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    [
+        "cannot find context",
+        "execution context was destroyed",
+        "inspected target navigated or closed",
+    ]
+    .iter()
+    .any(|needle| m.contains(needle))
+}
+
 pub(crate) async fn wait_tool(
     watched: &Watched,
     _tid: &str,
@@ -516,12 +530,16 @@ pub(crate) async fn wait_tool(
     let mut last;
     loop {
         polls += 1;
-        // 观测三类结果：
-        // - 脚本正常返回：error 键 = 选择器语法错误（queryingSelector 抛错，
+        // 观测结果：
+        // - 脚本正常返回：error 键 = 选择器语法错误（querySelector 抛错，
         //   wait_observe_expr 内 try/catch）→ 400，不轮询到超时；observed →
         //   四态；垃圾 → unknown（永不满足除 attached 外的任何状态）；
-        // - PAGE_EVAL_FAILED（页面侧上下文异常：导航中 Cannot find context /
-        //   CSP 拒绝）= detached 继续轮询；
+        // - PAGE_EVAL_FAILED 且文案明确是执行上下文失效（导航中
+        //   Cannot find context / Execution context was destroyed）→
+        //   detached 继续轮询；
+        // - 其它 PAGE_EVAL_FAILED（如页面篡改 getBoundingClientRect /
+        //   getComputedStyle 让它抛错）≠ 元素脱离 → unknown 继续轮询，
+        //   避免 wait --state detached 假阳性成功；
         // - 其它错误（CDP_COMMAND_FAILED：断连 / Session not found / 超时）
         //   ≠ 元素脱离——原样上抛，不冒充 detached 假成功。
         let observed = match eval_json(&conn, sid, &expr, "wait").await {
@@ -537,7 +555,13 @@ pub(crate) async fn wait_tool(
                     .map(ObservedState::parse)
                     .unwrap_or(ObservedState::Unknown),
             },
-            Err(e) if e.code() == "PAGE_EVAL_FAILED" => ObservedState::Detached,
+            Err(e) if e.code() == "PAGE_EVAL_FAILED" => {
+                if eval_failure_is_context_invalid(&e.to_string()) {
+                    ObservedState::Detached
+                } else {
+                    ObservedState::Unknown
+                }
+            }
             Err(e) => return Err(e),
         };
         last = observed;

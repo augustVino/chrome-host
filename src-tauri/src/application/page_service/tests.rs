@@ -2724,6 +2724,35 @@ async fn wait_rejects_invalid_selector_without_polling() {
     assert!(expr.contains("catch (e) { return JSON.stringify({ error: String(e) }); }"));
 }
 
+/// 非上下文失效的 PAGE_EVAL_FAILED（如页面篡改 getBoundingClientRect 抛错）
+/// 不得当作 detached：wait --state detached 必须继续轮询到超时而非假阳性成功。
+#[tokio::test]
+async fn wait_detached_does_not_treat_non_context_eval_failure_as_detached() {
+    let (svc, _w, _calls, script) = armed();
+    let boom = || {
+        Ok(json!({
+            "result": { "type": "undefined" },
+            "exceptionDetails": {
+                "text": "Uncaught",
+                "exception": { "description": "TypeError: getBoundingClientRect is not a function" }
+            }
+        }))
+    };
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![boom(), boom(), boom(), boom()],
+    );
+    let e = svc
+        .wait(INS, "T1", ".x", Some("detached"), Some("60ms"))
+        .await
+        .unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_WAIT_TIMEOUT", 409), "{e}");
+    let msg = e.to_string();
+    assert!(msg.contains("last observed: unknown"), "{msg}");
+    assert!(!msg.contains("is detached"), "{msg}");
+}
+
 // ---------------- 工具：dialogs + dialogs_seen 组装 ----------------------
 
 #[tokio::test]
@@ -3028,6 +3057,42 @@ async fn eval_exception_maps_to_page_eval_failed() {
     // text 兜底
     let e2 = svc.eval(INS, "T1", "y").await.unwrap_err();
     assert!(e2.to_string().contains("SyntaxError"), "{}", e2);
+}
+
+/// call_fn 异常消息取 description 优先：与 eval_remote_object 同口径，
+/// text="Uncaught" 不得遮蔽真实异常原文（fill 报错曾恒为 Uncaught）。
+#[tokio::test]
+async fn call_fn_prefers_exception_description_over_text() {
+    let (_svc, watched, _calls, script) = armed();
+    given(
+        &script,
+        "Runtime.callFunctionOn",
+        vec![
+            Ok(json!({
+                "result": { "type": "undefined" },
+                "exceptionDetails": {
+                    "text": "Uncaught",
+                    "exception": { "description": "TypeError: fill boom\n    at <anonymous>:1:1" }
+                }
+            })),
+            Ok(json!({
+                "result": { "type": "undefined" },
+                "exceptionDetails": { "text": "SyntaxError: fallback text" }
+            })),
+        ],
+    );
+    let conn = watched.conn.lock().unwrap().clone().expect("armed 连接就位");
+    let e = super::eval::call_fn(&conn, "S1", "obj1", "function(){}", vec![])
+        .await
+        .unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_EVAL_FAILED", 500));
+    let msg = e.to_string();
+    assert!(msg.contains("TypeError: fill boom"), "message 取 description: {msg}");
+    assert!(!msg.contains("Uncaught"), "不被 text=Uncaught 遮蔽: {msg}");
+    let e2 = super::eval::call_fn(&conn, "S1", "obj1", "function(){}", vec![])
+        .await
+        .unwrap_err();
+    assert!(e2.to_string().contains("SyntaxError: fallback text"), "text 兜底: {e2}");
 }
 
 // ---------------- 工具：raw -----------------------------------------
@@ -3554,6 +3619,32 @@ async fn loadall_rejects_bad_interval_and_empty_selector() {
     let e2 = svc.loadall(INS, "T1", "", None, None).await.unwrap_err();
     assert_eq!(e2.code(), "INVALID_REQUEST");
     assert_eq!(calls_of(&calls, "Input.dispatchMouseEvent").len(), 0);
+}
+
+/// 超长 duration 校验：wait / loadall 两条真实触发例必须 400 而非
+/// Duration 运算溢出 panic。
+#[tokio::test]
+async fn oversized_durations_are_rejected_as_400_without_panic() {
+    let (svc, _w, calls, _script) = armed();
+    // 近 u64::MAX 的纯数字秒：曾 try_from_secs_f64 产出超大 Duration，
+    // timeout + WAIT_TOOL_GRACE 溢出 panic
+    let e = svc
+        .wait(INS, "T1", ".x", None, Some("18446744073709551s"))
+        .await
+        .unwrap_err();
+    assert_eq!((e.code(), e.status()), ("INVALID_REQUEST", 400), "{e}");
+    assert!(e.to_string().contains("--timeout"), "{e}");
+    // loadall --interval 1000000s --max-clicks 4294967295：曾 Duration * u32 溢出 panic
+    let e2 = svc
+        .loadall(INS, "T1", ".more", Some("1000000s"), Some(u32::MAX))
+        .await
+        .unwrap_err();
+    assert_eq!((e2.code(), e2.status()), ("INVALID_REQUEST", 400), "{e2}");
+    assert!(e2.to_string().contains("--interval"), "{e2}");
+    assert!(
+        calls_of(&calls, "Runtime.evaluate").is_empty(),
+        "校验失败不触达浏览器"
+    );
 }
 
 // ---------------- 工具：hover / scroll / drag / select / check / tap--
@@ -7794,6 +7885,142 @@ async fn record_start_failure_discard_keeps_newer_slot_by_identity() {
     let _ = std::fs::remove_file(&second_path);
 }
 
+/// 成功回写同样按槽位身份认领：旧 start 占位期间连接重建清槽 + 第二个
+/// start 成功写入新槽 → 放行旧 start 走成功分支，不得覆盖新槽状态；
+/// 旧 start 诚实 409 并清理自己的豁免表/近空文件，新槽仍可正常 stop。
+#[tokio::test]
+async fn record_start_success_writeback_keeps_newer_slot_by_identity() {
+    if !ffmpeg_present() {
+        eprintln!("[skip] 本机无 ffmpeg，record 成功回写身份测试跳过");
+        return;
+    }
+    let (svc, watched, calls, script, gates) = armed_with_gates();
+    given(
+        &script,
+        "Target.getTargetInfo",
+        vec![
+            Ok(json!({ "targetInfo": { "targetId": "T1" } })),
+            Ok(json!({ "targetInfo": { "targetId": "T1" } })),
+        ],
+    );
+    given(
+        &script,
+        "Target.attachToTarget",
+        vec![
+            Ok(json!({ "sessionId": "CAP_NEW" })),
+            Ok(json!({ "sessionId": "CAP_OLD" })),
+        ],
+    );
+    given(
+        &script,
+        "Runtime.evaluate",
+        vec![
+            Ok(json!({ "result": { "type": "object", "value": [1280.0, 800.0, 2.0] } })),
+            Ok(json!({ "result": { "type": "object", "value": [1280.0, 800.0, 2.0] } })),
+        ],
+    );
+    given(
+        &script,
+        "Page.captureScreenshot",
+        vec![
+            Ok(json!({ "data": b64(&solid_png(8, 8, [10, 20, 30])) })),
+            Ok(json!({ "data": b64(&solid_png(8, 8, [10, 20, 30])) })),
+        ],
+    );
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    gates
+        .lock()
+        .unwrap()
+        .insert("Target.attachToTarget".into(), VecDeque::from([gate]));
+
+    let first_path = format!("/tmp/i4-f-g-08-succ-a-{}.webm", uuid::Uuid::new_v4());
+    let first = svc.record_start(INS, "T1", &first_path, None, false);
+    tokio::pin!(first);
+    let calls2 = Arc::clone(&calls);
+    let reached = tokio::spawn(async move {
+        eventually("第一次 start 的 attach 已发出（挂起）", || {
+            !calls_of(&calls2, "Target.attachToTarget").is_empty()
+        })
+        .await;
+    });
+    tokio::select! {
+        _ = &mut first => panic!("first 不应在闸门放行前完成"),
+        _ = reached => {}
+    }
+    assert!(
+        watched
+            .recording
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.starting),
+        "占位 slot 已写入且 starting=true"
+    );
+
+    // 占位期间连接重建：establish 整清录制槽
+    *watched.recording.lock().unwrap() = None;
+
+    let second_path = format!("/tmp/i4-f-g-08-succ-b-{}.webm", uuid::Uuid::new_v4());
+    let r = svc
+        .record_start(INS, "T1", &second_path, None, false)
+        .await
+        .unwrap();
+    assert!(
+        r["result"].as_str().unwrap().contains("recording started"),
+        "{r}"
+    );
+    let new_cursor = {
+        let guard = watched.recording.lock().unwrap();
+        let slot = guard.as_ref().expect("新槽在");
+        assert!(!slot.starting, "新 start 完成，占位标志已清");
+        Arc::clone(&slot.state.shared_cursor)
+    };
+    eventually("新录制任务已发 startScreencast", || {
+        !calls_of(&calls, "Page.startScreencast").is_empty()
+    })
+    .await;
+
+    // 放行旧 start 走成功分支：身份不匹配 → 不得覆盖新槽
+    let _ = release.send(());
+    let e = first.await.unwrap_err();
+    assert_eq!(
+        (e.code(), e.status()),
+        ("PAGE_RECORD_NOT_RUNNING", 409),
+        "{e}"
+    );
+    {
+        let guard = watched.recording.lock().unwrap();
+        let slot = guard
+            .as_ref()
+            .expect("旧 start 的成功回写不得清掉新槽");
+        assert!(
+            Arc::ptr_eq(&slot.state.shared_cursor, &new_cursor),
+            "槽仍是第二个 start 的"
+        );
+        assert!(!slot.starting, "新槽 starting 状态未被旧 start 覆盖");
+    }
+    assert!(
+        watched
+            .capture_sessions
+            .lock()
+            .unwrap()
+            .get("CAP_OLD")
+            .is_none(),
+        "旧 start 的 capture session 豁免条目已清理"
+    );
+    assert!(
+        !std::path::Path::new(&first_path).exists(),
+        "旧 start 的近空产物已清理"
+    );
+    let r2 = svc.record_stop(INS, false).await.unwrap();
+    assert!(
+        r2["result"].as_str().unwrap().contains("stopped"),
+        "{r2}"
+    );
+    assert_eq!(r2["path"].as_str().unwrap(), second_path);
+    let _ = std::fs::remove_file(&second_path);
+}
+
 /// attach/detach 豁免：capture session 的事件不得进 tabs 生命周期
 /// ——attachedToTarget 不得覆写锚点 tab 的 session（否则后续命令全路由到
 /// capture session）、detachedFromTarget 不得误删锚点 tab。两层判定：
@@ -8429,6 +8656,61 @@ async fn on_request_paused_options_preflight_is_204_with_cors() {
     assert!(j.iter().all(|e| e["detail"] == json!("204 preflight")));
 }
 
+/// maps 读取请求头大小写不敏感：CDP headers 键为全小写时同样回显
+/// Origin / Access-Control-Request-Headers（不退化为 `*`）。
+#[tokio::test]
+async fn on_request_paused_maps_headers_are_case_insensitive() {
+    let (_dir, dist) = local_fixture();
+    let (_svc, watched, calls, _script) = armed_with_maps(map_state(
+        vec![local_rule("/app/*", &dist)],
+        vec![json!({ "protocol": "https", "host": "api.example.com", "path": "/*", "targetHost": "staging.example.com", "targetPath": "/*" })],
+        None,
+    ));
+    let hdrs = json!({
+        "origin": "https://page.example",
+        "access-control-request-headers": "x-custom"
+    });
+    for url in ["https://example.com/app/index.html", "https://api.example.com/v1/users"] {
+        crate::application::page_service::intercept::on_request_paused(
+            &watched,
+            "S1",
+            &paused_event("S1", url, "OPTIONS", hdrs.clone())["params"],
+        )
+        .await;
+    }
+    let fulfills = calls_on(&calls, "Fetch.fulfillRequest", "S1");
+    assert_eq!(fulfills.len(), 2, "预检两条都 fulfill");
+    for f in &fulfills {
+        assert_eq!(
+            header(&f.params, "Access-Control-Allow-Origin"),
+            Some("https://page.example"),
+            "小写 origin 同样回显"
+        );
+        assert_eq!(
+            header(&f.params, "Access-Control-Allow-Headers"),
+            Some("x-custom"),
+            "小写 access-control-request-headers 同样回显"
+        );
+    }
+    // 非预检请求同样按大小写不敏感读取 origin
+    crate::application::page_service::intercept::on_request_paused(
+        &watched,
+        "S1",
+        &paused_event(
+            "S1",
+            "https://example.com/app/index.html",
+            "GET",
+            json!({ "origin": "https://page.example" }),
+        )["params"],
+    )
+    .await;
+    let get_fulfill = calls_on(&calls, "Fetch.fulfillRequest", "S1");
+    assert_eq!(
+        header(&get_fulfill[2].params, "Access-Control-Allow-Origin"),
+        Some("https://page.example")
+    );
+}
+
 /// 优先级：agent 规则与 maps 命中同一 URL → agent 赢（block），不发 fulfill / 改写
 #[tokio::test]
 async fn on_request_paused_agent_rule_wins_over_maps() {
@@ -8704,6 +8986,164 @@ async fn set_proxy_maps_requires_running_instance() {
     assert_eq!((e.code(), e.status()), ("PAGE_SERVICE_UNAVAILABLE", 409));
     assert!(calls.lock().unwrap().is_empty());
     drop(script);
+}
+
+/// intercept_set 遍历该 tab 的 page + 全部已挂接 OOPIF 帧会话：
+/// enable 与 clear 都必须逐 session 下发（不能只发 page session）。
+#[tokio::test]
+async fn intercept_set_fans_out_to_page_and_frame_sessions() {
+    let (svc, calls, _script, tap) = fake_service();
+    let (watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("T1", "S1", "page")).unwrap();
+    eventually("T1 enable 链走完", || calls_of(&calls, "Page.getFrameTree").len() == 1).await;
+
+    tx.send(json!({
+        "method": "Page.frameAttached", "sessionId": "S1",
+        "params": { "frameId": "F1", "parentFrameId": "ROOT" }
+    }))
+    .unwrap();
+    eventually("F1 帧登记", || {
+        watched
+            .frames
+            .lock()
+            .unwrap()
+            .get("T1")
+            .is_some_and(|t| t.frames.contains_key("F1"))
+    })
+    .await;
+    tx.send(attach_event("F1", "SF1", "iframe")).unwrap();
+    eventually("SF1 握手完成", || {
+        watched.handshake_done.lock().unwrap().contains("SF1")
+    })
+    .await;
+
+    let r = svc
+        .intercept_set(
+            INS,
+            "T1",
+            &json!({ "rules": [
+                { "id": "r1", "match": { "urlPattern": "https://example.com/api/*" }, "action": { "type": "block" } }
+            ] }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["result"], json!("intercept active"));
+    for sid in ["S1", "SF1"] {
+        let enables = calls_on(&calls, "Fetch.enable", sid);
+        assert_eq!(enables.len(), 1, "{sid} 收到 Fetch.enable");
+        assert!(
+            enables[0].params["patterns"]
+                .to_string()
+                .contains("https://example.com/api/*"),
+            "{sid} patterns 含 agent 规则: {:?}",
+            enables[0].params["patterns"]
+        );
+    }
+
+    let r = svc
+        .intercept_set(INS, "T1", &json!({ "rules": [] }))
+        .await
+        .unwrap();
+    assert_eq!(r["result"], json!("intercept cleared"));
+    for sid in ["S1", "SF1"] {
+        assert_eq!(
+            calls_on(&calls, "Fetch.disable", sid).len(),
+            1,
+            "{sid} 收到 Fetch.disable（清空分支）"
+        );
+    }
+}
+
+/// attach 钩子：intercept_set 之后新挂接的 iframe 会话继承该 tab 的
+/// agent 规则 ∪ maps 并集（不能只带 maps 丢掉 agent 规则）。
+#[tokio::test]
+async fn attach_hook_unions_agent_rules_and_maps_for_new_frame() {
+    let (svc, calls, _script, tap) = fake_service();
+    let (watched, g) = svc.ensure(INS).await.unwrap();
+    drop(g);
+    let tx = tap.lock().unwrap().clone().unwrap();
+    tx.send(attach_event("T1", "S1", "page")).unwrap();
+    eventually("T1 enable 链走完", || calls_of(&calls, "Page.getFrameTree").len() == 1).await;
+    let (_dir, dist) = local_fixture();
+    svc.set_proxy_maps(
+        INS,
+        map_state(vec![local_rule("/app/*", &dist)], vec![], None),
+    )
+    .await
+    .unwrap();
+    svc.intercept_set(
+        INS,
+        "T1",
+        &json!({ "rules": [
+            { "id": "r1", "match": { "urlPattern": "https://example.com/api/*" }, "action": { "type": "block" } }
+        ] }),
+    )
+    .await
+    .unwrap();
+
+    tx.send(json!({
+        "method": "Page.frameAttached", "sessionId": "S1",
+        "params": { "frameId": "F2", "parentFrameId": "ROOT" }
+    }))
+    .unwrap();
+    eventually("F2 帧登记", || {
+        watched
+            .frames
+            .lock()
+            .unwrap()
+            .get("T1")
+            .is_some_and(|t| t.frames.contains_key("F2"))
+    })
+    .await;
+    tx.send(attach_event("F2", "SF2", "iframe")).unwrap();
+    eventually("SF2 收到 Fetch.enable", || {
+        !calls_on(&calls, "Fetch.enable", "SF2").is_empty()
+    })
+    .await;
+    let enables = calls_on(&calls, "Fetch.enable", "SF2");
+    assert_eq!(enables.len(), 1, "新帧会话只武装一次");
+    let patterns = enables[0].params["patterns"].to_string();
+    assert!(patterns.contains("https://example.com/api/*"), "继承 agent 规则: {patterns}");
+    assert!(patterns.contains("https://example.com/app/*"), "同时保留 maps patterns: {patterns}");
+    assert!(
+        calls.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.session.as_deref() == Some("SF2"))
+            .last()
+            .map(|r| r.method.as_str())
+            == Some("Fetch.enable"),
+        "Fetch.enable 仍是新帧会话握手链最后一条命令"
+    );
+
+    // 清空分支也遍历 page + frame：maps 仍在 → 两个 session 都重下发
+    // map-only patterns（不 disable），帧会话不再残留 agent 规则
+    let r = svc
+        .intercept_set(INS, "T1", &json!({ "rules": [] }))
+        .await
+        .unwrap();
+    assert_eq!(r["result"], json!("intercept cleared"));
+    for sid in ["S1", "SF2"] {
+        let enables = calls_on(&calls, "Fetch.enable", sid);
+        let last = enables.last().expect("maps-only 仍走 Fetch.enable");
+        assert_eq!(
+            last.params["patterns"],
+            json!([{ "urlPattern": "https://example.com/app/*", "requestStage": "Request" }]),
+            "{sid} 清空分支只剩 maps patterns"
+        );
+        assert!(
+            !last.params["patterns"]
+                .to_string()
+                .contains("https://example.com/api/*"),
+            "{sid} agent 规则已清"
+        );
+    }
+    assert!(
+        calls_of(&calls, "Fetch.disable").is_empty(),
+        "maps 仍在时清空 agent 规则不 disable"
+    );
 }
 
 /// intercept_set 与 maps 并集：下发给 T1 的 patterns = agent ∪ maps；空 rules 时套组仍在
