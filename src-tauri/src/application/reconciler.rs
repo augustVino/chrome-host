@@ -42,6 +42,42 @@ static EMPTY_TAB_SINCE: once_cell::sync::Lazy<
     std::sync::Mutex<std::collections::HashMap<String, i64>>,
 > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// starting 超时兜底的纯判定（便于单测覆盖各分支）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartingTimeoutAction {
+    /// 仍在宽限期或无需动作
+    Keep,
+    /// 进程活着且 CDP 可达：补置 running
+    MarkRunning,
+    /// 启动已失联：置 error（活进程需回收）
+    MarkError,
+}
+
+fn starting_timeout_action(
+    alive: bool,
+    pid_present: bool,
+    elapsed_ms: i64,
+    cdp_alive: bool,
+) -> StartingTimeoutAction {
+    if alive {
+        if elapsed_ms < STARTING_PID_IN_FLIGHT_MS {
+            return StartingTimeoutAction::Keep;
+        }
+        return if cdp_alive {
+            StartingTimeoutAction::MarkRunning
+        } else {
+            StartingTimeoutAction::MarkError
+        };
+    }
+    if !pid_present && elapsed_ms < STARTING_NO_PID_TIMEOUT_MS {
+        return StartingTimeoutAction::Keep;
+    }
+    if pid_present && elapsed_ms < STARTING_PID_IN_FLIGHT_MS {
+        return StartingTimeoutAction::Keep;
+    }
+    StartingTimeoutAction::MarkError
+}
+
 pub struct Reconciler {
     instances: Arc<InstanceRepository>,
     process: Arc<dyn ProcessManager>,
@@ -113,37 +149,80 @@ impl Reconciler {
         self.mark_dead(ins)
     }
 
-    /// starting 状态的对账：pid 死 = 启动失败；无 pid 在宽限期内不动（内核下载中）
+    /// starting 状态的对账：pid 死 = 启动失败；无 pid 在宽限期内不动（内核下载中）；
+    /// pid 活着但超过在途宽限（启动流程 future 被 drop / 应用重启遗留）同样兜底：
+    /// CDP 探活成功补置 running，否则终止进程并置 error。
     async fn reconcile_starting(&self, ins: &Instance, alive: bool) -> Instance {
-        if alive {
-            return ins.clone();
-        }
         let now = chrono::Utc::now().timestamp_millis();
-        if ins.pid.is_none() && now - ins.updated_at < STARTING_NO_PID_TIMEOUT_MS {
-            return ins.clone(); // create/start 流程仍在推进（如内核下载）。
-            // 注意用 updated_at（每次 start 都刷新）而非 created_at，
-            // 否则老实例重新 start 会被误判为启动失败（状态闪“异常”）
+        let elapsed = now - ins.updated_at;
+        if !alive {
+            if ins.pid.is_none() && elapsed < STARTING_NO_PID_TIMEOUT_MS {
+                return ins.clone(); // create/start 流程仍在推进（如内核下载）。
+                // 注意用 updated_at（每次 start 都刷新）而非 created_at，
+                // 否则老实例重新 start 会被误判为启动失败（状态闪“异常”）
+            }
+            // 补充防线：pid 已写入（spawn 完成）但 CDP 未就绪的在途窗口，
+            // 一次探活毛刺（ps 竞态 / ps spawn 失败 Err→false）不可判死——start() 在途
+            // 会持续推进（mark_starting/pid 写入都刷 updated_at），宽限覆盖 CDP 超时(10s)
+            // + 注入 + 扩展加载 + 启动页。否则快速 stop→start 衔接时会闪“异常”再变
+            // “运行中”（用户实证，日志见 [reconcile] starting 兕底判失败）
+            if ins.pid.is_some() && elapsed < STARTING_PID_IN_FLIGHT_MS {
+                return ins.clone();
+            }
         }
-        // 补充防线：pid 已写入（spawn 完成）但 CDP 未就绪的在途窗口，
-        // 一次探活毛刺（ps 竞态 / ps spawn 失败 Err→false）不可判死——start() 在途
-        // 会持续推进（mark_starting/pid 写入都刷 updated_at），宽限覆盖 CDP 超时(10s)
-        // + 注入 + 扩展加载 + 启动页。否则快速 stop→start 衔接时会闪“异常”再变
-        // “运行中”（用户实证，日志见 [reconcile] starting 兕底判失败）
-        if ins.pid.is_some() && now - ins.updated_at < STARTING_PID_IN_FLIGHT_MS {
-            return ins.clone();
+        // 进程活着且超过在途宽限：启动流程可能已丢失（应用被杀 / HTTP 客户端断开
+        // future 被 drop），此时用 CDP 探活确认浏览器仍在工作，否则永不推进。
+        let cdp_alive = if alive && elapsed >= STARTING_PID_IN_FLIGHT_MS {
+            match ins.cdp_port {
+                Some(port) => cdp::client::version(port).await.is_ok(),
+                None => false,
+            }
+        } else {
+            false
+        };
+        match starting_timeout_action(alive, ins.pid.is_some(), elapsed, cdp_alive) {
+            StartingTimeoutAction::Keep => ins.clone(),
+            StartingTimeoutAction::MarkRunning => {
+                let _ = self.instances.update_runtime(
+                    &ins.id,
+                    RuntimeUpdate {
+                        status: Some(InstanceStatus::Running),
+                        started_at: Some(ins.started_at.unwrap_or(now)),
+                        ..Default::default()
+                    },
+                );
+                tracing::info!(
+                    "[reconcile] starting 超时但进程存活且 CDP 可达，补置 running: ins={} pid={:?} updated_at 距今 {}ms",
+                    ins.id,
+                    ins.pid,
+                    elapsed
+                );
+                self.emit("instance-started", &ins.id);
+                self.fresh(ins)
+            }
+            StartingTimeoutAction::MarkError => {
+                // 先落 error 再 terminate：退出 watcher 的 is_alive_status 门卫看到 error
+                // 后自然跳过，避免 stopped 抢先覆盖 error 并丢掉 instance-error 事件
+                let _ = self.instances.update_runtime(
+                    &ins.id,
+                    RuntimeUpdate { status: Some(InstanceStatus::Error), ..Default::default() },
+                );
+                tracing::warn!(
+                    "[reconcile] starting 兕底判失败: ins={} pid={:?} alive={} updated_at 距今 {}ms（宽限期外）",
+                    ins.id,
+                    ins.pid,
+                    alive,
+                    elapsed
+                );
+                self.emit("instance-error", &ins.id);
+                if alive {
+                    if let Some(pid) = ins.pid {
+                        let _ = self.process.terminate(pid);
+                    }
+                }
+                self.fresh(ins)
+            }
         }
-        let _ = self.instances.update_runtime(
-            &ins.id,
-            RuntimeUpdate { status: Some(InstanceStatus::Error), ..Default::default() },
-        );
-        tracing::warn!(
-            "[reconcile] starting 兕底判失败: ins={} pid={:?} updated_at 距今 {}ms（宽限期外）",
-            ins.id,
-            ins.pid,
-            now - ins.updated_at
-        );
-        self.emit("instance-error", &ins.id);
-        self.fresh(ins)
     }
 
     /// 关窗检测（macOS）：全部窗口关闭后进程仍在，视为用户主动关闭 → 优雅终止。
@@ -265,5 +344,69 @@ impl Reconciler {
 
     fn emit(&self, event: &str, id: &str) {
         self.activity.record("warn", event, None, Some(id), "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// starting 兜底判定：进程活着 + 超宽限 + CDP 可达 → 补置 running；
+    /// CDP 不可达 → 置 error（并回收进程）；宽限期内保持 starting。
+    #[test]
+    fn starting_timeout_action_covers_alive_probe_and_grace() {
+        assert_eq!(
+            starting_timeout_action(true, true, STARTING_PID_IN_FLIGHT_MS - 1, true),
+            StartingTimeoutAction::Keep,
+            "在途宽限内（即使 CDP 当前探活成功）保持 starting"
+        );
+        assert_eq!(
+            starting_timeout_action(true, true, STARTING_PID_IN_FLIGHT_MS, true),
+            StartingTimeoutAction::MarkRunning,
+            "超过宽限且 CDP 可达 → 补置 running"
+        );
+        assert_eq!(
+            starting_timeout_action(true, true, STARTING_PID_IN_FLIGHT_MS, false),
+            StartingTimeoutAction::MarkError,
+            "超过宽限且 CDP 探活失败 → 置 error/terminate"
+        );
+        assert_eq!(
+            starting_timeout_action(true, false, STARTING_PID_IN_FLIGHT_MS, false),
+            StartingTimeoutAction::MarkError,
+            "alive 但 pid 缺失也按超时判定"
+        );
+        assert_eq!(
+            starting_timeout_action(false, false, STARTING_NO_PID_TIMEOUT_MS - 1, false),
+            StartingTimeoutAction::Keep,
+            "无 pid 且内核下载宽限内保持 starting"
+        );
+        assert_eq!(
+            starting_timeout_action(false, false, STARTING_NO_PID_TIMEOUT_MS, false),
+            StartingTimeoutAction::MarkError,
+            "无 pid 超宽限 → error"
+        );
+        assert_eq!(
+            starting_timeout_action(false, true, STARTING_PID_IN_FLIGHT_MS, false),
+            StartingTimeoutAction::MarkError,
+            "pid 已死且超宽限 → error"
+        );
+    }
+
+    /// 源码守卫：alive 分支超时后必须做 CDP 探活，且 MarkError 分支先落 error 再 terminate
+    #[test]
+    fn reconcile_starting_alive_timeout_probes_cdp_and_marks_error_first() {
+        let src = include_str!("reconciler.rs");
+        let start = src.find("async fn reconcile_starting(").unwrap();
+        let body = &src[start..];
+        let probe = body.find("cdp::client::version(port)").expect("alive 超时需 CDP 探活");
+        let mark_error = body.find("StartingTimeoutAction::MarkError").expect("MarkError 分支");
+        let update_error = body[mark_error..].find("InstanceStatus::Error").unwrap() + mark_error;
+        let emit = body[mark_error..].find("instance-error").unwrap() + mark_error;
+        let terminate = body[mark_error..].find("terminate(pid)").unwrap() + mark_error;
+        let action_call = body.find("starting_timeout_action(").unwrap();
+        assert!(probe < action_call, "CDP 探活发生在超时判定之前");
+        assert!(update_error < terminate, "先置 error 再 terminate，防 watcher 抢先置 stopped");
+        assert!(emit < terminate, "instance-error 事件在 terminate 之前");
+        assert!(body.contains("instance-started"), "CDP 探活成功时补置 running 并记录事件");
     }
 }

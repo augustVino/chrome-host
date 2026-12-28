@@ -656,6 +656,20 @@ pub async fn select_option(
     Ok(())
 }
 
+/// check/uncheck 复用 click_element 的结果收尾：若对话框在 mousePressed 之后
+/// 弹出，click 会返回 pending_release（按钮滞留按下态）——此前 check/uncheck
+/// 丢弃整个 ClickResult，导致后续点击被识别为拖拽/双击；这里补发 release。
+/// dialog_opened 本身由事件流侧记录（dialogs_seen），不随返回值丢失。
+async fn settle_check_click(
+    client: &CdpClient,
+    result: ClickResult,
+) -> Result<(f64, f64), String> {
+    if let Some(release) = &result.pending_release {
+        dispatch_pending_release(client, release).await?;
+    }
+    Ok(result.position)
+}
+
 pub async fn check(
     client: &CdpClient,
     session_id: &str,
@@ -685,7 +699,9 @@ pub async fn check(
         )
         .await
         {
-            Ok(result) => position = Some(result.position),
+            Ok(result) => {
+                position = Some(settle_check_click(client, result).await?)
+            }
             // chrome-host: 目标不可指针点击（自定义复选框常把原生 input
             // display:none，坐标点击会落到 (0,0)）→ 走 DOM click 回退；视口外
             // （滚不进视口）同理——DOM click 对视口外元素有效。其它错误（遮挡/
@@ -751,7 +767,9 @@ pub async fn uncheck(
         )
         .await
         {
-            Ok(result) => position = Some(result.position),
+            Ok(result) => {
+                position = Some(settle_check_click(client, result).await?)
+            }
             Err(e) if checkbox_click_falls_back_to_dom(&e) => {
                 js_fallback = true;
             }
@@ -1655,5 +1673,84 @@ mod tests {
             !checkbox_click_falls_back_to_dom("Element not found: #cb"),
             "not found 文案不回退"
         );
+    }
+
+    struct RecordingConn {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<(String, Value, Option<String>)>>>,
+    }
+
+    impl crate::infrastructure::cdp::page_cdp::PageCdp for RecordingConn {
+        fn send_value<'a>(
+            &'a self,
+            method: &'a str,
+            params: Value,
+            session_id: Option<&'a str>,
+        ) -> crate::infrastructure::cdp::page_cdp::PageCdpFuture<'a> {
+            let calls = std::sync::Arc::clone(&self.calls);
+            let method = method.to_string();
+            let sid = session_id.map(str::to_string);
+            Box::pin(async move {
+                calls.lock().unwrap().push((method, params, sid));
+                Ok(Value::Null)
+            })
+        }
+    }
+
+    /// check 路径收尾：click 返回 pending_release 时必须补发 mouseReleased，
+    /// 且保留坐标返回值；无 pending_release 时不发多余命令。
+    #[tokio::test]
+    async fn check_settles_pending_release_after_dialog_interrupted_click() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (bus, _) = tokio::sync::broadcast::channel(8);
+        let client = CdpClient::new(
+            std::sync::Arc::new(RecordingConn { calls: std::sync::Arc::clone(&calls) }),
+            bus,
+        );
+        let result = ClickResult {
+            position: (12.5, 34.5),
+            dialog_opened: true,
+            pending_release: Some(PendingRelease {
+                session_id: "S1".into(),
+                x: 12.5,
+                y: 34.5,
+                button: MouseButton::Left,
+                click_count: 1,
+                modifiers: Modifiers::default(),
+            }),
+            x: 12.5,
+            y: 34.5,
+            button_pressed: true,
+        };
+        let pos = settle_check_click(&client, result).await.unwrap();
+        assert_eq!(pos, (12.5, 34.5));
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "应补发一条 mouseReleased: {recorded:?}");
+        assert_eq!(recorded[0].0, "Input.dispatchMouseEvent");
+        assert_eq!(recorded[0].1["type"], "mouseReleased");
+        assert_eq!(recorded[0].1["buttons"], 0);
+        assert_eq!(recorded[0].2.as_deref(), Some("S1"));
+
+        // 无 pending_release：不发任何命令
+        let clean = ClickResult { position: (1.0, 2.0), ..Default::default() };
+        assert_eq!(settle_check_click(&client, clean).await.unwrap(), (1.0, 2.0));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    /// 源码守卫：check / uncheck 的 click 结果必须走 settle_check_click（不回退为
+    /// 只取 result.position 丢弃 pending_release）。
+    #[test]
+    fn check_and_uncheck_route_click_result_through_settle() {
+        let src = include_str!("interaction.rs");
+        let check_start = src.find("pub async fn check(").unwrap();
+        let uncheck_start = src.find("pub async fn uncheck(").unwrap();
+        let helper_start = src.find("async fn settle_check_click(").unwrap();
+        let check_body = &src[check_start..uncheck_start];
+        let uncheck_end = src[uncheck_start..].find("fn checkbox_click_falls_back_to_dom").unwrap() + uncheck_start;
+        let uncheck_body = &src[uncheck_start..uncheck_end];
+        assert!(helper_start < check_start);
+        assert!(check_body.contains("settle_check_click(client, result)"), "check 必须处理 pending_release");
+        assert!(uncheck_body.contains("settle_check_click(client, result)"), "uncheck 必须处理 pending_release");
+        assert!(!check_body.contains("position = Some(result.position)"), "不得丢弃 ClickResult 收尾");
+        assert!(!uncheck_body.contains("position = Some(result.position)"), "不得丢弃 ClickResult 收尾");
     }
 }
