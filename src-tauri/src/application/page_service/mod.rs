@@ -109,6 +109,7 @@ use self::downloads::*;
 use self::eval::*;
 use self::events::*;
 use self::extract::*;
+use self::frames::iframe_sessions_view;
 use self::input::*;
 use self::intercept::*;
 use self::maps::*;
@@ -683,7 +684,9 @@ impl PageService {
             Some(t) => parse_duration(t, "--timeout")?,
             None => DEFAULT_WAIT_TIMEOUT,
         };
-        let budget = timeout + WAIT_TOOL_GRACE;
+        let budget = timeout.checked_add(WAIT_TOOL_GRACE).ok_or_else(|| {
+            AppError::invalid_request("--timeout: duration too large (tool budget overflow)")
+        })?;
         self.command(budget, "wait", ins_id, tab, move |w, tid, sid| async move {
             wait_tool(&w, &tid, &sid, selector, state, timeout).await
         })
@@ -955,7 +958,14 @@ impl PageService {
             None => DEFAULT_LOADALL_INTERVAL,
         };
         let max_clicks = max_clicks.unwrap_or(DEFAULT_LOADALL_MAX_CLICKS);
-        let budget = TOOL_TIMEOUT + interval * max_clicks;
+        let budget = interval
+            .checked_mul(max_clicks)
+            .and_then(|total| TOOL_TIMEOUT.checked_add(total))
+            .ok_or_else(|| {
+                AppError::invalid_request(
+                    "--interval / --max-clicks: duration too large (tool budget overflow)",
+                )
+            })?;
         self.command(
             budget,
             "loadall",
@@ -1156,11 +1166,45 @@ impl PageService {
             move |w, tid, sid| async move {
                 let conn = require_conn(&w)?;
                 let maps = w.proxy_maps.lock().unwrap().clone();
+                // 该 tab 的 page session + 全部已挂接 OOPIF 帧会话：Fetch 的
+                // patterns 是 session 级整表状态，只发 page session 会让帧内
+                // 请求绕过 agent 规则/maps。
+                let mut sessions: Vec<String> = vec![sid];
+                sessions.extend(iframe_sessions_view(&w, &tid).into_values());
+                sessions.sort();
+                sessions.dedup();
+                let resync = |rules: &Vec<crate::domain::fetch_rules::InterceptRule>| {
+                    let sessions = sessions.clone();
+                    let conn = conn.clone();
+                    let maps = maps.clone();
+                    let rules = rules.clone();
+                    async move {
+                        let mut first_err: Option<AppError> = None;
+                        let mut armed: Vec<Value> = Vec::new();
+                        for session in &sessions {
+                            match sync_fetch_enable(&conn, session, &rules, maps.as_deref()).await
+                            {
+                                Ok(a) => {
+                                    if armed.is_empty() {
+                                        armed = a;
+                                    }
+                                }
+                                Err(e) => {
+                                    first_err.get_or_insert(e);
+                                }
+                            }
+                        }
+                        match first_err {
+                            Some(e) => Err(e),
+                            None => Ok(armed),
+                        }
+                    }
+                };
                 if rules.is_empty() {
                     // 清空 agent 规则：套组仍在则 Fetch 保持武装（journal 归宿换成
                     // 空规则状态），否则 Fetch.disable（失败也继续清状态——残留的
                     // enable 随连接重建自然失效，状态与查询面必须一致）
-                    let armed = sync_fetch_enable(&conn, &sid, &[], maps.as_deref()).await?;
+                    let armed = resync(&Vec::new()).await?;
                     let mut guard = w.intercept.lock().unwrap();
                     if armed.is_empty() {
                         guard.remove(&tid);
@@ -1173,7 +1217,7 @@ impl PageService {
                         "instanceId": "", "targetId": "",
                     }));
                 }
-                let armed = sync_fetch_enable(&conn, &sid, &rules, maps.as_deref()).await?;
+                let armed = resync(&rules).await?;
                 let n = rules.len();
                 w.intercept
                     .lock()

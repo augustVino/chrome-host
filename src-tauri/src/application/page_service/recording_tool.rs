@@ -211,7 +211,7 @@ pub(crate) async fn record_start_tool(
                 Arc::clone(&shared_count),
                 Arc::clone(&shared_captured),
                 cursor,
-                shared_cursor,
+                Arc::clone(&shared_cursor),
                 cursor_overlays,
                 iframe_sessions,
                 None,
@@ -220,28 +220,45 @@ pub(crate) async fn record_start_tool(
                 Arc::clone(&shared_screenshot),
                 cancel_rx,
             );
-            if let Some(slot) = watched.recording.lock().unwrap().as_mut() {
-                slot.state.capture_task = Some(task);
-                slot.state.cancel_tx = Some(cancel_tx);
-                slot.state.shared_frame_count = Some(shared_count);
-                slot.state.shared_captured_count = Some(shared_captured);
-                slot.state.shared_contact_sheet_count = Some(shared_contact);
-                slot.state.shared_screenshot_capture = Some(shared_screenshot);
-                slot.starting = false;
-            } else {
-                // 槽位已被连接重建整清：cancel_tx 随 drop 关闭，采集任务
-                // select 对 rx 关闭即自撤——但响应不能谎报成功（此前返回 "recording
-                // started"，随后 stop 报 NOT_RUNNING）。诚实 409 + 清理豁免表条目。
-                // capture session 随旧连接死亡无需 detach（槽位整清只发生在 establish
-                // 连接重建路径，旧连接已不存在）
+            // 成功回写也按槽位身份认领（与失败路径 discard 的 ptr_eq 对称）：
+            // 占位期间若连接重建清槽 + 用户重新 start 写入新槽，旧 start
+            // 不得把旧 task/cancel_tx/计数覆盖进新槽。
+            let mut task = Some(task);
+            let mut cancel_tx = Some(cancel_tx);
+            let wrote = {
+                let mut guard = watched.recording.lock().unwrap();
+                match guard
+                    .as_mut()
+                    .filter(|s| Arc::ptr_eq(&s.state.shared_cursor, &shared_cursor))
+                {
+                    Some(slot) => {
+                        slot.state.capture_task = task.take();
+                        slot.state.cancel_tx = cancel_tx.take();
+                        slot.state.shared_frame_count = Some(shared_count);
+                        slot.state.shared_captured_count = Some(shared_captured);
+                        slot.state.shared_contact_sheet_count = Some(shared_contact);
+                        slot.state.shared_screenshot_capture = Some(shared_screenshot);
+                        slot.starting = false;
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if !wrote {
+                // 槽位已被连接重建整清或替换：停掉自己的采集任务（cancel_tx
+                // drop 关闭 cancel_rx，任务 select 自撤）并清理本次登记的豁免
+                // 表条目与近空文件；响应诚实 409，不能谎报 started。
+                // capture session 随旧连接死亡无需 detach（槽位整清只发生在
+                // establish 连接重建路径，旧连接已不存在）
+                drop(task.take());
+                drop(cancel_tx.take());
                 watched
                     .capture_sessions
                     .lock()
                     .unwrap()
                     .remove(&capture_sid_for_cleanup);
-                // 残留清理（R3 诚实性）：task 已 spawn、ffmpeg 已写容器头/首帧——
-                // kit 校验链确保该 path 专用于本次录制，best-effort 删除近空文件，
-                // 避免「响应称未启动但磁盘多出文件」的矛盾
+                // 残留清理：task 已 spawn、ffmpeg 已写容器头/首帧——kit 校验链
+                // 确保该 path 专用于本次录制，best-effort 删除近空文件
                 let _ = std::fs::remove_file(path);
                 return Err(PageControlError::record_not_running(
                     "连接已重建，录制未启动（capture 槽位已废弃），请重试 record start",

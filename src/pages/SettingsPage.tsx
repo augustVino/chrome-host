@@ -192,14 +192,11 @@ export default function SettingsPage() {
   const saveStartUrl = useCallback(async () => {
     if (startUrl === null) return;
     setSavingStartUrl(true);
-    try {
-      await updateSettings({ defaultStartUrl: startUrl.trim() });
+    // 错误由 store.updateSettings 统一 Toast；成功才正向反馈
+    if (await updateSettings({ defaultStartUrl: startUrl.trim() })) {
       showToast('ok', '默认起始页已保存');
-    } catch (e) {
-      showToast('err', errorText(e));
-    } finally {
-      setSavingStartUrl(false);
     }
+    setSavingStartUrl(false);
   }, [startUrl, updateSettings, showToast]);
 
   const saveChromePath = useCallback(async () => {

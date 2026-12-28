@@ -19,7 +19,16 @@ use super::server::ApiState;
 use crate::error::AppError;
 
 /// autoStart 诊断路由等待常驻诊断连接就绪的上限（见模块注释）
-const DIAGNOSTICS_LIVE_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const DIAGNOSTICS_LIVE_WAIT: Duration = Duration::from_secs(2);
+
+/// autoStart 拉起后等待常驻诊断连接就绪（REST 中间件与 MCP 诊断工具共用
+/// 同一实现/上限，避免两处参数漂移）。
+pub(crate) async fn await_diagnostics_live(state: &ApiState, instance_id: &str) {
+    state
+        .diagnostics
+        .await_live(instance_id, DIAGNOSTICS_LIVE_WAIT)
+        .await;
+}
 
 /// 解析 `autoStart` / `auto_start` query 布尔值。
 /// 支持 true/1/yes 与 false/0/no（大小写不敏感），缺省为 false；非法值显式 400。
@@ -97,7 +106,7 @@ pub async fn auto_start_middleware(
         return e.into_response();
     }
     if is_diagnostics_route(req.uri().path()) {
-        state.diagnostics.await_live(&id, DIAGNOSTICS_LIVE_WAIT).await;
+        await_diagnostics_live(&state, &id).await;
     }
     next.run(req).await
 }

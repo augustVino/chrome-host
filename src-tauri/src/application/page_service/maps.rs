@@ -248,10 +248,8 @@ pub(crate) async fn apply_map_decision(
         .and_then(Value::as_str)
         .unwrap_or("GET")
         .to_ascii_uppercase();
-    let origin = params.pointer("/request/headers/Origin").and_then(Value::as_str);
-    let acah = params
-        .pointer("/request/headers/Access-Control-Request-Headers")
-        .and_then(Value::as_str);
+    let origin = header_ci(params, "Origin");
+    let acah = header_ci(params, "Access-Control-Request-Headers");
     let rule_id = |id: &str| Some(id.to_string()).filter(|s| !s.is_empty());
 
     if let Some((rule, rest)) = first_local_map(&maps.local, &parsed) {
@@ -295,6 +293,17 @@ pub(crate) async fn apply_map_decision(
         }));
     }
     Ok(MapDecision::Pass("no map matched".into()))
+}
+
+/// 读取 requestPaused 请求头（大小写不敏感）：CDP headers 键的大小写不作
+/// 保证，不能依赖 JSON pointer 精确键名（否则小写 origin 退化成 `*`）。
+fn header_ci<'a>(params: &'a Value, name: &str) -> Option<&'a str> {
+    params
+        .pointer("/request/headers")?
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .and_then(|(_, v)| v.as_str())
 }
 
 /// 预检放行头（对齐 mock 上游）：回显 Origin、放行常用方法、回显请求头清单

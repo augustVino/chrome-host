@@ -663,10 +663,14 @@ pub fn observed_matches_state(observed: ObservedState, wanted: WaitState) -> boo
     }
 }
 
+/// 可接受时长上限（24h）。wait 轮询与 loadall 间隔都接收用户输入；超过一天
+/// 既无业务意义，又会让下游 `timeout + grace` / `interval * max_clicks` 的
+/// Duration 运算逼近溢出边界——统一收口为 400。
+const MAX_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// '10s' | '250ms' | '500' → Duration（裸数字 = 毫秒；小数允许）。
 /// 非法输入报 400，文案带 flag 名（`--timeout: invalid duration "abc" — …`）。
-/// 荒谬量级（>Duration 上限，try_from_secs_f64 Err）按非法处理——只影响
-/// 天文数字输入，换来不 panic。
+/// 超过 [`MAX_DURATION`] 或 Duration 无法表示的量级一律按非法处理（不 panic）。
 pub fn parse_duration(input: &str, what: &str) -> Result<Duration, AppError> {
     let invalid = || {
         AppError::invalid_request(format!(
@@ -692,7 +696,11 @@ pub fn parse_duration(input: &str, what: &str) -> Result<Duration, AppError> {
     if !ms.is_finite() || ms < 0.0 {
         return Err(invalid());
     }
-    Duration::try_from_secs_f64(ms / 1000.0).map_err(|_| invalid())
+    let duration = Duration::try_from_secs_f64(ms / 1000.0).map_err(|_| invalid())?;
+    if duration > MAX_DURATION {
+        return Err(invalid());
+    }
+    Ok(duration)
 }
 
 /// ^\d+(\.\d+)?$（f64 会接受 "1."/"1e5" 等形态，须先做结构校验）
@@ -2098,6 +2106,20 @@ mod tests {
             assert!(msg.contains("--timeout"), "报错带 flag 名: {msg}");
             assert!(msg.contains("invalid duration"));
         }
+    }
+
+    #[test]
+    fn parse_duration_rejects_values_over_24h_upper_bound() {
+        for bad in ["86401s", "1000000s", "18446744073709551s"] {
+            let err = parse_duration(bad, "--timeout").unwrap_err();
+            assert_eq!((err.code(), err.status()), ("INVALID_REQUEST", 400), "bad={bad}");
+            assert!(err.to_string().contains("--timeout"), "{}", err);
+        }
+        assert_eq!(
+            parse_duration("86400s", "--timeout").unwrap(),
+            Duration::from_secs(24 * 60 * 60),
+            "恰好 24h 允许"
+        );
     }
 
     #[test]

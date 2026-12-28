@@ -42,13 +42,19 @@ fn tool_error(e: AppError) -> CallToolResult {
 }
 
 /// MCP 工具的统一 auto_start 接线：false 时零开销直接通过；true 时自动拉起并等 CDP 就绪。
+/// `await_diagnostics=true`（诊断类工具）再等常驻诊断 watcher 就绪——与 REST
+/// autoStart 中间件走同一 helper/上限，否则拉起后首个诊断调用落在刚启动窗口。
 async fn ensure_running_if(
     state: &ApiState,
     instance_id: &str,
     auto_start: bool,
+    await_diagnostics: bool,
 ) -> Result<(), AppError> {
     if auto_start {
         state.instance_service.ensure_running(instance_id).await?;
+        if await_diagnostics {
+            crate::api::auto_start::await_diagnostics_live(state, instance_id).await;
+        }
     }
     Ok(())
 }
@@ -1390,7 +1396,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<ListTabsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.instance_service.list_tabs(&a.instance_id).await
         })
         .await
@@ -1402,7 +1408,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<OpenTabArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.instance_service.open_tab(&a.instance_id, &a.url).await
         })
         .await
@@ -1414,7 +1420,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<NavigateArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .instance_service
                 .navigate(&a.instance_id, &a.tab_id, &a.url)
@@ -1433,7 +1439,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<ConsoleArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), true).await?;
             self.state.diagnostics.console(
                 &a.instance_id,
                 a.level.as_deref(),
@@ -1452,7 +1458,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<NetworkArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), true).await?;
             self.state.diagnostics.network(
                 &a.instance_id,
                 a.failed_only.unwrap_or(false),
@@ -1471,7 +1477,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<NetworkBodyArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), true).await?;
             self.state
                 .diagnostics
                 .network_body(&a.instance_id, &a.request_id, a.offset, a.limit)
@@ -1487,7 +1493,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<ScreenshotArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), true).await?;
             self.state.diagnostics.screenshot(&a.instance_id).await
         })
         .await
@@ -1501,7 +1507,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<HarArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), true).await?;
             self.state.diagnostics.har(&a.instance_id)
         })
         .await
@@ -1515,7 +1521,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<MetricsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), true).await?;
             self.state
                 .diagnostics
                 .metrics(&a.instance_id, a.tab.as_deref())
@@ -1688,7 +1694,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageSnapArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             let params = crate::application::page_service::SnapParams {
                 compact: a.compact.unwrap_or(false),
                 interactive: a.interactive.unwrap_or(false),
@@ -1712,7 +1718,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageClickArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.click(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1733,7 +1739,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageFillArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.fill(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1753,7 +1759,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PagePressArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.press(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1773,7 +1779,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageHoverArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .page
                 .hover(&a.instance_id, a.tab.as_deref().unwrap_or(""), &a.target)
@@ -1790,7 +1796,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageScrollArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.scroll(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1811,7 +1817,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageDragArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.drag(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1831,7 +1837,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageSelectArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.select(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1851,7 +1857,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageCheckArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.check(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1871,7 +1877,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageTapArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .page
                 .tap(&a.instance_id, a.tab.as_deref().unwrap_or(""), &a.target)
@@ -1888,7 +1894,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageWaitArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.wait(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1909,7 +1915,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageDialogsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .page
                 .dialogs(&a.instance_id, a.tab.as_deref().unwrap_or(""), a.since)
@@ -1926,7 +1932,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageEvalArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.eval(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1945,7 +1951,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageRawArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.raw(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1966,7 +1972,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageHtmlArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.html(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -1985,7 +1991,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageClickxyArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .page
                 .clickxy(&a.instance_id, a.tab.as_deref().unwrap_or(""), a.x, a.y)
@@ -2002,7 +2008,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageLoadallArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.loadall(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -2023,7 +2029,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageTypeArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .page
                 .r#type(&a.instance_id, a.tab.as_deref().unwrap_or(""), &a.text)
@@ -2040,7 +2046,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageNavigateArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .page
                 .navigate(&a.instance_id, a.tab.as_deref().unwrap_or(""), &a.url)
@@ -2057,7 +2063,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageScreenshotArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.screenshot(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -2077,7 +2083,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageNavHistoryArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .page
                 .back(&a.instance_id, a.tab.as_deref().unwrap_or(""))
@@ -2094,7 +2100,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageNavHistoryArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .page
                 .forward(&a.instance_id, a.tab.as_deref().unwrap_or(""))
@@ -2111,7 +2117,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageReloadArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.reload(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -2130,7 +2136,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PagePdfArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.pdf(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -2159,7 +2165,7 @@ impl ChromeHostMcp {
             selector: a.selector,
         };
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.diff(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -2179,7 +2185,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageDiffShotArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.diff_shot(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -2199,7 +2205,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageProfilerStartArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.profiler_start(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -2218,7 +2224,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageProfilerStopArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.profiler_stop(&a.instance_id, a.out).await
         })
         .await
@@ -2232,7 +2238,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageRecordStartArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.record_start(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -2253,7 +2259,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageRecordStopArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .page
                 .record_stop(&a.instance_id, a.status.unwrap_or(false))
@@ -2281,7 +2287,7 @@ impl ChromeHostMcp {
             off: a.off.unwrap_or(false),
         };
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .page
                 .emulate(&a.instance_id, a.tab.as_deref().unwrap_or(""), req)
@@ -2298,7 +2304,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageExtractArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.extract(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -2317,7 +2323,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageDownloadWaitArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.download_wait(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -2336,7 +2342,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageDownloadsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state
                 .page
                 .downloads_list(&a.instance_id, a.tab.as_deref().unwrap_or(""))
@@ -2353,7 +2359,7 @@ impl ChromeHostMcp {
         Parameters(a): Parameters<PageUploadArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         run(|| async {
-            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false)).await?;
+            ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), false).await?;
             self.state.page.upload(
                 &a.instance_id,
                 a.tab.as_deref().unwrap_or(""),
@@ -2546,18 +2552,37 @@ mod tests {
             "get_console", "get_network", "get_network_body", "get_screenshot", "get_har",
             "get_metrics",
         ];
+        let diagnostics = [
+            "get_console",
+            "get_network",
+            "get_network_body",
+            "get_screenshot",
+            "get_har",
+            "get_metrics",
+        ];
         for tool in tools {
             let sig = format!("async fn {tool}(");
             let start = src.find(&sig).unwrap_or_else(|| panic!("{tool} 存在"));
             let rest = &src[start..];
             let end = rest.find("\n    #[tool").unwrap_or(rest.len());
             let body = &rest[..end];
+            let want_live = diagnostics.contains(&tool);
+            let expected = format!(
+                "ensure_running_if(&self.state, &a.instance_id, a.auto_start.unwrap_or(false), {want_live})"
+            );
             assert!(
-                body.contains("ensure_running_if(&self.state, &a.instance_id")
-                    && body.contains("a.auto_start.unwrap_or(false)"),
-                "{tool} 必须在执行原操作前调用 ensure_running_if"
+                body.contains(&expected),
+                "{tool} 必须在执行原操作前调用 ensure_running_if（诊断工具 await_diagnostics={want_live}）"
             );
         }
+        // 诊断工具与 REST autoStart 中间件共用同一等待实现/上限，不复制参数
+        let auto = include_str!("auto_start.rs");
+        assert!(
+            auto.contains("pub(crate) async fn await_diagnostics_live")
+                && auto.contains("await_live(instance_id, DIAGNOSTICS_LIVE_WAIT)")
+                && src.contains("crate::api::auto_start::await_diagnostics_live(state, instance_id)"),
+            "MCP 诊断工具与 REST 必须复用同一 await_live 实现与 DIAGNOSTICS_LIVE_WAIT"
+        );
         assert!(
             AUTO_START_ARG_DESC.contains("默认 false") && AUTO_START_ARG_DESC.contains("自动拉起"),
             "参数描述需写明默认关闭与自动拉起语义"
