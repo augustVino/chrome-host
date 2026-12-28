@@ -69,26 +69,33 @@ fn decode_entities(s: &str) -> String {
         .replace("&rsqb;", "]")
 }
 
-/// 分词：非字母数字处断词 + camelCase 驼峰断词（小写/数字后跟大写），
-/// 全部小写化。`sessionToken` → [session, token]；`access_token`、
-/// `x-api-key`、`access&period;token`（归一后）同构。
+/// 分词：非字母数字处断词 + 驼峰断词（小写/数字后跟大写），全部小写化。
+/// 连续大写缩写按标准规则断词：大写串的最后一个大写后紧跟小写时开口
+/// （`X-CSRFToken` → x/csrf/token，`APIToken` → api/token，`SSOToken` → sso/token）。
+/// `sessionToken` → [session, token]；`access_token`、`x-api-key`、
+/// `access&period;token`（归一后）同构。
 fn split_words(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
     let mut words = Vec::new();
     let mut cur = String::new();
-    let mut prev_lower_or_digit = false;
-    for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() {
-            if ch.is_ascii_uppercase() && prev_lower_or_digit && !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            cur.push(ch.to_ascii_lowercase());
-            prev_lower_or_digit = !ch.is_ascii_uppercase();
-        } else {
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
             if !cur.is_empty() {
                 words.push(std::mem::take(&mut cur));
             }
-            prev_lower_or_digit = false;
+            continue;
         }
+        if ch.is_ascii_uppercase() && !cur.is_empty() {
+            // cur 非空意味着上一个字符是字母数字
+            let prev = chars[idx - 1];
+            let next = chars.get(idx + 1).copied();
+            let boundary = !prev.is_ascii_uppercase()
+                || next.is_some_and(|n| n.is_ascii_lowercase());
+            if boundary {
+                words.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(ch.to_ascii_lowercase());
     }
     if !cur.is_empty() {
         words.push(cur);
@@ -100,13 +107,46 @@ fn split_words(input: &str) -> Vec<String> {
 /// 均作参数分隔符；超 2048 字符截断 + 标记。手工字符串处理，不经 URL
 /// 解析器（parse + 重组会重排编码/规范化，破坏原始证据形态）。
 pub fn redact_url(url: &str) -> String {
-    let redacted = redact_query(url);
+    let with_userinfo = redact_userinfo(url);
+    let redacted = redact_query(&with_userinfo);
     if redacted.chars().count() > URL_MAX_CHARS {
         let head: String = redacted.chars().take(URL_MAX_CHARS).collect();
         format!("{head}{URL_TRUNCATED_MARK}")
     } else {
         redacted
     }
+}
+
+/// URL userinfo 密码脱敏：`scheme://user:pass@host` → `scheme://user:[redacted]@host`
+/// （保留用户名，密码不外泄）；无冒号的纯 userinfo（可能本身就是 token）
+/// 整体替为 `[redacted]`。只在 authority 区间（`://` 之后、首个 `/` `?` `#`
+/// 之前）找 `@`，不碰路径与 query。
+fn redact_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let auth_start = scheme_end + 3;
+    let auth_end = url[auth_start..]
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .map(|i| auth_start + i)
+        .unwrap_or(url.len());
+    let authority = &url[auth_start..auth_end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let userinfo = &authority[..at];
+    let hostport = &authority[at + 1..];
+    let replacement = match userinfo.split_once(':') {
+        Some((user, _pass)) => format!("{user}:{REDACTED}"),
+        None => REDACTED.to_string(),
+    };
+    format!(
+        "{}{}@{}{}",
+        &url[..auth_start],
+        replacement,
+        hostport,
+        &url[auth_end..]
+    )
 }
 
 /// query/fragment 段脱敏（保留 base、参数序、分隔符与非敏感参数原样）。
@@ -160,12 +200,13 @@ fn redact_pairs(s: &str) -> String {
     out
 }
 
-/// 单个 pair：键（首个 '=' 前）命中敏感词 → 值替换；非敏感 pair 原样
+/// 单个 pair：键（首个 '=' 前）命中敏感词 → 值替换；非敏感 pair 原样。
+/// 键名判定前做 percent-decode（`%74oken` → `token`），输出形态保持原样
 fn redact_pair(pair: &str) -> String {
     match pair.find('=') {
         Some(epos) => {
             let (k, _v) = pair.split_at(epos);
-            if is_sensitive_key(k) {
+            if is_sensitive_key(&percent_decode_key(k)) {
                 format!("{k}={REDACTED}")
             } else {
                 pair.to_string()
@@ -173,6 +214,27 @@ fn redact_pair(pair: &str) -> String {
         }
         None => pair.to_string(),
     }
+}
+
+/// 键名用 percent-decode（`%XX`）；非法序列原样保留
+fn percent_decode_key(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 /// 脱敏拒绝原因（统一映射为 bodyReason: "redact-failed"）
@@ -485,19 +547,24 @@ impl JsonRedactor {
 /// 文本 body 脱敏：结构化形态（`{`/`[` 开头）→ 整体拒绝（定界不可信，
 /// 宁可少证据）；其余过文本模式集（Bearer / k=v 与 k:v / XML 文本节点）。
 pub fn redact_text_body(src: &str) -> Result<String, RedactReject> {
-    let trimmed = src.trim_start();
+    // BOM（U+FEFF）不是 is_whitespace：不先剥掉会让 `\u{feff}{...}` 绕过结构化
+    // 形态判定与 Uncertain 拒绝。判定用剥 BOM 后的视图；输出仍按原文扫描
+    // （BOM 属证据原貌，未命中区域原样保留）
+    let body = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let trimmed = body.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         return Err(RedactReject::Uncertain);
     }
     Ok(redact_text_patterns(src))
 }
 
-/// 文本模式集（Bearer → k=v / k:v → XML 文本节点，逐层收敛）：JSON 路径的
-/// 非敏感字符串值也复用同一模式集——同一份凭证不因载体 mime 不同而漏网
+/// 文本模式集（Bearer → k=v / k:v → HTML input → XML 文本节点，逐层收敛）：
+/// JSON 路径的非敏感字符串值也复用同一模式集——同一份凭证不因载体 mime 不同而漏网
 fn redact_text_patterns(src: &str) -> String {
     let pass1 = redact_bearer_tokens(src);
     let pass2 = redact_kv_patterns(&pass1);
-    redact_xml_text_nodes(&pass2)
+    let pass3 = redact_html_input_values(&pass2);
+    redact_xml_text_nodes(&pass3)
 }
 
 /// `Bearer xxx`（词首大小写不敏感）→ `Bearer [redacted]`
@@ -540,6 +607,9 @@ fn redact_bearer_tokens(src: &str) -> String {
 
 /// k=v 与 k:v 模式（含 `key="value"` 引号形态与 query 风格 `&` 终止）：
 /// 标识符命中敏感类别词时值 → `[redacted]`（闭合引号原样保留）。
+/// 键也允许带引号形态：`"password":"x"` 与 JSON 转义形态 `\"password\":\"x\"`
+/// （键后可选闭合引号再匹配分隔符；值开/闭引号同样处理转义，输出保持原转义
+/// 结构，嵌入 JSON 字符串时仍是合法 JSON）。
 /// ':' 形态覆盖 YAML/properties/日志行（`password: hunter2`）——值域取到
 /// 行尾（YAML 值可含空格，按词截断会把密钥后半留在环里）。
 fn redact_kv_patterns(src: &str) -> String {
@@ -547,60 +617,263 @@ fn redact_kv_patterns(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
     while i < chars.len() {
+        if let Some(hit) = match_sensitive_kv(&chars, i) {
+            out.extend(&chars[i..hit.key_raw_end]);
+            out.push(chars[hit.sep_index]);
+            // 值的开引号（含转义反斜杠）原样补写；中间空白与既有行为一致地不保留
+            let open_quotes: String = chars[hit.sep_index + 1..hit.value_start]
+                .iter()
+                .filter(|c| **c == '"' || **c == '\'' || **c == '\\')
+                .collect();
+            out.push_str(&open_quotes);
+            out.push_str(REDACTED);
+            i = hit.value_end;
+            continue;
+        }
+        // 非命中位置：连续标识符整段原样输出（不逐字符重扫长标识符，避开 O(n²)）
         if is_ident_char(chars[i]) {
             let start = i;
             while i < chars.len() && is_ident_char(chars[i]) {
                 i += 1;
             }
-            let key: String = chars[start..i].iter().collect();
-            // 向后看：可选空白 + '=' 或 ':'
-            let mut j = i;
-            while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
-                j += 1;
-            }
-            let sep = match chars.get(j) {
-                Some('=') => '=',
-                Some(':') => ':',
-                _ => '\0',
-            };
-            if sep != '\0' && is_sensitive_key(&key) {
-                j += 1;
-                while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
-                    j += 1;
-                }
-                let mut quote = '\0';
-                if j < chars.len() && (chars[j] == '"' || chars[j] == '\'') {
-                    quote = chars[j];
-                    j += 1;
-                }
-                let vstart = j;
-                while j < chars.len()
-                    && !(if sep == '=' {
-                        is_value_end(chars[j], quote)
-                    } else {
-                        is_colon_value_end(chars[j], quote)
-                    })
-                {
-                    j += 1;
-                }
-                if j > vstart {
-                    out.push_str(&key);
-                    out.push(sep);
-                    if quote != '\0' {
-                        out.push(quote);
-                    }
-                    out.push_str(REDACTED);
-                    // i 停在值后（闭合引号/终止符由主循环原样输出）
-                    i = j;
-                    continue;
-                }
-            }
-            out.push_str(&key);
+            out.extend(&chars[start..i]);
             continue;
         }
         out.push(chars[i]);
         i += 1;
     }
+    out
+}
+
+struct KvHit {
+    /// 键原文结束位置（含可选闭合引号与转义前缀）
+    key_raw_end: usize,
+    sep_index: usize,
+    /// 值内容起点（已跳过开引号）
+    value_start: usize,
+    /// 值内容终点（闭引号/终止符所在下标）
+    value_end: usize,
+}
+
+/// 在 chars[i..] 匹配「敏感键 + 分隔符 + 值」；不是敏感 kv 返回 None
+fn match_sensitive_kv(chars: &[char], i: usize) -> Option<KvHit> {
+    let mut j = i;
+    let quote;
+    let escaped_quote;
+    if chars.get(j) == Some(&'\\') && matches!(chars.get(j + 1), Some('"') | Some('\'')) {
+        quote = chars[j + 1];
+        escaped_quote = true;
+        j += 2;
+    } else if matches!(chars.get(j), Some('"') | Some('\'')) {
+        quote = chars[j];
+        escaped_quote = false;
+        j += 1;
+    } else {
+        quote = '\0';
+        escaped_quote = false;
+    }
+    let key_start = j;
+    while j < chars.len() && is_ident_char(chars[j]) {
+        j += 1;
+    }
+    let key: String = chars[key_start..j].iter().collect();
+    if key.is_empty() {
+        return None;
+    }
+    let close_len = if quote == '\0' {
+        0
+    } else if escaped_quote {
+        if chars.get(j) != Some(&'\\') || chars.get(j + 1) != Some(&quote) {
+            return None;
+        }
+        2
+    } else {
+        if chars.get(j) != Some(&quote) {
+            return None;
+        }
+        1
+    };
+    let key_end = j + close_len;
+    if !is_sensitive_key(&key) {
+        return None;
+    }
+    let mut k = key_end;
+    while k < chars.len() && (chars[k] == ' ' || chars[k] == '\t') {
+        k += 1;
+    }
+    let sep = match chars.get(k) {
+        Some('=') => '=',
+        Some(':') => ':',
+        _ => return None,
+    };
+    let sep_index = k;
+    k += 1;
+    while k < chars.len() && (chars[k] == ' ' || chars[k] == '\t') {
+        k += 1;
+    }
+    let mut value_quote = '\0';
+    let mut value_escaped = false;
+    if chars.get(k) == Some(&'\\') && matches!(chars.get(k + 1), Some('"') | Some('\'')) {
+        value_quote = chars[k + 1];
+        value_escaped = true;
+        k += 2;
+    } else if matches!(chars.get(k), Some('"') | Some('\'')) {
+        value_quote = chars[k];
+        k += 1;
+    }
+    let value_start = k;
+    let mut value_end = k;
+    if value_quote != '\0' && value_escaped {
+        // 外层是 JSON 字符串：内层值的闭引号形态是 `\"`
+        while value_end < chars.len() {
+            if chars[value_end] == '\\' && chars.get(value_end + 1) == Some(&value_quote) {
+                break;
+            }
+            value_end += 1;
+        }
+    } else if value_quote != '\0' {
+        while value_end < chars.len() {
+            if chars[value_end] == '\\' && value_end + 1 < chars.len() {
+                value_end += 2;
+                continue;
+            }
+            if chars[value_end] == value_quote {
+                break;
+            }
+            value_end += 1;
+        }
+    } else {
+        while value_end < chars.len()
+            && !(if sep == '=' {
+                is_value_end(chars[value_end], '\0')
+            } else {
+                is_colon_value_end(chars[value_end], '\0')
+            })
+        {
+            value_end += 1;
+        }
+    }
+    if value_end <= value_start {
+        return None;
+    }
+    Some(KvHit {
+        key_raw_end: key_end,
+        sep_index,
+        value_start,
+        value_end,
+    })
+}
+
+/// `<input name="password" value="...">` / `<input type="password" value="...">`：
+/// name 命中敏感类别词或 type=password 时，value 属性值 → `[redacted]`
+/// （标签与属性名原样，引号形态保留）；其它标签不受影响
+fn redact_html_input_values(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after = &rest[lt..];
+        let name_end = after[1..]
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .map(|i| i + 1)
+            .unwrap_or(after.len());
+        if !after[1..name_end].eq_ignore_ascii_case("input") {
+            out.push('<');
+            rest = &after[1..];
+            continue;
+        }
+        let Some(gt) = after.find('>') else {
+            out.push_str(after);
+            return out;
+        };
+        out.push_str(&redact_input_tag(&after[..=gt]));
+        rest = &after[gt + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 重写单个 `<input ...>` 标签的 value 属性值（敏感字段时）；非敏感原样返回
+fn redact_input_tag(tag: &str) -> String {
+    let chars: Vec<char> = tag.chars().collect();
+    let mut attrs: Vec<(String, Option<(usize, usize)>)> = Vec::new();
+    let mut i = 1usize;
+    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '-' || chars[i] == ':') {
+        i += 1;
+    }
+    while i < chars.len() {
+        while i < chars.len() && !is_ident_char(chars[i]) {
+            i += 1;
+        }
+        let name_start = i;
+        while i < chars.len() && is_ident_char(chars[i]) {
+            i += 1;
+        }
+        if i == name_start {
+            break;
+        }
+        let name: String = chars[name_start..i].iter().collect::<String>().to_ascii_lowercase();
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        let mut value = None;
+        if chars.get(i) == Some(&'=') {
+            i += 1;
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if matches!(chars.get(i), Some('"') | Some('\'')) {
+                let q = chars[i];
+                i += 1;
+                let vs = i;
+                while i < chars.len() && chars[i] != q {
+                    i += 1;
+                }
+                value = Some((vs, i));
+                if i < chars.len() {
+                    i += 1;
+                }
+            } else {
+                let vs = i;
+                while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '>' {
+                    i += 1;
+                }
+                value = Some((vs, i));
+            }
+        }
+        attrs.push((name, value));
+    }
+    let sensitive = attrs.iter().any(|(n, v)| {
+        let Some((vs, ve)) = v else {
+            return false;
+        };
+        let val: String = chars[*vs..*ve].iter().collect();
+        match n.as_str() {
+            "name" => is_sensitive_key(&val),
+            "type" => val.eq_ignore_ascii_case("password"),
+            _ => false,
+        }
+    });
+    if !sensitive {
+        return tag.to_string();
+    }
+    let mut out = String::with_capacity(tag.len());
+    let mut last = 0usize;
+    for (n, v) in &attrs {
+        if n != "value" {
+            continue;
+        }
+        let Some((vs, ve)) = v else {
+            continue;
+        };
+        if *vs < last {
+            continue;
+        }
+        out.extend(&chars[last..*vs]);
+        out.push_str(REDACTED);
+        last = *ve;
+    }
+    out.extend(&chars[last..]);
     out
 }
 
@@ -1041,6 +1314,107 @@ mod tests {
         assert_eq!(
             redact_text_body("<token/>ok").unwrap(),
             "<token/>ok"
+        );
+    }
+
+    /// 带引号键、转义 JSON 键（嵌入 JSON 字符串值）与 HTML input 密码值：
+    /// 不再因键后是引号而漏脱
+    #[test]
+    fn text_redacts_quoted_and_escaped_json_keys_and_html_inputs() {
+        // JSON 文本形态（非 JSON mime 的日志/错误体）：带引号键
+        assert_eq!(
+            redact_text_body(r#"{"password":"hunter2"}"#).unwrap_err(),
+            RedactReject::Uncertain,
+            "首字符 {{ 在 text 路径仍整体拒绝"
+        );
+        assert_eq!(
+            redact_text_body(r#"body "password":"hunter2" end"#).unwrap(),
+            r#"body "password":"[redacted]" end"#
+        );
+        assert_eq!(
+            redact_text_body("log 'token': 'abc' done").unwrap(),
+            "log 'token':'[redacted]' done"
+        );
+        // 嵌套在 JSON 字符串值里的转义 JSON：保持合法 JSON 且不泄露
+        let out = redact_json_body(r#"{"log":"{\"password\":\"hunter2\"}"}"#).unwrap();
+        assert_eq!(out, r#"{"log":"{\"password\":\"[redacted]\"}"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["log"], r#"{"password":"[redacted]"}"#, "输出仍是合法 JSON");
+        // HTML input：name 命中敏感词或 type=password
+        assert_eq!(
+            redact_text_body(r#"<input name="password" value="hunter2">"#).unwrap(),
+            r#"<input name="password" value="[redacted]">"#
+        );
+        assert_eq!(
+            redact_text_body(r#"<input type="password" value="hunter2" id="p">"#).unwrap(),
+            r#"<input type="password" value="[redacted]" id="p">"#
+        );
+        assert_eq!(
+            redact_text_body(r#"<input name="user" value="bob">"#).unwrap(),
+            r#"<input name="user" value="bob">"#,
+            "非密码输入框不改"
+        );
+    }
+
+    /// 连续大写缩写断词：X-CSRFToken / APIToken / SSOToken 不得合成一个不在词表的词
+    #[test]
+    fn sensitive_keys_split_uppercase_acronyms() {
+        for key in ["X-CSRFToken", "APIToken", "SSOToken", "CSRFToken", "HTTPSession"] {
+            assert!(is_sensitive_key(key), "应判定敏感: {key}");
+        }
+        assert_eq!(split_words("APIToken"), vec!["api", "token"]);
+        assert_eq!(split_words("X-CSRFToken"), vec!["x", "csrf", "token"]);
+        assert_eq!(split_words("SSOToken"), vec!["sso", "token"]);
+        // 既有断词不变，误伤面不扩大
+        assert_eq!(split_words("sessionToken"), vec!["session", "token"]);
+        assert!(!is_sensitive_key("keyword"));
+        assert!(!is_sensitive_key("passenger"));
+    }
+
+    /// BOM 不能绕过结构化形态判定；正文部分的 BOM 保留但扫描照常
+    #[test]
+    fn text_body_strips_bom_before_structured_check() {
+        assert_eq!(
+            redact_text_body("\u{feff}{\"token\":\"x\"}"),
+            Err(RedactReject::Uncertain),
+            "BOM + JSON 形态同样拒绝"
+        );
+        assert_eq!(
+            redact_text_body("\u{feff}[1,2]"),
+            Err(RedactReject::Uncertain)
+        );
+        assert_eq!(
+            redact_text_body("\u{feff}token=abc").unwrap(),
+            "\u{feff}token=[redacted]",
+            "非结构化文本保留 BOM 原貌照常脱敏"
+        );
+    }
+
+    /// query 键 percent-decode（`%74oken`）与 URL userinfo 密码脱敏
+    #[test]
+    fn redact_url_decodes_query_keys_and_redacts_userinfo() {
+        assert_eq!(
+            redact_url("https://a.example/x?%74oken=abc123&foo=1"),
+            "https://a.example/x?%74oken=[redacted]&foo=1",
+            "键解码判定，输出形态原样"
+        );
+        assert_eq!(
+            redact_url("https://a.example/x?%61ccess_token=abc"),
+            "https://a.example/x?%61ccess_token=[redacted]"
+        );
+        assert_eq!(
+            redact_url("https://user:pass@example.com/x?token=1"),
+            "https://user:[redacted]@example.com/x?token=[redacted]"
+        );
+        assert_eq!(
+            redact_url("https://bob:secret@proxy.example.com:8080/p"),
+            "https://bob:[redacted]@proxy.example.com:8080/p",
+            "无 query 的 URL 也要脱 userinfo"
+        );
+        assert_eq!(
+            redact_url("https://ghp_tokenvalue@example.com/x"),
+            "https://[redacted]@example.com/x",
+            "无冒号的纯 userinfo 也脱"
         );
     }
 
