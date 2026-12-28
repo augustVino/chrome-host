@@ -426,9 +426,10 @@ impl ProfileService {
         let Some(profile) = self.profiles.find_by_env(env_id)? else {
             return Ok(());
         };
-        if self.gate.try_lock().is_err() {
-            return Err(AppError::conflict("PROFILE_IN_USE", "登录 profile 操作进行中，稍后重试"));
-        }
+        // guard 必须活到函数末尾：此前 try_lock().is_err() 的临时 guard 在条件求值后
+        // 即释放，后续 orphan 探测 / remove_dir_all / delete_by_env 全程无互斥——并发
+        // capture/promote 会在母本换名或复制中途被删目录打断
+        let _gate = try_acquire_gate(&self.gate)?;
         if self.orphan_pid(Path::new(&profile.profile_dir)).is_some() {
             return Err(AppError::conflict(
                 "PROFILE_IN_USE",
@@ -490,6 +491,20 @@ fn ensure_source_has_content(source: &Path) -> Result<(), AppError> {
     ))
 }
 
+/// 同步变更操作用的非阻塞闸门获取：guard 由调用方绑到函数末尾。返回 Err 时
+/// 表示 capture/reset/promote 正在操作母本目录，调用方应立即返回 409 PROFILE_IN_USE。
+fn try_acquire_gate(
+    gate: &tokio::sync::Mutex<()>,
+) -> Result<tokio::sync::MutexGuard<'_, ()>, AppError> {
+    match gate.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(_) => Err(AppError::conflict(
+            "PROFILE_IN_USE",
+            "登录 profile 操作进行中，稍后重试",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +538,41 @@ mod tests {
         ensure_source_has_content(&real).unwrap();
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 闸门互斥回归：gate 被持有时 delete_for_env 的 try_lock 路径返回 409
+    /// PROFILE_IN_USE；获取到的 guard 存活期间再次 try_lock 必然失败（证明 guard
+    /// 不是条件求值后立即释放的临时值），释放后恢复可获取。
+    #[test]
+    fn gate_guard_stays_held_and_conflicts_when_busy() {
+        let gate = tokio::sync::Mutex::new(());
+        {
+            let _held = gate.try_lock().unwrap();
+            let err = try_acquire_gate(&gate).unwrap_err();
+            assert_eq!(err.status(), 409);
+            assert_eq!(err.code(), "PROFILE_IN_USE");
+        }
+        // 获取 guard 后必须持续持有到作用域结束
+        {
+            let _guard = try_acquire_gate(&gate).unwrap();
+            assert!(gate.try_lock().is_err(), "guard 存活期间 gate 保持互斥");
+        }
+        assert!(try_acquire_gate(&gate).is_ok(), "释放后可再次获取");
+    }
+
+    /// 源码守卫：delete_for_env 必须把 guard 绑定到函数作用域（而非只判 is_err）
+    #[test]
+    fn delete_for_env_binds_gate_guard_to_scope() {
+        let src = include_str!("profile_service.rs");
+        let s = src.find("pub fn delete_for_env(").unwrap();
+        let body = &src[s..];
+        let e = body.find("// ---------- 内部 ----------").expect("delete_for_env 函数边界");
+        let body = &body[..e];
+        let gate = body.find("let _gate = try_acquire_gate(&self.gate)?;").expect("guard 必须绑定变量");
+        assert!(
+            !body.contains("if self.gate.try_lock().is_err()"),
+            "不得再用条件求值即 drop 的临时 guard"
+        );
+        assert!(gate < body.find("self.profiles.delete_by_env").unwrap(), "guard 覆盖到函数末尾删行");
     }
 }

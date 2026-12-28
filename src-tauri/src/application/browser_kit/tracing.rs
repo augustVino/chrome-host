@@ -99,6 +99,10 @@ pub async fn trace_stop(
     if !tracing_state.active {
         return Err("No tracing in progress".to_string());
     }
+    // 入口即复位 active：下方任何 early-return（Tracing.end 失败 / 无进展超时 /
+    // rx Closed / IO 流读取失败）都必须让会话可重新 start；否则永久 "already active"。
+    // 正常出口再置一次幂等无害。
+    tracing_state.active = false;
 
     // Subscribe to events before stopping
     let mut rx = client.subscribe();
@@ -270,6 +274,9 @@ pub async fn profiler_stop(
     if !tracing_state.active {
         return Err("No profiling in progress".to_string());
     }
+    // 入口即复位 active：early-return 路径（Tracing.end 失败 / 无进展超时 /
+    // rx Closed）不再把会话卡死在 "already active"
+    tracing_state.active = false;
 
     let mut rx = client.subscribe();
 
@@ -451,5 +458,78 @@ fn get_profiles_dir() -> PathBuf {
         home.join(".chrome-host").join("tmp").join("profiles")
     } else {
         std::env::temp_dir().join("chrome-host").join("profiles")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::AppError;
+    use crate::infrastructure::cdp::page_cdp::{PageCdp, PageCdpFuture};
+    use std::sync::{Arc, Mutex};
+
+    struct FakeConn {
+        fail_method: &'static str,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PageCdp for FakeConn {
+        fn send_value<'a>(
+            &'a self,
+            method: &'a str,
+            _params: Value,
+            _session_id: Option<&'a str>,
+        ) -> PageCdpFuture<'a> {
+            let calls = Arc::clone(&self.calls);
+            let method_s = method.to_string();
+            let fail_method = self.fail_method;
+            Box::pin(async move {
+                calls.lock().unwrap().push(method_s.clone());
+                if method_s == fail_method {
+                    Err(AppError::business(500, "CDP_COMMAND_FAILED", "simulated failure"))
+                } else {
+                    Ok(json!({}))
+                }
+            })
+        }
+    }
+
+    fn fake_client(fail_method: &'static str) -> CdpClient {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let conn = Arc::new(FakeConn { fail_method, calls });
+        let (bus, _) = tokio::sync::broadcast::channel(16);
+        CdpClient::new(conn, bus)
+    }
+
+    /// trace_stop 的 early-return（这里用 Tracing.end 失败触发）必须复位 active，
+    /// 之后 trace_start 可再次成功（不再报 already active）。
+    #[tokio::test]
+    async fn trace_stop_failure_resets_active_and_allows_restart() {
+        let client = fake_client("Tracing.end");
+        let mut st = TracingState::new();
+        trace_start(&client, "S1", &mut st).await.unwrap();
+        assert!(st.active);
+        let err = trace_stop(&client, "S1", &mut st, None).await.unwrap_err();
+        assert!(err.contains("simulated failure"), "{err}");
+        assert!(!st.active, "early-return 后 active 必须复位");
+        trace_start(&client, "S1", &mut st)
+            .await
+            .expect("失败路径后重新 trace_start 必须成功");
+        assert!(st.active);
+    }
+
+    /// profiler_stop 同款：Tracing.end 失败后 active 复位、profiler_start 可重来。
+    #[tokio::test]
+    async fn profiler_stop_failure_resets_active_and_allows_restart() {
+        let client = fake_client("Tracing.end");
+        let mut st = TracingState::new();
+        profiler_start(&client, "S1", &mut st, None).await.unwrap();
+        assert!(st.active);
+        let err = profiler_stop(&client, "S1", &mut st, None).await.unwrap_err();
+        assert!(err.contains("simulated failure"), "{err}");
+        assert!(!st.active, "early-return 后 active 必须复位");
+        profiler_start(&client, "S1", &mut st, None)
+            .await
+            .expect("失败路径后重新 profiler_start 必须成功");
     }
 }

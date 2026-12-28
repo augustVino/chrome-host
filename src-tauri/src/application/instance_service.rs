@@ -229,6 +229,10 @@ pub struct InstanceService {
     extension_configs: Arc<ExtensionConfigRepository>,
     settings: Arc<SettingsService>,
     paths: AppPaths,
+    /// CDP/代理端口分配→落库串行闸门：端口探测（bind 即 drop）+ 唯一性靠 DB 查询，
+    /// 并发 create 不串行会两个实例拿到同一端口（败者 409 且 wait_until_ready 可能
+    /// 连到胜者 Chrome）。锁覆盖「used_ports 读取 → allocate → ensure_port_ready → insert」。
+    cdp_port_lock: tokio::sync::Mutex<()>,
     /// page 控制运行态登记表：实例删除时同步丢弃其 Watched（F-E-16c），
     /// 否则反复建/删实例会让 PageService 的登记表缓慢累积（含 4096 容量
     /// 事件通道与命令锁）。main 里 page 先于本服务构造，无 Arc 循环。
@@ -347,6 +351,7 @@ impl InstanceService {
             extension_configs,
             settings,
             paths,
+            cdp_port_lock: tokio::sync::Mutex::new(()),
             page,
         }
     }
@@ -366,21 +371,12 @@ impl InstanceService {
             }
         }
 
-        // 1. 分配 ID 与 CDP 端口；代理端口同步分配（两段端口区间独立，重启复用）
-        let id = format!("ins_{}", Uuid::new_v4());
-        let used = self.instances.used_ports()?;
-        let port = port_allocator::allocate(port_allocator::START_PORT, &used).await?;
-        let mut used_proxy = self.instances.used_proxy_ports()?;
-        // 回环上游的端口（全局 + 各实例套组级）不能分给实例代理（未命中流量会连回它形成回环）
-        used_proxy.extend(self.proxies.reserved_ports());
-        let proxy_port =
-            port_allocator::allocate(port_allocator::PROXY_START_PORT, &used_proxy).await?;
-
-        // 2. 实例独立 profile 目录+ 登录态克隆（端口分配后、hosts 解析前）。
+        // 1. 实例独立 profile 目录 + 登录态克隆（端口分配前——不占端口串行锁）。
         //    未配置/未就绪/降级 → None，实例照常创建。
         //    克隆前等母本上的在途固化（capture/reset/promote 的文件复制）完成，而不是 try_lock
         //    立即降级成空登录态；带 60s 上限兜底（gate 卡死时不能让「实例永远能创建」失效），
         //    超时则走 clone_for_instance 原有 try_lock 降级并留痕
+        let id = format!("ins_{}", Uuid::new_v4());
         if tokio::time::timeout(LOGIN_CLONE_WAIT, self.profiles.wait_idle()).await.is_err() {
             tracing::warn!("[clone] 母本固化长时间未结束，实例 {id} 不再等待（克隆按 try_lock 降级）");
             self.activity.record(
@@ -395,47 +391,73 @@ impl InstanceService {
         let profile_dir = self.paths.instance_profile(env_id, &id);
         std::fs::create_dir_all(&profile_dir)?;
 
-        // 3. 先落 starting 审计记录，后续步骤失败可见
-        let now = chrono::Utc::now().timestamp_millis();
-        let mut draft = Instance {
-            id: id.clone(),
-            name,
-            environment_id: env.id.clone(),
-            login_profile_id,
-            profile_dir: profile_dir.to_string_lossy().to_string(),
-            pid: None,
-            cdp_port: Some(port),
-            proxy_port: Some(proxy_port),
-            color: None,
-            proxy_set_id: None,
-            status: InstanceStatus::Starting,
-            host_rules: None,
-            browser_version: None,
-            started_at: None,
-            stopped_at: None,
-            created_at: now,
-            updated_at: now,
+        // 2. 端口分配 → 端口预检 → 落库 全临界区持 cdp_port_lock 串行（并发 create 不会
+        //    拿到同一 CDP/代理端口）。DB 唯一冲突（含窗口外写入）有限次重分配重试。
+        let mut cdp_retries = 0u8;
+        let draft = loop {
+            let _port_guard = self.cdp_port_lock.lock().await;
+            // 分配 ID 与 CDP 端口；代理端口同步分配（两段端口区间独立，重启复用）
+            let used = self.instances.used_ports()?;
+            let port = port_allocator::allocate(port_allocator::START_PORT, &used).await?;
+            let mut used_proxy = self.instances.used_proxy_ports()?;
+            // 回环上游的端口（全局 + 各实例套组级）不能分给实例代理（未命中流量会连回它形成回环）
+            used_proxy.extend(self.proxies.reserved_ports());
+            let proxy_port =
+                port_allocator::allocate(port_allocator::PROXY_START_PORT, &used_proxy).await?;
+
+            // 3. 先落 starting 审计记录，后续步骤失败可见
+            let now = chrono::Utc::now().timestamp_millis();
+            let mut draft = Instance {
+                id: id.clone(),
+                name: name.clone(),
+                environment_id: env.id.clone(),
+                login_profile_id: login_profile_id.clone(),
+                profile_dir: profile_dir.to_string_lossy().to_string(),
+                pid: None,
+                cdp_port: Some(port),
+                proxy_port: Some(proxy_port),
+                color: None,
+                proxy_set_id: None,
+                status: InstanceStatus::Starting,
+                host_rules: None,
+                browser_version: None,
+                started_at: None,
+                stopped_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            // 3.5 落库前的端口预检（与 start 路径同构）：CDP 端口被外部进程占用 → 重分配
+            //     （见 ensure_port_ready）；代理端口被占 / 与回环上游冲突 → 重分配。注意重分配
+            //     分支调 update_runtime/set_cdp_port 对未插入的行是 no-op（UPDATE 匹配 0 行
+            //     不报错），新端口靠 `&mut draft` 带回，随后的 insert 用新值
+            if let Err(e) = self.ensure_port_ready(&mut draft).await {
+                // 行未插入：没有任何实例行引用步骤 1 已落盘的 profile 克隆——回滚目录，避免孤儿
+                //（含复制的登录态，可达数十 MB；prune 逻辑按 instances 表扫描，不会清它）
+                let _ = std::fs::remove_dir_all(&profile_dir);
+                return Err(e);
+            }
+            match self.instances.insert(&draft) {
+                Ok(()) => {
+                    self.emit("instance-created", &id);
+                    break draft;
+                }
+                Err(e) if is_cdp_port_unique_violation(&e) && cdp_retries < 3 => {
+                    cdp_retries += 1;
+                    tracing::warn!(
+                        "[create] 实例 {id} 落库撞 CDP 端口唯一约束（第 {cdp_retries} 次），重分配端口重试: {e}"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    // 兜底：并发创建同名实例漏过预检窗口时由 DB 唯一索引拦下，
+                    // 统一映射 409；FK 冲突按 extended_code 区分（环境被并发删除 → 404）
+                    // 行未插入：与上方 ensure_port_ready 失败分支对齐回滚步骤 1 已落盘的 profile 克隆，
+                    // 否则含登录态（Cookie / localStorage token）的目录永久残留且用户不可见
+                    let _ = std::fs::remove_dir_all(&profile_dir);
+                    return Err(map_insert_unique_violation(e, &draft.name, env_id, &self.envs));
+                }
+            }
         };
-        // 3.5 落库前的端口预检（与 start 路径同构）：CDP 端口被外部进程占用 → 409，此时 draft
-        //     未 insert、不留 error 行（并发 create 撞号 / 外部抢占是重试即好的瞬时错误，409 响应体
-        //     已含原因）；代理端口被占 / 与回环上游冲突 → 重分配。注意重分配分支调的 update_runtime
-        //     对未插入的行是 no-op（UPDATE 匹配 0 行不报错），新端口靠 `&mut draft` 带回，随后的 insert 用新值
-        if let Err(e) = self.ensure_port_ready(&mut draft).await {
-            // 行未插入：没有任何实例行引用步骤 2 已落盘的 profile 克隆——回滚目录，避免孤儿
-            //（含复制的登录态，可达数十 MB；prune 逻辑按 instances 表扫描，不会清它）
-            let _ = std::fs::remove_dir_all(&profile_dir);
-            return Err(e);
-        }
-        if let Err(e) = self.instances.insert(&draft) {
-            // 兜底：并发创建同名实例漏过预检窗口时由 DB 唯一索引拦下，
-            // 统一映射 409（实例表仅 PK 与 env+name 两个唯一约束，PK 为 uuid
-            // 生成不可能碰撞，可安全归类）
-            // 行未插入：与上方 ensure_port_ready 失败分支对齐回滚步骤 2 已落盘的 profile 克隆，
-            // 否则含登录态（Cookie / localStorage token）的目录永久残留且用户不可见
-            let _ = std::fs::remove_dir_all(&profile_dir);
-            return Err(map_insert_unique_violation(e, &draft.name));
-        }
-        self.emit("instance-created", &id);
 
         // 4. 公共启动流程（内核 → hosts → spawn → CDP）
         let running = self.launch_and_wait(&env, &draft).await?;
@@ -460,6 +482,7 @@ impl InstanceService {
             .ok_or_else(|| AppError::internal("实例缺少 CDP 端口"))?;
         if !port_allocator::is_free(port).await {
             // 可能是本实例旧进程未退透：终止并等待端口释放（≤3s）
+            let mut own_pid_alive = false;
             if let Some(pid) = ins.pid {
                 if self
                     .process
@@ -471,18 +494,44 @@ impl InstanceService {
             }
             // 等待释放只对「本实例有旧进程」有意义（start 路径）；create 路径的 draft 尚无 pid，
             // 被占即外部进程抢占，不必空等 3s
+            let mut free = false;
             if ins.pid.is_some() {
                 for _ in 0..30 {
                     if port_allocator::is_free(port).await {
-                        return Ok(());
+                        free = true;
+                        break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
+                if let Some(pid) = ins.pid {
+                    own_pid_alive = self
+                        .process
+                        .is_alive(pid, std::path::Path::new(&ins.profile_dir))
+                        .unwrap_or(false);
+                }
             }
-            return Err(AppError::conflict(
-                "CDP_PORT_UNAVAILABLE",
-                format!("端口 {port} 已被占用，无法启动实例 {}", ins.id),
-            ));
+            if !free {
+                // 本实例旧进程仍存活：不得换端口再起第二个 Chrome 共用同一 profile
+                if own_pid_alive {
+                    return Err(AppError::conflict(
+                        "CDP_PORT_UNAVAILABLE",
+                        format!("端口 {port} 被本实例旧进程占用且未退出，无法启动实例 {}", ins.id),
+                    ));
+                }
+                // 被外部进程 / 并发 create 抢占：重分配并持久化（端口是内部实现细节，
+                // 与 proxy_port 对齐；否则该实例永久 409 无改端口入口）
+                let fresh = reassign_cdp_port(
+                    &self.instances,
+                    ins,
+                    port,
+                    port_allocator::START_PORT,
+                )
+                .await?;
+                tracing::info!(
+                    "[start] CDP 端口 {port} 被占用，实例 {} 改用 {fresh}",
+                    ins.id
+                );
+            }
         }
         // 代理端口预检同构：本实例上一代代理可能仍在注册表（stop 后残留），
         // 先 shutdown 再等；被外部进程占用 → 409 PROXY_PORT_UNAVAILABLE。
@@ -560,7 +609,12 @@ impl InstanceService {
         }
 
         let mut ins = ins;
-        self.ensure_port_ready(&mut ins).await?;
+        {
+            // 与 create 的端口分配共用串行闸门：start 路径重分配 CDP/代理端口与并发 create
+            // 选端口不能交错（否则两者可选中同一 fresh 端口）
+            let _port_guard = self.cdp_port_lock.lock().await;
+            self.ensure_port_ready(&mut ins).await?;
+        }
 
         // 0.7.5 存量实例（proxy_port NULL）：首次在代理体系下启动时补分配（schema
         // 注释承诺的「start 时视为无端口重新分配」在此落地）。分配与 create 同源：
@@ -916,13 +970,20 @@ impl InstanceService {
             Ok(row) if row.status == InstanceStatus::Starting => {}
             Ok(_) => {
                 let _ = self.process.terminate(pid);
+                // 代理先于 spawn 启动（绑端口 + 常驻 task），此分支不继续启动必须回收，
+                // 否则实例已 stopped 但端口 LISTEN、proxy/stats 仍报 running
+                self.proxies.shutdown(&ins.id).await;
                 return Err(AppError::conflict(
                     "INSTANCE_NOT_RUNNING",
                     format!("实例 {} 在启动过程中已被停止", ins.id),
                 ));
             }
             Err(e) => {
+                // 与其它失败分支口径一致：先置 error 再 terminate（防 watcher 抢先置
+                // stopped 吞掉 instance-error），最后回收代理
+                self.mark_error(&ins.id, &e);
                 let _ = self.process.terminate(pid);
+                self.proxies.shutdown(&ins.id).await;
                 return Err(e);
             }
         }
@@ -937,8 +998,10 @@ impl InstanceService {
             )
         {
             // Chrome 已起而 pid 没落库：回收进程，否则成为无主实例
+            // 先置 error 再 terminate（防退出 watcher 抢先置 stopped 吞掉 instance-error）
+            self.mark_error(&ins.id, &e);
             let _ = self.process.terminate(pid);
-            self.cleanup_failed_launch(&ins.id, &e).await;
+            self.proxies.shutdown(&ins.id).await;
             return Err(e);
         }
 
@@ -947,14 +1010,15 @@ impl InstanceService {
         let version = match cdp::client::wait_until_ready(cdp_port, CDP_READY_TIMEOUT).await {
             Ok(v) => v,
             Err(e) => {
-                // 起了但 CDP 不可达：杀进程 + 停代理 + error（原因保留内部错误文本）
-                let _ = self.process.terminate(pid);
+                // 起了但 CDP 不可达：先置 error（防 watcher 抢先置 stopped），再杀进程 + 停代理
                 let err = AppError::business(
                     500,
                     "INSTANCE_START_FAILED",
                     format!("实例 {} 的 CDP 端口未在超时内就绪，已回收进程（{e}）", ins.id),
                 );
-                self.cleanup_failed_launch(&ins.id, &err).await;
+                self.mark_error(&ins.id, &err);
+                let _ = self.process.terminate(pid);
+                self.proxies.shutdown(&ins.id).await;
                 return Err(err);
             }
         };
@@ -1108,13 +1172,14 @@ impl InstanceService {
         // 却没有页面）——与 CDP 未就绪分支同款回收。老 profile 走会话恢复，跳过强开页
         if let Some(start_url) = &start_url {
             if let Err(e) = open_start_page(cdp_port, start_url).await {
-                let _ = self.process.terminate(pid);
                 let err = AppError::business(
                     500,
                     "INSTANCE_START_FAILED",
                     format!("实例 {} 启动页 {start_url} 打开失败，已回收进程: {e}", ins.id),
                 );
-                self.cleanup_failed_launch(&ins.id, &err).await;
+                self.mark_error(&ins.id, &err);
+                let _ = self.process.terminate(pid);
+                self.proxies.shutdown(&ins.id).await;
                 return Err(err);
             }
         }
@@ -1131,8 +1196,9 @@ impl InstanceService {
             },
         );
         if let Err(e) = marked {
+            self.mark_error(&ins.id, &e);
             let _ = self.process.terminate(pid);
-            self.cleanup_failed_launch(&ins.id, &e).await;
+            self.proxies.shutdown(&ins.id).await;
             return Err(e);
         }
         self.emit("instance-started", &ins.id);
@@ -2411,13 +2477,60 @@ fn fallback_snapshot_for(
     }
 }
 
-/// insert 唯一约束错误 → 409 INSTANCE_NAME_CONFLICT（冻结契约码）。
-/// 独立成色函数供单测：并发竞态兜底语义不依赖完整服务装配即可验证。
-fn map_insert_unique_violation(e: AppError, name: &Option<String>) -> AppError {
-    match &e {
-        AppError::Db(rusqlite::Error::SqliteFailure(err, _))
-            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
-        {
+/// 是否为 `instances.cdp_port` 唯一约束冲突（留给未来 unique index 窗口兜底：
+/// create 落库撞端口 → 重分配重试有限次）
+fn is_cdp_port_unique_violation(e: &AppError) -> bool {
+    matches!(
+        e,
+        AppError::Db(rusqlite::Error::SqliteFailure(err, Some(msg)))
+            if err.code == rusqlite::ErrorCode::ConstraintViolation
+                && err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                && msg.contains("cdp_port")
+    )
+}
+
+/// CDP 端口冲突重分配：排除被占端口与 DB 已登记端口，分配新端口并同步实例对象
+/// 与持久化。create 路径行未插入时 set_cdp_port 为 no-op（新端口靠 `&mut ins` 带回 INSERT）。
+async fn reassign_cdp_port(
+    instances: &InstanceRepository,
+    ins: &mut Instance,
+    occupied_port: u16,
+    start: u16,
+) -> Result<u16, AppError> {
+    let mut used = instances.used_ports()?;
+    used.insert(occupied_port);
+    let fresh = port_allocator::allocate(start, &used).await?;
+    instances.set_cdp_port(&ins.id, fresh)?;
+    ins.cdp_port = Some(fresh);
+    Ok(fresh)
+}
+
+/// insert 约束错误映射：按 extended_code 区分
+/// - FOREIGNKEY（787）：instances.environment_id/login_profile_id 指向的行被并发删除 →
+///   查 environments 是否存在，不存在返回 404 ENVIRONMENT_NOT_FOUND（而非误导的同名冲突）
+/// - UNIQUE（2067）：同环境实例名唯一索引 → 409 INSTANCE_NAME_CONFLICT（冻结契约码）
+/// 独立成函数供单测：并发竞态兜底语义不依赖完整服务装配即可验证。
+fn map_insert_unique_violation(
+    e: AppError,
+    name: &Option<String>,
+    env_id: &str,
+    envs: &EnvironmentRepository,
+) -> AppError {
+    let AppError::Db(rusqlite::Error::SqliteFailure(err, _)) = &e else {
+        return e;
+    };
+    if err.code != rusqlite::ErrorCode::ConstraintViolation {
+        return e;
+    }
+    match err.extended_code {
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => match envs.get(env_id) {
+            Err(env_err) if env_err.code() == "ENVIRONMENT_NOT_FOUND" => env_err,
+            _ => AppError::conflict(
+                "ENVIRONMENT_NOT_FOUND",
+                format!("环境 {env_id} 不存在或已被删除，无法创建实例"),
+            ),
+        },
+        rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => {
             let which = name.as_deref().unwrap_or("");
             AppError::conflict(
                 "INSTANCE_NAME_CONFLICT",
@@ -3158,25 +3271,208 @@ mod tests {
         assert_eq!(json["name"], serde_json::Value::Null, "未命名实例 name 序列化为 null");
     }
 
-    /// 兜底映射：唯一约束错误 → 409 INSTANCE_NAME_CONFLICT；
+    /// 兜底映射：UNIQUE（2067）→ 409 INSTANCE_NAME_CONFLICT；
+    /// FK（787）→ 查环境是否存在 → 404 ENVIRONMENT_NOT_FOUND；
     /// 非约束的 DB 错误原样透传（不吞错、不误归类）。
     #[test]
     fn insert_unique_violation_maps_to_409_conflict() {
+        let ctx = setup();
+        ctx.envs.insert(&sample_env("env_a", "qa-a")).unwrap();
         let constraint = AppError::Db(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error {
                 code: rusqlite::ErrorCode::ConstraintViolation,
-                extended_code: 19,
+                extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
             },
             Some("UNIQUE constraint failed: instances.environment_id, instances.name".into()),
         ));
-        let mapped = map_insert_unique_violation(constraint, &Some("task-1".into()));
+        let mapped = map_insert_unique_violation(
+            constraint,
+            &Some("task-1".into()),
+            "env_a",
+            &ctx.envs,
+        );
         assert_eq!(mapped.status(), 409);
         assert_eq!(mapped.code(), "INSTANCE_NAME_CONFLICT");
         assert!(mapped.to_string().contains("task-1"), "message 携带冲突名");
 
         let other = AppError::Db(rusqlite::Error::InvalidColumnName("x".into()));
-        let passed = map_insert_unique_violation(other, &Some("task-1".into()));
+        let passed = map_insert_unique_violation(
+            other,
+            &Some("task-1".into()),
+            "env_a",
+            &ctx.envs,
+        );
         assert_eq!(passed.status(), 500, "非约束错误原样透传（Db 默认 500）");
+    }
+
+    /// FK 冲突（环境被并发删除）不得误映射为同名 409：走真实 DB 制造 FK 失败，
+    /// 验证映射为 404 ENVIRONMENT_NOT_FOUND。
+    #[test]
+    fn insert_fk_violation_maps_to_environment_not_found() {
+        let ctx = setup();
+        ctx.envs.insert(&sample_env("env_gone", "gone")).unwrap();
+        ctx.envs.delete("env_gone").unwrap();
+        let mut ins = sample_ins("ins_fk", "env_gone", 1);
+        ins.name = Some("task-1".into());
+        let raw = ctx.instances.insert(&ins).unwrap_err();
+        let mapped =
+            map_insert_unique_violation(raw, &ins.name, "env_gone", &ctx.envs);
+        assert_eq!(mapped.status(), 404);
+        assert_eq!(mapped.code(), "ENVIRONMENT_NOT_FOUND");
+        assert_ne!(mapped.code(), "INSTANCE_NAME_CONFLICT");
+    }
+
+    /// 并发 create 端口分配回归：同一把 cdp_port_lock 串行「读 used → allocate → insert」
+    /// 时两个并发任务拿到不同端口且都落库（无锁时两者会读到同一 used 集 → 同端口）。
+    #[tokio::test]
+    async fn concurrent_port_allocation_under_lock_yields_distinct_ports() {
+        let ctx = Arc::new(setup());
+        ctx.envs.insert(&sample_env("env_c", "concurrency")).unwrap();
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let mut handles = Vec::new();
+        for i in 0..2 {
+            let ctx = Arc::clone(&ctx);
+            let lock = Arc::clone(&lock);
+            handles.push(tokio::spawn(async move {
+                let _guard = lock.lock().await;
+                let used = ctx.instances.used_ports().unwrap();
+                let port = port_allocator::allocate(42222, &used).await.unwrap();
+                let mut ins = sample_ins(&format!("ins_c{i}"), "env_c", 100);
+                ins.cdp_port = Some(port);
+                ctx.instances.insert(&ins).unwrap();
+                port
+            }));
+        }
+        let p0 = handles.remove(0).await.unwrap();
+        let p1 = handles.remove(0).await.unwrap();
+        assert_ne!(p0, p1, "并发 create 不得拿到同一 CDP 端口");
+        let ports = ctx.instances.used_ports().unwrap();
+        assert!(ports.contains(&p0) && ports.contains(&p1));
+        // 源码守卫：create 的锁必须覆盖 used_ports → ensure_port_ready → insert
+        let src = include_str!("instance_service.rs");
+        let cd = src.find("pub async fn create(").unwrap();
+        let body = &src[cd..];
+        let lock_at = body.find("self.cdp_port_lock.lock().await").expect("create 持锁");
+        let used_at = body.find("self.instances.used_ports()").expect("读 used_ports");
+        let ensure_at = body.find("self.ensure_port_ready(&mut draft)").expect("端口预检");
+        let insert_at = body.find("self.instances.insert(&draft)").expect("落库");
+        assert!(lock_at < used_at && used_at < ensure_at && ensure_at < insert_at);
+    }
+
+    /// 端口被他人占用时重分配并持久化：新端口 != 被占端口，实例对象与 DB 同步更新；
+    /// draft（未落库行）只更新内存对象的 cdp_port。
+    #[tokio::test]
+    async fn reassign_cdp_port_skips_occupied_and_persists() {
+        let ctx = setup();
+        ctx.envs.insert(&sample_env("env_r", "reassign")).unwrap();
+        let mut ins = sample_ins("ins_r", "env_r", 1);
+        ins.cdp_port = Some(44222);
+        ctx.instances.insert(&ins).unwrap();
+        let fresh = reassign_cdp_port(&ctx.instances, &mut ins, 44222, 44222)
+            .await
+            .unwrap();
+        assert_ne!(fresh, 44222, "必须避开被占端口");
+        assert_eq!(ins.cdp_port, Some(fresh), "实例对象同步新端口");
+        assert_eq!(
+            ctx.instances.get("ins_r").unwrap().cdp_port,
+            Some(fresh),
+            "已存在行持久化新端口"
+        );
+        // create 草稿路径：行未插入，UPDATE 为 no-op，仅带回内存对象
+        let mut draft = sample_ins("ins_draft", "env_r", 1);
+        draft.cdp_port = Some(44222);
+        let fresh2 = reassign_cdp_port(&ctx.instances, &mut draft, 44222, 44222)
+            .await
+            .unwrap();
+        assert_eq!(draft.cdp_port, Some(fresh2));
+        assert_ne!(fresh2, fresh, "used_ports 含已落库的新端口，不能重分");
+    }
+
+    /// 失败收尾顺序的行为不变量：先 mark_error_if_starting 置 error 后，退出 watcher
+    /// 的 mark_stopped_if_alive 必须抢不到（error 不在存活态白名单），状态保持 error。
+    #[test]
+    fn mark_error_wins_over_watcher_stop_cas() {
+        let ctx = setup();
+        ctx.envs.insert(&sample_env("env_e", "errors")).unwrap();
+        let mut ins = sample_ins("ins_err", "env_e", 1);
+        ins.status = InstanceStatus::Starting;
+        ins.pid = Some(4242);
+        ctx.instances.insert(&ins).unwrap();
+        assert!(
+            ctx.instances.mark_error_if_starting("ins_err").unwrap(),
+            "starting → error CAS 成功"
+        );
+        assert!(
+            !ctx.instances.mark_stopped_if_alive("ins_err", 999).unwrap(),
+            "error 非存活态，watcher 不得覆盖成 stopped"
+        );
+        let got = ctx.instances.get("ins_err").unwrap();
+        assert_eq!(got.status, InstanceStatus::Error);
+        assert_eq!(got.stopped_at, None, "watcher 的 stopped_at 未写入");
+    }
+
+    /// B4/B5 源码守卫：spawn 后已 stop / Err 分支必须停代理；
+    /// 三条启动失败路径必须先 mark_error 再 terminate，防退出 watcher 抢先置 stopped
+    /// 吞掉 instance-error。
+    #[test]
+    fn launch_failure_paths_stop_proxy_and_mark_error_before_terminate() {
+        let src = include_str!("instance_service.rs");
+        let s = src.find("async fn launch_and_wait(").unwrap();
+        let body = &src[s..];
+        let e = body[1..].find("pub async fn get(").map(|i| i + 1).unwrap();
+        let body = &body[..e];
+
+        // spawn 后已 stop 分支：terminate 后必须 shutdown 代理
+        let stopped = body
+            .find("在启动过程中已被停止")
+            .expect("已 stop 分支存在");
+        let stopped_back = &body[..stopped];
+        let stopped_branch_start = stopped_back.rfind("Ok(_) =>").expect("Ok(_) 分支");
+        let branch = &body[stopped_branch_start..stopped + 80];
+        assert!(branch.contains("self.proxies.shutdown(&ins.id).await"), "已 stop 分支必须停代理");
+
+        // get Err 分支：mark_error + terminate + shutdown
+        let err_branch = body.find("Err(e) => {
+                // 与其它失败分支口径一致").expect("Err 分支");
+        let err_end = body[err_branch..].find("}
+        }").unwrap() + err_branch;
+        let err_body = &body[err_branch..err_end];
+        let mk = err_body.find("self.mark_error(").expect("Err 分支 mark_error");
+        let term = err_body.find("terminate(pid)").expect("Err 分支 terminate");
+        let shut = err_body.find("self.proxies.shutdown(&ins.id).await").expect("Err 分支 shutdown");
+        assert!(mk < term && term < shut);
+
+        // 三条路径：CDP 未就绪 / 启动页失败 / 置 running 写库失败
+        let cdp_s = body
+            .find("let version = match cdp::client::wait_until_ready")
+            .expect("CDP 等待");
+        let cdp_e = body
+            .find("// 身份层注入")
+            .expect("身份层注入边界");
+        let cdp_region = &body[cdp_s..cdp_e];
+        let mk = cdp_region.find("self.mark_error(&ins.id").expect("CDP 未就绪缺 mark_error");
+        let term = cdp_region.find("terminate(pid)").expect("CDP 未就绪缺 terminate");
+        let shut = cdp_region.find("self.proxies.shutdown(&ins.id).await").expect("CDP 未就绪缺 shutdown");
+        assert!(mk < term && term < shut, "CDP 未就绪：先 mark_error 再 terminate 再 shutdown");
+
+        let page_s = body
+            .find("if let Some(start_url) = &start_url")
+            .expect("启动页分支");
+        let page_e = body
+            .find("// 置 running 是启动流程最后一步")
+            .expect("置 running 边界");
+        let page_region = &body[page_s..page_e];
+        let mk = page_region.find("self.mark_error(&ins.id").expect("启动页失败缺 mark_error");
+        let term = page_region.find("terminate(pid)").expect("启动页失败缺 terminate");
+        let shut = page_region.find("self.proxies.shutdown(&ins.id).await").expect("启动页失败缺 shutdown");
+        assert!(mk < term && term < shut, "启动页失败：先 mark_error 再 terminate 再 shutdown");
+        let marked = body.find("if let Err(e) = marked").expect("置 running 失败分支");
+        let marked_end = body[marked..].find("return Err(e);").unwrap() + marked;
+        let marked_body = &body[marked..marked_end];
+        let mk = marked_body.find("self.mark_error(&ins.id, &e)").expect("mark_error");
+        let term = marked_body.find("terminate(pid)").expect("terminate");
+        let shut = marked_body.find("self.proxies.shutdown(&ins.id).await").expect("shutdown");
+        assert!(mk < term && term < shut, "置 running 失败：先 error 再 terminate 再 shutdown");
     }
 
     /// 启动页编排：about:blank 零 CDP 往返；其它 URL 先 createTarget 再逐个

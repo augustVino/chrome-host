@@ -33,7 +33,7 @@ impl InstanceRepository {
                 ins.started_at,
                 ins.stopped_at,
                 ins.created_at,
-                ins.created_at,
+                ins.updated_at,
                 ins.name,
                 ins.proxy_port,
                 ins.color,
@@ -124,6 +124,17 @@ impl InstanceRepository {
         let params_ref: Vec<&dyn rusqlite::types::ToSql> =
             values.iter().map(|v| v.as_ref()).collect();
         conn.execute(&sql, params_ref.as_slice())?;
+        Ok(())
+    }
+
+    /// 持久化实例 CDP 端口（重分配自愈用）。未插入的 draft 行 UPDATE 匹配 0 行按
+    /// no-op 处理（与 update_runtime 同语义）——create 路径的新端口由 `&mut draft` 带回。
+    pub fn set_cdp_port(&self, id: &str, port: u16) -> Result<(), AppError> {
+        let conn = self.pool.get()?;
+        conn.execute(
+            "UPDATE instances SET cdp_port = ?1, updated_at = ?2 WHERE id = ?3",
+            params![port as i64, chrono::Utc::now().timestamp_millis(), id],
+        )?;
         Ok(())
     }
 
@@ -727,6 +738,59 @@ mod tests {
         let err = instances.set_proxy_set_id("ins_gone", None).unwrap_err();
         assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
         assert_eq!(err.status(), 404);
+    }
+
+    /// insert 必须写入 updated_at 而非误用 created_at：两者不同时读回应保留输入值
+    #[test]
+    fn insert_persists_distinct_updated_at() {
+        let (_pool, envs, instances) = setup();
+        envs.insert(&Environment {
+            id: "env_a".into(),
+            name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
+            hosts_source_url: None,
+            icon: None,
+            startup_args: None,
+            keep_alive: false,
+            session_capture: Default::default(),
+            color: None,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        let mut ins = sample_instance("env_a", "ins_ts", 9222);
+        ins.created_at = 111;
+        ins.updated_at = 222;
+        instances.insert(&ins).unwrap();
+        let got = instances.get("ins_ts").unwrap();
+        assert_eq!(got.created_at, 111);
+        assert_eq!(got.updated_at, 222, "updated_at 不得被 created_at 覆盖");
+    }
+
+    /// set_cdp_port：已存在行落库；不存在行 no-op（create 草稿路径兼容）
+    #[test]
+    fn set_cdp_port_persists_and_is_noop_for_missing_row() {
+        let (_pool, envs, instances) = setup();
+        envs.insert(&Environment {
+            id: "env_a".into(),
+            name: "A".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
+            hosts_source_url: None,
+            icon: None,
+            startup_args: None,
+            keep_alive: false,
+            session_capture: Default::default(),
+            color: None,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        instances.insert(&sample_instance("env_a", "ins_p", 9222)).unwrap();
+        instances.set_cdp_port("ins_p", 9333).unwrap();
+        assert_eq!(instances.get("ins_p").unwrap().cdp_port, Some(9333));
+        instances.set_cdp_port("ins_missing", 9444).unwrap();
     }
 
     #[test]

@@ -51,11 +51,10 @@ struct RawError {
 pub struct CdpClient {
     conn: SharedPageConn,
     bus: broadcast::Sender<CdpEvent>,
-    /// session_subs 的过滤转发任务登记：session_id → 发送端（与
-    /// subscribe_session 的通道形态统一为有界 Sender）。持有 clone 供
-    /// unsubscribe_session 移除（drop 发送端 → 转发任务在下次 send 失败
-    /// 时自然退场；接收端 drop 同理）。
-    session_subs: Mutex<HashMap<String, mpsc::Sender<CdpEvent>>>,
+    /// session_subs 的过滤转发任务登记：session_id → 取消信号。取消信号让
+    /// unsubscribe_session / 同 sid 重复订阅能立即通知旧转发任务退出
+    /// （仅删 map 条目时任务仍持 tx clone 阻塞在 broadcast recv，永久泄漏）。
+    session_subs: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     /// 会话级 `frame <sel>` 选择：CSS 选择器解析时优先在该 frame 内解析
     /// （见 element.rs 两个 fallback 分支）。构造期注入后只读——上游在
     /// daemon 里每次命令前镜像 DaemonState.active_frame_id，本项目改为
@@ -206,38 +205,52 @@ impl CdpClient {
     ///（screencast 帧流容忍丢帧，上游同语义）。
     pub fn subscribe_session(&self, session_id: &str) -> mpsc::Receiver<CdpEvent> {
         let (tx, rx) = mpsc::channel(512);
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
         let mut broadcast_rx = self.bus.subscribe();
         let sid = session_id.to_string();
-        self.session_subs
+        // 同 sid 重复订阅：先通知旧订阅任务退出（覆盖条目不能让前者无法撤销）
+        if let Some(old) = self
+            .session_subs
             .lock()
             .unwrap()
-            .insert(session_id.to_string(), tx.clone());
+            .insert(session_id.to_string(), cancel_tx)
+        {
+            let _ = old.send(());
+        }
         tokio::spawn(async move {
             loop {
-                match broadcast_rx.recv().await {
-                    Ok(ev) => {
-                        if ev.session_id.as_deref() == Some(sid.as_str()) {
-                            match tx.try_send(ev) {
-                                // 满丢帧：screencast 容忍；接收端 drop：退场
-                                Err(mpsc::error::TrySendError::Full(_)) => continue,
-                                Err(mpsc::error::TrySendError::Closed(_)) => break,
-                                Ok(()) => {}
+                tokio::select! {
+                    // unsubscribe / 重复订阅覆盖 → 立即退场
+                    _ = &mut cancel_rx => break,
+                    // 接收端 drop → mpsc Sender::closed 立即就绪（此前只在下次 send 才感知）
+                    _ = tx.closed() => break,
+                    res = broadcast_rx.recv() => match res {
+                        Ok(ev) => {
+                            if ev.session_id.as_deref() == Some(sid.as_str()) {
+                                match tx.try_send(ev) {
+                                    // 满丢帧：screencast 容忍；接收端 drop：退场
+                                    Err(mpsc::error::TrySendError::Full(_)) => continue,
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                    Ok(()) => {}
+                                }
                             }
                         }
+                        // Lagged：慢消费丢帧——screencast 帧流容忍丢帧（上游同语义）
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                    // Lagged：慢消费丢帧——screencast 帧流容忍丢帧（上游同语义）
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
         rx
     }
 
-    /// 撤销 subscribe_session 建立的订阅（移除登记 → 转发任务在下次 send
-    /// 失败时退场）。
+    /// 撤销 subscribe_session 建立的订阅：移除登记并通知转发任务立即退出
+    /// （通道随之关闭，接收端 recv 返回 None）。
     pub fn unsubscribe_session(&self, session_id: &str) {
-        self.session_subs.lock().unwrap().remove(session_id);
+        if let Some(cancel) = self.session_subs.lock().unwrap().remove(session_id) {
+            let _ = cancel.send(());
+        }
     }
 }
 
@@ -336,6 +349,64 @@ mod tests {
     fn clean_text_is_untouched() {
         let raw = r#"{"result":{"ok":true}}"#;
         assert_eq!(sanitize_lone_surrogates(raw), None);
+    }
+
+    struct DummyConn;
+    impl crate::infrastructure::cdp::page_cdp::PageCdp for DummyConn {
+        fn send_value<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: Value,
+            _session_id: Option<&'a str>,
+        ) -> crate::infrastructure::cdp::page_cdp::PageCdpFuture<'a> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    fn test_client() -> CdpClient {
+        let (bus, _) = broadcast::channel(16);
+        CdpClient::new(std::sync::Arc::new(DummyConn), bus)
+    }
+
+    /// unsubscribe_session 必须让转发任务退出、通道关闭（rx.recv() → None）；
+    /// 旧实现只删 map 条目，任务持 tx clone 永久阻塞在 broadcast recv。
+    #[tokio::test]
+    async fn unsubscribe_session_closes_receiver() {
+        let client = test_client();
+        let mut rx = client.subscribe_session("sid-1");
+        client.unsubscribe_session("sid-1");
+        let got = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+            .await
+            .expect("取消订阅后不应永久阻塞");
+        assert!(got.is_none(), "通道应关闭（None）");
+    }
+
+    /// 同 sid 重复订阅：旧订阅被通知退出（旧 rx 关闭），新订阅继续收到事件。
+    #[tokio::test]
+    async fn duplicate_subscribe_cancels_previous_subscription() {
+        let client = test_client();
+        let mut rx1 = client.subscribe_session("sid-dup");
+        let mut rx2 = client.subscribe_session("sid-dup");
+        let old = tokio::time::timeout(std::time::Duration::from_millis(200), rx1.recv())
+            .await
+            .expect("旧订阅应被取消，不得永久阻塞");
+        assert!(old.is_none(), "被覆盖的旧订阅通道应关闭");
+        let ev = CdpEvent {
+            method: "Page.screencastFrame".into(),
+            params: Value::Null,
+            session_id: Some("sid-dup".into()),
+        };
+        client.bus().send(ev).unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_millis(200), rx2.recv())
+            .await
+            .expect("新订阅应收到事件")
+            .expect("新订阅通道仍开");
+        assert_eq!(got.method, "Page.screencastFrame");
+        client.unsubscribe_session("sid-dup");
+        let closed = tokio::time::timeout(std::time::Duration::from_millis(200), rx2.recv())
+            .await
+            .expect("unsubscribe 后应关闭");
+        assert!(closed.is_none());
     }
 
     #[test]

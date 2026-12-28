@@ -283,11 +283,19 @@ fn main() {
                 paths.clone(),
                 activity.clone(),
             ));
+            let app_version = handle.package_info().version.to_string();
+            // 常驻诊断（M6）：实例级 watcher 注册表，仅作诊断查询面。
+            // 须先于 reconciler 构造——starting 超时补置 running 的兜底路径也要挂 watcher
+            let diagnostics = Arc::new(DiagnosticsService::new(
+                ins_repo.clone(),
+                app_version.clone(),
+            ));
             let reconciler = Arc::new(Reconciler::new(
                 ins_repo.clone(),
                 process.clone(),
                 activity.clone(),
                 session_service.clone(),
+                diagnostics.clone(),
             ));
             let extension_service = Arc::new(ExtensionService::new(
                 Arc::new(ExtensionRepository::new(service_pool.clone())),
@@ -311,13 +319,6 @@ fn main() {
             // CLI 健康检查：聚合仓储计数与路径探测，仓储以 Arc 直传（服务层不反向依赖其他服务）；
             // 扩展面经 ExtensionService（status 惰性刷新，与 extension list / doctor 同口径）；
             // env_repo 随后 move 进 InstanceService，必须在此之前装配
-            let app_version = handle.package_info().version.to_string();
-
-            // 常驻诊断（M6）：实例级 watcher 注册表，仅作诊断查询面
-            let diagnostics = Arc::new(DiagnosticsService::new(
-                ins_repo.clone(),
-                app_version.clone(),
-            ));
             // page 控制：实例级常驻 CDP 连接 + per-tab ref/对话框状态。
             // 连接惰性建立（首次 page 命令时），无构造期副作用
             let page = Arc::new(PageService::new(ins_repo.clone()));

@@ -40,7 +40,7 @@ type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>>;
 /// raw 响应通道的 pending 表：响应帧文本（不解析）回送等待者。browser_kit
 /// 的 send_command_typed_raw 用它做 MB 级响应的单次反序列化（防双份内存）。
-type RawPending = Arc<Mutex<HashMap<u64, oneshot::Sender<String>>>>;
+type RawPending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<String, String>>>>>;
 /// 常驻连接的事件出口：无 id 帧（CDP 事件）透传给消费者
 pub type EventSink = mpsc::UnboundedSender<serde_json::Value>;
 
@@ -132,15 +132,23 @@ impl CdpConnection {
         timeout: Duration,
         events: Option<EventSink>,
     ) -> Result<Self, AppError> {
-        let (ws, _resp) = tokio_tungstenite::connect_async(ws_url)
-            .await
-            .map_err(|e| {
-                AppError::business(
+        let (ws, _resp) = match tokio::time::timeout(timeout, tokio_tungstenite::connect_async(ws_url)).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                return Err(AppError::business(
                     500,
                     "CDP_CONNECTION_FAILED",
                     format!("CDP WS 连接失败: {e}"),
-                )
-            })?;
+                ))
+            }
+            Err(_) => {
+                return Err(AppError::business(
+                    500,
+                    "CDP_CONNECTION_FAILED",
+                    format!("CDP WS 握手超时（{}ms）", timeout.as_millis()),
+                ))
+            }
+        };
         let (write, read) = ws.split();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let raw_pending: RawPending = Arc::new(Mutex::new(HashMap::new()));
@@ -153,6 +161,33 @@ impl CdpConnection {
             raw_pending,
             timeout,
         })
+    }
+
+    /// 写一帧命令并受 timeout 约束：锁获取 + 发送都在 timeout 内（Chrome 卡死 /
+    /// TCP 窗口打满时写锁永不释放会拖死整条连接所有并发命令）。超时文案与读超时
+    /// 同形（「CDP 命令 X 超时（Nms）」），page_service 的停滞自愈依赖该前缀形态。
+    async fn write_frame(&self, method: &str, payload: &serde_json::Value) -> Result<(), AppError> {
+        let text = payload.to_string();
+        let outcome = tokio::time::timeout(self.timeout, async {
+            let mut write = self.write.lock().await;
+            write
+                .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
+                .await
+        })
+        .await;
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(AppError::business(
+                500,
+                "CDP_COMMAND_FAILED",
+                format!("CDP 命令发送失败: {e}"),
+            )),
+            Err(_elapsed) => Err(AppError::business(
+                500,
+                "CDP_COMMAND_FAILED",
+                format!("CDP 命令 {method} 超时（{}ms）", self.timeout.as_millis()),
+            )),
+        }
     }
 
     /// raw 形态：发送命令并把**完整响应帧文本**回送（不解析成 Value）。供
@@ -186,17 +221,7 @@ impl CdpConnection {
             id,
         };
 
-        {
-            let mut write = self.write.lock().await;
-            write
-                .send(tokio_tungstenite::tungstenite::Message::Text(
-                    payload.to_string().into(),
-                ))
-                .await
-                .map_err(|e| {
-                    AppError::business(500, "CDP_COMMAND_FAILED", format!("CDP 命令发送失败: {e}"))
-                })?;
-        }
+        self.write_frame(method, &payload).await?;
 
         let outcome = tokio::time::timeout(self.timeout, rx).await;
         match outcome {
@@ -210,7 +235,12 @@ impl CdpConnection {
                 "CDP_COMMAND_FAILED",
                 "CDP 连接在命令完成前关闭",
             )),
-            Ok(Ok(text)) => Ok(text),
+            Ok(Ok(Err(message))) => Err(AppError::business(
+                500,
+                "CDP_COMMAND_FAILED",
+                format!("CDP 命令 {method} 失败: {message}"),
+            )),
+            Ok(Ok(Ok(text))) => Ok(text),
         }
     }
 
@@ -248,18 +278,9 @@ impl CdpConnection {
             id,
         };
 
-        {
-            // 写帧短锁：发送完成即释放，等响应不持锁（并发 in-flight 的前提）
-            let mut write = self.write.lock().await;
-            write
-                .send(tokio_tungstenite::tungstenite::Message::Text(
-                    payload.to_string().into(),
-                ))
-                .await
-                .map_err(|e| {
-                    AppError::business(500, "CDP_COMMAND_FAILED", format!("CDP 命令发送失败: {e}"))
-                })?;
-        }
+        // 写帧短锁：发送完成即释放，等响应不持锁（并发 in-flight 的前提）；
+        // 锁获取 + 发送都受 timeout 约束（见 write_frame）
+        self.write_frame(method, &payload).await?;
 
         let outcome = tokio::time::timeout(self.timeout, rx).await;
         match outcome {
@@ -327,7 +348,7 @@ async fn reader_loop(
                 // 快路径代价：非 raw 场景多做一次 HashMap::remove（miss），可忽略
                 if let Some(id) = fast_id_probe(&text) {
                     if let Some(tx) = raw_pending.lock().unwrap().remove(&id) {
-                        let _ = tx.send(text.to_string());
+                        let _ = tx.send(Ok(text.to_string()));
                         continue;
                     }
                 }
@@ -347,7 +368,7 @@ async fn reader_loop(
                 // raw 兜底：fast_id_probe 未命中（id 不在前缀的帧序）但确实在等
                 // raw 响应——原文本回送后继续（不进入 pending 路径）
                 if let Some(tx) = raw_pending.lock().unwrap().remove(&id) {
-                    let _ = tx.send(text.to_string());
+                    let _ = tx.send(Ok(text.to_string()));
                     continue;
                 }
                 let tx = pending.lock().unwrap().remove(&id);
@@ -375,7 +396,9 @@ async fn reader_loop(
     }
     let stranded_raw: Vec<_> = raw_pending.lock().unwrap().drain().collect();
     for (_, tx) in stranded_raw {
-        let _ = tx.send(String::new());
+        // 明确错误文本：此前发 String::new() 被调用方报成「Failed to deserialize … EOF」，
+        // 与真正的协议解析错误不可区分
+        let _ = tx.send(Err("CDP 连接已关闭".to_string()));
     }
 }
 
@@ -777,5 +800,77 @@ mod tests {
             }
         }
         assert_eq!(none_count, 1, "连接死后通道应终止");
+    }
+
+    /// 写路径超时：写锁被外部长时间持有时，send 必须在 timeout 内返回
+    /// CDP_COMMAND_FAILED（此前 lock().await 不设上限，整条连接永久挂死）。
+    #[tokio::test]
+    async fn write_lock_wait_is_bounded_by_timeout() {
+        let url = spawn_mock().await;
+        let conn = CdpConnection::connect_ws(&url, Duration::from_millis(200))
+            .await
+            .unwrap();
+        // 模拟另一条发送卡在写帧（持写锁不释放）
+        let held = conn.write.lock().await;
+        let t0 = tokio::time::Instant::now();
+        let err = conn.send::<Value>("Echo.ok", json!({}), None).await.unwrap_err();
+        assert_eq!(err.code(), "CDP_COMMAND_FAILED");
+        assert!(err.to_string().contains("超时"), "{err}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "写锁等待必须受 timeout 约束: {:?}",
+            t0.elapsed()
+        );
+        drop(held);
+        // 连接仍可用
+        let out: Value = conn.send("Echo.ok", json!({ "ok": 1 }), None).await.unwrap();
+        assert_eq!(out["ok"], 1);
+    }
+
+    /// 握手超时：TCP 已连但 WS 服务端不回应握手时 connect_ws 必须按 timeout 返回，
+    /// 不得永久悬挂。
+    #[tokio::test]
+    async fn handshake_is_bounded_by_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // 接受连接但永不回复 HTTP upgrade（持有到测试结束）
+        let _hold = Arc::new(Mutex::new(Vec::new()));
+        let hold = Arc::clone(&_hold);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                hold.lock().unwrap().push(stream);
+            }
+        });
+        let t0 = tokio::time::Instant::now();
+        let err = CdpConnection::connect_ws(
+            &format!("ws://127.0.0.1:{port}/ws"),
+            Duration::from_millis(200),
+        )
+        .await
+        .err()
+        .expect("握手无响应应超时返回错误");
+        assert_eq!(err.code(), "CDP_CONNECTION_FAILED");
+        assert!(err.to_string().contains("超时"), "{err}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "握手必须在 timeout 内返回: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// raw 通道关闭 drain：必须返回明确错误文本（CDP 连接已关闭），而非空串导致
+    /// 调用方解析出误导性的「Failed to deserialize … EOF」。
+    #[tokio::test]
+    async fn raw_pending_drain_reports_explicit_closed_error() {
+        let url = spawn_mock().await;
+        let conn = CdpConnection::connect_ws(&url, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let err = conn
+            .send_raw("Echo.close", json!({}), None)
+            .await
+            .expect_err("连接关闭时 send_raw 应返回明确错误");
+        assert_eq!(err.code(), "CDP_COMMAND_FAILED");
+        assert!(err.to_string().contains("CDP 连接已关闭"), "{err}");
     }
 }
