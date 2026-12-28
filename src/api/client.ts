@@ -58,6 +58,14 @@ const ERROR_TEXT: Record<string, string> = {
   CLIENT_TIMEOUT: '请求超时，请重试',
 };
 
+/** 状态已变的冲突（Chrome 已退出/实例已不在）不是用户错误：静默刷新而非报错 */
+export function isStaleConflict(e: unknown): boolean {
+  return (
+    e instanceof RequestError &&
+    ['INSTANCE_NOT_RUNNING', 'INSTANCE_ALREADY_RUNNING', 'PROFILE_IN_USE'].includes(e.code)
+  );
+}
+
 export function errorText(e: unknown): string {
   if (e instanceof RequestError) {
     return ERROR_TEXT[e.code] ?? e.message;

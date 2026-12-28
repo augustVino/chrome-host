@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { api, errorText, RequestError } from '../api/client';
+import { api, errorText, isStaleConflict, RequestError } from '../api/client';
 import type {
   AppEvent,
   Environment,
@@ -42,6 +42,8 @@ import {
   useEnvLoginState,
 } from '../components/LoginState';
 import { usePageEnter } from '../motion/hooks';
+import { useInstanceActions } from '../hooks/useInstanceActions';
+import { confirmDeleteInstance } from '../lib/instanceDelete';
 
 const fmtDT = (ts: number | null | undefined) => (ts ? new Date(ts).toLocaleString() : '—');
 const fmtClock = (ts: string | number | null | undefined) => {
@@ -68,13 +70,6 @@ function truncateMiddle(s: string, max = 56): string {
 function stripQuery(url: string): string {
   const i = url.indexOf('?');
   return i < 0 ? url : url.slice(0, i);
-}
-
-function isStaleConflict(e: unknown): boolean {
-  return (
-    e instanceof RequestError &&
-    ['INSTANCE_NOT_RUNNING', 'INSTANCE_ALREADY_RUNNING', 'PROFILE_IN_USE'].includes(e.code)
-  );
 }
 
 function methodClass(method: string): string {
@@ -163,7 +158,8 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
 
   const { profile, session, refresh: refreshLogin } = useEnvLoginState(env.id);
   const [tab, setTab] = useState<Tab>('overview');
-  const [actionBusy, setActionBusy] = useState<string | null>(null);
+  /** 仅打开标签页弹窗自身提交中的忙碌态（实例级操作忙碌在 useInstanceActions.busy） */
+  const [tabBusy, setTabBusy] = useState(false);
 
   useEffect(() => {
     fetchEnvs();
@@ -300,8 +296,18 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
     void loadExtensions();
   }, [refreshLogin, fetchEnvs, fetchInstances, env.id, fetchActivity, fetchProxy, loadExtensions]);
 
+  const { busy, run } = useInstanceActions({
+    onChanged: refreshAll,
+    onDeleted: () => navigate('/instances'),
+  });
+
   const displayName = ins.name?.trim() || shortId(ins.id);
   const stopped = ins.status === 'stopped';
+
+  const remove = async () => {
+    if (!(await confirmDeleteInstance(displayName))) return;
+    await run(ins, 'delete');
+  };
 
   // Open tab 弹窗：默认起始页合法才预填，否则留空由用户输入
   const [tabDialogOpen, setTabDialogOpen] = useState(false);
@@ -320,77 +326,9 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   };
 
   const closeTabDialog = () => {
-    if (actionBusy === 'tab') return;
+    if (tabBusy) return;
     setTabDialogOpen(false);
     setTabUrlError(null);
-  };
-
-  const act = async (action: 'start' | 'stop' | 'restart' | 'focus' | 'delete') => {
-    if (action === 'delete') {
-      const ok = await confirm({
-        title: '删除实例',
-        message: [`将删除实例「${displayName}」及其本地 profile 数据，不可恢复。`, '确定删除？'],
-        confirmText: '删除',
-      });
-      if (!ok) return;
-    }
-    setActionBusy(action);
-    try {
-      if (action === 'start') {
-        await api.startInstance(ins.id);
-        showToast('ok', '实例已启动');
-      } else if (action === 'stop') {
-        let before = profile?.snapshotVersion;
-        if (before === undefined) {
-          try {
-            before = (await api.getLoginProfile(env.id))?.snapshotVersion ?? 0;
-          } catch {
-            before = 0;
-          }
-        }
-        await api.stopInstance(ins.id);
-        let after = before;
-        try {
-          const next = await api.getLoginProfile(env.id);
-          after = next?.snapshotVersion ?? 0;
-        } catch {
-          /* 登录态查询失败不阻塞停止结果提示 */
-        }
-        if (after > before) showToast('ok', `实例已停止 · 已保存为环境登录态 v${after}`);
-        else showToast('ok', '实例已停止');
-      } else if (action === 'restart') {
-        await api.restartInstance(ins.id);
-        showToast('ok', '实例已重启');
-      } else if (action === 'focus') {
-        await api.focusInstance(ins.id);
-      } else {
-        await api.deleteInstance(ins.id);
-        showToast('ok', '实例已删除');
-        await fetchInstances(env.id);
-        navigate('/instances');
-        return;
-      }
-    } catch (e) {
-      if (isStaleConflict(e)) showToast('ok', '实例状态已更新');
-      else showToast('err', errorText(e));
-    } finally {
-      setActionBusy(null);
-      refreshAll();
-    }
-  };
-
-  const copyCdp = async () => {
-    setActionBusy('cdp');
-    try {
-      const cdp = await api.cdpEndpoint(ins.id);
-      await copyText(cdp.httpUrl);
-      showToast('ok', 'CDP Endpoint 已复制');
-    } catch (e) {
-      if (isStaleConflict(e)) showToast('ok', '实例状态已更新');
-      else showToast('err', errorText(e));
-    } finally {
-      setActionBusy(null);
-    }
   };
 
   const submitOpenTab = async () => {
@@ -400,7 +338,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
       return;
     }
     setTabUrlError(null);
-    setActionBusy('tab');
+    setTabBusy(true);
     try {
       await api.openTab(ins.id, url);
       showToast('ok', '已打开标签页');
@@ -409,7 +347,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
       if (isStaleConflict(e)) showToast('ok', '实例状态已更新');
       else showToast('err', errorText(e));
     } finally {
-      setActionBusy(null);
+      setTabBusy(false);
     }
   };
 
@@ -486,34 +424,58 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
             {ins.status === 'running' && (
               <>
-                <button className={btnGhostSm} disabled={actionBusy !== null} onClick={() => act('focus')}>
+                <button
+                  className={btnGhostSm}
+                  disabled={busy.has(ins.id) || tabBusy}
+                  onClick={() => void run(ins, 'focus')}
+                >
                   Focus
                 </button>
-                <button className={btnGhostSm} disabled={actionBusy !== null} onClick={() => void copyCdp()}>
+                <button
+                  className={btnGhostSm}
+                  disabled={busy.has(ins.id) || tabBusy}
+                  onClick={() => void run(ins, 'cdp')}
+                >
                   Copy CDP
                 </button>
                 <button
                   className={btnGhostSm}
-                  disabled={actionBusy !== null}
+                  disabled={busy.has(ins.id) || tabBusy}
                   title="在新标签页打开 URL"
                   onClick={openTabDialog}
                 >
                   Open tab
                 </button>
-                <button className={btnGhostSm} disabled={actionBusy !== null} onClick={() => act('restart')}>
+                <button
+                  className={btnGhostSm}
+                  disabled={busy.has(ins.id) || tabBusy}
+                  onClick={() => void run(ins, 'restart')}
+                >
                   Restart
                 </button>
-                <button className={btnGhostSm} disabled={actionBusy !== null} onClick={() => act('stop')}>
+                <button
+                  className={btnGhostSm}
+                  disabled={busy.has(ins.id) || tabBusy}
+                  onClick={() => void run(ins, 'stop')}
+                >
                   Stop
                 </button>
               </>
             )}
             {(stopped || ins.status === 'error' || ins.status === 'created') && (
               <>
-                <button className={btnGhostSm} disabled={actionBusy !== null} onClick={() => act('start')}>
+                <button
+                  className={btnGhostSm}
+                  disabled={busy.has(ins.id) || tabBusy}
+                  onClick={() => void run(ins, 'start')}
+                >
                   Start
                 </button>
-                <button className={btnQuietDanger} disabled={actionBusy !== null} onClick={() => act('delete')}>
+                <button
+                  className={btnQuietDanger}
+                  disabled={busy.has(ins.id) || tabBusy}
+                  onClick={() => void remove()}
+                >
                   删除
                 </button>
               </>
@@ -553,7 +515,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (actionBusy === 'tab') return;
+            if (tabBusy) return;
             void submitOpenTab();
           }}
         >
@@ -572,11 +534,11 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
           </Field>
           {tabUrlError && <p className="mb-2 text-xs text-coral">{tabUrlError}</p>}
           <div className="mf">
-            <button type="button" className={btnGhost} disabled={actionBusy === 'tab'} onClick={closeTabDialog}>
+            <button type="button" className={btnGhost} disabled={tabBusy} onClick={closeTabDialog}>
               取消
             </button>
-            <button type="submit" className={btnPrimary} disabled={actionBusy === 'tab'}>
-              {actionBusy === 'tab' ? '打开中…' : '打开'}
+            <button type="submit" className={btnPrimary} disabled={tabBusy}>
+              {tabBusy ? '打开中…' : '打开'}
             </button>
           </div>
         </form>

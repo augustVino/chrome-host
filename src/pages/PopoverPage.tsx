@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { emit } from '@tauri-apps/api/event';
-import { api, errorText } from '../api/client';
+import { errorText } from '../api/client';
 import type { EnvironmentSummary, Instance } from '../api/types';
 import { useStore } from '../store';
 import { openManager } from '../lib/windows';
-import { copyText } from '../lib/clipboard';
 import { deleteEnv } from '../lib/deleteEnv';
+import { useInstanceActions, type RunInstance } from '../hooks/useInstanceActions';
 import { Icon, StatusDot, btnDanger, btnGhost, btnPrimary, btnQuietDanger } from '../components/ui';
 import { GradientDefs } from '../components/icons';
 import logoUrl from '../assets/logo.png';
@@ -38,8 +38,12 @@ function aliveCount(list: Instance[]): number {
  */
 export default function PopoverPage() {
   const { envs, envsLoaded, instancesByEnv, fetchEnvs, initEvents, showToast } = useStore();
-  /** 进行中的操作 key 集合（环境 id / 实例 id）：单值会让并发操作互相提前解禁 */
-  const [busy, setBusy] = useState<Set<string>>(() => new Set());
+  const [envBusy, setEnvBusy] = useState<Set<string>>(() => new Set());
+  const { busy: actionBusy, run, create } = useInstanceActions({ staleQuiet: false });
+  const isBusy = useCallback(
+    (id: string) => actionBusy.has(id) || envBusy.has(id),
+    [actionBusy, envBusy],
+  );
   /** 根容器显式像素高度：不依赖 100vh（程序化 resize 后 vh 不可靠） */
   const [contentH, setContentH] = useState<number | null>(null);
   const headerRef = useRef<HTMLDivElement>(null);
@@ -116,35 +120,17 @@ export default function PopoverPage() {
     };
   }, [refresh, initEvents, syncHeight]);
 
-  const act = useCallback(
-    async (fn: () => Promise<unknown>, key: string) => {
-      setBusy((prev) => new Set(prev).add(key));
-      try {
-        await fn();
-      } catch (e) {
-        showToast('err', errorText(e));
-      } finally {
-        setBusy((prev) => {
-          const next = new Set(prev);
-          next.delete(key);
-          return next;
-        });
-        void refresh();
-      }
-    },
-    [showToast, refresh],
-  );
-
   const removeEnv = useCallback(
     async (envId: string) => {
-      setBusy((prev) => new Set(prev).add(envId));
+      setEnvBusy((prev) => new Set(prev).add(envId));
       try {
         await deleteEnv(envId);
         showToast('ok', '环境已删除');
       } catch (e) {
         showToast('err', errorText(e));
       } finally {
-        setBusy((prev) => {
+        setEnvBusy((prev) => {
+          if (!prev.has(envId)) return prev;
           const next = new Set(prev);
           next.delete(envId);
           return next;
@@ -206,17 +192,14 @@ export default function PopoverPage() {
               g={g}
               instances={instancesByEnv[g.key] ?? []}
               loaded={g.key in instancesByEnv}
-              busy={busy}
+              isBusy={isBusy}
               onRelease={envList.release}
               onNew={(env, el) => {
                 markLaunch(env.id, el);
-                act(async () => {
-                  await api.createInstance(env.id);
-                  showToast('ok', '实例已启动');
-                }, env.id);
+                void create(env.id);
               }}
               onDelete={(env) => removeEnv(env.id)}
-              act={act}
+              run={run}
             />
           ))}
         </div>
@@ -253,16 +236,15 @@ function ToggleIcon({ mode }: { mode: 'play' | 'stop' }) {
   );
 }
 
-function PopRow({ ins, name, envId, busy, g, onRelease, act }: {
+function PopRow({ ins, name, envId, busy, g, onRelease, run }: {
   ins: Instance;
   name: string;
   envId: string;
   busy: boolean;
   g: GhostItem<Instance>;
   onRelease: (key: string) => void;
-  act: (fn: () => Promise<unknown>, key: string) => Promise<void>;
+  run: RunInstance;
 }) {
-  const { showToast } = useStore();
   const li = useRef<HTMLLIElement>(null);
   useGSAP(
     () => {
@@ -292,7 +274,7 @@ function PopRow({ ins, name, envId, busy, g, onRelease, act }: {
             className="ib"
             data-tip="聚焦"
             disabled={busy}
-            onClick={() => act(() => api.focusInstance(ins.id), ins.id)}
+            onClick={() => void run(ins, 'focus')}
           >
             <Icon name="focus" />
           </button>
@@ -303,13 +285,7 @@ function PopRow({ ins, name, envId, busy, g, onRelease, act }: {
             className="ib"
             data-tip="复制 CDP"
             disabled={busy}
-            onClick={() =>
-              act(async () => {
-                const cdp = (await api.cdpEndpoint(ins.id)) as { httpUrl: string };
-                await copyText(cdp.httpUrl);
-                showToast('ok', 'CDP 已复制');
-              }, ins.id)
-            }
+            onClick={() => void run(ins, 'cdp', { okText: 'CDP 已复制' })}
           >
             <Icon name="copy" />
           </button>
@@ -323,7 +299,7 @@ function PopRow({ ins, name, envId, busy, g, onRelease, act }: {
             onClick={(e) => {
               const svg = e.currentTarget.querySelector('svg');
               if (svg && qMode() !== 'static') gsap.fromTo(svg, { rotation: 0 }, { rotation: 360, duration: 0.7, ease: 'power2.inOut' });
-              void act(() => api.restartInstance(ins.id), ins.id);
+              void run(ins, 'restart', { okText: false });
             }}
           >
             <Icon name="restart" />
@@ -335,7 +311,7 @@ function PopRow({ ins, name, envId, busy, g, onRelease, act }: {
             className="ib"
             data-tip={running ? '停止' : '启动'}
             disabled={busy}
-            onClick={() => act(() => (running ? api.stopInstance(ins.id) : api.startInstance(ins.id)), ins.id)}
+            onClick={() => void run(ins, running ? 'stop' : 'start', { okText: false })}
           >
             <ToggleIcon mode={running ? 'stop' : 'play'} />
           </button>
@@ -348,22 +324,22 @@ function PopRow({ ins, name, envId, busy, g, onRelease, act }: {
 /** 删除按钮 armed 态自动复位时限（ms）：超时未确认回到"删除" */
 const ARM_TIMEOUT = 3000;
 
-function PopEnv({ g, instances, loaded, busy, onRelease, onNew, onDelete, act }: {
+function PopEnv({ g, instances, loaded, isBusy, onRelease, onNew, onDelete, run }: {
   g: GhostItem<EnvironmentSummary>;
   instances: Instance[];
   loaded: boolean;
-  busy: Set<string>;
+  isBusy: (id: string) => boolean;
   onRelease: (key: string) => void;
   onNew: (env: EnvironmentSummary, el: Element) => void;
   onDelete: (env: EnvironmentSummary) => void;
-  act: (fn: () => Promise<unknown>, key: string) => Promise<void>;
+  run: RunInstance;
 }) {
   const env = g.item;
   const el = useRef<HTMLDivElement>(null);
   const running = instances.filter((i) => i.status === 'running').length;
   /** 删除前需先停止的实例数（含 starting）：确认按钮文案与主窗口 confirmDeleteEnv 同口径 */
   const alive = aliveCount(instances);
-  const envBusy = busy.has(env.id);
+  const envBusy = isBusy(env.id);
   const rows = useGhostList(instances, (i) => i.id, loaded);
   /** 两段式删除：首次点击 arm（实心 danger 确认态），再次点击执行；超时/失焦/窗口隐藏自动复位 */
   const [armed, setArmed] = useState(false);
@@ -434,10 +410,10 @@ function PopEnv({ g, instances, loaded, busy, onRelease, onNew, onDelete, act }:
               ins={r.item}
               name={r.leaving ? `Chrome #${idx + 1}` : displayName(instances, r.key)}
               envId={env.id}
-              busy={busy.has(r.key)}
+              busy={isBusy(r.key)}
               g={r}
               onRelease={rows.release}
-              act={act}
+              run={run}
             />
           ))}
         </ul>

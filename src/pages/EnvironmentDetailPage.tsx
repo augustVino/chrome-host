@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { api, errorText, RequestError } from '../api/client';
-import { copyText } from '../lib/clipboard';
+import { api, errorText } from '../api/client';
 import { confirmDeleteEnv, deleteEnv } from '../lib/deleteEnv';
+import { confirmDeleteInstance } from '../lib/instanceDelete';
 import type { AppEvent, Environment, Instance } from '../api/types';
 import { useStore } from '../store';
 import { EmptyState, StatusDot, btnGhostSm, btnPrimary, btnQuietDanger, inputCls } from '../components/ui';
@@ -20,15 +20,8 @@ import { EnvColorPicker } from '../components/EnvColorPicker';
 import { Flip, useGSAP } from '../motion/gsap';
 import { qMode } from '../motion/quality';
 import { usePageEnter } from '../motion/hooks';
+import { useInstanceActions } from '../hooks/useInstanceActions';
 import { markLaunch, peekPendingFlip } from '../motion/launch';
-
-/** 状态已变的冲突（Chrome 已退出/实例已不在）不是用户错误：静默刷新而非报错 */
-function isStaleConflict(e: unknown): boolean {
-  return (
-    e instanceof RequestError &&
-    ['INSTANCE_NOT_RUNNING', 'INSTANCE_ALREADY_RUNNING', 'PROFILE_IN_USE'].includes(e.code)
-  );
-}
 
 /** 实例显示名：环境内创建顺序序号（列表已按 created_at ASC 返回） */
 function displayName(list: Instance[], id: string): string {
@@ -152,8 +145,6 @@ export default function EnvironmentDetailPage() {
   const { envs, instancesByEnv, fetchEnvs, fetchInstances, showToast, settings, fetchSettings } = useStore();
   const env = envs.find((e) => e.id === id);
   const instances = instancesByEnv[id] ?? [];
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
   const [diagId, setDiagId] = useState<string | null>(null);
   const { profile, session, refresh: refreshProfile } = useEnvLoginState(id);
   const [captureIns, setCaptureIns] = useState('');
@@ -187,10 +178,13 @@ export default function EnvironmentDetailPage() {
     fetchSettings();
   }, [id, fetchEnvs, fetchInstances, fetchActivity, fetchSettings]);
 
+  const { busy, run, create } = useInstanceActions({ onChanged: () => void fetchActivity() });
+
+  /** hosts 表单保存后的页面级刷新（实例操作过的刷新在 useInstanceActions 内部） */
   const refresh = useCallback(() => {
     fetchEnvs();
     fetchInstances(id);
-  }, [id, fetchEnvs, fetchInstances]);
+  }, [fetchEnvs, fetchInstances, id]);
 
   const refreshAfterLoginChange = useCallback(async () => {
     await refreshProfile();
@@ -205,54 +199,9 @@ export default function EnvironmentDetailPage() {
     return null;
   }, [instances]);
 
-  const createInstance = async () => {
-    setCreating(true);
-    try {
-      await api.createInstance(id);
-      showToast('ok', '实例已启动');
-    } catch (e) {
-      showToast('err', errorText(e));
-    } finally {
-      setCreating(false);
-      refresh();
-    }
-  };
-
-  const act = async (insId: string, action: 'focus' | 'stop' | 'restart' | 'delete' | 'start') => {
-    setBusyId(insId);
-    try {
-      if (action === 'delete') await api.deleteInstance(insId);
-      else if (action === 'start') await api.startInstance(insId);
-      else if (action === 'focus') await api.focusInstance(insId);
-      else if (action === 'stop') await api.stopInstance(insId);
-      else await api.restartInstance(insId);
-      if (action === 'stop' || action === 'delete') showToast('ok', '已完成');
-    } catch (e) {
-      if (isStaleConflict(e)) {
-        showToast('ok', '实例状态已更新');
-      } else {
-        showToast('err', errorText(e));
-      }
-    } finally {
-      setBusyId(null);
-      refresh();
-      fetchActivity();
-    }
-  };
-
-  const copyCdp = async (insId: string) => {
-    try {
-      const cdp = (await api.cdpEndpoint(insId)) as { httpUrl: string };
-      await copyText(cdp.httpUrl);
-      showToast('ok', 'CDP Endpoint 已复制');
-    } catch (e) {
-      if (isStaleConflict(e)) {
-        showToast('ok', '实例状态已更新');
-      } else {
-        showToast('err', errorText(e));
-      }
-      refresh();
-    }
+  const removeInstance = async (ins: Instance) => {
+    if (!(await confirmDeleteInstance(displayName(instances, ins.id)))) return;
+    await run(ins, 'delete', { okText: '已完成' });
   };
 
   const stoppedInstances = useMemo(() => instances.filter((i) => i.status === 'stopped'), [instances]);
@@ -357,13 +306,13 @@ export default function EnvironmentDetailPage() {
           </h2>
           <button
             className={btnPrimary}
-            disabled={creating}
+            disabled={busy.has(id)}
             onClick={(e) => {
               markLaunch(id, e.currentTarget);
-              void createInstance();
+              void create(id);
             }}
           >
-            {creating ? 'Creating…' : '+ New Instance'}
+            {busy.has(id) ? 'Creating…' : '+ New Instance'}
           </button>
         </div>
 
@@ -416,29 +365,29 @@ export default function EnvironmentDetailPage() {
                     <>
                       <button
                         className={btnGhostSm}
-                        disabled={busyId === ins.id}
-                        onClick={() => act(ins.id, 'focus')}
+                        disabled={busy.has(ins.id)}
+                        onClick={() => void run(ins, 'focus')}
                       >
                         Focus
                       </button>
                       <button
                         className={btnGhostSm}
-                        disabled={busyId === ins.id}
-                        onClick={() => copyCdp(ins.id)}
+                        disabled={busy.has(ins.id)}
+                        onClick={() => void run(ins, 'cdp')}
                       >
                         Copy CDP
                       </button>
                       <button
                         className={btnGhostSm}
-                        disabled={busyId === ins.id}
-                        onClick={() => act(ins.id, 'restart')}
+                        disabled={busy.has(ins.id)}
+                        onClick={() => void run(ins, 'restart', { okText: false })}
                       >
                         Restart
                       </button>
                       <button
                         className={btnGhostSm}
-                        disabled={busyId === ins.id}
-                        onClick={() => act(ins.id, 'stop')}
+                        disabled={busy.has(ins.id)}
+                        onClick={() => void run(ins, 'stop', { okText: '已完成' })}
                       >
                         Stop
                       </button>
@@ -448,15 +397,15 @@ export default function EnvironmentDetailPage() {
                     <>
                       <button
                         className={btnGhostSm}
-                        disabled={busyId === ins.id}
-                        onClick={() => act(ins.id, 'start')}
+                        disabled={busy.has(ins.id)}
+                        onClick={() => void run(ins, 'start', { okText: false })}
                       >
                         Start
                       </button>
                       <button
                         className={btnGhostSm}
-                        disabled={busyId === ins.id}
-                        onClick={() => act(ins.id, 'delete')}
+                        disabled={busy.has(ins.id)}
+                        onClick={() => void removeInstance(ins)}
                       >
                         Delete
                       </button>

@@ -26,6 +26,7 @@ import { gsap, Flip, useGSAP } from '../motion/gsap';
 import { AMB, qMode } from '../motion/quality';
 import { enterDelay, useFlipOnChange, useGhostList, usePageEnter, useTilt, type GhostItem } from '../motion/hooks';
 import { markLaunch, setPendingFlip } from '../motion/launch';
+import { useInstanceActions } from '../hooks/useInstanceActions';
 
 /**
  * 从远程 hosts URL 的 query 取预填环境名：name 优先，其次 env / environment；
@@ -338,7 +339,7 @@ function FeedPane() {
 /* ───────────── 页面 ───────────── */
 
 export default function EnvironmentsPage() {
-  const { envs, envsLoading, envsLoaded, instancesByEnv, kernel, fetchEnvs, fetchInstances, showToast } = useStore();
+  const { envs, envsLoading, envsLoaded, instancesByEnv, kernel, fetchEnvs, showToast } = useStore();
   const [creating, setCreating] = useState(false);
   const [form, setForm] = useState<{ name: string; hostsType: HostsSourceType; hostsSourceUrl: string; hostsLocalText: string; color: string | null }>({
     name: '',
@@ -352,11 +353,11 @@ export default function EnvironmentsPage() {
   /** 上次自动预填的名称：仅当名称仍为空或仍等于它（用户未手动改过）时，URL 变化才重填 */
   const autoFilledName = useRef('');
   const [tab, setTab] = useState<'envs' | 'feed'>('envs');
-  const [busyEnv, setBusyEnv] = useState<string | null>(null);
   const [quickEnv, setQuickEnv] = useState('');
   const root = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLUListElement>(null);
   usePageEnter(root);
+  const { busy, create } = useInstanceActions();
 
   useEffect(() => {
     fetchEnvs();
@@ -397,20 +398,10 @@ export default function EnvironmentsPage() {
     fetchEnvs();
   };
 
-  /** 新建实例（与 Popover / 详情页同一接口与提示语；v2 在环境卡与 Quick Launch 提供入口） */
-  const launch = async (envId: string, el: Element) => {
+  /** 新建实例：光点飞入动画属页面行为，创建/错误提示/刷新由 useInstanceActions 统一 */
+  const launch = (envId: string, el: Element) => {
     markLaunch(envId, el);
-    setBusyEnv(envId);
-    try {
-      await api.createInstance(envId);
-      showToast('ok', '实例已启动');
-    } catch (e) {
-      showToast('err', errorText(e));
-    } finally {
-      setBusyEnv(null);
-      fetchEnvs();
-      fetchInstances(envId);
-    }
+    void create(envId);
   };
 
   // ── 汇总（只读派生） ──
@@ -537,7 +528,7 @@ export default function EnvironmentsPage() {
                   g={g}
                   instances={instancesByEnv[g.key] ?? []}
                   loaded={g.key in instancesByEnv}
-                  busy={busyEnv === g.key}
+                  busy={busy.has(g.key)}
                   onNew={launch}
                   onDelete={(e) => remove(e.id, e.name, e.runningInstances)}
                   onRelease={release}
@@ -561,7 +552,7 @@ export default function EnvironmentsPage() {
             </div>
             <button
               className={`${btnMint} btn-lg w-full`}
-              disabled={!quickEnv || busyEnv === quickEnv}
+              disabled={!quickEnv || busy.has(quickEnv)}
               onClick={(e) => launch(quickEnv, e.currentTarget)}
             >
               <Icon name="plus" /> New Chrome

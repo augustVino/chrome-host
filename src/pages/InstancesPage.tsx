@@ -1,55 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { api, errorText } from '../api/client';
-import { copyText } from '../lib/clipboard';
+import type { Instance } from '../api/types';
 import { useStore } from '../store';
-import { EmptyState, PageHeader, StatusDot, btnGhostSm } from '../components/ui';
+import { EmptyState, PageHeader, StatusDot, btnGhostSm, btnQuietDanger } from '../components/ui';
 import { usePageEnter } from '../motion/hooks';
+import { useInstanceActions } from '../hooks/useInstanceActions';
+import { confirmDeleteInstance } from '../lib/instanceDelete';
 
 /** 全局实例视图（轻量列表，非重表格） */
 export default function InstancesPage() {
-  const { envs, instancesByEnv, fetchEnvs, fetchInstances, showToast } = useStore();
+  const { envs, instancesByEnv, fetchEnvs, fetchInstances } = useStore();
   const navigate = useNavigate();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [busyId, setBusyId] = useState<string | null>(null);
   const root = useRef<HTMLDivElement>(null);
   usePageEnter(root);
+  const { busy, run } = useInstanceActions({ staleQuiet: false });
 
-  const refresh = useCallback(() => {
-    fetchEnvs();
-    useStore.getState().envs.forEach((e) => fetchInstances(e.id));
-  }, [fetchEnvs, fetchInstances]);
-
-  const act = useCallback(
-    async (insId: string, fn: () => Promise<unknown>, okText?: string) => {
-      setBusyId(insId);
-      try {
-        await fn();
-        if (okText) showToast('ok', okText);
-      } catch (e) {
-        showToast('err', errorText(e));
-      } finally {
-        setBusyId(null);
-        refresh();
-      }
+  const remove = useCallback(
+    async (ins: Instance, label: string) => {
+      if (!(await confirmDeleteInstance(label))) return;
+      await run(ins, 'delete');
     },
-    [showToast, refresh],
-  );
-
-  const copyCdp = useCallback(
-    async (insId: string) => {
-      setBusyId(insId);
-      try {
-        const cdp = (await api.cdpEndpoint(insId)) as { httpUrl: string };
-        await copyText(cdp.httpUrl);
-        showToast('ok', 'CDP Endpoint 已复制');
-      } catch (e) {
-        showToast('err', errorText(e));
-      } finally {
-        setBusyId(null);
-      }
-    },
-    [showToast],
+    [run],
   );
 
   useEffect(() => {
@@ -119,22 +91,22 @@ export default function InstancesPage() {
                             <>
                               <button
                                 className={btnGhostSm}
-                                disabled={busyId === ins.id}
-                                onClick={() => copyCdp(ins.id)}
+                                disabled={busy.has(ins.id)}
+                                onClick={() => void run(ins, 'cdp')}
                               >
                                 Copy CDP
                               </button>
                               <button
                                 className={btnGhostSm}
-                                disabled={busyId === ins.id}
-                                onClick={() => act(ins.id, () => api.restartInstance(ins.id))}
+                                disabled={busy.has(ins.id)}
+                                onClick={() => void run(ins, 'restart', { okText: false })}
                               >
                                 Restart
                               </button>
                               <button
                                 className={btnGhostSm}
-                                disabled={busyId === ins.id}
-                                onClick={() => act(ins.id, () => api.stopInstance(ins.id))}
+                                disabled={busy.has(ins.id)}
+                                onClick={() => void run(ins, 'stop', { okText: false })}
                               >
                                 Stop
                               </button>
@@ -143,10 +115,21 @@ export default function InstancesPage() {
                           {(ins.status === 'stopped' || ins.status === 'error') && (
                             <button
                               className={btnGhostSm}
-                              disabled={busyId === ins.id}
-                              onClick={() => act(ins.id, () => api.startInstance(ins.id), '实例已启动')}
+                              disabled={busy.has(ins.id)}
+                              onClick={() => void run(ins, 'start')}
                             >
                               Start
+                            </button>
+                          )}
+                          {ins.status !== 'running' && ins.status !== 'starting' && (
+                            <button
+                              className={btnQuietDanger}
+                              disabled={busy.has(ins.id)}
+                              onClick={() =>
+                                void remove(ins, ins.name?.trim() || `Chrome #${idx + 1}`)
+                              }
+                            >
+                              删除
                             </button>
                           )}
                         </span>
