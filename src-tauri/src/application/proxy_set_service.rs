@@ -375,6 +375,33 @@ mod tests {
         assert!(svc.save(&dup).unwrap_err().to_string().contains("id 重复"));
     }
 
+    /// 字符串形态 upstream 与对象形态同口径校验：非法值保存期即 400
+    /// UPSTREAM_PROXY_INVALID（不再保存 200、运行期降级丢掉整套规则）
+    #[test]
+    fn save_rejects_invalid_upstream_string_form() {
+        let svc = service();
+        for raw in [
+            "https://proxy.example.com:8080",
+            "ftp://proxy.example.com",
+            "http://user:pw@proxy.example.com:1",
+            "http://192.0.2.1:8080/path",
+            "http://192.0.2.1:8080?q=1",
+        ] {
+            let mut input = sample("UP");
+            input.upstream = Some(json!(raw));
+            let err = svc.save(&input).unwrap_err();
+            assert_eq!(err.status(), 400, "{raw}");
+            assert_eq!(err.code(), "UPSTREAM_PROXY_INVALID", "{raw}");
+        }
+        // 合法字符串形态：正常落库并可读回（对象形态规范化）
+        let mut ok = sample("UP-OK");
+        ok.upstream = Some(json!("http://192.0.2.1:8080"));
+        let saved = svc.save(&ok).unwrap();
+        let up = saved.set.upstream.expect("字符串形态 upstream 应保存为对象");
+        assert_eq!((up.scheme.as_str(), up.host.as_str(), up.port), ("http", "192.0.2.1", 8080));
+        assert_eq!(svc.list().unwrap().remove(0).upstream, Some(up));
+    }
+
     /// disabled 规则落库保留（GUI 可重新启用）；upstream enabled:false 也保留为对象
     #[test]
     fn disabled_rules_are_persisted_not_dropped() {
