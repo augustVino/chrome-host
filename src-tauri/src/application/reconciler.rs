@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 
 use super::activity::Activity;
+use super::diagnostics_service::DiagnosticsService;
 use super::session_service::SessionService;
 use crate::domain::instance::{Instance, InstanceStatus, RuntimeUpdate};
 use crate::error::AppError;
@@ -83,6 +84,9 @@ pub struct Reconciler {
     process: Arc<dyn ProcessManager>,
     activity: Arc<Activity>,
     sessions: Arc<SessionService>,
+    /// 常驻诊断 watcher：starting 超时被补置 running 时也要挂上（该路径不经过
+    /// launch_and_wait，不补则 console/network 查询面永久假空）。
+    diagnostics: Arc<DiagnosticsService>,
 }
 
 impl Reconciler {
@@ -91,8 +95,9 @@ impl Reconciler {
         process: Arc<dyn ProcessManager>,
         activity: Arc<Activity>,
         sessions: Arc<SessionService>,
+        diagnostics: Arc<DiagnosticsService>,
     ) -> Self {
-        Reconciler { instances, process, activity, sessions }
+        Reconciler { instances, process, activity, sessions, diagnostics }
     }
 
     /// 单实例对账：以真实进程状态回写 DB，返回对账后的最新视图。
@@ -198,6 +203,11 @@ impl Reconciler {
                     elapsed
                 );
                 self.emit("instance-started", &ins.id);
+                // 补挂常驻诊断 watcher：该路径绕过了 launch_and_wait 的 spawn，
+                // 不补则被救回的实例 console/network 查询面一直是假空数据/409
+                if let Some(port) = ins.cdp_port {
+                    self.diagnostics.spawn(&ins.id, port);
+                }
                 self.fresh(ins)
             }
             StartingTimeoutAction::MarkError => {
@@ -408,5 +418,30 @@ mod tests {
         assert!(update_error < terminate, "先置 error 再 terminate，防 watcher 抢先置 stopped");
         assert!(emit < terminate, "instance-error 事件在 terminate 之前");
         assert!(body.contains("instance-started"), "CDP 探活成功时补置 running 并记录事件");
+    }
+
+    /// MarkRunning 兜底路径必须补挂常驻诊断 watcher（与 launch_and_wait 的
+    /// diagnostics.spawn 对齐），且 main 装配把 DiagnosticsService 注入 Reconciler。
+    #[test]
+    fn mark_running_respawns_diagnostics_watcher() {
+        let src = include_str!("reconciler.rs");
+        let start = src.find("StartingTimeoutAction::MarkRunning =>").expect("MarkRunning 分支");
+        let end = src[start..]
+            .find("StartingTimeoutAction::MarkError =>")
+            .map(|i| i + start)
+            .expect("MarkError 边界");
+        let branch = &src[start..end];
+        let running = branch.find("InstanceStatus::Running").expect("置 running");
+        let spawn = branch
+            .find("self.diagnostics.spawn(&ins.id, port)")
+            .expect("MarkRunning 必须调用 diagnostics.spawn");
+        assert!(running < spawn, "先落 running 再挂诊断 watcher");
+        let main_src = include_str!("../main.rs");
+        let s = main_src.find("Reconciler::new(").expect("main 装配 Reconciler");
+        let call = &main_src[s..s + 400.min(main_src.len() - s)];
+        assert!(
+            call.contains("diagnostics.clone()"),
+            "main 必须把 Arc<DiagnosticsService> 注入 Reconciler"
+        );
     }
 }
