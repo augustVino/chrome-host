@@ -1112,18 +1112,26 @@ mod tests {
         std::fs::create_dir_all(root.join("app")).unwrap();
         std::fs::write(root.join("app/index.html"), b"<h1>ok</h1>").unwrap();
         std::fs::write(root.join("ok.js"), b"1").unwrap();
-        // 指向 root 外的符号链接
+        // 指向 root 外的符号链接（Windows 上建符号链接需开发者模式/管理员，
+        // 无法建时只跳过链接相关断言；纯词法穿越用例跨平台必跑）
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), b"s").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, root.join("leak")).unwrap();
         let rule = LocalMapRule {
             id: String::new(), enabled: true, protocol: String::new(), host: "a.com".into(),
             path: "/*".into(), local_dir: root.to_string_lossy().to_string(), case_sensitive: true,
         };
-        for rest in ["../../../etc/passwd", "%2e%2e%2f%2e%2e%2fetc%2fpasswd", "a/%2E%2E/b", "a\\..\\b", "a\0b", "leak/secret.txt"] {
+        for rest in ["../../../etc/passwd", "%2e%2e%2f%2e%2e%2fetc%2fpasswd", "a/%2E%2E/b", "a\\..\\b", "a\0b"] {
             assert!(matches!(resolve_local_path(&rule, rest), LocalResolution::Rejected(_)), "{rest:?} 必须被拒绝");
         }
+        // 符号链接逃逸：仅 unix 可建链接时断言（上面的词法穿越已覆盖跨平台部分）
+        #[cfg(unix)]
+        assert!(
+            matches!(resolve_local_path(&rule, "leak/secret.txt"), LocalResolution::Rejected(_)),
+            "指向 localDir 外的符号链接必须被拒绝"
+        );
         assert!(matches!(resolve_local_path(&rule, "/abs"), LocalResolution::Miss) || matches!(resolve_local_path(&rule, "/abs"), LocalResolution::Hit(_)), "/abs 以 / 开头只是余量里的普通段，不是逃逸");
         // localDir 为单文件且余量非空 → Miss
         let file_rule = LocalMapRule { local_dir: root.join("ok.js").to_string_lossy().to_string(), path: "/ok.js".into(), ..rule.clone() };
