@@ -11,7 +11,6 @@ import type {
   ProxySetApplied,
   ProxySetView,
   ProxyStatsView,
-  SessionStatusView,
 } from '../api/types';
 import { useStore } from '../store';
 import { copyText } from '../lib/clipboard';
@@ -32,18 +31,11 @@ import {
   inputCls,
 } from '../components/ui';
 import { InstanceEvidence } from '../components/InstanceEvidence';
-import {
-  LoginResetButton,
-  LoginStateSummary,
-  SESSION_POLICY_LABEL,
-  SessionPolicyControl,
-  SessionRestoreControl,
-  loginProfileStatus,
-  useEnvLoginState,
-} from '../components/LoginState';
+import { SESSION_POLICY_LABEL, useEnvLoginState } from '../components/LoginState';
 import { usePageEnter } from '../motion/hooks';
 import { useInstanceActions } from '../hooks/useInstanceActions';
 import { confirmDeleteInstance } from '../lib/instanceDelete';
+import { instanceDisplayName } from '../lib/instanceName';
 
 const fmtDT = (ts: number | null | undefined) => (ts ? new Date(ts).toLocaleString() : '—');
 const fmtClock = (ts: string | number | null | undefined) => {
@@ -78,6 +70,15 @@ function methodClass(method: string): string {
   return 'mtag bg-surface-inset text-ink-2';
 }
 
+const KIND_LABEL: Record<ProxyLogEntry['kind'], string> = {
+  hosts: 'hosts',
+  'local-map': '本地映射',
+  'remote-map': '远程映射',
+  error: '错误',
+  direct: '直连',
+  upstream: '上游',
+};
+
 const KIND_CLASS: Record<ProxyLogEntry['kind'], string> = {
   hosts: 'badge on',
   'local-map': 'rounded-full bg-mint/15 px-1.5 py-0.5 text-[10px] font-bold text-run-text',
@@ -90,7 +91,6 @@ const KIND_CLASS: Record<ProxyLogEntry['kind'], string> = {
 const TAB_OPTIONS = [
   ['overview', '概览 / 绑定'],
   ['network', '网络'],
-  ['login', '登录态'],
   ['extensions', '扩展'],
 ] as const;
 type Tab = (typeof TAB_OPTIONS)[number][0];
@@ -101,9 +101,9 @@ const KIND_OPTIONS = [
   ['hosts', 'hosts'],
   ['local-map', '本地映射'],
   ['remote-map', '远程映射'],
-  ['upstream', 'upstream'],
-  ['direct', 'direct'],
-  ['error', 'error'],
+  ['upstream', '上游'],
+  ['direct', '直连'],
+  ['error', '错误'],
 ] as const;
 type KindFilter = (typeof KIND_OPTIONS)[number][0];
 
@@ -126,7 +126,7 @@ function WorkbenchFallback({ loading }: { loading: boolean }) {
   return (
     <div ref={root} className="mx-auto max-w-5xl">
       <Link to="/instances" className="rv inline-flex items-center gap-1 text-xs font-semibold text-ink-3 transition hover:text-ink-2">
-        ← Instances
+        ← 实例列表
       </Link>
       {loading ? (
         <p className="py-20 text-center text-xs text-ink-3">加载中…</p>
@@ -156,7 +156,8 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   const fetchSettings = useStore((s) => s.fetchSettings);
   const showToast = useStore((s) => s.showToast);
 
-  const { profile, session, refresh: refreshLogin } = useEnvLoginState(env.id);
+  const { profile, refresh: refreshLogin } = useEnvLoginState(env.id);
+  const envInstances = useStore((s) => s.instancesByEnv[env.id]);
   const [tab, setTab] = useState<Tab>('overview');
   /** 仅打开标签页弹窗自身提交中的忙碌态（实例级操作忙碌在 useInstanceActions.busy） */
   const [tabBusy, setTabBusy] = useState(false);
@@ -301,7 +302,9 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
     onDeleted: () => navigate('/instances'),
   });
 
-  const displayName = ins.name?.trim() || shortId(ins.id);
+  const displayName = envInstances?.some((i) => i.id === ins.id)
+    ? instanceDisplayName(envInstances, ins.id)
+    : ins.name?.trim() || shortId(ins.id);
   const stopped = ins.status === 'stopped';
 
   const remove = async () => {
@@ -385,7 +388,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
     <div ref={root} className="mx-auto max-w-5xl">
       <nav className="rv mb-3 flex flex-wrap items-center gap-1.5 text-xs text-ink-3">
         <Link to="/instances" className="font-semibold transition hover:text-ink-2">
-          ← Instances
+          ← 实例列表
         </Link>
         <span>/</span>
         <Link to={`/environments/${env.id}`} className="transition hover:text-ink-2">
@@ -429,14 +432,14 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
                   disabled={busy.has(ins.id) || tabBusy}
                   onClick={() => void run(ins, 'focus')}
                 >
-                  Focus
+                  打开
                 </button>
                 <button
                   className={btnGhostSm}
                   disabled={busy.has(ins.id) || tabBusy}
                   onClick={() => void run(ins, 'cdp')}
                 >
-                  Copy CDP
+                  复制 CDP
                 </button>
                 <button
                   className={btnGhostSm}
@@ -444,21 +447,21 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
                   title="在新标签页打开 URL"
                   onClick={openTabDialog}
                 >
-                  Open tab
+                  打开标签页
                 </button>
                 <button
                   className={btnGhostSm}
                   disabled={busy.has(ins.id) || tabBusy}
                   onClick={() => void run(ins, 'restart')}
                 >
-                  Restart
+                  重启
                 </button>
                 <button
                   className={btnGhostSm}
                   disabled={busy.has(ins.id) || tabBusy}
                   onClick={() => void run(ins, 'stop')}
                 >
-                  Stop
+                  停止
                 </button>
               </>
             )}
@@ -469,7 +472,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
                   disabled={busy.has(ins.id) || tabBusy}
                   onClick={() => void run(ins, 'start')}
                 >
-                  Start
+                  启动
                 </button>
                 <button
                   className={btnQuietDanger}
@@ -487,7 +490,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
           <span>PID {ins.pid ?? '—'}</span>
           <span>CDP {ins.cdpPort ?? '—'}</span>
           <span>代理 {ins.proxyPort ?? '—'}</span>
-          <span>启动 {fmtDT(ins.startedAt)}</span>
+          <span>启动时间 {fmtDT(ins.startedAt)}</span>
         </div>
 
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -495,7 +498,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
             颜色 g{resolveInstanceGradient(env.id, env.color, ins.color)}
             {ins.color ? `（覆盖 ${ins.color}）` : '（继承环境）'}
           </span>
-          <span className="badge">Hosts 规则 {hostsCount} 条</span>
+          <span className="badge">hosts 规则 {hostsCount} 条</span>
           <span className={`badge ${inherited ? 'on' : ''}`}>
             环境登录态 {inherited ? (snapshotV > 0 ? `v${snapshotV}（继承）` : '（继承）') : '未继承'}
           </span>
@@ -550,7 +553,6 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
           env={env}
           settings={settings}
           profile={profile}
-          session={session}
           extView={extView}
           activity={activity}
           onGoTab={setTab}
@@ -567,16 +569,6 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
           proxyErr={proxyErr}
           onRefresh={() => void fetchProxy()}
           onClear={() => void clearProxyLogs()}
-        />
-      )}
-      {tab === 'login' && (
-        <LoginTab
-          ins={ins}
-          env={env}
-          profile={profile}
-          session={session}
-          refreshLogin={refreshLogin}
-          onChanged={refreshAll}
         />
       )}
       {tab === 'extensions' && (
@@ -607,9 +599,9 @@ function bindResultText(verb: string, applied: ProxySetApplied): string {
     case 'applied':
       return `${verb}，运行中实例已热更新（新连接生效，在途连接不重连）`;
     case 'https-only':
-      return `${verb}；该实例当前未经代理：HTTPS 映射已生效，明文 HTTP 映射与套组上游 restart 后生效`;
+      return `${verb}；该实例当前未经代理：HTTPS 映射已生效，明文 HTTP 映射与套组上游重启后生效`;
     case 'needs-restart':
-      return `${verb}；该实例当前未经代理，restart 后生效`;
+      return `${verb}；该实例当前未经代理，重启后生效`;
     case 'not-running':
       return `${verb}（下次启动生效）`;
   }
@@ -719,8 +711,8 @@ function ProxySetCard({
         </Link>
       </div>
       <p className="mt-1.5 text-[11px] text-ink-3">
-        {running ? '保存即热更新（新连接生效，在途连接不重连）；启动时未经代理的实例 HTTPS 映射立即生效、明文 HTTP 映射与套组上游 restart 后生效' : '下次启动生效'}
-        {' · '}明文 HTTP 的映射在代理层完成，HTTPS 的映射在页面层完成（仅 page / iframe 会话）
+        {running ? '保存即热更新（新连接生效，在途连接不重连）；启动时未经代理的实例 HTTPS 映射立即生效、明文 HTTP 映射与套组上游重启后生效' : '下次启动生效'}
+        {' · '}明文 HTTP 的映射在代理层完成，HTTPS 的映射在页面层完成（仅页面 / iframe 会话）
       </p>
     </div>
   );
@@ -731,7 +723,6 @@ function OverviewTab({
   env,
   settings,
   profile,
-  session,
   extView,
   activity,
   onGoTab,
@@ -741,7 +732,6 @@ function OverviewTab({
   env: Environment;
   settings: ReturnType<typeof useStore.getState>['settings'];
   profile: ReturnType<typeof useEnvLoginState>['profile'];
-  session: SessionStatusView | null;
   extView: InstanceExtensionsView | null;
   activity: AppEvent[] | null;
   onGoTab: (tab: Tab) => void;
@@ -834,7 +824,7 @@ function OverviewTab({
 
       {settings?.developerMode && (
         <section className="gcard p-5">
-          <h2 className="text-sm font-medium text-ink">Developer Mode</h2>
+          <h2 className="text-sm font-medium text-ink">开发者模式</h2>
           <div className="mt-2 space-y-2">
             <div>
               <p className="text-[11px] text-ink-3">profileDir</p>
@@ -864,12 +854,11 @@ function OverviewTab({
             </p>
             <p className="mt-1 text-[11px] text-ink-3">
               {profile ? `快照 v${profile.snapshotVersion}` : '快照读取中'}
-              {' · '}策略 {SESSION_POLICY_LABEL[session?.policy ?? env.sessionCapture]}
-              {session ? ` · Cookie ${session.cookieCount} 条` : ''}
+              {' · '}策略 {SESSION_POLICY_LABEL[env.sessionCapture]}
             </p>
-            <button className={`${btnGhostSm} mt-2`} onClick={() => onGoTab('login')}>
+            <Link to={`/environments/${env.id}`} className={`${btnGhostSm} mt-2`}>
               查看登录态
-            </button>
+            </Link>
           </div>
           <div className="rounded-2xl bg-surface-inset p-3">
             <p className="text-[11px] font-medium text-ink-2">实例扩展绑定</p>
@@ -895,7 +884,7 @@ function OverviewTab({
       </section>
 
       <section className="gcard p-5">
-        <h2 className="text-sm font-medium text-ink">最近 Activity</h2>
+        <h2 className="text-sm font-medium text-ink">最近活动</h2>
         {activity === null ? (
           <p className="mt-2 text-xs text-ink-3">加载中…</p>
         ) : activity.length === 0 ? (
@@ -1133,7 +1122,7 @@ function NetworkTab({
               </p>
             )}
 
-            <h3 className="mt-4 text-xs font-medium text-ink-2">Hosts 命中</h3>
+            <h3 className="mt-4 text-xs font-medium text-ink-2">hosts 命中</h3>
             {proxy.hostsHits.length === 0 ? (
               <p className="mt-1.5 text-xs text-ink-3">暂无 hosts 命中</p>
             ) : (
@@ -1141,11 +1130,11 @@ function NetworkTab({
                 <table className="w-full min-w-[560px] text-left text-[11px]">
                   <thead className="text-ink-3">
                     <tr>
-                      <th className="px-3 py-2 font-medium">host</th>
-                      <th className="px-3 py-2 font-medium">configuredIp</th>
-                      <th className="px-3 py-2 font-medium">lastPeerAddr</th>
-                      <th className="px-3 py-2 font-medium">hits</th>
-                      <th className="px-3 py-2 font-medium">lastHitAt</th>
+                      <th className="px-3 py-2 font-medium">主机</th>
+                      <th className="px-3 py-2 font-medium">配置 IP</th>
+                      <th className="px-3 py-2 font-medium">对端地址</th>
+                      <th className="px-3 py-2 font-medium">命中数</th>
+                      <th className="px-3 py-2 font-medium">最近命中</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-hairline-soft font-mono text-ink-2">
@@ -1173,7 +1162,7 @@ function NetworkTab({
                   className={inputCls}
                   value={keyword}
                   onChange={(e) => setKeyword(e.target.value)}
-                  placeholder="搜索 host / url / upstream / method"
+                  placeholder="搜索主机 / URL / 上游 / 方法"
                   spellCheck={false}
                 />
               </div>
@@ -1239,7 +1228,7 @@ function NetworkTab({
                                   <span className="flex shrink-0 flex-wrap gap-1">
                                     {[...agg.kinds].map((k) => (
                                       <span key={k} className={KIND_CLASS[k as ProxyLogEntry['kind']]}>
-                                        {k}
+                                        {KIND_LABEL[k as ProxyLogEntry['kind']]}
                                       </span>
                                     ))}
                                   </span>
@@ -1277,9 +1266,9 @@ function NetworkTab({
                                         className="flex flex-wrap items-baseline gap-2 border-t border-hairline-soft py-1"
                                       >
                                         <span title={fmtFull(e.ts)}>{fmtClock(e.ts)}</span>
-                                        <span className={KIND_CLASS[e.kind]}>{e.kind}</span>
+                                        <span className={KIND_CLASS[e.kind]}>{KIND_LABEL[e.kind]}</span>
                                         <span>{e.status ?? '-'}</span>
-                                        <span>{e.durationMs != null ? `${e.durationMs}ms` : '-'}</span>
+                                        <span>{e.durationMs != null ? `${e.durationMs} 毫秒` : '-'}</span>
                                         <span className="min-w-0 flex-1 break-all" title={stripQuery(e.url)}>
                                           {stripQuery(e.url)}
                                         </span>
@@ -1328,111 +1317,6 @@ function NetworkTab({
         </div>
       </section>
     </div>
-  );
-}
-
-function LoginTab({
-  ins,
-  env,
-  profile,
-  session,
-  refreshLogin,
-  onChanged,
-}: {
-  ins: Instance;
-  env: Environment;
-  profile: ReturnType<typeof useEnvLoginState>['profile'];
-  session: SessionStatusView | null;
-  refreshLogin: () => Promise<void>;
-  onChanged: () => void;
-}) {
-  const showToast = useStore((s) => s.showToast);
-  const fetchEnvs = useStore((s) => s.fetchEnvs);
-  const fetchInstances = useStore((s) => s.fetchInstances);
-  const [capturing, setCapturing] = useState(false);
-
-  const afterChange = async () => {
-    await refreshLogin();
-    fetchEnvs();
-    fetchInstances(env.id);
-    onChanged();
-  };
-
-  const capture = async () => {
-    setCapturing(true);
-    try {
-      await api.captureLoginProfile(env.id, ins.id);
-      showToast('ok', '已从本实例固化登录态');
-    } catch (e) {
-      showToast('err', errorText(e));
-    } finally {
-      setCapturing(false);
-      await afterChange();
-    }
-  };
-
-  const canCapture = ins.status === 'stopped';
-
-  return (
-    <section className="gcard space-y-4 p-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="text-sm font-medium text-ink">环境登录态</h2>
-          <p className="mt-1 text-xs text-ink-3">在实例里登录 → 关闭实例 → 新实例自动免登录</p>
-        </div>
-        {profile && (
-          <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10.5px] font-bold ${loginProfileStatus(profile).cls}`}>
-            {loginProfileStatus(profile).label}
-          </span>
-        )}
-      </div>
-
-      <div className="rounded-2xl bg-surface-inset p-3 text-xs">
-        <p className={ins.loginProfileId ? 'font-medium text-run-text' : 'text-ink-2'}>
-          {ins.loginProfileId ? '创建时继承环境登录态' : '未继承（创建时无可用快照或策略）'}
-        </p>
-        <p className="mt-1 text-[11px] text-ink-3">
-          策略：{SESSION_POLICY_LABEL[session?.policy ?? env.sessionCapture]}
-          {profile ? ` · 快照 v${profile.snapshotVersion}` : ''}
-          {session ? ` · Cookie ${session.cookieCount} 条` : ''}
-        </p>
-      </div>
-
-      {profile ? (
-        <LoginStateSummary profile={profile} session={session} />
-      ) : (
-        <p className="text-xs text-ink-3">环境登录态加载中…</p>
-      )}
-
-      <SessionPolicyControl
-        envId={env.id}
-        value={env.sessionCapture}
-        onSaved={() => void afterChange()}
-      />
-
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          className={btnGhostSm}
-          disabled={!canCapture || capturing || profile?.status === 'capturing'}
-          title={canCapture ? '从本实例的 profile 固化环境登录态' : '先停止本实例再固化'}
-          onClick={() => void capture()}
-        >
-          {capturing ? '固化中…' : '从本实例固化'}
-        </button>
-        {!canCapture && <span className="text-[11px] text-ink-3">先停止本实例再固化</span>}
-        <LoginResetButton
-          envId={env.id}
-          disabled={profile?.status === 'capturing'}
-          onDone={afterChange}
-        />
-      </div>
-
-      <SessionRestoreControl envId={env.id} history={session?.history ?? []} onDone={afterChange} />
-
-      <p className="text-[11px] leading-4 text-ink-3">
-        单 session 站点多实例共享同一登录态可能互踢；需要独立会话时把策略设为「不保存」，或每环境只开一个实例。
-      </p>
-    </section>
   );
 }
 
@@ -1510,10 +1394,10 @@ function ExtensionsTab({
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="truncate text-xs font-medium text-ink">{ext.name}</span>
-                      {ext.version && <span className="font-mono text-[10.5px] text-ink-3">v{ext.version}</span>}
-                      <span className="badge">{system ? 'system' : ext.type === 'user' ? 'user' : 'unknown'}</span>
-                      <span className={`badge ${ext.enabled ? 'on' : ''}`}>{ext.enabled ? 'enabled' : 'disabled'}</span>
-                      {ext.status !== 'ready' && <span className="badge err">{ext.status}</span>}
+                      {ext.version && <span className="font-mono text-[10.5px] text-ink-3">版本 {ext.version}</span>}
+                      <span className="badge">{system ? '系统' : ext.type === 'user' ? '用户' : '未知'}</span>
+                      <span className={`badge ${ext.enabled ? 'on' : ''}`}>{ext.enabled ? '已启用' : '已禁用'}</span>
+                      {ext.status !== 'ready' && <span className="badge err">{ext.status === 'missing' ? '缺失' : ext.status === 'invalid' ? '无效' : '异常'}</span>}
                     </div>
                     {system && <p className="mt-0.5 text-[10.5px] text-ink-3">系统扩展始终加载</p>}
                     {!system && !ext.enabled && (
