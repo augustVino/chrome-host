@@ -188,7 +188,7 @@ export function LoginStateSummary({
                   className="rounded-full bg-surface-inset px-2 py-0.5 text-[10.5px] text-ink-3"
                   title={`来源实例：${h.sourceInstanceId ?? '—'} · 导出于 ${fmtDT(h.exportedAt)}`}
                 >
-                  gen-{h.generation} · {h.cookieCount} Cookie · {fmtDT(h.exportedAt)}
+                  第 {h.generation} 代 · {h.cookieCount} 条 Cookie · {fmtDT(h.exportedAt)}
                 </span>
               ))}
             </div>
@@ -244,7 +244,7 @@ export function SessionPolicyControl({
       </div>
       <p className="mt-1.5 text-[11px] leading-4 text-ink-3">{SESSION_POLICY_EXPLAIN[value]}</p>
       <p className="mt-1 text-[11px] leading-4 text-ink-3">
-        单 session 站点多实例共享同一登录态可能互踢；需要独立会话时把策略设为「不保存」，或每环境只开一个实例。
+        单会话站点多实例共享同一登录态可能互踢；需要独立会话时把策略设为「不保存」，或每环境只开一个实例。
       </p>
     </div>
   );
@@ -344,7 +344,7 @@ export function SessionRestoreControl({
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      <span className="text-xs text-ink-2">回滚 Cookie 代</span>
+      <span className="text-xs text-ink-2">回滚 Cookie 历史代</span>
       <select
         className="rounded-xl bg-surface-inset px-2.5 py-1.5 text-xs font-semibold outline-none ring-1 ring-hairline"
         value={gen}
@@ -352,7 +352,7 @@ export function SessionRestoreControl({
       >
         {history.map((h) => (
           <option key={h.generation} value={h.generation}>
-            gen-{h.generation}（{h.cookieCount} Cookie · {fmtDT(h.exportedAt)}）
+            第 {h.generation} 代（{h.cookieCount} 条 Cookie · {fmtDT(h.exportedAt)}）
           </option>
         ))}
       </select>

@@ -172,7 +172,7 @@ export default function PopoverPage() {
           Chrome Host
         </span>
         <button className={`${btnGhost} btn-xs`} onClick={() => openManager()}>
-          Open Manager
+          打开主窗口
         </button>
       </div>
 
@@ -202,7 +202,7 @@ export default function PopoverPage() {
 
       <div ref={footerRef} className="relative border-t border-popover-line px-3.5 py-2.5">
         <button className={`${btnGhost} btn-xs w-full`} onClick={() => openManager()}>
-          <Icon name="plus" /> Add Environment
+          <Icon name="plus" /> 新建环境
         </button>
       </div>
 
@@ -382,7 +382,7 @@ function PopEnv({ g, instances, loaded, isBusy, onRelease, onNew, onDelete, run 
       <div className="flex items-center gap-2">
         <b className="min-w-0 flex-1 truncate text-[13px] font-bold">{env.name}</b>
         <small className={`text-[10.5px] font-bold ${running ? 'text-run-text' : 'text-ink-3 dark:text-ink-2'}`}>
-          {running ? `● ${running} running` : instances.length ? '○ idle' : '○ empty'}
+          {running ? `● ${running} 个运行中` : instances.length ? '○ 空闲' : '○ 无实例'}
         </small>
         <button
           className={armed ? `${btnDanger} btn-xs` : btnQuietDanger}
@@ -394,7 +394,7 @@ function PopEnv({ g, instances, loaded, isBusy, onRelease, onNew, onDelete, run 
           {envBusy ? '…' : armed ? (alive > 0 ? '停止并删除' : '确认删除') : '删除'}
         </button>
         <button className={`${btnPrimary} btn-xs`} disabled={envBusy} onClick={(e) => onNew(env, e.currentTarget)}>
-          {envBusy ? '…' : '+ New'}
+          {envBusy ? '…' : '启动实例'}
         </button>
       </div>
       {rows.list.length > 0 && (

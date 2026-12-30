@@ -152,7 +152,7 @@ function HostsMappingCard({ env, hostsCount, onSaved }: { env: Environment; host
 
   return (
     <div className="gcard rv p-5">
-      <h2 className="text-sm font-medium text-ink">Hosts Mapping</h2>
+      <h2 className="text-sm font-medium text-ink">hosts 映射</h2>
       {env.hostsSourceType === 'local' ? (
         <div className="mt-1.5 space-y-1.5">
           <p className="text-xs text-ink-2">
@@ -338,7 +338,7 @@ export default function EnvironmentDetailPage() {
   return (
     <div ref={root} className="mx-auto max-w-3xl">
       <Link to="/" className="rv inline-flex items-center gap-1 text-xs font-semibold text-ink-3 transition hover:text-ink-2">
-        ← Environments
+        ← 环境列表
       </Link>
       <header className="ph rv mb-6 mt-3">
         <div className="flex min-w-0 items-center gap-4">
@@ -350,7 +350,7 @@ export default function EnvironmentDetailPage() {
               {env.name}
             </h1>
             <p className="sub">
-              {instances.filter((i) => i.status === 'running').length} running / {instances.length} instances
+              {instances.filter((i) => i.status === 'running').length} 个运行中 / 共 {instances.length} 个实例
             </p>
           </div>
         </div>
@@ -389,10 +389,10 @@ export default function EnvironmentDetailPage() {
       <div className="rv mb-6">
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-sm font-medium text-ink">
-            Instances
+            实例
             {instances.length > 0 && (
               <span className="ml-2 text-xs font-normal text-ink-3">
-                {instances.filter((i) => i.status === 'running').length} running / {instances.length}
+                {instances.filter((i) => i.status === 'running').length} 个运行中 / 共 {instances.length} 个
               </span>
             )}
           </h2>
@@ -404,12 +404,12 @@ export default function EnvironmentDetailPage() {
               void create(id);
             }}
           >
-            {busy.has(id) ? 'Creating…' : '+ New Instance'}
+            {busy.has(id) ? '创建中…' : '启动实例'}
           </button>
         </div>
 
         {instances.length === 0 ? (
-          <EmptyState title="No Chrome instances" desc="为此环境启动一个隔离的浏览器实例。" />
+          <EmptyState title="暂无 Chrome 实例" desc="为此环境启动一个隔离的浏览器实例。" />
         ) : (
           <ul className="gcard divide-y divide-hairline-soft">
             {instances.map((ins) => (
@@ -430,7 +430,7 @@ export default function EnvironmentDetailPage() {
                 )}
                 {settings?.developerMode && (
                   <div className="w-full font-mono text-[10px] leading-4 text-ink-3">
-                    pid {ins.pid ?? '—'} · cdp {ins.cdpPort ?? '—'} · {ins.profileDir}
+                    进程 {ins.pid ?? '—'} · CDP {ins.cdpPort ?? '—'} · {ins.profileDir}
                   </div>
                 )}
                 <div className="ml-auto flex items-center gap-1.5">
@@ -455,28 +455,28 @@ export default function EnvironmentDetailPage() {
                         disabled={busy.has(ins.id)}
                         onClick={() => void run(ins, 'focus')}
                       >
-                        Focus
+                        打开
                       </button>
                       <button
                         className={btnGhostSm}
                         disabled={busy.has(ins.id)}
                         onClick={() => void run(ins, 'cdp')}
                       >
-                        Copy CDP
+                        复制 CDP
                       </button>
                       <button
                         className={btnGhostSm}
                         disabled={busy.has(ins.id)}
                         onClick={() => void run(ins, 'restart', { okText: false })}
                       >
-                        Restart
+                        重启
                       </button>
                       <button
                         className={btnGhostSm}
                         disabled={busy.has(ins.id)}
                         onClick={() => void run(ins, 'stop', { okText: '已完成' })}
                       >
-                        Stop
+                        停止
                       </button>
                     </>
                   )}
@@ -487,14 +487,14 @@ export default function EnvironmentDetailPage() {
                         disabled={busy.has(ins.id)}
                         onClick={() => void run(ins, 'start', { okText: false })}
                       >
-                        Start
+                        启动
                       </button>
                       <button
                         className={btnGhostSm}
                         disabled={busy.has(ins.id)}
                         onClick={() => void removeInstance(ins)}
                       >
-                        Delete
+                        删除
                       </button>
                     </>
                   )}
@@ -640,7 +640,7 @@ export default function EnvironmentDetailPage() {
 
       {/* Activity 流 */}
       <div className="gcard rv mb-6 p-5">
-        <h2 className="text-sm font-medium text-ink">Activity</h2>
+        <h2 className="text-sm font-medium text-ink">活动记录</h2>
         {activity.length === 0 ? (
           <p className="mt-2 text-xs text-ink-3">暂无事件</p>
         ) : (
