@@ -30,7 +30,7 @@ import {
   btnQuietDanger,
   inputCls,
 } from '../components/ui';
-import { InstanceEvidence } from '../components/InstanceEvidence';
+import { InstanceObserver } from '../components/InstanceObserver';
 import { SESSION_POLICY_LABEL, useEnvLoginState } from '../components/LoginState';
 import { usePageEnter } from '../motion/hooks';
 import { useInstanceActions } from '../hooks/useInstanceActions';
@@ -89,9 +89,8 @@ const KIND_CLASS: Record<ProxyLogEntry['kind'], string> = {
 };
 
 const TAB_OPTIONS = [
-  ['overview', '概览 / 绑定'],
-  ['network', '网络'],
-  ['extensions', '扩展'],
+  ['observe', '观察'],
+  ['config', '配置'],
 ] as const;
 type Tab = (typeof TAB_OPTIONS)[number][0];
 
@@ -125,7 +124,7 @@ function WorkbenchFallback({ loading }: { loading: boolean }) {
   usePageEnter(root);
   return (
     <div ref={root} className="mx-auto max-w-5xl">
-      <Link to="/instances" className="rv inline-flex items-center gap-1 text-xs font-semibold text-ink-3 transition hover:text-ink-2">
+      <Link to="/?view=all" className="rv inline-flex items-center gap-1 text-xs font-semibold text-ink-3 transition hover:text-ink-2">
         ← 实例列表
       </Link>
       {loading ? (
@@ -158,7 +157,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
 
   const { profile, refresh: refreshLogin } = useEnvLoginState(env.id);
   const envInstances = useStore((s) => s.instancesByEnv[env.id]);
-  const [tab, setTab] = useState<Tab>('overview');
+  const [tab, setTab] = useState<Tab>('observe');
   /** 仅打开标签页弹窗自身提交中的忙碌态（实例级操作忙碌在 useInstanceActions.busy） */
   const [tabBusy, setTabBusy] = useState(false);
 
@@ -387,7 +386,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   return (
     <div ref={root} className="mx-auto max-w-5xl">
       <nav className="rv mb-3 flex flex-wrap items-center gap-1.5 text-xs text-ink-3">
-        <Link to="/instances" className="font-semibold transition hover:text-ink-2">
+        <Link to="/?view=all" className="font-semibold transition hover:text-ink-2">
           ← 实例列表
         </Link>
         <span>/</span>
@@ -547,45 +546,43 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
         </form>
       </Modal>
 
-      {tab === 'overview' && (
-        <OverviewTab
+      {tab === 'observe' && (
+        <ObserveTab
+          ins={ins}
+          activity={activity}
+          proxy={proxy}
+          proxyErr={proxyErr}
+          onRefreshProxy={() => void fetchProxy()}
+          onClearProxy={() => void clearProxyLogs()}
+        />
+      )}
+      {tab === 'config' && (
+        <ConfigTab
           ins={ins}
           env={env}
           settings={settings}
           profile={profile}
           extView={extView}
-          activity={activity}
-          onGoTab={setTab}
           onProxySetSaved={async () => {
             await fetchInstances(env.id);
             fetchEnvs();
           }}
-        />
-      )}
-      {tab === 'network' && (
-        <NetworkTab
-          ins={ins}
-          proxy={proxy}
-          proxyErr={proxyErr}
-          onRefresh={() => void fetchProxy()}
-          onClear={() => void clearProxyLogs()}
-        />
-      )}
-      {tab === 'extensions' && (
-        <ExtensionsTab
-          ins={ins}
-          view={extView}
-          error={extErr}
-          loading={extLoading}
-          draft={extDraft}
-          dirty={extDirty}
-          saving={extSaving}
-          onToggle={toggleExtension}
-          onReload={() => void loadExtensions()}
-          onSave={() => void saveExtensionIds(extDraftIds, '实例扩展选择已保存（下次启动/重启生效）')}
-          onReset={() => void saveExtensionIds(null, '已恢复跟随默认启用（下次启动/重启生效）')}
-          onClearUser={() => setExtDraft(new Set())}
-        />
+        >
+          <ExtensionsTab
+            ins={ins}
+            view={extView}
+            error={extErr}
+            loading={extLoading}
+            draft={extDraft}
+            dirty={extDirty}
+            saving={extSaving}
+            onToggle={toggleExtension}
+            onReload={() => void loadExtensions()}
+            onSave={() => void saveExtensionIds(extDraftIds, '实例扩展选择已保存（下次启动/重启生效）')}
+            onReset={() => void saveExtensionIds(null, '已恢复跟随默认启用（下次启动/重启生效）')}
+            onClearUser={() => setExtDraft(new Set())}
+          />
+        </ConfigTab>
       )}
     </div>
   );
@@ -718,24 +715,81 @@ function ProxySetCard({
   );
 }
 
-function OverviewTab({
+function ObserveTab({
+  ins,
+  activity,
+  proxy,
+  proxyErr,
+  onRefreshProxy,
+  onClearProxy,
+}: {
+  ins: Instance;
+  activity: AppEvent[] | null;
+  proxy: ProxyStatsView | null;
+  proxyErr: string | null;
+  onRefreshProxy: () => void;
+  onClearProxy: () => void;
+}) {
+  return (
+    <div className="space-y-4">
+      <InstanceObserver ins={ins} />
+      <NetworkTab
+        ins={ins}
+        proxy={proxy}
+        proxyErr={proxyErr}
+        onRefresh={onRefreshProxy}
+        onClear={onClearProxy}
+      />
+      <section className="gcard p-5">
+        <h2 className="text-sm font-medium text-ink">最近活动</h2>
+        {activity === null ? (
+          <p className="mt-2 text-xs text-ink-3">加载中…</p>
+        ) : activity.length === 0 ? (
+          <p className="mt-2 text-xs text-ink-3">该实例暂无事件</p>
+        ) : (
+          <ul className="mt-2 max-h-60 space-y-1 overflow-y-auto">
+            {activity.map((e, i) => (
+              <li key={`${e.ts}-${i}`} className="flex items-baseline gap-2 text-xs">
+                <span className="shrink-0 font-mono text-[10px] text-ink-3">
+                  {new Date(e.ts).toLocaleTimeString()}
+                </span>
+                <span
+                  className={
+                    e.event.includes('error') || e.event.includes('crashed')
+                      ? 'text-coral'
+                      : e.event.includes('started')
+                        ? 'text-run-text'
+                        : 'text-ink-2'
+                  }
+                >
+                  {e.event}
+                </span>
+                {e.message && <span className="truncate text-ink-3">{e.message}</span>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function ConfigTab({
   ins,
   env,
   settings,
   profile,
   extView,
-  activity,
-  onGoTab,
   onProxySetSaved,
+  children,
 }: {
   ins: Instance;
   env: Environment;
   settings: ReturnType<typeof useStore.getState>['settings'];
   profile: ReturnType<typeof useEnvLoginState>['profile'];
   extView: InstanceExtensionsView | null;
-  activity: AppEvent[] | null;
-  onGoTab: (tab: Tab) => void;
   onProxySetSaved: () => Promise<void>;
+  children?: React.ReactNode;
 }) {
   const hostRulesText = useMemo(() => {
     if (!ins.hostRules) return '';
@@ -827,7 +881,7 @@ function OverviewTab({
           <h2 className="text-sm font-medium text-ink">开发者模式</h2>
           <div className="mt-2 space-y-2">
             <div>
-              <p className="text-[11px] text-ink-3">profileDir</p>
+              <p className="text-[11px] text-ink-3">配置目录</p>
               <p className="mt-0.5 break-all font-mono text-[11px] text-ink-2">{ins.profileDir}</p>
             </div>
             <div>
@@ -871,7 +925,14 @@ function OverviewTab({
                 <p className="mt-1 truncate text-[11px] text-ink-3" title={selectedExts.map((e) => e.name).join('、')}>
                   系统扩展：{systemExts.length > 0 ? systemExts.map((e) => e.name).join('、') : '无'}
                 </p>
-                <button className={`${btnGhostSm} mt-2`} onClick={() => onGoTab('extensions')}>
+                <button
+                  className={`${btnGhostSm} mt-2`}
+                  onClick={() =>
+                    document
+                      .getElementById('instance-extensions-section')
+                      ?.scrollIntoView({ block: 'start' })
+                  }
+                >
                   查看扩展
                 </button>
               </>
@@ -883,34 +944,7 @@ function OverviewTab({
         </div>
       </section>
 
-      <section className="gcard p-5">
-        <h2 className="text-sm font-medium text-ink">最近活动</h2>
-        {activity === null ? (
-          <p className="mt-2 text-xs text-ink-3">加载中…</p>
-        ) : activity.length === 0 ? (
-          <p className="mt-2 text-xs text-ink-3">该实例暂无事件</p>
-        ) : (
-          <ul className="mt-2 max-h-60 space-y-1 overflow-y-auto">
-            {activity.map((e, i) => (
-              <li key={`${e.ts}-${i}`} className="flex items-baseline gap-2 text-xs">
-                <span className="shrink-0 font-mono text-[10px] text-ink-3">{new Date(e.ts).toLocaleTimeString()}</span>
-                <span
-                  className={
-                    e.event.includes('error') || e.event.includes('crashed')
-                      ? 'text-coral'
-                      : e.event.includes('started')
-                        ? 'text-run-text'
-                        : 'text-ink-2'
-                  }
-                >
-                  {e.event}
-                </span>
-                {e.message && <span className="truncate text-ink-3">{e.message}</span>}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+      {children && <div id="instance-extensions-section">{children}</div>}
     </div>
   );
 }
@@ -1302,14 +1336,14 @@ function NetworkTab({
       </section>
 
       <section className="gcard p-5">
-        <InstanceEvidence insId={ins.id} running={ins.status === 'running'} />
-        <div className="mt-3 flex flex-wrap items-center gap-1.5">
+        <h2 className="text-sm font-medium text-ink">HAR 导出</h2>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
           <button className={btnGhostSm} disabled={harBusy} onClick={() => void copyHar()}>
             {harBusy ? '读取中…' : '复制 HAR'}
           </button>
           <p className="text-[11px] text-ink-3">
             复制走系统剪贴板（无剪贴板的环境会提示改走 API）；需要落成 .har 文件或 HAR 很大时经{' '}
-            <Link to="/agent-api" className="text-brand hover:underline">
+            <Link to="/access" className="text-brand hover:underline">
               Agent API
             </Link>{' '}
             获取：<code className="font-mono">GET /instances/{ins.id}/har</code>
