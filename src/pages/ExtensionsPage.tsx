@@ -187,7 +187,7 @@ function ExtensionRow({ ext }: { ext: Extension }) {
                 {ext.enabled ? '设为默认禁用' : '设为默认启用'}
               </button>
               <button className={btnGhostSm} onClick={openFolder}>
-                Open Folder
+                打开所在目录
               </button>
               <button className={btnQuietDanger} onClick={remove}>
                 移除
@@ -246,17 +246,17 @@ export default function ExtensionsPage() {
   return (
     <div ref={root} className="mx-auto max-w-4xl">
       <PageHeader
-        title="Extensions"
-        sub="默认启用的用户扩展会自动加载进未按实例配置的新启动实例；实例工作台里可显式勾选覆盖（列入即生效）；配置变化只影响之后启动的实例"
+        title="扩展"
+        sub="默认启用的用户扩展会自动加载进未按实例配置的新启动实例；实例详情「配置」段可显式勾选覆盖（列入即生效）；配置变化只影响之后启动的实例"
         right={
           <button className={`${btnPrimary} btn-lg`} onClick={add}>
-            + Add Extension
+            + 添加扩展
           </button>
         }
       />
 
-      <GroupCard title="System" items={system} />
-      <GroupCard title="User" items={user} />
+      <GroupCard title="系统扩展" items={system} />
+      <GroupCard title="用户扩展" items={user} />
     </div>
   );
 }

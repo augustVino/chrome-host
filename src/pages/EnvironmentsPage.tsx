@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { EnvironmentSummary, HostsSourceType } from '../api/types';
 import { getLastEnvFetchAt, useStore } from '../store';
@@ -10,6 +10,7 @@ import { instanceDisplayName } from '../lib/instanceName';
 import { EnvColorPicker } from '../components/EnvColorPicker';
 import { EnvSummary } from '../components/EnvSummary';
 import { InstanceRow } from '../components/InstanceRow';
+import { useCliTool } from '../components/CliInstall';
 import {
   EmptyState,
   Field,
@@ -282,6 +283,8 @@ export default function EnvironmentsPage() {
   const grid = useRef<HTMLUListElement>(null);
   usePageEnter(root);
   const { busy, create, run } = useInstanceActions();
+  /** 首次使用引导：CLI 状态复用接入向导同一套查询（仅挂载时拉一次，无新轮询） */
+  const { cliTool } = useCliTool();
   const [, setTick] = useState(0);
 
   useEffect(() => {
@@ -451,6 +454,34 @@ export default function EnvironmentsPage() {
   const pillOk = kernel?.found;
   const major = kernel?.version?.split('.')[0];
 
+  // ── 首次使用引导（只读状态，不新增轮询）──
+  // 浏览器内核 / CLI 任一未就绪时显示紧凑条；全部就绪时不渲染（不占位）。
+  // MCP 没有可查状态，作为「接入 AI Agent」入口与未就绪提示同条展示，最多 2 项。
+  const onboard: { key: string; text: string; link: string; linkText: string }[] = [];
+  if (kernel === null ? envsLoaded : !kernel.found) {
+    onboard.push({
+      key: 'kernel',
+      text: kernel ? '未找到 Google Chrome 内核' : '浏览器内核状态不可用',
+      link: '/settings',
+      linkText: '去设置',
+    });
+  }
+  if (cliTool && (!cliTool.upToDate || !cliTool.installSupported)) {
+    onboard.push({
+      key: 'cli',
+      text: !cliTool.installSupported
+        ? 'CLI 需手动加入 PATH'
+        : cliTool.installedPath
+          ? 'CLI 版本不一致'
+          : 'CLI 未安装',
+      link: '/access',
+      linkText: '去接入',
+    });
+  }
+  if (onboard.length > 0 && onboard.length < 2) {
+    onboard.push({ key: 'mcp', text: '接入 AI Agent', link: '/access', linkText: '复制 MCP 配置' });
+  }
+
   return (
     <div ref={root} className={`mx-auto max-w-[1060px] ${connected ? '' : 'workspace-offline'}`}>
       <PageHeader
@@ -476,6 +507,20 @@ export default function EnvironmentsPage() {
       {!connected && (
         <div className="offline-banner" role="status">
           与后端失联，显示的数据可能已过期；恢复连接后会自动刷新。
+        </div>
+      )}
+
+      {onboard.length > 0 && (
+        <div className="onboard-bar rv" role="status">
+          {onboard.map((o) => (
+            <span key={o.key} className="onboard-item">
+              <i className="onboard-dot" aria-hidden />
+              {o.text}
+              <Link to={o.link} className="onboard-link">
+                {o.linkText}
+              </Link>
+            </span>
+          ))}
         </div>
       )}
 
@@ -551,7 +596,7 @@ export default function EnvironmentsPage() {
                 环境 <b>{envs.length}</b>
               </span>
               <span>
-                Agent API <b>127.0.0.1:17890</b>
+                接入地址 <b>127.0.0.1:17890</b>
               </span>
             </div>
           </div>
@@ -653,7 +698,7 @@ export default function EnvironmentsPage() {
                 autoFilledName.current = '';
                 setForm({ ...form, name: e.target.value });
               }}
-              placeholder="例如：Staging"
+              placeholder="例如：预发环境"
               autoFocus
             />
           </Field>
