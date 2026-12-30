@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { KeyboardEvent as RKeyboardEvent, MouseEvent as RMouseEvent } from 'react';
 import { emit } from '@tauri-apps/api/event';
 import { errorText } from '../api/client';
 import type { EnvironmentSummary, Instance } from '../api/types';
@@ -10,6 +11,7 @@ import { Icon, StatusDot, btnDanger, btnGhost, btnPrimary, btnQuietDanger } from
 import { GradientDefs } from '../components/icons';
 import logoUrl from '../assets/logo.png';
 import { Toast } from '../components/Toast';
+import { useInstanceRowActions } from '../components/InstanceRow';
 import { envGradient } from '../lib/envColor';
 import { instanceDisplayName } from '../lib/instanceName';
 import { gsap, useGSAP } from '../motion/gsap';
@@ -231,16 +233,29 @@ function ToggleIcon({ mode }: { mode: 'play' | 'stop' }) {
   );
 }
 
-function PopRow({ ins, name, envId, busy, g, onRelease, run }: {
+/**
+ * Popover 实例行：动作 / 文案 / 删除确认逻辑全部来自共享 `useInstanceRowActions`；
+ * 本组件只保留紧凑图标形态与既有动效（StatusDot 启动光点飞入、重启旋转、启停 MorphSVG、data-tip）。
+ */
+function PopRow({ ins, name, envId, busy, g, onRelease, onOpenDetail, run }: {
   ins: Instance;
   name: string;
   envId: string;
   busy: boolean;
   g: GhostItem<Instance>;
   onRelease: (key: string) => void;
+  onOpenDetail: (ins: Instance) => void;
   run: RunInstance;
 }) {
   const li = useRef<HTMLLIElement>(null);
+  const actions = useInstanceRowActions({
+    ins,
+    displayName: name,
+    busy,
+    onRun: run,
+    onOpenDetail,
+    quietLifecycle: true,
+  });
   useGSAP(
     () => {
       if (!li.current || qMode() === 'static') return;
@@ -256,59 +271,84 @@ function PopRow({ ins, name, envId, busy, g, onRelease, run }: {
     },
     { dependencies: [g.leaving], scope: li },
   );
-  const running = ins.status === 'running';
-  const canToggle = running || ins.status === 'stopped' || ins.status === 'error';
+  const open = (e: RMouseEvent | RKeyboardEvent) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.stopPropagation();
+    actions.openDetail();
+  };
   return (
-    <li ref={li} className="flex items-center gap-2">
+    <li
+      ref={li}
+      className="flex items-center gap-2"
+      role="link"
+      tabIndex={0}
+      onClick={open}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && e.target === e.currentTarget) open(e);
+      }}
+    >
       <StatusDot status={ins.status} label={false} insId={ins.id} flyFromEnv={g.enter.mode === 'pop' ? envId : undefined} />
-      <span className="ml-[-2px] flex-1 text-[11.5px] font-semibold text-ink-2">{name}</span>
+      <span className="ml-[-2px] flex-1 text-[11.5px] font-semibold text-ink-2" title={name}>
+        {name}
+      </span>
       <span className="inline-flex gap-1.5">
-        {running && (
+        {actions.running && (
           <button
             key="focus"
             className="ib"
             data-tip="聚焦"
             disabled={busy}
-            onClick={() => void run(ins, 'focus')}
+            onClick={(e) => {
+              e.stopPropagation();
+              actions.focus();
+            }}
           >
             <Icon name="focus" />
           </button>
         )}
-        {running && (
+        {actions.running && (
           <button
             key="cdp"
             className="ib"
             data-tip="复制 CDP"
             disabled={busy}
-            onClick={() => void run(ins, 'cdp', { okText: 'CDP 已复制' })}
+            onClick={(e) => {
+              e.stopPropagation();
+              actions.cdp();
+            }}
           >
             <Icon name="copy" />
           </button>
         )}
-        {running && (
+        {actions.running && (
           <button
             key="restart"
             className="ib"
             data-tip="重启"
             disabled={busy}
             onClick={(e) => {
+              e.stopPropagation();
               const svg = e.currentTarget.querySelector('svg');
               if (svg && qMode() !== 'static') gsap.fromTo(svg, { rotation: 0 }, { rotation: 360, duration: 0.7, ease: 'power2.inOut' });
-              void run(ins, 'restart', { okText: false });
+              actions.restart();
             }}
           >
             <Icon name="restart" />
           </button>
         )}
-        {canToggle && (
+        {actions.canToggle && (
           <button
             key="toggle"
             className="ib"
-            data-tip={running ? '停止' : '启动'}
+            data-tip={actions.running ? '停止' : '启动'}
             disabled={busy}
-            onClick={() => void run(ins, running ? 'stop' : 'start', { okText: false })}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (actions.running) actions.stop();
+              else actions.start();
+            }}
           >
-            <ToggleIcon mode={running ? 'stop' : 'play'} />
+            <ToggleIcon mode={actions.running ? 'stop' : 'play'} />
           </button>
         )}
       </span>
@@ -408,6 +448,7 @@ function PopEnv({ g, instances, loaded, isBusy, onRelease, onNew, onDelete, run 
               busy={isBusy(r.key)}
               g={r}
               onRelease={rows.release}
+              onOpenDetail={() => void openManager()}
               run={run}
             />
           ))}

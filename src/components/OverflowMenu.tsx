@@ -44,6 +44,15 @@ export function OverflowMenu({ items, ariaLabel = '更多操作' }: { items: Ove
     if (open) place();
   }, [open, place]);
 
+  const focusItem = useCallback((dir: 1 | -1) => {
+    const btns = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? []);
+    if (!btns.length) return;
+    const cur = document.activeElement as HTMLElement | null;
+    const i = cur ? btns.indexOf(cur as HTMLButtonElement) : -1;
+    const next = (i + dir + btns.length) % btns.length;
+    btns[next].focus();
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: PointerEvent) => {
@@ -51,10 +60,14 @@ export function OverflowMenu({ items, ariaLabel = '更多操作' }: { items: Ove
       if (triggerRef.current?.contains(t) || menuRef.current?.contains(t)) return;
       close();
     };
+    // 方向键在 document 层统一处理：焦点停在触发按钮上时也能直接进菜单（菜单通过 portal 挂在 body）
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
         close(true);
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        focusItem(e.key === 'ArrowDown' ? 1 : -1);
       }
     };
     const onScroll = () => close();
@@ -69,16 +82,7 @@ export function OverflowMenu({ items, ariaLabel = '更多操作' }: { items: Ove
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', onResize);
     };
-  }, [open, close]);
-
-  const focusItem = (dir: 1 | -1) => {
-    const btns = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? []);
-    if (!btns.length) return;
-    const cur = document.activeElement as HTMLElement | null;
-    const i = cur ? btns.indexOf(cur as HTMLButtonElement) : -1;
-    const next = (i + dir + btns.length) % btns.length;
-    btns[next].focus();
-  };
+  }, [open, close, focusItem]);
 
   return (
     <>
@@ -104,15 +108,6 @@ export function OverflowMenu({ items, ariaLabel = '更多操作' }: { items: Ove
             aria-label={ariaLabel}
             style={{ top: pos.top, right: pos.right }}
             onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                focusItem(1);
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                focusItem(-1);
-              }
-            }}
           >
             {items.map((it) => (
               <button
@@ -124,7 +119,8 @@ export function OverflowMenu({ items, ariaLabel = '更多操作' }: { items: Ove
                 onClick={(e) => {
                   e.stopPropagation();
                   if (it.disabled) return;
-                  close();
+                  // 点选后焦点回到触发按钮：菜单卸载后焦点不会掉到 body（键盘用户可继续操作该行）
+                  close(true);
                   it.onClick();
                 }}
               >

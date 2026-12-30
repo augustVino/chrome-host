@@ -60,10 +60,10 @@ export function SideHello() {
         <circle className="sh-o2" cx="22" cy="78" r="6" style={{ fill: 'rgb(var(--peach))' }} />
         <path d="M144 70l2.2 5 5 2.2-5 2.2-2.2 5-2.2-5-5-2.2 5-2.2z" style={{ fill: 'rgb(var(--brand-2) / 0.8)' }} />
       </svg>
-      <b>Welcome back!</b>
-      <p>{running > 0 ? `${running} 个实例正在运行，一切就绪` : '还没有运行中的实例，点 New 即可启动'}</p>
-      <NavLink to="/agent-api" className="btn btn-ghost btn-xs">
-        连接 AI Agent
+      <b>欢迎回来</b>
+      <p>{running > 0 ? `${running} 个实例正在运行，一切就绪` : '还没有运行中的实例，去工作台点「启动实例」即可开始'}</p>
+      <NavLink to="/access" className="btn btn-ghost btn-xs">
+        接入 AI Agent
       </NavLink>
     </div>
   );

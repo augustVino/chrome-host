@@ -2,11 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import { confirmDeleteEnv, deleteEnv } from '../lib/deleteEnv';
-import { confirmDeleteInstance } from '../lib/instanceDelete';
 import type { AppEvent, Environment, Instance } from '../api/types';
 import { useStore } from '../store';
-import { EmptyState, StatusDot, btnGhostSm, btnPrimary, btnQuietDanger, inputCls } from '../components/ui';
-import { InstanceEvidence } from '../components/InstanceEvidence';
+import { EmptyState, btnGhostSm, btnPrimary, btnQuietDanger, inputCls } from '../components/ui';
+import { InstanceRow } from '../components/InstanceRow';
 import {
   LoginResetButton,
   LoginStateSummary,
@@ -211,7 +210,6 @@ export default function EnvironmentDetailPage() {
   const { envs, instancesByEnv, fetchEnvs, fetchInstances, showToast, settings, fetchSettings } = useStore();
   const env = envs.find((e) => e.id === id);
   const instances = instancesByEnv[id] ?? [];
-  const [diagId, setDiagId] = useState<string | null>(null);
   const { profile, session, refresh: refreshProfile } = useEnvLoginState(id);
   const [captureIns, setCaptureIns] = useState('');
   const [captureBusy, setCaptureBusy] = useState(false);
@@ -264,11 +262,6 @@ export default function EnvironmentDetailPage() {
     if (withRules?.hostRules) return Object.keys(JSON.parse(withRules.hostRules)).length;
     return null;
   }, [instances]);
-
-  const removeInstance = async (ins: Instance) => {
-    if (!(await confirmDeleteInstance(instanceDisplayName(instances, ins.id)))) return;
-    await run(ins, 'delete', { okText: '已完成' });
-  };
 
   const stoppedInstances = useMemo(() => instances.filter((i) => i.status === 'stopped'), [instances]);
   const stoppedSig = stoppedInstances.map((i) => i.id).join(',');
@@ -411,94 +404,21 @@ export default function EnvironmentDetailPage() {
         {instances.length === 0 ? (
           <EmptyState title="暂无 Chrome 实例" desc="为此环境启动一个隔离的浏览器实例。" />
         ) : (
-          <ul className="gcard divide-y divide-hairline-soft">
+          <ul className="env-detail-ins">
             {instances.map((ins) => (
-              <li key={ins.id} className="flex flex-wrap items-center gap-3 px-4 py-2.5">
-                <StatusDot status={ins.status} insId={ins.id} flyFromEnv={id} />
-                <span className="w-24 truncate text-sm text-ink">
-                  {instanceDisplayName(instances, ins.id)}
-                </span>
-                <span className="font-mono text-xs text-ink-3">{ins.cdpPort ?? '—'}</span>
-                {diagId === ins.id && (
-                  <div className="w-full">
-                    <InstanceEvidence
-                      insId={ins.id}
-                      running={ins.status === 'running'}
-                      onClose={() => setDiagId(null)}
-                    />
-                  </div>
-                )}
+              <li key={ins.id}>
+                <InstanceRow
+                  ins={ins}
+                  displayName={instanceDisplayName(instances, ins.id)}
+                  busy={busy.has(ins.id)}
+                  onRun={run}
+                  onOpenDetail={(i) => navigate(`/instances/${i.id}`)}
+                />
                 {settings?.developerMode && (
-                  <div className="w-full font-mono text-[10px] leading-4 text-ink-3">
+                  <div className="mt-1 px-2 font-mono text-[10px] leading-4 text-ink-3">
                     进程 {ins.pid ?? '—'} · CDP {ins.cdpPort ?? '—'} · {ins.profileDir}
                   </div>
                 )}
-                <div className="ml-auto flex items-center gap-1.5">
-                  <button
-                    className={btnGhostSm}
-                    onClick={() => navigate(`/instances/${ins.id}`)}
-                  >
-                    工作台
-                  </button>
-                  {ins.status === 'running' && (
-                    <button
-                      className={btnGhostSm}
-                      onClick={() => setDiagId(diagId === ins.id ? null : ins.id)}
-                    >
-                      {diagId === ins.id ? '收起诊断' : '诊断'}
-                    </button>
-                  )}
-                  {ins.status === 'running' && (
-                    <>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void run(ins, 'focus')}
-                      >
-                        打开
-                      </button>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void run(ins, 'cdp')}
-                      >
-                        复制 CDP
-                      </button>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void run(ins, 'restart', { okText: false })}
-                      >
-                        重启
-                      </button>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void run(ins, 'stop', { okText: '已完成' })}
-                      >
-                        停止
-                      </button>
-                    </>
-                  )}
-                  {(ins.status === 'stopped' || ins.status === 'error') && (
-                    <>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void run(ins, 'start', { okText: false })}
-                      >
-                        启动
-                      </button>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void removeInstance(ins)}
-                      >
-                        删除
-                      </button>
-                    </>
-                  )}
-                </div>
               </li>
             ))}
           </ul>
