@@ -20,7 +20,7 @@ chrome-host env create staging --hosts-source-type remote --hosts-url https://ex
 ENV_ID=$(chrome-host env list --json | jq -r '.[] | select(.name=="staging") | .id')
 ```
 
-> GUI 等价：环境页 → 新建环境 → 填名称与 hosts 配置源。
+> GUI 等价：工作台 →「新建环境」→ 填名称与 hosts 配置源。
 
 ## 2. 登录态快照（可选，推荐）
 
@@ -35,7 +35,7 @@ chrome-host env session "$ENV_ID"              # 当前代 / Cookie 数 / 历史
 
 之后该环境**每次 `instance create` 的实例自动克隆登录态**（first-login 默认策略，首个实例退出时自动保存；`instance stop` 返回即代表登录态已按策略处理完毕）。快照过期或被登出污染：`first-login` 环境**不会**自动保存新代——实例里重新登录后用 `login-profile capture "$ENV_ID" --from "$INS_ID" --yes` 显式固化（实例须已停止），或 `login-profile reset --yes` 后重来；`always` 策略的环境重新登录并关闭实例即保存新代。回滚历史代用 `env session-restore`（仅 Cookie 层，文件快照保留当前）。
 
-> GUI 等价：环境详情 → 新建实例 → 登录 → 关闭；登录态卡片自动回正。显式固化某实例用 `login-profile capture --from`（0.3.0 起母本 launch 登录浏览器已移除）。
+> GUI 等价：环境详情 → 登录区状态徽标（已保存登录 ✓ / 需要登录 / 保存失败）+「打开登录实例」→ 在打开的 Chrome 里登录 → 关闭窗口即自动保存；快照版本 / Cookie 数 / 代 / 策略 / 历史代 / 固化 折叠在「登录设置（高级）」，需要登录或保存失败时「恢复登录态」区自动展开（从停止实例固化 / 回滚历史代 / 重置登录态）。显式固化某实例用 `login-profile capture --from`（0.3.0 起母本 launch 登录浏览器已移除）。
 
 ## 3. 创建并启动实例
 
@@ -43,10 +43,12 @@ chrome-host env session "$ENV_ID"              # 当前代 / Cookie 数 / 历史
 INS_ID=$(chrome-host instance create "$ENV_ID" --quiet)    # 创建即启动
 ```
 
-- 内核即本机已安装的 Google Chrome（自动探测，无需下载）；未找到时按提示安装或在设置页 `chromePath` 指定；
+- 内核即本机已安装的 Google Chrome（自动探测，无需下载）；未找到时按提示安装或在 设置 → 浏览器内核 里指定 `chromePath`；
 - 弹出的 Chrome 窗口即隔离实例：独立 Profile + hosts 注入 + 登录态克隆 + 环境标签角标（内置扩展渲染，一眼区分环境）；标签页标题同时带 `[staging #1] ` 前缀，标签栏/窗口菜单/Mission Control 直接看到环境名。
 
-> GUI 等价：环境详情 → 新建实例。
+> GUI 等价：环境详情 →「启动实例」（可留空命名）；也可在工作台环境卡上「启动实例」1 击。
+>
+> GUI 观察：点实例行「实例详情」→「观察」段可看标签页列表、当前页截图、console 错误与网络失败计数徽标（按需加载，点「刷新」手动更新，不进轮询）；「配置」段改扩展 / 代理套组 / 基本信息。工作台顶部常驻「已连接后端 / 与后端失联（数据可能过期）」与「最后刷新 Ns 前」。
 
 ## 4. 打开页面
 
@@ -130,9 +132,9 @@ chrome-host env delete "$ENV_ID" --yes         # 环境仍有运行实例时会�
 
 | 现象 | 处置 |
 |---|---|
-| `exit 8` | 应用未运行，先启动 chrome-host |
+| `exit 8` | 应用未运行，先启动 chrome-host（工作台顶部会显示「与后端失联」） |
 | `exit 5` + `INSTANCE_ALREADY_RUNNING` 等 409 族 | 状态冲突不是错误：按状态机处理（先 stop 或直接复用运行中实例），不要盲目重试 |
 | `instance create` 卡住 | 首次拉起 Chrome 较慢属正常；CI 里为 create/start/restart 设置作业级超时 |
-| 快照登录态失效 / 被登出污染 | `first-login` 策略不会自动覆盖：实例里重新登录 → 停止实例 → `login-profile capture <envId> --from <insId> --yes` 显式固化，或 `login-profile reset --yes` 后重来；`always` 策略的环境重新登录并关闭实例即保存新代。session cookie 类站点不受「重启即失效」影响（保险库保存 + 启动注入） |
+| 快照登录态失效 / 被登出污染 | `first-login` 策略不会自动覆盖：实例里重新登录 → 停止实例 → `login-profile capture <envId> --from <insId> --yes` 显式固化（或环境详情「恢复登录态」区点「从停止实例固化」），或 `login-profile reset --yes` 后重来；`always` 策略的环境重新登录并关闭实例即保存新代。session cookie 类站点不受「重启即失效」影响（保险库保存 + 启动注入） |
 
 同一闭环在云桌面 / CI 上远程驱动本地浏览器的方式，见[远程接入](./remote-access)。
