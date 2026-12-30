@@ -35,6 +35,7 @@ docs/.vitepress/cache
 docs/reference/
 
 .agents
+.claude
 # 多 worktree 并行开发（hc agent 工作区）
 .wt/
 
