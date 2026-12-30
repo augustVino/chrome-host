@@ -49,17 +49,12 @@ end tell"#
 
     #[cfg(target_os = "windows")]
     {
-        // WScript.Shell AppActivate 按 pid 激活：系统自带组件，无需额外依赖
-        let script = format!("(New-Object -ComObject WScript.Shell).AppActivate({pid})");
-        let output = win32::powershell(&script)?;
-        if !output.status.success()
-            || !String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .eq_ignore_ascii_case("true")
-        {
-            return Err(AppError::internal("唤出窗口失败（AppActivate）"));
+        // 原生 Win32 唤出（不启动 PowerShell，避免控制台窗口闪出）
+        if win32::bring_window_to_front(pid) {
+            Ok(())
+        } else {
+            Err(AppError::internal("唤出窗口失败（未找到该实例的可见窗口）"))
         }
-        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -150,4 +145,39 @@ pub fn scan_pid_by_profile(profile_dir: &Path) -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod windows_spawn_guard {
+    /// 回归守卫：Windows 运行期不得再启动 PowerShell / taskkill 等控制台辅助程序。
+    /// 背景：Windows 11 默认终端 / CREATE_NO_WINDOW 失效场景下，这些进程会反复弹出控制台窗口
+    /// （用户实证：打开应用/启动实例时 PowerShell 窗口连续闪出，应用几乎不可用）。
+    /// 现全部改为原生 Win32（EnumWindows/PostMessageW/SetForegroundWindow/Shell Link 特性已移除）。
+    #[test]
+    fn windows_runtime_never_spawns_powershell_or_taskkill() {
+        for (name, src) in [
+            ("platform/mod.rs", include_str!("mod.rs")),
+            ("platform/shortcut_win.rs", include_str!("shortcut_win.rs")),
+            ("platform/win32.rs", include_str!("win32.rs")),
+            ("process/manager.rs", include_str!("../process/manager.rs")),
+        ] {
+            // 运行期拼接 needle，避免守卫测试自身的源码命中
+            let ps = "powershell";
+            let tk = "taskkill";
+            let banned = [
+                format!("Command::new(\"{ps}\")"),
+                format!("hidden_command(\"{ps}\")"),
+                format!("win32::{ps}"),
+                format!("Command::new(\"{tk}\")"),
+                format!("hidden_command(\"{tk}\")"),
+                format!("\"{ps}.exe\""),
+            ];
+            for needle in banned {
+                assert!(
+                    !src.contains(&needle),
+                    "{name} 仍包含被禁止的控制台进程启动：{needle}"
+                );
+            }
+        }
+    }
 }

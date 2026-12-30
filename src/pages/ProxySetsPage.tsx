@@ -126,7 +126,7 @@ export default function ProxySetsPage() {
   /** 创建空套组：先落库拿到 id，再进入编辑 */
   const create = useCallback(async () => {
     try {
-      const r = await api.saveProxySet({ name: `新套组 ${new Date().toLocaleTimeString()}`, localMaps: [], remoteMaps: [], upstream: null });
+      const r = await api.saveProxySet({ name: `新套组 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`, localMaps: [], remoteMaps: [], upstream: null });
       setSets((prev) => [...(prev ?? []), r.set]);
       setDrafts((prev) => ({ ...prev, [r.set.id]: r.set }));
       savedSnap.current[r.set.id] = JSON.stringify(r.set);
@@ -141,7 +141,7 @@ export default function ProxySetsPage() {
       // 引用预检（服务端 409 是最终防线，这里先拦住常见误操作）
       const referrers = envs.flatMap((e) => (instancesByEnv[e.id] ?? []).filter((i) => i.proxySetId === set.id).map((i) => i.name || i.id));
       if (referrers.length > 0) {
-        showToast('err', `「${set.name}」仍被 ${referrers.length} 个实例绑定（${referrers.slice(0, 3).join('、')}${referrers.length > 3 ? '…' : ''}），请先在实例工作台解绑`);
+        showToast('err', `「${set.name}」仍被 ${referrers.length} 个实例绑定（${referrers.slice(0, 3).join('、')}${referrers.length > 3 ? '…' : ''}），请先在实例详情解绑`);
         return;
       }
       const ok = await confirm({
@@ -280,7 +280,7 @@ export default function ProxySetsPage() {
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  <Link to="/instances" className={btnGhostSm}>
+                  <Link to="/?view=all" className={btnGhostSm}>
                     绑定实例
                   </Link>
                   <button className={btnQuietDanger} onClick={() => void remove(selected)}>
@@ -363,8 +363,8 @@ function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 
         <StatusDot status="running" />
         已保存
         {n > 0 ? ` · 已热更新 ${n} 个实例` : h + m > 0 ? '' : ' · 无运行中实例绑定，下次启动生效'}
-        {h > 0 && <span className="text-amber"> · {h} 个实例未经代理：HTTPS 映射已生效，明文 HTTP 映射与上游 restart 后生效</span>}
-        {m > 0 && <span className="text-amber"> · {m} 个实例当前未经代理，restart 后生效</span>}
+        {h > 0 && <span className="text-amber"> · {h} 个实例未经代理：HTTPS 映射已生效，明文 HTTP 映射与上游重启后生效</span>}
+        {m > 0 && <span className="text-amber"> · {m} 个实例当前未经代理，重启后生效</span>}
       </span>
     );
   }
@@ -455,7 +455,7 @@ function UrlFields({
         onPaste={onPaste}
         onChange={(e) => onHost(e.target.value)}
         placeholder="host（如 example.com，不支持通配）"
-        aria-label={`${idPrefix}-host`}
+        aria-label={`${idPrefix} host`}
         spellCheck={false}
       />
       <input
@@ -464,7 +464,7 @@ function UrlFields({
         onPaste={onPaste}
         onChange={(e) => onPath(e.target.value)}
         placeholder="路径（如 /app/*）"
-        aria-label={`${idPrefix}-path`}
+        aria-label={`${idPrefix}路径`}
         spellCheck={false}
       />
     </div>
@@ -502,7 +502,7 @@ function LocalMapCard({ rule, onChange, onRemove }: { rule: LocalMapRule; onChan
           onPath={(p) => set({ path: p })}
           onApplyParts={(p) => onChange({ ...rule, protocol: p.protocol, host: p.host, path: p.path })}
           protocolOptions={PROTOCOL_OPTIONS}
-          idPrefix="local"
+          idPrefix="本地"
         />
       </div>
       <div className="mt-2 flex gap-1.5">
@@ -511,7 +511,7 @@ function LocalMapCard({ rule, onChange, onRemove }: { rule: LocalMapRule; onChan
           value={rule.localDir}
           onChange={(e) => set({ localDir: e.target.value })}
           placeholder="/absolute/path/to/dist（app 主机上的绝对路径）"
-          aria-label="localDir"
+          aria-label="本地目录"
           spellCheck={false}
         />
         <button className={btnGhostSm} onClick={() => void pickDir(false)}>
@@ -553,7 +553,7 @@ function RemoteMapCard({ rule, onChange, onRemove }: { rule: RemoteMapRule; onCh
           onPath={(p) => set({ path: p })}
           onApplyParts={(p) => onChange({ ...rule, protocol: p.protocol, host: p.host, path: p.path })}
           protocolOptions={PROTOCOL_OPTIONS}
-          idPrefix="remote-src"
+          idPrefix="远程来源"
         />
       </div>
       <p className="mt-2 text-[11px] font-medium text-ink-3">目标</p>
@@ -570,7 +570,7 @@ function RemoteMapCard({ rule, onChange, onRemove }: { rule: RemoteMapRule; onCh
             ['https', 'https'],
             ['http', 'http'],
           ]}
-          idPrefix="remote-dst"
+          idPrefix="远程目标"
         />
       </div>
     </div>
@@ -615,7 +615,7 @@ function UpstreamCard({ upstream, onChange }: { upstream: ProxySetUpstream | nul
             }}
             onChange={(e) => setAll({ host: e.target.value })}
             placeholder="上游主机（如 127.0.0.1）"
-            aria-label="upstream-host"
+            aria-label="上游主机"
             spellCheck={false}
           />
           <input
@@ -626,7 +626,7 @@ function UpstreamCard({ upstream, onChange }: { upstream: ProxySetUpstream | nul
             value={upstream.port || ''}
             onChange={(e) => setAll({ port: Number(e.target.value) || 0 })}
             placeholder="端口（空=默认）"
-            aria-label="upstream-port"
+            aria-label="上游端口"
           />
         </div>
       )}

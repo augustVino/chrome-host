@@ -2,20 +2,23 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import { confirmDeleteEnv, deleteEnv } from '../lib/deleteEnv';
-import { confirmDeleteInstance } from '../lib/instanceDelete';
 import type { AppEvent, Environment, Instance } from '../api/types';
 import { useStore } from '../store';
-import { EmptyState, StatusDot, btnGhostSm, btnPrimary, btnQuietDanger, inputCls } from '../components/ui';
-import { InstanceEvidence } from '../components/InstanceEvidence';
+import { EmptyState, btnGhostSm, btnPrimary, btnQuietDanger, inputCls } from '../components/ui';
+import { InstanceRow } from '../components/InstanceRow';
 import {
   LoginResetButton,
   LoginStateSummary,
+  OpenLoginInstanceButton,
   SessionPolicyControl,
   SessionRestoreControl,
   loginProfileStatus,
   useEnvLoginState,
 } from '../components/LoginState';
 import { envGradient, envInitial } from '../lib/envColor';
+import { instanceDisplayName } from '../lib/instanceName';
+import { activityLabel } from '../lib/activityLabel';
+import { copyText } from '../lib/clipboard';
 import { EnvColorPicker } from '../components/EnvColorPicker';
 import { Flip, useGSAP } from '../motion/gsap';
 import { qMode } from '../motion/quality';
@@ -23,10 +26,73 @@ import { usePageEnter } from '../motion/hooks';
 import { useInstanceActions } from '../hooks/useInstanceActions';
 import { markLaunch, peekPendingFlip } from '../motion/launch';
 
-/** 实例显示名：环境内创建顺序序号（列表已按 created_at ASC 返回） */
-function displayName(list: Instance[], id: string): string {
-  const idx = list.findIndex((i) => i.id === id);
-  return `Chrome #${idx + 1}`;
+const fmtDT = (ts: number | null | undefined) => (ts ? new Date(ts).toLocaleString('zh-CN') : '—');
+
+/** shell 单引号转义：' → '\''（hosts 文本可含换行/单引号，单引号内换行是合法字面量） */
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** 与 CLI.md 的 env create 参数一致的一行可执行命令（无 hosts 则不带 hosts 参数） */
+function envCreateCommand(env: Environment): string {
+  const parts = ['chrome-host', 'env', 'create', shellSingleQuote(env.name)];
+  if (env.hostsSourceType === 'remote' && env.hostsSourceUrl) {
+    parts.push('--hosts-source-type', 'remote', '--hosts-url', shellSingleQuote(env.hostsSourceUrl));
+  } else if (env.hostsSourceType === 'local' && env.hostsLocalText) {
+    parts.push('--hosts-source-type', 'local', '--hosts-text', shellSingleQuote(env.hostsLocalText));
+  }
+  return parts.join(' ');
+}
+
+/** 从已停止实例固化登录态（恢复区与高级区共用） */
+function CaptureFromStoppedControl({
+  instances,
+  stoppedInstances,
+  value,
+  onChange,
+  busy,
+  disabled,
+  onCapture,
+}: {
+  instances: Instance[];
+  stoppedInstances: Instance[];
+  value: string;
+  onChange: (id: string) => void;
+  busy: boolean;
+  disabled?: boolean;
+  onCapture: () => Promise<void>;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <select
+        className="rounded-xl bg-surface-inset px-2.5 py-1.5 text-xs font-semibold outline-none ring-1 ring-hairline"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        disabled={stoppedInstances.length === 0 || busy || disabled}
+        title={stoppedInstances.length === 0 ? '先停止一个实例，再从它固化登录态' : undefined}
+      >
+        {stoppedInstances.length === 0 ? (
+          <option value="">无已停止实例</option>
+        ) : (
+          stoppedInstances.map((i) => (
+            <option key={i.id} value={i.id}>
+              {instanceDisplayName(instances, i.id)}（{i.id.slice(0, 10)}）
+            </option>
+          ))
+        )}
+      </select>
+      <button
+        className={btnGhostSm}
+        disabled={!value || busy || disabled}
+        onClick={() => void onCapture()}
+      >
+        {busy ? '固化中…' : '从停止实例固化'}
+      </button>
+      {stoppedInstances.length === 0 && (
+        <span className="text-[11px] text-ink-3">先停止一个实例再固化</span>
+      )}
+    </div>
+  );
 }
 
 /** Hosts Mapping 卡片（按源类型分流）：
@@ -86,7 +152,7 @@ function HostsMappingCard({ env, hostsCount, onSaved }: { env: Environment; host
 
   return (
     <div className="gcard rv p-5">
-      <h2 className="text-sm font-medium text-ink">Hosts Mapping</h2>
+      <h2 className="text-sm font-medium text-ink">hosts 映射</h2>
       {env.hostsSourceType === 'local' ? (
         <div className="mt-1.5 space-y-1.5">
           <p className="text-xs text-ink-2">
@@ -145,7 +211,6 @@ export default function EnvironmentDetailPage() {
   const { envs, instancesByEnv, fetchEnvs, fetchInstances, showToast, settings, fetchSettings } = useStore();
   const env = envs.find((e) => e.id === id);
   const instances = instancesByEnv[id] ?? [];
-  const [diagId, setDiagId] = useState<string | null>(null);
   const { profile, session, refresh: refreshProfile } = useEnvLoginState(id);
   const [captureIns, setCaptureIns] = useState('');
   const [captureBusy, setCaptureBusy] = useState(false);
@@ -199,11 +264,6 @@ export default function EnvironmentDetailPage() {
     return null;
   }, [instances]);
 
-  const removeInstance = async (ins: Instance) => {
-    if (!(await confirmDeleteInstance(displayName(instances, ins.id)))) return;
-    await run(ins, 'delete', { okText: '已完成' });
-  };
-
   const stoppedInstances = useMemo(() => instances.filter((i) => i.status === 'stopped'), [instances]);
   const stoppedSig = stoppedInstances.map((i) => i.id).join(',');
 
@@ -252,10 +312,34 @@ export default function EnvironmentDetailPage() {
     );
   }
 
+  const copyEnvCommand = async () => {
+    try {
+      await copyText(envCreateCommand(env));
+      showToast('ok', '已复制环境创建命令');
+    } catch (e) {
+      showToast('err', errorText(e));
+    }
+  };
+
+  const loginStatus = profile ? loginProfileStatus(profile) : null;
+  const capturing = profile?.status === 'capturing';
+  /**
+   * 恢复区自动展开条件：保存失败，或需要登录但确实存在可恢复素材（已停止实例 / Cookie 历史代）。
+   * 全新环境的「需要登录」是正常初始态，不弹空恢复区（避免默认视图出现不可用控件）。
+   */
+  const needsRecovery = Boolean(
+    profile &&
+      profile.status !== 'capturing' &&
+      (profile.status === 'error' ||
+        (profile.snapshotVersion === 0 &&
+          (stoppedInstances.length > 0 || (session?.history?.length ?? 0) > 0))),
+  );
+  const notInherited = profile?.status === 'ready' ? instances.filter((i) => !i.loginProfileId) : [];
+
   return (
     <div ref={root} className="mx-auto max-w-3xl">
       <Link to="/" className="rv inline-flex items-center gap-1 text-xs font-semibold text-ink-3 transition hover:text-ink-2">
-        ← Environments
+        ← 环境列表
       </Link>
       <header className="ph rv mb-6 mt-3">
         <div className="flex min-w-0 items-center gap-4">
@@ -267,40 +351,49 @@ export default function EnvironmentDetailPage() {
               {env.name}
             </h1>
             <p className="sub">
-              {instances.filter((i) => i.status === 'running').length} running / {instances.length} instances
+              {instances.filter((i) => i.status === 'running').length} 个运行中 / 共 {instances.length} 个实例
             </p>
           </div>
         </div>
-        <button
-          className={btnQuietDanger}
-          onClick={async () => {
-            // 含 starting：与后端 DELETE 预检口径一致（启动中的实例也要先停止）
-            const alive = instances.filter((i) => i.status === 'running' || i.status === 'starting').length;
-            if (!(await confirmDeleteEnv(env.name, alive))) return;
-            try {
-              await deleteEnv(env.id);
-              showToast('ok', '环境已删除');
-              navigate('/');
-            } catch (e) {
-              showToast('err', errorText(e));
-              // 环境可能已被其它入口删除：同时重拉环境列表，避免页面继续显示旧 env
-              fetchEnvs();
-              fetchInstances(id);
-            }
-          }}
-        >
-          删除环境
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            className={btnGhostSm}
+            title="复制 chrome-host env create 命令（含当前 hosts 源）"
+            onClick={() => void copyEnvCommand()}
+          >
+            复制 CLI 命令
+          </button>
+          <button
+            className={btnQuietDanger}
+            onClick={async () => {
+              // 含 starting：与后端 DELETE 预检口径一致（启动中的实例也要先停止）
+              const alive = instances.filter((i) => i.status === 'running' || i.status === 'starting').length;
+              if (!(await confirmDeleteEnv(env.name, alive))) return;
+              try {
+                await deleteEnv(env.id);
+                showToast('ok', '环境已删除');
+                navigate('/');
+              } catch (e) {
+                showToast('err', errorText(e));
+                // 环境可能已被其它入口删除：同时重拉环境列表，避免页面继续显示旧 env
+                fetchEnvs();
+                fetchInstances(id);
+              }
+            }}
+          >
+            删除环境
+          </button>
+        </div>
       </header>
 
       {/* Instances */}
       <div className="rv mb-6">
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-sm font-medium text-ink">
-            Instances
+            实例
             {instances.length > 0 && (
               <span className="ml-2 text-xs font-normal text-ink-3">
-                {instances.filter((i) => i.status === 'running').length} running / {instances.length}
+                {instances.filter((i) => i.status === 'running').length} 个运行中 / 共 {instances.length} 个
               </span>
             )}
           </h2>
@@ -312,106 +405,28 @@ export default function EnvironmentDetailPage() {
               void create(id);
             }}
           >
-            {busy.has(id) ? 'Creating…' : '+ New Instance'}
+            {busy.has(id) ? '创建中…' : '启动实例'}
           </button>
         </div>
 
         {instances.length === 0 ? (
-          <EmptyState title="No Chrome instances" desc="为此环境启动一个隔离的浏览器实例。" />
+          <EmptyState title="暂无 Chrome 实例" desc="为此环境启动一个隔离的浏览器实例。" />
         ) : (
-          <ul className="gcard divide-y divide-hairline-soft">
+          <ul className="env-detail-ins">
             {instances.map((ins) => (
-              <li key={ins.id} className="flex flex-wrap items-center gap-3 px-4 py-2.5">
-                <StatusDot status={ins.status} insId={ins.id} flyFromEnv={id} />
-                <span className="w-24 truncate text-sm text-ink">
-                  {displayName(instances, ins.id)}
-                </span>
-                <span className="font-mono text-xs text-ink-3">{ins.cdpPort ?? '—'}</span>
-                {profile?.status === 'ready' && !ins.loginProfileId && (
-                  <span className="text-xs text-ink-3" title="创建时快照不可用，未克隆登录态">
-                    ○ 未登录
-                  </span>
-                )}
-                {diagId === ins.id && (
-                  <div className="w-full">
-                    <InstanceEvidence
-                      insId={ins.id}
-                      running={ins.status === 'running'}
-                      onClose={() => setDiagId(null)}
-                    />
-                  </div>
-                )}
+              <li key={ins.id}>
+                <InstanceRow
+                  ins={ins}
+                  displayName={instanceDisplayName(instances, ins.id)}
+                  busy={busy.has(ins.id)}
+                  onRun={run}
+                  onOpenDetail={(i) => navigate(`/instances/${i.id}`)}
+                />
                 {settings?.developerMode && (
-                  <div className="w-full font-mono text-[10px] leading-4 text-ink-3">
-                    pid {ins.pid ?? '—'} · cdp {ins.cdpPort ?? '—'} · {ins.profileDir}
+                  <div className="mt-1 px-2 font-mono text-[10px] leading-4 text-ink-3">
+                    进程 {ins.pid ?? '—'} · CDP {ins.cdpPort ?? '—'} · {ins.profileDir}
                   </div>
                 )}
-                <div className="ml-auto flex items-center gap-1.5">
-                  <button
-                    className={btnGhostSm}
-                    onClick={() => navigate(`/instances/${ins.id}`)}
-                  >
-                    工作台
-                  </button>
-                  {ins.status === 'running' && (
-                    <button
-                      className={btnGhostSm}
-                      onClick={() => setDiagId(diagId === ins.id ? null : ins.id)}
-                    >
-                      {diagId === ins.id ? '收起诊断' : '诊断'}
-                    </button>
-                  )}
-                  {ins.status === 'running' && (
-                    <>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void run(ins, 'focus')}
-                      >
-                        Focus
-                      </button>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void run(ins, 'cdp')}
-                      >
-                        Copy CDP
-                      </button>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void run(ins, 'restart', { okText: false })}
-                      >
-                        Restart
-                      </button>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void run(ins, 'stop', { okText: '已完成' })}
-                      >
-                        Stop
-                      </button>
-                    </>
-                  )}
-                  {(ins.status === 'stopped' || ins.status === 'error') && (
-                    <>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void run(ins, 'start', { okText: false })}
-                      >
-                        Start
-                      </button>
-                      <button
-                        className={btnGhostSm}
-                        disabled={busy.has(ins.id)}
-                        onClick={() => void removeInstance(ins)}
-                      >
-                        Delete
-                      </button>
-                    </>
-                  )}
-                </div>
               </li>
             ))}
           </ul>
@@ -425,73 +440,126 @@ export default function EnvironmentDetailPage() {
             <h2 className="text-sm font-medium text-ink">环境登录态</h2>
             <p className="mt-1 text-xs text-ink-3">在实例里登录 → 关闭实例 → 新实例自动免登录</p>
           </div>
-          {profile && (
+          {profile && loginStatus && (
             <span
-              className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10.5px] font-bold ${loginProfileStatus(profile).cls}`}
+              className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10.5px] font-bold ${loginStatus.cls}`}
             >
-              {loginProfileStatus(profile).label}
+              {loginStatus.label}
             </span>
           )}
         </div>
         {profile ? (
-          <div className="mt-3 space-y-4">
-            <LoginStateSummary profile={profile} session={session} />
-            {profile.snapshotVersion === 0 && (
-              <p className="text-xs text-ink-3">在任一实例中登录后关闭，之后新实例自动免登。</p>
-            )}
-            <SessionPolicyControl
-              envId={id}
-              value={env.sessionCapture}
-              onSaved={() => void refreshProfile()}
-            />
+          <div className="mt-3 space-y-3">
+            {/* 默认视图：状态旁注 + 唯一主动作（≤2 个控件） */}
             <div className="flex flex-wrap items-center gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <select
-                  className="rounded-xl bg-surface-inset px-2.5 py-1.5 text-xs font-semibold outline-none ring-1 ring-hairline"
-                  value={captureIns}
-                  onChange={(e) => setCaptureIns(e.target.value)}
-                  disabled={stoppedInstances.length === 0 || captureBusy}
-                  title={stoppedInstances.length === 0 ? '先停止一个实例，再从它固化登录态' : undefined}
-                >
-                  {stoppedInstances.length === 0 ? (
-                    <option value="">无已停止实例</option>
-                  ) : (
-                    stoppedInstances.map((i) => {
-                      const idx = instances.findIndex((x) => x.id === i.id);
-                      return (
-                        <option key={i.id} value={i.id}>
-                          {i.name || `Chrome #${idx + 1}`}（{i.id.slice(0, 10)}）
-                        </option>
-                      );
-                    })
-                  )}
-                </select>
-                <button
-                  className={btnGhostSm}
-                  disabled={!captureIns || captureBusy || profile.status === 'capturing'}
-                  onClick={() => void captureFromInstance()}
-                >
-                  {captureBusy ? '固化中…' : '从停止实例固化'}
-                </button>
-                {stoppedInstances.length === 0 && (
-                  <span className="text-[11px] text-ink-3">先停止一个实例再固化</span>
-                )}
-              </div>
-              <LoginResetButton
-                envId={id}
-                disabled={profile.status === 'capturing'}
-                onDone={refreshAfterLoginChange}
-              />
+              {profile.snapshotVersion > 0 && profile.status !== 'error' ? (
+                <>
+                  <span className="text-xs text-ink-3">最近保存 {fmtDT(profile.lastCapturedAt)}</span>
+                  <OpenLoginInstanceButton
+                    envId={id}
+                    create={create}
+                    disabled={busy.has(id) || capturing}
+                    emphasis="ghost"
+                  />
+                </>
+              ) : (
+                <>
+                  <OpenLoginInstanceButton
+                    envId={id}
+                    create={create}
+                    disabled={busy.has(id) || capturing}
+                  />
+                  {capturing && <span className="text-[11px] text-ink-3">保存中…</span>}
+                </>
+              )}
             </div>
-            <SessionRestoreControl
-              envId={id}
-              history={session?.history ?? []}
-              onDone={refreshAfterLoginChange}
-            />
-            <p className="text-[11px] leading-4 text-ink-3">
-              在实例里登录 → 关闭实例 → 之后创建的实例自动免登录（含 Cookie 与本地存储）；也可用 CLI{' '}
-              <code className="font-mono">login-profile capture --from</code> 从指定实例固化
-            </p>
+
+            {/* 故障态（需要登录 / 保存失败）：恢复区自动展开 */}
+            {needsRecovery && (
+              <div className="space-y-3 rounded-2xl bg-surface-inset p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-medium text-ink">恢复登录态</h3>
+                  {profile.snapshotVersion === 0 && (
+                    <span className="text-[11px] text-ink-3">登录一次，关闭实例后自动保存</span>
+                  )}
+                </div>
+                {profile.status === 'error' && (
+                  <p className="text-xs text-coral">上次登录态保存失败，重新登录一次即可恢复</p>
+                )}
+                <CaptureFromStoppedControl
+                  instances={instances}
+                  stoppedInstances={stoppedInstances}
+                  value={captureIns}
+                  onChange={setCaptureIns}
+                  busy={captureBusy}
+                  disabled={capturing}
+                  onCapture={captureFromInstance}
+                />
+                <SessionRestoreControl
+                  envId={id}
+                  history={session?.history ?? []}
+                  onDone={refreshAfterLoginChange}
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <LoginResetButton
+                    envId={id}
+                    disabled={capturing}
+                    onDone={refreshAfterLoginChange}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* 正常态：机制细节折叠进「登录设置（高级）」 */}
+            <details className="group border-t border-hairline-soft pt-3">
+              <summary className="flex cursor-pointer select-none list-none items-center gap-1.5 text-xs font-medium text-ink-2 transition hover:text-ink">
+                <span className="text-[10px] text-ink-3 transition-transform group-open:rotate-90">▶</span>
+                登录设置（高级）
+              </summary>
+              <div className="mt-3 space-y-4">
+                <LoginStateSummary profile={profile} session={session} />
+                {notInherited.length > 0 && (
+                  <p className="text-xs text-ink-3">
+                    未继承登录态：
+                    {notInherited.map((i) => instanceDisplayName(instances, i.id)).join('、')}
+                  </p>
+                )}
+                <SessionPolicyControl
+                  envId={id}
+                  value={env.sessionCapture}
+                  onSaved={() => void refreshProfile()}
+                />
+                {!needsRecovery && (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <CaptureFromStoppedControl
+                        instances={instances}
+                        stoppedInstances={stoppedInstances}
+                        value={captureIns}
+                        onChange={setCaptureIns}
+                        busy={captureBusy}
+                        disabled={capturing}
+                        onCapture={captureFromInstance}
+                      />
+                      <LoginResetButton
+                        envId={id}
+                        disabled={capturing}
+                        onDone={refreshAfterLoginChange}
+                      />
+                    </div>
+                    <SessionRestoreControl
+                      envId={id}
+                      history={session?.history ?? []}
+                      onDone={refreshAfterLoginChange}
+                    />
+                  </>
+                )}
+                <p className="text-[11px] leading-4 text-ink-3">
+                  在实例里登录 → 关闭实例 → 之后创建的实例自动免登录（含 Cookie 与本地存储）；也可用 CLI{' '}
+                  <code className="font-mono">login-profile capture --from</code> 从指定实例固化
+                </p>
+              </div>
+            </details>
           </div>
         ) : (
           <p className="mt-3 text-xs text-ink-3">加载中…</p>
@@ -500,7 +568,7 @@ export default function EnvironmentDetailPage() {
 
       {/* Activity 流 */}
       <div className="gcard rv mb-6 p-5">
-        <h2 className="text-sm font-medium text-ink">Activity</h2>
+        <h2 className="text-sm font-medium text-ink">活动记录</h2>
         {activity.length === 0 ? (
           <p className="mt-2 text-xs text-ink-3">暂无事件</p>
         ) : (
@@ -508,7 +576,7 @@ export default function EnvironmentDetailPage() {
             {activity.map((e, i) => (
               <li key={i} className="flex items-baseline gap-2 text-xs">
                 <span className="shrink-0 font-mono text-[10px] text-ink-3">
-                  {new Date(e.ts).toLocaleTimeString()}
+                  {new Date(e.ts).toLocaleTimeString('zh-CN', { hour12: false })}
                 </span>
                 <span
                   className={
@@ -519,7 +587,7 @@ export default function EnvironmentDetailPage() {
                         : 'text-ink-2'
                   }
                 >
-                  {e.event}
+                  {activityLabel(e.event)}
                 </span>
                 {e.message && <span className="truncate text-ink-3">{e.message}</span>}
               </li>

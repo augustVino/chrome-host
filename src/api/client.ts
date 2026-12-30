@@ -2,6 +2,7 @@ import type {
   ApiError,
   AppEvent,
   DeleteProxySetResult,
+  DiagnosticsMeta,
   Environment,
   ExtensionConfigView,
   HostsRefreshResult,
@@ -10,6 +11,7 @@ import type {
   InstanceConsoleEntry,
   InstanceExtensionsView,
   InstanceNetworkEntry,
+  InstanceTab,
   LocalMapRule,
   LoginProfileView,
   ProxySetBinding,
@@ -170,13 +172,19 @@ export const api = {
 
   // instances
   listInstances: (envId: string) => request<Instance[]>(`/environments/${envId}/instances`),
-  createInstance: (envId: string) => request<Instance>(`/environments/${envId}/instances`, { method: 'POST', timeoutMs: 120_000 }),
+  createInstance: (envId: string, opts?: { name?: string }) =>
+    request<Instance>(`/environments/${envId}/instances`, {
+      method: 'POST',
+      timeoutMs: 120_000,
+      ...(opts?.name ? { body: JSON.stringify({ name: opts.name }) } : {}),
+    }),
   getInstance: (id: string) => request<Instance>(`/instances/${id}`),
   startInstance: (id: string) => request(`/instances/${id}/start`, { method: 'POST', timeoutMs: 120_000 }),
   stopInstance: (id: string) => request(`/instances/${id}/stop`, { method: 'POST', timeoutMs: 120_000 }),
   restartInstance: (id: string) => request(`/instances/${id}/restart`, { method: 'POST', timeoutMs: 120_000 }),
   focusInstance: (id: string) => request(`/instances/${id}/focus`, { method: 'POST' }),
   cdpEndpoint: (id: string) => request<{ httpUrl: string; webSocketUrl?: string | null }>(`/instances/${id}/cdp`),
+  listTabs: (id: string) => request<InstanceTab[]>(`/instances/${id}/tabs`),
   openTab: (id: string, url: string) =>
     request<{ id: string; url: string }>(`/instances/${id}/tabs`, { method: 'POST', body: JSON.stringify({ url }) }),
   deleteInstance: (id: string) => request(`/instances/${id}`, { method: 'DELETE', timeoutMs: 120_000 }),
@@ -274,13 +282,13 @@ export const api = {
   // 常驻诊断（M6，GUI 消费面 0.3.0 起）
   getInstanceConsole: (id: string, level?: string, limit?: number) => {
     const q = [level && `level=${level}`, limit && `limit=${limit}`].filter(Boolean).join('&');
-    return request<{ entries: InstanceConsoleEntry[] }>(
+    return request<{ instanceId?: string; entries: InstanceConsoleEntry[]; meta?: DiagnosticsMeta }>(
       `/instances/${id}/console${q ? `?${q}` : ''}`,
     );
   },
   getInstanceNetwork: (id: string, failedOnly?: boolean, limit?: number) => {
     const q = [failedOnly && 'failedOnly=true', limit && `limit=${limit}`].filter(Boolean).join('&');
-    return request<{ entries: InstanceNetworkEntry[] }>(
+    return request<{ instanceId?: string; entries: InstanceNetworkEntry[]; meta?: DiagnosticsMeta }>(
       `/instances/${id}/network${q ? `?${q}` : ''}`,
     );
   },

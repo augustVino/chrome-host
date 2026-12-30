@@ -132,12 +132,13 @@ export function useInstanceActions({ onChanged, onDeleted, staleQuiet = true }: 
     [mark, report, showToast, onChanged, onDeleted],
   );
 
-  /** 在环境内新建实例（busy 键为环境 id，与实例 id 命名空间不冲突） */
+  /** 在环境内新建实例（busy 键为环境 id，与实例 id 命名空间不冲突）；可选实例名；返回创建的实例（失败/超时返回 null） */
   const create = useCallback(
-    async (envId: string) => {
+    async (envId: string, name?: string) => {
       mark(envId, true);
+      let created: Instance | null = null;
       try {
-        await api.createInstance(envId);
+        created = await api.createInstance(envId, name?.trim() ? { name: name.trim() } : undefined);
         showToast('ok', '实例已启动');
       } catch (e) {
         showToast('err', errorText(e));
@@ -148,6 +149,7 @@ export function useInstanceActions({ onChanged, onDeleted, staleQuiet = true }: 
         void s.fetchInstances(envId);
         onChanged?.();
       }
+      return created;
     },
     [mark, showToast, onChanged],
   );

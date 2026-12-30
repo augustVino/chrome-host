@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Story Map: Chrome Host GUI 重构</title>
+<style>
+  :root {
+    --ink: #1f2933; --muted: #52606d; --line: #d9e2ec; --paper: #ffffff;
+    --activity: #ffe0b2; --activity-edge: #f57c00;
+    --task: #fff9c4; --task-edge: #f9a825;
+    --now: #74a0ee; --next: #61d2ad; --later: #fbb4b0; --alt: #b39ddb;
+    --pain: #ffcdd2; --joy: #c8e6c9; --question: #bbdefb; --idea: #e1bee7;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; font: 14px/1.4 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: var(--ink); background: #f5f7fa; }
+  header { margin-bottom: 16px; }
+  h1 { margin: 0 0 6px; font-size: 22px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 6px 20px; color: var(--muted); }
+  .meta b { color: var(--ink); }
+  .scroll { overflow-x: auto; background: var(--paper); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  table.map { border-collapse: separate; border-spacing: 8px 6px; min-width: 100%; }
+  th, td { vertical-align: top; text-align: left; }
+  th.corner { width: 92px; }
+  th.activity { background: var(--activity); border-top: 4px solid var(--activity-edge); border-radius: 6px; padding: 8px 10px; font-size: 15px; }
+  th.activity small, th.step small { display: block; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 400; }
+  .card .who { display: block; font-size: 10px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); margin-bottom: 1px; }
+  th.step { min-width: 150px; max-width: 190px; background: #fff3e0; border-left: 4px solid var(--activity-edge); border-radius: 4px; padding: 6px 8px; font-size: 13px; }
+  .flow { color: var(--muted); font-size: 12px; padding: 0 2px 4px; }
+  tr.slice-head th { padding: 10px 10px 4px; font-weight: 600; border-top: 2px dashed var(--muted); font-size: 13px; }
+  tr.slice-head .label { display: inline-block; min-width: 62px; padding: 2px 8px; margin-right: 8px; border-radius: 4px; color: #fff; font-size: 12px; letter-spacing: .04em; }
+  tr.slice-head .rests { display: block; font-weight: 400; color: var(--muted); font-size: 12px; margin-top: 3px; }
+  tbody.now .label { background: var(--now); }  tbody.now th.side { border-left: 6px solid var(--now); }
+  tbody.next .label { background: var(--next); } tbody.next th.side { border-left: 6px solid var(--next); }
+  tbody.later .label { background: var(--later); color: var(--ink); } tbody.later th.side { border-left: 6px solid var(--later); }
+  th.side { width: 92px; }
+  .card { background: var(--task); border-left: 4px solid var(--task-edge); border-radius: 4px; padding: 6px 8px; margin-bottom: 6px; box-shadow: 0 1px 2px rgba(0,0,0,.08); font-size: 12.5px; }
+  td.empty { border: 1px dashed var(--line); border-radius: 4px; color: var(--muted); font-style: italic; font-size: 12px; padding: 6px 8px; }
+  .notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 16px; }
+  .notes section { background: var(--paper); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+  .notes h2 { font-size: 14px; margin: 0 0 6px; }
+  .notes ul { margin: 0; padding-left: 18px; }
+  .notes li { margin-bottom: 4px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; color: var(--muted); font-size: 12px; align-items: center; }
+  .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 4px; }
+  @media print { body { background: #fff; padding: 0; } .scroll { border: 0; overflow: visible; } @page { size: landscape; margin: 10mm; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Story Map: Chrome Host GUI 重构（TODO.md 任务）</h1>
+  <div class="meta">
+    <span><b>Kind of map:</b> Later Map（对现有 GUI 的重构）</span>
+    <span><b>For:</b> 人类操作者 / agent 监督者（协作对象：通过命名与命令接手的 AI agent）</span>
+    <span><b>Why it matters:</b> GUI 要成为“可信状态 + 一键干预 + Agent 观察窗”，而不是 API 能力的镜像。 (Assumption)</span>
+    <span><b>Date:</b> 2025-12-30</span>
+  </div>
+</header>
+<div class="scroll">
+<div class="flow">The story, left to right →</div>
+<table class="map">
+  <thead>
+    <tr><th class="corner"></th><th class="activity" colspan="3"><small>Activity · boulder</small>接入就绪</th><th class="activity" colspan="3"><small>Activity · boulder</small>准备环境</th><th class="activity" colspan="3"><small>Activity · boulder</small>启动并交给 agent</th><th class="activity" colspan="4"><small>Activity · boulder</small>观察与排障</th><th class="activity" colspan="3"><small>Activity · boulder</small>登录态运维</th><th class="activity" colspan="3"><small>Activity · boulder</small>收尾与复用</th></tr>
+    <tr><th class="corner"></th><th class="step"><small>Step · rock</small>确认内核就绪</th><th class="step"><small>Step · rock</small>接上 CLI 与 MCP</th><th class="step"><small>Step · rock</small>认路与找设置</th><th class="step"><small>Step · rock</small>找到或新建环境</th><th class="step"><small>Step · rock</small>配 hosts 源</th><th class="step"><small>Step · rock</small>验证 hosts 生效</th><th class="step"><small>Step · rock</small>起一个实例</th><th class="step"><small>Step · rock</small>打开目标页</th><th class="step"><small>Step · rock</small>交给 agent 接手</th><th class="step"><small>Step · rock</small>看全局谁在跑</th><th class="step"><small>Step · rock</small>看实例在干什么</th><th class="step"><small>Step · rock</small>查 console / 网络</th><th class="step"><small>Step · rock</small>判断异常归属</th><th class="step"><small>Step · rock</small>判断是否已登录</th><th class="step"><small>Step · rock</small>登录一次并保存</th><th class="step"><small>Step · rock</small>掉登录后恢复</th><th class="step"><small>Step · rock</small>停 / 重启 / 删除</th><th class="step"><small>Step · rock</small>看事件与活动</th><th class="step"><small>Step · rock</small>复制与交接资产</th></tr>
+  </thead>
+  <tbody class="slice now">
+    <tr class="slice-head"><th colspan="20"><span class="label">NOW</span>NOW：监督者一屏看清所有环境和实例，不被装饰与重复入口干扰；实例名全站一致并可直接交给 agent<span class="rests">Rests on：监督者确实是 GUI 的主要使用者（无埋点，未验证）；折叠装饰不影响站主对动效的偏好（动效再分配缓解）</span></th></tr>
+    <tr><th class="side"></th><td><div class="card"><span class="who">监督者</span>看到 Chrome 内核就绪 pill（保持）</div></td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td><div class="card"><span class="who">监督者</span>一屏看到全部环境与运行数，装饰折叠（P0-1）</div><div class="card"><span class="who">监督者</span>新建按钮只有一个名字「新建环境」（P0-3）</div></td><td><div class="card"><span class="who">监督者</span>编辑本地 hosts 文本，保存即热更新（保持）</div><div class="card"><span class="who">监督者</span>远程源一键刷新并看到热更新数（保持）</div></td><td><div class="card"><span class="who">监督者</span>看到已映射域名数与需重启实例提示（保持）</div></td><td><div class="card"><span class="who">监督者</span>点环境行「启动实例」1 击启动，命名可留空（P0-4 / P1-2）</div><div class="card"><span class="who">监督者</span>启动光点飞入 + 粒子迸发（动效保留，P0-1）</div><div class="card"><span class="who">监督者</span>失败时看到明确原因 toast（保持）</div></td><td><div class="card"><span class="who">监督者</span>启动后自动打开起始页 / 实例内开新标签页（保持）</div><div class="card"><span class="who">监督者</span>一键聚焦已有窗口（保持）</div></td><td><div class="card"><span class="who">监督者</span>实例名全站一致，可复制（P0-4）</div><div class="card"><span class="who">监督者</span>复制 chrome-host instance open &lt;name&gt; &lt;url&gt;（P2-1）</div><div class="card"><span class="who">监督者</span>启动时可填任务名（P0-4）</div></td><td><div class="card"><span class="who">监督者</span>顶部显示已连接/失联 + 最后刷新时间（P0-2）</div><div class="card"><span class="who">监督者</span>切换「按环境 / 全部实例」扫视（P1-2）</div><div class="card"><span class="who">监督者</span>展开概览条看运行/异常总数（P0-1）</div></td><td><div class="card"><span class="who">监督者</span>实例行显示同一名字 + 状态点 + 端口（P0-4）</div></td><td><div class="card"><span class="who">监督者</span>从实例行 ≤2 步进诊断面板（保持，P1-1）</div></td><td><div class="card"><span class="who">监督者</span>事件抽屉看 Live Feed 与 Activity（P0-1）</div><div class="card"><span class="who">监督者</span>每实例只有一套操作 + ⋯ 溢出菜单（P1-1）</div></td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td><div class="card"><span class="who">监督者</span>停止 / 重启 / 删除收进实例行 ⋯ 菜单（P1-1）</div><div class="card"><span class="who">监督者</span>删除确认与运行中预检保留（保持）</div></td><td><div class="card"><span class="who">监督者</span>Live Feed 移入事件抽屉，动效保留（P0-1）</div><div class="card"><span class="who">监督者</span>环境 Activity 流保留（P1-3）</div></td><td><div class="card"><span class="who">监督者</span>复制 CDP endpoint（保持）</div><div class="card"><span class="who">监督者</span>文档里的 GUI 路径与新入口一致（P0-5）</div></td></tr>
+  </tbody>
+  <tbody class="slice next">
+    <tr class="slice-head"><th colspan="20"><span class="label">NEXT</span>NEXT：需要登录时 1 步进入登录、故障时恢复入口自动出现；导航与详情按任务组织，接入有向导、设置不迷路<span class="rests">Rests on：机制词隐藏后 power user 仍找得到恢复工具（故障时自动展开缓解）；接入向导能降低新手上手成本（未验证）</span></th></tr>
+    <tr><th class="side"></th><td><div class="card"><span class="who">监督者</span>内核未找到时首屏提示并 1 步跳设置（P2-6）</div></td><td><div class="card"><span class="who">监督者</span>在 /access 复制 MCP 配置与 Claude Code 注册命令（P2-5）</div><div class="card"><span class="who">监督者</span>看到 CLI 安装状态并一键安装/更新（P2-5）</div></td><td><div class="card"><span class="who">监督者</span>侧栏只剩 4 项：工作台 / 接入 / 扩展与网络 / 设置（P1-4）</div><div class="card"><span class="who">监督者</span>设置页按 5 组组织（P1-5）</div></td><td><div class="card"><span class="who">监督者</span>按名称搜索 / 按状态过滤环境（P2-7）</div></td><td><div class="card"><span class="who">监督者</span>从环境设置抽屉改 hosts（P1-3）</div></td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td><div class="card"><span class="who">监督者</span>实例详情收为「观察 / 配置」两段（P1-3）</div></td><td class="empty">empty, by choice</td><td><div class="card"><span class="who">监督者</span>环境徽标只说三态：已保存登录 / 需要登录 / 保存失败（P1-6）</div><div class="card"><span class="who">监督者</span>删除 ○ 未登录 误导文案（P1-6）</div></td><td><div class="card"><span class="who">监督者</span>需要登录时 1 击「打开登录实例」（P2-2）</div><div class="card"><span class="who">监督者</span>关窗提示自动保存，保存成功有反馈（保持）</div></td><td><div class="card"><span class="who">监督者</span>故障时恢复区自动展开：从停止实例固化 / 回滚历史代 / 重置（P1-6）</div><div class="card"><span class="who">监督者</span>正常时机制词与代/保险库折叠进高级（P1-6）</div></td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td></tr>
+  </tbody>
+  <tbody class="slice later">
+    <tr class="slice-head"><th colspan="20"><span class="label">LATER</span>LATER：监督者不用问就能看到 agent 在干什么（标签页/截图/异常徽标），Popover 与主窗一套组件、键盘可达<span class="rests">Rests on：按需拉取的观察数据有足够价值（未验证）；截图/console 拉取不会拖慢界面</span></th></tr>
+    <tr><th class="side"></th><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td><div class="card"><span class="who">监督者</span>展开实例看到当前标签页 title+url（P2-3）</div><div class="card"><span class="who">监督者</span>看到截图缩略图并可手动刷新（P2-3）</div></td><td><div class="card"><span class="who">监督者</span>展开时显示 console error / 网络失败数徽标（P2-4）</div><div class="card"><span class="who">监督者</span>为 0 时不显示，零噪音（P2-4）</div></td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td class="empty">empty, by choice</td><td><div class="card"><span class="who">监督者</span>键盘完成启动 / 停止 / 进诊断（P3-2）</div></td><td class="empty">empty, by choice</td><td><div class="card"><span class="who">监督者</span>Popover 与主窗共用一套实例组件（P3-1）</div></td></tr>
+  </tbody>
+</table>
+<div class="legend">
+  <span><span class="swatch" style="background:var(--activity)"></span>Activity (boulder)</span>
+  <span><span class="swatch" style="background:#fff3e0;border-left:3px solid var(--activity-edge)"></span>Step (rock): 史诗，留在 backbone</span>
+  <span><span class="swatch" style="background:var(--task)"></span>Task (stone): 用户故事，放在泳道</span>
+  <span>虚线格：该 slice 故意不做</span>
+</div>
+</div>
+<div class="notes">
+  <section><h2>Order that matters</h2><ul>
+    <li>接入就绪 → 准备环境 → 启动实例 → 观察 / 登录运维（依赖顺序）</li>
+    <li>改 hosts 的远程刷新依赖运行中实例；启动时无 hosts 的实例需重启</li>
+    <li>登录恢复（固化）依赖实例处于停止态；“打开登录实例”依赖启动 + 打开起始页</li>
+    <li>复制命令依赖 P0-4 实例名全站一致；P1-2 依赖 P1-1 共享组件</li>
+  </ul></section>
+  <section><h2>What changed during the session</h2><ul>
+    <li>All Instances：原计划删除页面 → 改为工作台“按环境 / 全部实例”视图切换（保留跨环境扫视能力）</li>
+    <li>登录态：原计划纯折叠 → 故障态自动展开恢复区（固化 / 回滚 / 重置）</li>
+    <li>实例命名：原计划只改显示 → 增加 createInstance(envId, {name}) 可选参数透传</li>
+    <li>文档同步：从附带项 → 升为 P0-5（改导航前必做）</li>
+    <li>指标：删除“起实例 3-4 击”的错误基线；改测入口数 / 命名数 / 名字一致性</li>
+    <li>观察类任务：原计划实例行挂徽标 → 限定按需拉取，禁止 3s 轮询</li>
+  </ul></section>
+  <section><h2>Assumptions to validate（按影响排序）</h2><ul>
+    <li>1. 监督者是 GUI 的主要使用者（若 agent 也会直接看 GUI，观察条应提前到 Now）</li>
+    <li>2. 折叠装饰后站主仍满意（若否，保留更多视觉但放折叠/可切换）</li>
+    <li>3. 故障态自动展开恢复区足够显眼（否则登录降级会伤恢复场景）</li>
+    <li>4. 按需观察数据（tabs / 截图）真有人用（否则 P2-3 可降级）</li>
+  </ul></section>
+  <section><h2>Next steps</h2><ul>
+    <li>P0-0 基线走查 → P0-1..P0-5（Now 前半）→ P1-1 / P1-2（Now 后半）</li>
+    <li>验证 Now 依赖的假设：<code>assumption-mapping</code>（本仓库 skill 库）</li>
+    <li>改后复测：P3-3 用同样 3 个场景对照步数 / 失败点</li>
+    <li>把这张图贴给协作的人：它是 TODO.md 的叙事视图，TODO.md 仍是执行账本</li>
+  </ul></section>
+</div>
+</body>
+</html>

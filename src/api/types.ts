@@ -229,6 +229,28 @@ export interface InstanceExtensionsView {
   extensions: InstanceExtensionItem[];
 }
 
+/** 实例标签页目标（GET /instances/:id/tabs，仅 type="page"） */
+export interface InstanceTab {
+  id: string;
+  type?: string;
+  title: string;
+  url: string;
+}
+
+/** 常驻诊断查询响应的证据边界 meta（console / network 查询恒带） */
+export interface DiagnosticsMeta {
+  /** 环溢出累计丢弃条数（只增不清零） */
+  dropped: number;
+  /** 环固定容量（console 500 / network 1000） */
+  capacity: number;
+  /** watcher 挂载时刻（epoch ms）；null = watcher 未运行，早于此的数据从未被采集 */
+  since: number | null;
+  /** 是否活采集（false = 实例运行中但 watcher 尚未就绪 / 已断） */
+  live: boolean;
+  /** network 查询恒为 "completed"：进行中请求不可见 */
+  scope?: string;
+}
+
 /** 常驻诊断条目（console / network / screenshot） */
 export interface InstanceConsoleEntry {
   ts: number;

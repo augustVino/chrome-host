@@ -290,18 +290,13 @@ fn terminate_platform(pid: u32) -> Result<(), AppError> {
     let Some(tree) = tree else {
         return Ok(()); // 已退出
     };
-    // 不带 /F：向窗口发送 WM_CLOSE，对应 unix 的 SIGTERM
-    match win32::hidden_command("taskkill")
-        .args(["/PID", &pid.to_string()])
-        .output()
-    {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => tracing::debug!(
-            "[process] taskkill 优雅关闭未成功（无窗口/拒绝/已退出），等待后兜底强杀: pid={pid} exit={:?} stderr={}",
-            o.status.code(),
-            String::from_utf8_lossy(&o.stderr).trim()
-        ),
-        Err(e) => tracing::warn!("[process] taskkill 启动失败: pid={pid}: {e}"),
+    // 原生 Win32 投递 WM_CLOSE（对应 unix SIGTERM）：不启动 taskkill 控制台进程，
+    // 避免 Windows 默认终端下 CREATE_NO_WINDOW 失效时闪出控制台窗口
+    let closed = win32::close_windows_of_pid(pid);
+    if closed == 0 {
+        tracing::debug!(
+            "[process] 未找到可关闭的可见窗口（无窗口或已最小化到托盘），等待后兜底强杀: pid={pid}"
+        );
     }
     if tree.wait(Duration::from_secs(3)) {
         return Ok(());

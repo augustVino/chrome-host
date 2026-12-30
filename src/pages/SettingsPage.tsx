@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { api, errorText } from '../api/client';
 import type { RemoteAccessStatus } from '../api/types';
@@ -8,6 +9,7 @@ import { PageHeader, Seg, Switch, btnGhost, btnPrimary, inputCls } from '../comp
 import { usePageEnter } from '../motion/hooks';
 import { useQuality, type QualityPref } from '../motion/quality';
 import { confirm } from '../components/confirm';
+import { CliInstallCard } from '../components/CliInstall';
 import { disable as autostartDisable, enable as autostartEnable, isEnabled as autostartIsEnabled } from '@tauri-apps/plugin-autostart';
 import {
   checkExplicitly,
@@ -15,16 +17,6 @@ import {
   relaunchApp,
   type UpdateState,
 } from '../lib/updater';
-
-/** 后端 cli_tool_status 命令返回值（camelCase 序列化） */
-type CliToolStatus = {
-  bundled: boolean;
-  sidecarPath: string | null;
-  installSupported: boolean;
-  installedPath: string | null;
-  symlinkTarget: string | null;
-  upToDate: boolean;
-};
 
 /** 后端 remote_cli_* 命令返回值（camelCase 序列化；src-tauri application/remote_cli.rs） */
 type RemoteCliStatus = {
@@ -120,11 +112,81 @@ function RemoteCliIndicator({
   );
 }
 
+const GROUP_NAV = [
+  ['preferences', '偏好'],
+  ['kernel', '浏览器内核'],
+  ['network', '网络'],
+  ['system', '系统集成'],
+  ['advanced', '高级'],
+] as const;
+
+/** 设置分组：标题 + 可折叠内容，默认只展开偏好，保证 5 个组标题首屏可见 */
+function SettingsGroup({
+  id,
+  title,
+  subtitle,
+  count,
+  open,
+  onOpenChange,
+  first = false,
+  children,
+}: {
+  id: string;
+  title: string;
+  subtitle: string;
+  count: number;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  first?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      id={`settings-group-${id}`}
+      className={`scroll-mt-4 ${first ? '' : 'mt-3 border-t border-hairline-soft pt-2'}`}
+    >
+      <details
+        open={open}
+        onToggle={(e) => onOpenChange(e.currentTarget.open)}
+        className="group"
+      >
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-xl px-1 py-2 hover:bg-ink/5 [&::-webkit-details-marker]:hidden">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="w-3 shrink-0 text-[10px] text-ink-3" aria-hidden>
+              {open ? '▾' : '▸'}
+            </span>
+            <h2 className="text-sm font-medium text-ink">{title}</h2>
+            <span className="truncate text-[11px] text-ink-3">{subtitle}</span>
+          </div>
+          <span className="shrink-0 text-[11px] text-ink-3">{count} 项</span>
+        </summary>
+        <div className="mt-2 space-y-3 pb-1">{children}</div>
+      </details>
+    </div>
+  );
+}
+
 export default function SettingsPage() {
   const { kernel, fetchKernel, showToast, settings, fetchSettings, updateSettings } = useStore();
   const root = useRef<HTMLDivElement>(null);
   usePageEnter(root);
   const { pref: motionPref, mode: motionMode, setPref: setMotionPref } = useQuality();
+  /** 设置分组展开状态：默认仅展开偏好，其余折叠（标题全部首屏可见） */
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({ preferences: true });
+  const setGroupOpen = useCallback((key: string, open: boolean) => {
+    setOpenGroups((g) => (g[key] === open ? g : { ...g, [key]: open }));
+  }, []);
+  const jumpToGroup = useCallback(
+    (key: string) => {
+      setGroupOpen(key, true);
+      requestAnimationFrame(() => {
+        document
+          .getElementById(`settings-group-${key}`)
+          ?.scrollIntoView({ behavior: motionMode === 'static' ? 'auto' : 'smooth', block: 'start' });
+      });
+    },
+    [motionMode, setGroupOpen],
+  );
   /** 开机自启：null=读取中，true/false=OS LoginItem 实际状态 */
   const [autoStart, setAutoStart] = useState<boolean | null>(null);
   /** 应用更新状态机：dev 模式下检查会静默失败，不影响其余功能 */
@@ -140,9 +202,6 @@ export default function SettingsPage() {
   /** 上游代理本地草稿：空串合法（= 未命中 hosts 直连） */
   const [upstreamProxy, setUpstreamProxy] = useState<string | null>(null);
   const [savingUpstream, setSavingUpstream] = useState(false);
-  /** CLI 工具状态：null=读取中（invoke 失败也保持 null，仅灰显） */
-  const [cliTool, setCliTool] = useState<CliToolStatus | null>(null);
-  const [cliBusy, setCliBusy] = useState(false);
   /** 远程接入：SSH 目标本地草稿（加载后从 settings 同步，点保存才 PUT） */
   const [remoteTarget, setRemoteTarget] = useState<string | null>(null);
   const [savingRemote, setSavingRemote] = useState(false);
@@ -362,49 +421,6 @@ export default function SettingsPage() {
     }
   }, []);
 
-  const fetchCliTool = useCallback(() => {
-    invoke<CliToolStatus>('cli_tool_status')
-      .then(setCliTool)
-      .catch(() => setCliTool(null));
-  }, []);
-
-  const installCli = useCallback(async () => {
-    setCliBusy(true);
-    try {
-      setCliTool(await invoke<CliToolStatus>('cli_tool_install'));
-      showToast('ok', '命令行工具已安装，终端里即可使用 chrome-host 命令');
-    } catch (e) {
-      showToast('err', String(e));
-    } finally {
-      setCliBusy(false);
-    }
-  }, [showToast]);
-
-  const uninstallCli = useCallback(async () => {
-    const ok = await confirm({
-      title: '卸载命令行工具',
-      message: [
-        `将从 ${cliTool?.installedPath ?? '/usr/local/bin'} 移除 chrome-host 链接。`,
-        '不影响应用内 CLI 本体，之后可随时重新安装。',
-      ],
-      confirmText: '卸载',
-    });
-    if (!ok) return;
-    setCliBusy(true);
-    try {
-      setCliTool(await invoke<CliToolStatus>('cli_tool_uninstall'));
-      showToast('ok', '命令行工具已卸载');
-    } catch (e) {
-      showToast('err', String(e));
-    } finally {
-      setCliBusy(false);
-    }
-  }, [cliTool?.installedPath, showToast]);
-
-  useEffect(() => {
-    fetchCliTool();
-  }, [fetchCliTool]);
-
   useEffect(() => {
     fetchKernel();
     fetchSettings();
@@ -443,526 +459,525 @@ export default function SettingsPage() {
 
   return (
     <div ref={root} className="mx-auto max-w-3xl">
-      <PageHeader title="Settings" sub="内核、远程接入、更新与外观偏好" />
+      <PageHeader title="设置" sub="偏好、内核、网络、系统集成与高级选项" />
 
-      {/* 内核卡：系统 Google Chrome 定位结果 + chromePath 覆盖 */}
-      <section className="gcard row-in mb-4 p-5">
-        <h2 className="text-sm font-medium text-ink">浏览器内核（Google Chrome）</h2>
-        <p className="mt-0.5 text-xs text-ink-3">
-          使用本机已安装的 Google Chrome；自动探测默认安装路径，未命中时可用下方 chromePath 指定可执行文件。
-        </p>
-        {!kernel ? (
-          <p className="mt-2 text-xs text-ink-3">Agent API 未连接，无法读取内核状态。</p>
-        ) : kernel.found ? (
-          <>
-            <p className="mt-2 text-run-text">✓ Chrome {kernel.version ?? '(版本未知)'} 已就绪</p>
-            <div className="mt-1 flex flex-wrap gap-x-8 gap-y-1 text-xs text-ink-2">
-              <span>
-                来源：<span className="font-mono text-ink">{kernel.source === 'settings' ? 'chromePath 指定' : '自动探测'}</span>
-              </span>
-              <span className="min-w-0 break-all">
-                路径：<span className="font-mono text-ink">{kernel.path}</span>
-              </span>
-            </div>
-          </>
-        ) : (
-          <p className="mt-2 text-coral">未找到 Google Chrome，请安装或在下方指定 chromePath。</p>
-        )}
-        <div className="mt-3 flex gap-2">
-          <input
-            className={`${inputCls} flex-1`}
-            value={chromePath ?? ''}
-            onChange={(e) => setChromePath(e.target.value)}
-            placeholder="/usr/bin/google-chrome（留空 = 自动探测）"
-            disabled={chromePath === null}
-            spellCheck={false}
-          />
+      {/* 顶部锚点：5 个分组标题在首屏始终可见，点击展开并滚动到目标分组 */}
+      <nav className="rv mb-4 flex flex-wrap items-center gap-1.5" aria-label="设置分组">
+        {GROUP_NAV.map(([key, label]) => (
           <button
-            className={btnPrimary}
-            disabled={
-              chromePath === null ||
-              savingChromePath ||
-              chromePath.trim() === (settings?.chromePath ?? '')
-            }
-            onClick={saveChromePath}
+            key={key}
+            type="button"
+            className="rounded-full bg-surface-inset px-3 py-1 text-[11px] font-medium text-ink-2 transition hover:bg-ink/5 hover:text-ink"
+            onClick={() => jumpToGroup(key)}
           >
-            {savingChromePath ? '保存中…' : '保存'}
+            {label}
           </button>
-        </div>
-        <p className="mt-1.5 text-[11px] text-ink-3">
-          须为已存在的可执行文件；修改后重启应用生效。
-        </p>
-        {chromePath === null && (
-          <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent API 未连接）</p>
-        )}
-      </section>
+        ))}
+      </nav>
 
-      {/* 上游代理卡：未命中 hosts 的流量 + hosts 源拉取的出口 */}
-      <section className="gcard row-in mb-4 p-5">
-        <h2 className="text-sm font-medium text-ink">上游代理</h2>
-        <p className="mt-0.5 text-xs text-ink-3">
-          实例内<b>未命中 hosts</b> 的流量和 hosts 源拉取经这台代理出去（命中 hosts 的流量永远直连映射 IP）。
-          本机用 Whistle / Clash 等代理工具、或 VPN 分域 DNS 导致系统解析器解不出内网域名时配置它；留空 = 直连。
-          保存即生效，运行中实例无需重启。
-        </p>
-        <div className="mt-3 flex gap-2">
-          <input
-            className={`${inputCls} flex-1`}
-            value={upstreamProxy ?? ''}
-            onChange={(e) => setUpstreamProxy(e.target.value)}
-            placeholder="http://127.0.0.1:8899（留空 = 直连；支持 http:// 与 socks5://）"
-            disabled={upstreamProxy === null}
-            spellCheck={false}
-          />
-          <button
-            className={btnPrimary}
-            disabled={
-              upstreamProxy === null ||
-              savingUpstream ||
-              upstreamProxy.trim() === (settings?.upstreamProxy ?? '')
-            }
-            onClick={saveUpstreamProxy}
-          >
-            {savingUpstream ? '保存中…' : '保存'}
-          </button>
-        </div>
-        {upstreamProxy === null && (
-          <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent API 未连接）</p>
-        )}
-      </section>
-
-      {/* 远程 hosts 启动策略：strict 失败即失败 / fallback-cache 用实例规则快照降级 */}
-      <section className="gcard row-in mb-4 p-5">
-        <h2 className="text-sm font-medium text-ink">远程 hosts 启动策略</h2>
-        <p className="mt-0.5 text-xs text-ink-3">
-          实例启动时远程 hosts 拉取/解析失败怎么办。<b>strict</b>（默认）：失败即启动失败，不起缺环境的实例；
-          <b>fallback-cache</b>：改用该实例上次成功解析的规则快照启动，并记 Activity
-          hosts-fallback-used（无快照/快照空仍失败）。修改对之后的启动生效。
-        </p>
-        <div className="mt-3">
-          <Seg<'strict' | 'fallback-cache'>
-            value={settings?.hostsStartupPolicy ?? 'strict'}
-            onChange={(v) => void changeHostsStartupPolicy(v)}
-            options={[
-              ['strict', 'strict（默认）'],
-              ['fallback-cache', 'fallback-cache（用快照降级）'],
-            ]}
-          />
-        </div>
-        {settings === null && (
-          <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent API 未连接）</p>
-        )}
-      </section>
-
-      {/* 默认起始页（实例/登录浏览器启动页；环境专属 host 优先） */}
-      <section className="gcard row-in mb-4 p-5">
-        <h2 className="text-sm font-medium text-ink">默认起始页</h2>
-        <p className="mt-0.5 text-xs text-ink-3">
-          新建环境无需再填起始页：实例与登录浏览器打开时使用此地址，留空则打开 about:blank。
-          环境自身配置了专属 Host URL 时优先用环境配置。修改对之后的启动生效。
-        </p>
-        <div className="mt-3 flex gap-2">
-          <input
-            className={`${inputCls} flex-1`}
-            value={startUrl ?? ''}
-            onChange={(e) => setStartUrl(e.target.value)}
-            placeholder="https://home.example.com（留空 = about:blank）"
-            disabled={startUrl === null}
-          />
-          <button
-            className={btnPrimary}
-            disabled={startUrl === null || savingStartUrl || startUrl.trim() === (settings?.defaultStartUrl ?? '')}
-            onClick={saveStartUrl}
-          >
-            {savingStartUrl ? '保存中…' : '保存'}
-          </button>
-        </div>
-        {startUrl === null && (
-          <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent API 未连接）</p>
-        )}
-      </section>
-
-      {/* Developer Mode */}
-      <section className="gcard row-in mb-4 p-5">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-medium text-ink">Developer Mode</h2>
-            <p className="mt-0.5 text-xs text-ink-3">
-              开启后实例行显示 PID / CDP 端口 / Profile 目录等技术字段
-            </p>
-          </div>
-          <Switch
-            checked={settings?.developerMode ?? false}
-            disabled={settings === null}
-            onClick={() => updateSettings({ developerMode: !settings?.developerMode })}
-          />
-        </div>
-      </section>
-
-      {/* 远程接入（云桌面 / CI）：单端口 SSH 隧道 + Bearer 鉴权 + CDP 会话代理（方案 v2） */}
-      <section className="gcard row-in mb-4 p-5">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-medium text-ink">远程接入（云桌面 / CI）</h2>
-            <p className="mt-0.5 text-xs text-ink-3">
-              仅转发 Agent API 端口到目标机器（SSH 隧道，应用自动守护）；远程访问需持访问令牌，
-              实例 CDP 由会话代理提供，不开放额外端口。
-            </p>
-          </div>
-          <Switch checked={settings?.remoteAccessEnabled ?? false} onClick={toggleRemote} disabled={settings === null} />
-        </div>
-        <div className="mt-3 flex gap-2">
-          <input
-            className={`${inputCls} flex-1`}
-            value={remoteTarget ?? ''}
-            onChange={(e) => setRemoteTarget(e.target.value)}
-            placeholder="user@host 或 ~/.ssh/config 别名"
-            disabled={remoteTarget === null}
-          />
-          <button
-            className={btnPrimary}
-            disabled={
-              remoteTarget === null ||
-              savingRemote ||
-              remoteTarget.trim() === (settings?.remoteAccessSshTarget ?? '')
-            }
-            onClick={saveRemoteTarget}
-          >
-            {savingRemote ? '保存中…' : '保存'}
-          </button>
-        </div>
-        {settings && settings.remoteAccessEnabled && settings.remoteAccessToken && (
-          <div className="mt-3 flex items-center gap-2 text-xs">
-            <span className="shrink-0 text-ink-2">访问令牌：</span>
-            <span className="truncate font-mono text-ink" aria-label={tokenRevealed ? '访问令牌（明文显示中）' : '访问令牌（已脱敏）'}>
-              {tokenRevealed ? settings.remoteAccessToken : '••••••••'}
-            </span>
-            <button className={`${btnGhost} shrink-0`} onClick={copyToken}>
-              复制
-            </button>
-            <button className={`${btnGhost} shrink-0`} onClick={() => setTokenRevealed((v) => !v)} aria-pressed={tokenRevealed}>
-              {tokenRevealed ? '隐藏' : '显示'}
-            </button>
-            <button className={`${btnGhost} shrink-0`} onClick={rotateToken}>
-              轮换
-            </button>
-          </div>
-        )}
-        {remoteStatus && (
-          <div className="mt-3 flex items-center gap-2 text-xs">
-            {!remoteStatus.enabled ? (
-              <>
-                <span className="size-2 shrink-0 rounded-full bg-status-stopped" />
-                <span className="text-ink-3">未启用</span>
-              </>
-            ) : remoteStatus.state === 'unsupported' ? (
-              // 非 unix 主机：后端不 spawn 不重试，红点 + 原因（不再落入「重连中」分支）
-              <>
-                <span className="size-2 shrink-0 rounded-full bg-status-error" />
-                <span className="truncate text-status-error" title={remoteStatus.lastError ?? undefined}>
-                  {remoteStatus.lastError ?? '当前平台不支持远程接入隧道'}
-                </span>
-              </>
-            ) : remoteStatus.state === 'connected' ? (
-              // connected 但本机落地监听器未就绪（17891 被占/尚未启动）：远端流量到不了本应用，黄点提示
-              remoteStatus.landingReady === false ? (
-                <>
-                  <span className="size-2 shrink-0 rounded-full bg-status-starting" />
-                  <span className="text-ink-2">已连接 {remoteStatus.target}，但本机落地监听器未就绪</span>
-                </>
-              ) : (
-                <>
-                  <span className="size-2 shrink-0 rounded-full bg-status-running" />
-                  <span className="text-run-text">已连接 {remoteStatus.target}</span>
-                </>
-              )
-            ) : (
-              <>
-                <span className="size-2 shrink-0 animate-pulse rounded-full bg-status-starting" />
-                <span className="text-ink-2">
-                  {remoteStatus.state === 'connecting'
-                    ? '连接中…'
-                    : `重连中（第 ${remoteStatus.restarts} 次）`}
-                </span>
-                {remoteStatus.state === 'reconnecting' && remoteStatus.lastError && (
-                  <span
-                    className="truncate text-status-error"
-                    title={remoteStatus.lastError}
+      <SettingsGroup
+        id="preferences"
+        title="偏好"
+        subtitle="起始页 · 动效 · 环境标识"
+        count={3}
+        open={!!openGroups.preferences}
+        onOpenChange={(v) => setGroupOpen('preferences', v)}
+        first
+      >
+        <section className="gcard row-in p-5">
+                <h2 className="text-sm font-medium text-ink">默认起始页</h2>
+                <p className="mt-0.5 text-xs text-ink-3">
+                  新建环境无需再填起始页：实例与登录浏览器打开时使用此地址，留空则打开 about:blank。
+                  环境自身配置了专属 Host URL 时优先用环境配置。修改对之后的启动生效。
+                </p>
+                <div className="mt-3 flex gap-2">
+                  <input
+                    className={`${inputCls} flex-1`}
+                    value={startUrl ?? ''}
+                    onChange={(e) => setStartUrl(e.target.value)}
+                    placeholder="https://home.example.com（留空 = about:blank）"
+                    disabled={startUrl === null}
+                  />
+                  <button
+                    className={btnPrimary}
+                    disabled={startUrl === null || savingStartUrl || startUrl.trim() === (settings?.defaultStartUrl ?? '')}
+                    onClick={saveStartUrl}
                   >
-                    {remoteStatus.lastError}
-                  </span>
+                    {savingStartUrl ? '保存中…' : '保存'}
+                  </button>
+                </div>
+                {startUrl === null && (
+                  <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent 接口未连接）</p>
                 )}
-              </>
-            )}
-          </div>
-        )}
-        {/* 云桌面 CLI：探测 / 安装更新 / 令牌同步（后端 remote_cli_*；仅远程接入开启时显示） */}
-        {settings?.remoteAccessEnabled && (
-          <div className="mt-3 space-y-1.5 text-xs">
-            <div className="flex items-center gap-2">
-              <span className="shrink-0 text-ink-2">云桌面 CLI：</span>
-              <RemoteCliIndicator s={remoteCli} busy={remoteCliBusy} error={remoteCliError} />
-              <button
-                className={`${btnGhost} shrink-0`}
-                disabled={remoteCliBusy !== null}
-                onClick={() => void runRemoteCli('probe')}
-              >
-                {remoteCliBusy === 'probe' ? '检测中…' : '检测'}
-              </button>
-              {remoteCli?.targetTriple && (!remoteCli.installedPath || !remoteCli.upToDate) && (
-                <button
-                  className={`${btnPrimary} shrink-0`}
-                  disabled={remoteCliBusy !== null}
-                  onClick={() => void runRemoteCli('install')}
-                >
-                  {remoteCliBusy === 'install'
-                    ? '安装中…'
-                    : remoteCli.installedPath
-                      ? `更新至 v${remoteCli.appVersion}`
-                      : `安装 v${remoteCli.appVersion}`}
-                </button>
-              )}
-              {/* 同步令牌只对 exit 10（令牌问题）与 null（结果未知，尝试无害）开放；其余退出码同步解决不了 */}
-              {remoteCli?.targetTriple &&
-                remoteCli.upToDate &&
-                (remoteCli.apiExit === 10 || remoteCli.apiExit === null) && (
-                <button
-                  className={`${btnPrimary} shrink-0`}
-                  disabled={remoteCliBusy !== null}
-                  onClick={() => void runRemoteCli('token')}
-                >
-                  {remoteCliBusy === 'token' ? '同步中…' : '同步令牌'}
-                </button>
-              )}
-            </div>
-            <p className="text-[11px] text-ink-3">
-              安装 = 本机下载与本应用同版本的 CLI 推送到云桌面并写入访问令牌，云桌面终端可直接使用
-              chrome-host；仅 MCP / curl 直调需要上方的令牌文本。
-            </p>
-          </div>
-        )}
-      </section>
+              </section>
+        <section className="gcard row-in p-5">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <h2 className="text-sm font-medium text-ink">动效档位</h2>
+                    <p className="mt-0.5 text-xs text-ink-3">
+                      自动按帧率自动降级；轻量关闭视差/倾斜/粒子；静态无环境动画与模糊。系统开启「减少动态效果」时强制静态。
+                      当前生效：{[motionMode === 'full' ? '完整' : motionMode === 'lite' ? '轻量' : '静态']}
+                    </p>
+                  </div>
+                  <Seg<QualityPref>
+                    value={motionPref}
+                    onChange={setMotionPref}
+                    options={[
+                      ['auto', '自动'],
+                      ['full', '完整'],
+                      ['lite', '轻量'],
+                      ['static', '静态'],
+                    ]}
+                  />
+                </div>
+              </section>
+        <section className="gcard row-in p-5">
+                <h2 className="text-sm font-medium text-ink">环境标识</h2>
+                <p className="mt-0.5 text-xs text-ink-3">
+                  实例页面角落显示环境标签，便于区分多实例。角标颜色跟随环境/实例身份色（在环境详情与实例详情「配置」段配置）。修改后对新启动的实例生效。
+                </p>
+                <div className="mt-3 space-y-3 text-xs">
+                  <div>
+                    <p className="mb-1.5 text-ink-2">位置</p>
+                    <div className="flex gap-1.5">
+                      {([
+                        ['top-left', '左上'],
+                        ['top-right', '右上'],
+                        ['bottom-left', '左下'],
+                        ['bottom-right', '右下'],
+                      ] as const).map(([value, label]) => (
+                        <button
+                          key={value}
+                          className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
+                            settings?.envLabelPosition === value
+                              ? 'bg-gradient-to-br from-brand to-brand-2 text-white shadow-[0_8px_18px_-6px_rgb(var(--brand)/0.42)]'
+                              : 'bg-surface-inset text-ink-2 hover:text-ink'
+                          }`}
+                          onClick={() => updateSettings({ envLabelPosition: value })}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <p className="mb-1.5 text-ink-2">实例主题色（Chrome 窗口按环境色着色）</p>
+                    <div className="flex gap-1.5">
+                      {([
+                        ['on', '开启'],
+                        ['off', '关闭'],
+                      ] as const).map(([value, label]) => (
+                        <button
+                          key={value}
+                          className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
+                            (settings?.instanceThemeColor ?? 'on') === value
+                              ? 'bg-gradient-to-br from-brand to-brand-2 text-white shadow-[0_8px_18px_-6px_rgb(var(--brand)/0.42)]'
+                              : 'bg-surface-inset text-ink-2 hover:text-ink'
+                          }`}
+                          onClick={() => updateSettings({ instanceThemeColor: value })}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="mt-1 text-ink-3">修改后对新启动的实例生效；关闭仍保留 Profile 名/头像与系统色标。</p>
+                  </div>
+                </div>
+              </section>
+      </SettingsGroup>
 
-      {/* 应用更新 */}
-      <section className="gcard row-in mb-4 p-5">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-medium text-ink">应用更新</h2>
-            <p className="mt-0.5 text-xs text-ink-3">
-              {updateState.phase === 'ready'
-                ? '新版本已安装，重启应用后生效'
-                : updateState.phase === 'downloading'
-                  ? `下载中 ${updateState.total ? `${Math.round((updateState.received / updateState.total) * 100)}%` : `${(updateState.received / 1024 / 1024).toFixed(1)} MB`}`
-                  : updateState.phase === 'available'
-                    ? `发现新版本 v${updateState.update.version}，可下载安装`
-                    : updateState.phase === 'up-to-date'
-                      ? '当前已是最新版本'
-                      : updateState.phase === 'failed'
-                        ? `检查失败：${updateState.message}`
-                        : '应用启动时每 6 小时自动检查一次'}
-            </p>
-          </div>
-          {updateState.phase === 'available' ? (
-            <button className={btnPrimary} onClick={installUpdate}>
-              下载并安装
-            </button>
-          ) : updateState.phase === 'ready' ? (
-            <button className={btnPrimary} onClick={() => void relaunchApp()}>
-              重启应用
-            </button>
-          ) : (
-            <button className={btnGhost} disabled={updateState.phase === 'checking' || updateState.phase === 'downloading'} onClick={checkUpdate}>
-              {updateState.phase === 'checking' ? '检查中…' : '检查更新'}
-            </button>
-          )}
-        </div>
-        {updateState.phase === 'downloading' && updateState.total !== null && (
-          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface-inset">
-            <div
-              className="h-full rounded-full bg-accent transition-all"
-              style={{ width: `${Math.round((updateState.received / updateState.total) * 100)}%` }}
-            />
-          </div>
-        )}
-      </section>
+      <SettingsGroup
+        id="kernel"
+        title="浏览器内核"
+        subtitle="本机 Chrome 定位与路径"
+        count={1}
+        open={!!openGroups.kernel}
+        onOpenChange={(v) => setGroupOpen('kernel', v)}
+      >
+        <section className="gcard row-in p-5">
+                <h2 className="text-sm font-medium text-ink">浏览器内核（Google Chrome）</h2>
+                <p className="mt-0.5 text-xs text-ink-3">
+                  使用本机已安装的 Google Chrome；自动探测默认安装路径，未命中时可用下方 chromePath 指定可执行文件。
+                </p>
+                {!kernel ? (
+                  <p className="mt-2 text-xs text-ink-3">Agent 接口未连接，无法读取内核状态。</p>
+                ) : kernel.found ? (
+                  <>
+                    <p className="mt-2 text-run-text">✓ Chrome {kernel.version ?? '(版本未知)'} 已就绪</p>
+                    <div className="mt-1 flex flex-wrap gap-x-8 gap-y-1 text-xs text-ink-2">
+                      <span>
+                        来源：<span className="font-mono text-ink">{kernel.source === 'settings' ? 'chromePath 指定' : '自动探测'}</span>
+                      </span>
+                      <span className="min-w-0 break-all">
+                        路径：<span className="font-mono text-ink">{kernel.path}</span>
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <p className="mt-2 text-coral">未找到 Google Chrome，请安装或在下方指定 chromePath。</p>
+                )}
+                <div className="mt-3 flex gap-2">
+                  <input
+                    className={`${inputCls} flex-1`}
+                    value={chromePath ?? ''}
+                    onChange={(e) => setChromePath(e.target.value)}
+                    placeholder="/usr/bin/google-chrome（留空 = 自动探测）"
+                    disabled={chromePath === null}
+                    spellCheck={false}
+                  />
+                  <button
+                    className={btnPrimary}
+                    disabled={
+                      chromePath === null ||
+                      savingChromePath ||
+                      chromePath.trim() === (settings?.chromePath ?? '')
+                    }
+                    onClick={saveChromePath}
+                  >
+                    {savingChromePath ? '保存中…' : '保存'}
+                  </button>
+                </div>
+                <p className="mt-1.5 text-[11px] text-ink-3">
+                  须为已存在的可执行文件；修改后重启应用生效。
+                </p>
+                {chromePath === null && (
+                  <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent 接口未连接）</p>
+                )}
+              </section>
+      </SettingsGroup>
 
-      {/* 开机自启 */}
-      <section className="gcard row-in mb-4 p-5">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-medium text-ink">开机自启</h2>
-            <p className="mt-0.5 text-xs text-ink-3">
-              登录系统后自动启动 Chrome Host：主窗口隐藏，仅托盘常驻
-            </p>
-          </div>
-          <Switch checked={autoStart === true} onClick={toggleAutoStart} disabled={autoStart === null} />
-        </div>
-      </section>
+      <SettingsGroup
+        id="network"
+        title="网络"
+        subtitle="上游代理 · 远程 hosts 策略"
+        count={2}
+        open={!!openGroups.network}
+        onOpenChange={(v) => setGroupOpen('network', v)}
+      >
+        <section className="gcard row-in p-5">
+                <h2 className="text-sm font-medium text-ink">上游代理</h2>
+                <p className="mt-0.5 text-xs text-ink-3">
+                  实例内<b>未命中 hosts</b> 的流量和 hosts 源拉取经这台代理出去（命中 hosts 的流量永远直连映射 IP）。
+                  本机用 Whistle / Clash 等代理工具、或 VPN 分域 DNS 导致系统解析器解不出内网域名时配置它；留空 = 直连。
+                  保存即生效，运行中实例无需重启。
+                </p>
+                <div className="mt-3 flex gap-2">
+                  <input
+                    className={`${inputCls} flex-1`}
+                    value={upstreamProxy ?? ''}
+                    onChange={(e) => setUpstreamProxy(e.target.value)}
+                    placeholder="http://127.0.0.1:8899（留空 = 直连；支持 http:// 与 socks5://）"
+                    disabled={upstreamProxy === null}
+                    spellCheck={false}
+                  />
+                  <button
+                    className={btnPrimary}
+                    disabled={
+                      upstreamProxy === null ||
+                      savingUpstream ||
+                      upstreamProxy.trim() === (settings?.upstreamProxy ?? '')
+                    }
+                    onClick={saveUpstreamProxy}
+                  >
+                    {savingUpstream ? '保存中…' : '保存'}
+                  </button>
+                </div>
+                {upstreamProxy === null && (
+                  <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent 接口未连接）</p>
+                )}
+              </section>
+        <section className="gcard row-in p-5">
+                <h2 className="text-sm font-medium text-ink">远程 hosts 启动策略</h2>
+                <p className="mt-0.5 text-xs text-ink-3">
+                  实例启动时远程 hosts 拉取/解析失败怎么办。<b>strict</b>（默认）：失败即启动失败，不起缺环境的实例；
+                  <b>fallback-cache</b>：改用该实例上次成功解析的规则快照启动，并记录到活动流
+                  hosts-fallback-used（无快照/快照空仍失败）。修改对之后的启动生效。
+                </p>
+                <div className="mt-3">
+                  <Seg<'strict' | 'fallback-cache'>
+                    value={settings?.hostsStartupPolicy ?? 'strict'}
+                    onChange={(v) => void changeHostsStartupPolicy(v)}
+                    options={[
+                      ['strict', 'strict（默认）'],
+                      ['fallback-cache', 'fallback-cache（用快照降级）'],
+                    ]}
+                  />
+                </div>
+                {settings === null && (
+                  <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent 接口未连接）</p>
+                )}
+              </section>
+      </SettingsGroup>
 
-      {/* 命令行工具（CLI 随应用打包，symlink 安装到 PATH） */}
-      <section className="gcard row-in mb-4 p-5">
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="text-sm font-medium text-ink">命令行工具（chrome-host CLI）</h2>
-            <p className="mt-0.5 text-xs text-ink-3">
-              在终端与脚本中使用 chrome-host 命令管理环境与实例。安装即在
-              /usr/local/bin 创建指向应用内 CLI 的链接，可能需要管理员授权；
-              CLI 版本随应用升级自动同步。
-            </p>
-            {cliTool?.installedPath && (
-              <p className="mt-1 text-[11px] text-ink-3">
-                {cliTool.upToDate ? '已安装：' : '已存在：'}
-                <span className="font-mono">{cliTool.installedPath}</span>
-                {cliTool.upToDate ? ' ✓' : ''}
-              </p>
-            )}
-            {!cliTool?.upToDate && cliTool?.symlinkTarget && (
-              <p className="mt-1 text-[11px] text-amber">
-                链接指向 <span className="font-mono">{cliTool.symlinkTarget}</span>（旧版本或已失效），安装后可修复
-              </p>
-            )}
-          </div>
-          {cliTool === null ? (
-            <span className="shrink-0 text-xs text-ink-3">—</span>
-          ) : !cliTool.bundled ? (
-            <span className="shrink-0 text-xs text-ink-3">CLI 未随应用打包</span>
-          ) : !cliTool.installSupported ? (
-            <span className="shrink-0 text-xs text-ink-3">请手动将 CLI 加入 PATH</span>
-          ) : cliTool.upToDate ? (
-            <button className={btnGhost} disabled={cliBusy} onClick={uninstallCli}>
-              卸载
-            </button>
-          ) : (
-            <div className="flex shrink-0 gap-2">
-              {cliTool.installedPath && (
-                <button className={btnGhost} disabled={cliBusy} onClick={uninstallCli}>
-                  卸载
-                </button>
-              )}
-              <button className={btnPrimary} disabled={cliBusy} onClick={installCli}>
-                {cliBusy ? '处理中…' : cliTool.installedPath ? '修复' : '安装'}
-              </button>
-            </div>
-          )}
-        </div>
-      </section>
+      <SettingsGroup
+        id="system"
+        title="系统集成"
+        subtitle="远程接入 · 更新 · 开机自启 · CLI"
+        count={4}
+        open={!!openGroups.system}
+        onOpenChange={(v) => setGroupOpen('system', v)}
+      >
+        <section className="gcard row-in p-5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h2 className="text-sm font-medium text-ink">远程接入（云桌面 / CI）</h2>
+                    <p className="mt-0.5 text-xs text-ink-3">
+                      仅转发 Agent 接口端口到目标机器（SSH 隧道，应用自动守护）；远程访问需持访问令牌，
+                      实例 CDP 由会话代理提供，不开放额外端口。
+                    </p>
+                  </div>
+                  <Switch checked={settings?.remoteAccessEnabled ?? false} onClick={toggleRemote} disabled={settings === null} />
+                </div>
+                <div className="mt-3 flex gap-2">
+                  <input
+                    className={`${inputCls} flex-1`}
+                    value={remoteTarget ?? ''}
+                    onChange={(e) => setRemoteTarget(e.target.value)}
+                    placeholder="user@host 或 ~/.ssh/config 别名"
+                    disabled={remoteTarget === null}
+                  />
+                  <button
+                    className={btnPrimary}
+                    disabled={
+                      remoteTarget === null ||
+                      savingRemote ||
+                      remoteTarget.trim() === (settings?.remoteAccessSshTarget ?? '')
+                    }
+                    onClick={saveRemoteTarget}
+                  >
+                    {savingRemote ? '保存中…' : '保存'}
+                  </button>
+                </div>
+                {settings && settings.remoteAccessEnabled && settings.remoteAccessToken && (
+                  <div className="mt-3 flex items-center gap-2 text-xs">
+                    <span className="shrink-0 text-ink-2">访问令牌：</span>
+                    <span className="truncate font-mono text-ink" aria-label={tokenRevealed ? '访问令牌（明文显示中）' : '访问令牌（已脱敏）'}>
+                      {tokenRevealed ? settings.remoteAccessToken : '••••••••'}
+                    </span>
+                    <button className={`${btnGhost} shrink-0`} onClick={copyToken}>
+                      复制
+                    </button>
+                    <button className={`${btnGhost} shrink-0`} onClick={() => setTokenRevealed((v) => !v)} aria-pressed={tokenRevealed}>
+                      {tokenRevealed ? '隐藏' : '显示'}
+                    </button>
+                    <button className={`${btnGhost} shrink-0`} onClick={rotateToken}>
+                      轮换
+                    </button>
+                  </div>
+                )}
+                {remoteStatus && (
+                  <div className="mt-3 flex items-center gap-2 text-xs">
+                    {!remoteStatus.enabled ? (
+                      <>
+                        <span className="size-2 shrink-0 rounded-full bg-status-stopped" />
+                        <span className="text-ink-3">未启用</span>
+                      </>
+                    ) : remoteStatus.state === 'unsupported' ? (
+                      // 非 unix 主机：后端不 spawn 不重试，红点 + 原因（不再落入「重连中」分支）
+                      <>
+                        <span className="size-2 shrink-0 rounded-full bg-status-error" />
+                        <span className="truncate text-status-error" title={remoteStatus.lastError ?? undefined}>
+                          {remoteStatus.lastError ?? '当前平台不支持远程接入隧道'}
+                        </span>
+                      </>
+                    ) : remoteStatus.state === 'connected' ? (
+                      // connected 但本机落地监听器未就绪（17891 被占/尚未启动）：远端流量到不了本应用，黄点提示
+                      remoteStatus.landingReady === false ? (
+                        <>
+                          <span className="size-2 shrink-0 rounded-full bg-status-starting" />
+                          <span className="text-ink-2">已连接 {remoteStatus.target}，但本机落地监听器未就绪</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="size-2 shrink-0 rounded-full bg-status-running" />
+                          <span className="text-run-text">已连接 {remoteStatus.target}</span>
+                        </>
+                      )
+                    ) : (
+                      <>
+                        <span className="size-2 shrink-0 animate-pulse rounded-full bg-status-starting" />
+                        <span className="text-ink-2">
+                          {remoteStatus.state === 'connecting'
+                            ? '连接中…'
+                            : `重连中（第 ${remoteStatus.restarts} 次）`}
+                        </span>
+                        {remoteStatus.state === 'reconnecting' && remoteStatus.lastError && (
+                          <span
+                            className="truncate text-status-error"
+                            title={remoteStatus.lastError}
+                          >
+                            {remoteStatus.lastError}
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+                {/* 云桌面 CLI：探测 / 安装更新 / 令牌同步（后端 remote_cli_*；仅远程接入开启时显示） */}
+                {settings?.remoteAccessEnabled && (
+                  <div className="mt-3 space-y-1.5 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="shrink-0 text-ink-2">云桌面 CLI：</span>
+                      <RemoteCliIndicator s={remoteCli} busy={remoteCliBusy} error={remoteCliError} />
+                      <button
+                        className={`${btnGhost} shrink-0`}
+                        disabled={remoteCliBusy !== null}
+                        onClick={() => void runRemoteCli('probe')}
+                      >
+                        {remoteCliBusy === 'probe' ? '检测中…' : '检测'}
+                      </button>
+                      {remoteCli?.targetTriple && (!remoteCli.installedPath || !remoteCli.upToDate) && (
+                        <button
+                          className={`${btnPrimary} shrink-0`}
+                          disabled={remoteCliBusy !== null}
+                          onClick={() => void runRemoteCli('install')}
+                        >
+                          {remoteCliBusy === 'install'
+                            ? '安装中…'
+                            : remoteCli.installedPath
+                              ? `更新至 v${remoteCli.appVersion}`
+                              : `安装 v${remoteCli.appVersion}`}
+                        </button>
+                      )}
+                      {/* 同步令牌只对 exit 10（令牌问题）与 null（结果未知，尝试无害）开放；其余退出码同步解决不了 */}
+                      {remoteCli?.targetTriple &&
+                        remoteCli.upToDate &&
+                        (remoteCli.apiExit === 10 || remoteCli.apiExit === null) && (
+                        <button
+                          className={`${btnPrimary} shrink-0`}
+                          disabled={remoteCliBusy !== null}
+                          onClick={() => void runRemoteCli('token')}
+                        >
+                          {remoteCliBusy === 'token' ? '同步中…' : '同步令牌'}
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-ink-3">
+                      安装 = 本机下载与本应用同版本的 CLI 推送到云桌面并写入访问令牌，云桌面终端可直接使用
+                      chrome-host；仅 MCP / curl 直调需要上方的令牌文本。
+                    </p>
+                  </div>
+                )}
+              </section>
+        <section className="gcard row-in p-5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h2 className="text-sm font-medium text-ink">应用更新</h2>
+                    <p className="mt-0.5 text-xs text-ink-3">
+                      {updateState.phase === 'ready'
+                        ? '新版本已安装，重启应用后生效'
+                        : updateState.phase === 'downloading'
+                          ? `下载中 ${updateState.total ? `${Math.round((updateState.received / updateState.total) * 100)}%` : `${(updateState.received / 1024 / 1024).toFixed(1)} MB`}`
+                          : updateState.phase === 'available'
+                            ? `发现新版本 v${updateState.update.version}，可下载安装`
+                            : updateState.phase === 'up-to-date'
+                              ? '当前已是最新版本'
+                              : updateState.phase === 'failed'
+                                ? `检查失败：${updateState.message}`
+                                : '应用启动时每 6 小时自动检查一次'}
+                    </p>
+                  </div>
+                  {updateState.phase === 'available' ? (
+                    <button className={btnPrimary} onClick={installUpdate}>
+                      下载并安装
+                    </button>
+                  ) : updateState.phase === 'ready' ? (
+                    <button className={btnPrimary} onClick={() => void relaunchApp()}>
+                      重启应用
+                    </button>
+                  ) : (
+                    <button className={btnGhost} disabled={updateState.phase === 'checking' || updateState.phase === 'downloading'} onClick={checkUpdate}>
+                      {updateState.phase === 'checking' ? '检查中…' : '检查更新'}
+                    </button>
+                  )}
+                </div>
+                {updateState.phase === 'downloading' && updateState.total !== null && (
+                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface-inset">
+                    <div
+                      className="h-full rounded-full bg-accent transition-all"
+                      style={{ width: `${Math.round((updateState.received / updateState.total) * 100)}%` }}
+                    />
+                  </div>
+                )}
+              </section>
+        <section className="gcard row-in p-5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h2 className="text-sm font-medium text-ink">开机自启</h2>
+                    <p className="mt-0.5 text-xs text-ink-3">
+                      登录系统后自动启动 Chrome Host：主窗口隐藏，仅托盘常驻
+                    </p>
+                  </div>
+                  <Switch checked={autoStart === true} onClick={toggleAutoStart} disabled={autoStart === null} />
+                </div>
+              </section>
+        <CliInstallCard />
+      </SettingsGroup>
 
-      {/* 外观与动效（纯前端偏好，localStorage；不涉及后端） */}
-      <section className="gcard row-in mb-4 p-5">
-        <div className="flex items-center justify-between gap-4">
-          <div>
-            <h2 className="text-sm font-medium text-ink">动效档位</h2>
-            <p className="mt-0.5 text-xs text-ink-3">
-              Auto 按帧率自动降级；Lite 关闭视差/倾斜/粒子；Static 无环境动画与模糊。系统开启「减少动态效果」时强制 Static。
-              当前生效：<span className="font-mono">{motionMode}</span>
-            </p>
-          </div>
-          <Seg<QualityPref>
-            value={motionPref}
-            onChange={setMotionPref}
-            options={[
-              ['auto', 'Auto'],
-              ['full', 'Full'],
-              ['lite', 'Lite'],
-              ['static', 'Static'],
-            ]}
-          />
-        </div>
-      </section>
-
-      {/* 环境标识卡（位置可配；颜色跟随环境/实例身份色） */}
-      <section className="gcard row-in mb-4 p-5">
-        <h2 className="text-sm font-medium text-ink">环境标识（Environment Label）</h2>
-        <p className="mt-0.5 text-xs text-ink-3">
-          实例页面角落显示环境标签，便于区分多实例。角标颜色跟随环境/实例身份色（在环境详情与实例工作台配置）。修改后对新启动的实例生效。
-        </p>
-        <div className="mt-3 space-y-3 text-xs">
-          <div>
-            <p className="mb-1.5 text-ink-2">位置</p>
-            <div className="flex gap-1.5">
-              {([
-                ['top-left', '左上'],
-                ['top-right', '右上'],
-                ['bottom-left', '左下'],
-                ['bottom-right', '右下'],
-              ] as const).map(([value, label]) => (
-                <button
-                  key={value}
-                  className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
-                    settings?.envLabelPosition === value
-                      ? 'bg-gradient-to-br from-brand to-brand-2 text-white shadow-[0_8px_18px_-6px_rgb(var(--brand)/0.42)]'
-                      : 'bg-surface-inset text-ink-2 hover:text-ink'
-                  }`}
-                  onClick={() => updateSettings({ envLabelPosition: value })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div>
-            <p className="mb-1.5 text-ink-2">实例主题色（Chrome 窗口按环境色着色）</p>
-            <div className="flex gap-1.5">
-              {([
-                ['on', '开启'],
-                ['off', '关闭'],
-              ] as const).map(([value, label]) => (
-                <button
-                  key={value}
-                  className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
-                    (settings?.instanceThemeColor ?? 'on') === value
-                      ? 'bg-gradient-to-br from-brand to-brand-2 text-white shadow-[0_8px_18px_-6px_rgb(var(--brand)/0.42)]'
-                      : 'bg-surface-inset text-ink-2 hover:text-ink'
-                  }`}
-                  onClick={() => updateSettings({ instanceThemeColor: value })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <p className="mt-1 text-ink-3">修改后对新启动的实例生效；关闭仍保留 Profile 名/头像与系统色标。</p>
-          </div>
-        </div>
-      </section>
-
-      {/* Agent API 卡 */}
-      <section className="gcard row-in p-5">
-        <h2 className="text-sm font-medium text-ink">Agent API</h2>
-        <div className="mt-3 space-y-1.5 text-xs text-ink-2">
-          <p className="flex items-center gap-2">
-            <span
-              className={`size-2 rounded-full ${
-                apiUp === false ? 'bg-status-error' : apiUp === null ? 'bg-status-stopped' : 'bg-status-running'
-              }`}
-            />
-            {apiUp === false ? (
-              <span className="text-status-error">未连接（应用内 API 未启动或端口被占用）</span>
-            ) : (
-              <>
-                {apiUp === null ? '检测中 · ' : 'Running · '}
-                <span className="font-mono">http://127.0.0.1:17890</span>
-              </>
-            )}
-            <button
-              className={btnGhost}
-              onClick={async () => {
-                await copyText('http://127.0.0.1:17890');
-                showToast('ok', 'Endpoint 已复制');
-              }}
-            >
-              Copy
-            </button>
-          </p>
-          {apiUp === false && (
-            <p className="text-[11px] text-status-error">
-              请完全退出应用后重新启动；若仍失败，检查 17890 端口是否被其他程序占用。
-            </p>
-          )}
-          <p className="text-[11px] text-ink-3">
-            仅绑定本机回环地址。Agent 通过 REST 管理环境与实例，经 CDP 直连浏览器。
-          </p>
-        </div>
-      </section>
+      <SettingsGroup
+        id="advanced"
+        title="高级"
+        subtitle="开发者模式 · Agent 接口"
+        count={2}
+        open={!!openGroups.advanced}
+        onOpenChange={(v) => setGroupOpen('advanced', v)}
+      >
+        <section className="gcard row-in p-5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h2 className="text-sm font-medium text-ink">开发者模式</h2>
+                    <p className="mt-0.5 text-xs text-ink-3">
+                      开启后实例行显示 PID / CDP 端口 / Profile 目录等技术字段
+                    </p>
+                  </div>
+                  <Switch
+                    checked={settings?.developerMode ?? false}
+                    disabled={settings === null}
+                    onClick={() => updateSettings({ developerMode: !settings?.developerMode })}
+                  />
+                </div>
+              </section>
+        <section className="gcard row-in p-5">
+                <div className="flex items-center justify-between gap-3">
+                  <h2 className="text-sm font-medium text-ink">Agent 接口</h2>
+                  <Link to="/access" className={btnPrimary}>打开接入向导 →</Link>
+                </div>
+                <div className="mt-3 space-y-1.5 text-xs text-ink-2">
+                  <p className="flex items-center gap-2">
+                    <span
+                      className={`size-2 rounded-full ${
+                        apiUp === false ? 'bg-status-error' : apiUp === null ? 'bg-status-stopped' : 'bg-status-running'
+                      }`}
+                    />
+                    {apiUp === false ? (
+                      <span className="text-status-error">未连接（应用内 API 未启动或端口被占用）</span>
+                    ) : (
+                      <>
+                        {apiUp === null ? '检测中 · ' : '运行中 · '}
+                        <span className="font-mono">http://127.0.0.1:17890</span>
+                      </>
+                    )}
+                    <button
+                      className={btnGhost}
+                      onClick={async () => {
+                        await copyText('http://127.0.0.1:17890');
+                        showToast('ok', 'API 地址已复制');
+                      }}
+                    >
+                      复制
+                    </button>
+                  </p>
+                  {apiUp === false && (
+                    <p className="text-[11px] text-status-error">
+                      请完全退出应用后重新启动；若仍失败，检查 17890 端口是否被其他程序占用。
+                    </p>
+                  )}
+                  <p className="text-[11px] text-ink-3">
+                    仅绑定本机回环地址。Agent 通过 REST 管理环境与实例，经 CDP 直连浏览器。
+                  </p>
+                </div>
+              </section>
+      </SettingsGroup>
     </div>
   );
 }
