@@ -27,8 +27,6 @@ interface AppStore {
   /** 轮询失败去重标记：仅在“成功→失败”翻转时 toast 一次，避免 API 故障期每 3s 闪红条 */
   envsFetchFailed: boolean;
   instancesFetchFailed: boolean;
-  /** 最近一次环境列表拉取成功的时间（epoch ms，只读展示：工作台「最后刷新」/失联降级） */
-  lastEnvFetchAt: number | null;
   settings: AppSettings | null;
   showToast: (kind: 'ok' | 'err', text: string) => void;
   fetchEnvs: () => Promise<void>;
@@ -42,6 +40,11 @@ interface AppStore {
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
+/** 最近一次环境列表拉取成功时刻（epoch ms，非响应式模块级时钟：展示用，不触发 store 通知/轮询重渲染） */
+let envFetchAt: number | null = null;
+export function getLastEnvFetchAt(): number | null {
+  return envFetchAt;
+}
 
 export const useStore = create<AppStore>((set, get) => ({
   envs: [],
@@ -52,7 +55,6 @@ export const useStore = create<AppStore>((set, get) => ({
   toast: null,
   envsFetchFailed: false,
   instancesFetchFailed: false,
-  lastEnvFetchAt: null,
   settings: null,
 
   showToast: (kind, text) => {
@@ -68,23 +70,19 @@ export const useStore = create<AppStore>((set, get) => ({
     if (firstLoad) set({ envsLoading: true });
     try {
       const envs = (await api.listEnvironments()) as EnvironmentSummary[];
+      envFetchAt = Date.now();
       set((s) => {
         const same = JSON.stringify(s.envs) === JSON.stringify(envs);
-        const now = Date.now();
-        // 数据未变化时保持 envs 原引用；仅更新时间戳（只读展示字段）
-        if (same && s.envsLoaded && !s.envsFetchFailed && !s.envsLoading && s.lastEnvFetchAt !== null) {
-          return { lastEnvFetchAt: now };
-        }
+        // 数据与标志位均未变化：返回原 state（同一引用，zustand 不通知），避免 3s 轮询的无谓重渲染
+        if (same && s.envsLoaded && !s.envsFetchFailed && !s.envsLoading) return s;
         return {
           // 数据未变化时保持原引用
           ...(same ? {} : { envs }),
           envsLoading: false,
           envsLoaded: true,
           envsFetchFailed: false,
-          lastEnvFetchAt: now,
         };
       });
-      // 首拉即成功时 lastEnvFetchAt 已随 set 写入；上面 branch 保证每次成功都推进时间戳
     } catch (e) {
       if (!get().envsFetchFailed) get().showToast('err', `环境列表加载失败: ${errorText(e)}`);
       set({ envsFetchFailed: true, envsLoading: false });

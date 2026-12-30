@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
 import type { EnvironmentSummary, HostsSourceType } from '../api/types';
-import { useStore } from '../store';
+import { getLastEnvFetchAt, useStore } from '../store';
 import { useFeed, type FeedItem } from '../feed';
 import { confirmDeleteEnv, deleteEnv } from '../lib/deleteEnv';
 import { envGradient, hostsBadge } from '../lib/envColor';
@@ -244,7 +244,6 @@ export default function EnvironmentsPage() {
     showToast,
     envsFetchFailed,
     instancesFetchFailed,
-    lastEnvFetchAt,
   } = useStore();
   const navigate = useNavigate();
   const location = useLocation();
@@ -353,7 +352,8 @@ export default function EnvironmentsPage() {
 
   // ── 连接诚实度（只读展示） ──
   const connected = !envsFetchFailed && !instancesFetchFailed;
-  const lastAgo = lastEnvFetchAt ? Math.max(0, Math.floor((Date.now() - lastEnvFetchAt) / 1000)) : null;
+  const lastFetchAt = getLastEnvFetchAt();
+  const lastAgo = lastFetchAt ? Math.max(0, Math.floor((Date.now() - lastFetchAt) / 1000)) : null;
 
   // ── 搜索 / 状态过滤（纯前端） ──
   const q = search.trim().toLowerCase();

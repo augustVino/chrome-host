@@ -130,7 +130,8 @@ export function EnvSummary({
   const insList = useRef<HTMLUListElement>(null);
   const [naming, setNaming] = useState(false);
   const [nameVal, setNameVal] = useState('');
-  const nameBtn = useRef<HTMLButtonElement>(null);
+  /** 常驻主启动按钮：命名启动提交后输入区会卸载，光点起点仍必须指向常驻元素 */
+  const launchBtn = useRef<HTMLButtonElement>(null);
   const runCount = env.runningInstances;
   const bad = instances.filter((i) => i.status === 'error' || i.status === 'crashed').length;
   const gi = envGradient(env.id, env.color);
@@ -206,7 +207,7 @@ export function EnvSummary({
     e.preventDefault();
     if (busy) return;
     const trimmed = nameVal.trim();
-    launch(trimmed || undefined, nameBtn.current);
+    launch(trimmed || undefined, launchBtn.current);
     setNaming(false);
     setNameVal('');
   };
@@ -288,12 +289,13 @@ export function EnvSummary({
         <footer className="env-f">
           <div className="env-f-main">
             <button
+              ref={launchBtn}
               type="button"
               className={`${btnMint} btn-xs`}
               disabled={busy}
               onClick={(e) => {
                 e.stopPropagation();
-                launch(undefined, e.currentTarget);
+                launch(undefined, launchBtn.current);
               }}
             >
               <Icon name="plus" /> {busy ? '启动中…' : '启动实例'}
@@ -331,7 +333,7 @@ export function EnvSummary({
               placeholder="实例名（可选，留空直接启动）"
               autoFocus
             />
-            <button ref={nameBtn} type="submit" className={`${btnMint} btn-xs`} disabled={busy}>
+            <button type="submit" className={`${btnMint} btn-xs`} disabled={busy}>
               启动
             </button>
           </form>
