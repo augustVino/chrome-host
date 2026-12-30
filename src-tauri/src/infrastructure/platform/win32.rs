@@ -9,9 +9,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     os::windows::ffi::OsStrExt,
     os::windows::io::AsRawSocket,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
     ptr::null_mut,
     slice,
     time::{Duration, Instant},
@@ -19,12 +17,14 @@ use std::{
 
 #[cfg(target_os = "windows")]
 use windows_sys::{
+    core::BOOL,
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation},
     Win32::{
         Foundation::{
             CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
-            ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, STATUS_BUFFER_TOO_SMALL,
-            STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+            STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
         },
         Networking::WinSock::{setsockopt, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, SOCKET},
         Storage::FileSystem::{
@@ -44,6 +44,10 @@ use windows_sys::{
                 PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             },
         },
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
+            SetForegroundWindow, ShowWindow, SwitchToThisWindow, SW_RESTORE, SW_SHOW, WM_CLOSE,
+        },
     },
 };
 
@@ -51,21 +55,75 @@ use windows_sys::{
 #[cfg(target_os = "windows")]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// 启动控制台程序且不弹窗（同步版本）。
-#[cfg(target_os = "windows")]
-pub fn hidden_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
+// ---------- 窗口唤出 / 优雅关闭（纯 Win32，不启动 PowerShell / taskkill 等控制台程序） ----------
+
+struct WindowCtx {
+    pid: u32,
+    hwnd: HWND,
+    count: usize,
 }
 
-/// 执行 PowerShell 脚本。脚本只应输出 ASCII：重定向输出的编码随系统代码页变化，
-/// 含路径的比对要在脚本内完成，不要把路径输出回来再比。
+unsafe extern "system" fn find_first_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam as *mut WindowCtx);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
+        ctx.hwnd = hwnd;
+        return 0;
+    }
+    1
+}
+
+unsafe extern "system" fn close_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam as *mut WindowCtx);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        ctx.count += 1;
+    }
+    1
+}
+
+/// 把 pid 的第一个可见顶层窗口带到前台（focus 的 CDP 失败回退路径）。
+/// 纯 Win32：不启动 PowerShell，避免用户看到控制台窗口闪出。无可见窗口返回 false。
 #[cfg(target_os = "windows")]
-pub fn powershell(script: &str) -> io::Result<Output> {
-    hidden_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
+pub fn bring_window_to_front(pid: u32) -> bool {
+    let mut ctx = WindowCtx {
+        pid,
+        hwnd: null_mut(),
+        count: 0,
+    };
+    unsafe {
+        EnumWindows(Some(find_first_window), &mut ctx as *mut WindowCtx as LPARAM);
+        if ctx.hwnd.is_null() {
+            return false;
+        }
+        if IsIconic(ctx.hwnd) != 0 {
+            ShowWindow(ctx.hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(ctx.hwnd, SW_SHOW);
+        }
+        if SetForegroundWindow(ctx.hwnd) == 0 {
+            SwitchToThisWindow(ctx.hwnd, 1);
+        }
+    }
+    true
+}
+
+/// 向 pid 的全部可见顶层窗口投递 WM_CLOSE（等价 Unix SIGTERM；不启动 taskkill）。
+/// 返回投递的窗口数；0 = 没有可见窗口（可能无窗口/已最小化到托盘）。
+#[cfg(target_os = "windows")]
+pub fn close_windows_of_pid(pid: u32) -> usize {
+    let mut ctx = WindowCtx {
+        pid,
+        hwnd: null_mut(),
+        count: 0,
+    };
+    unsafe {
+        EnumWindows(Some(close_window_cb), &mut ctx as *mut WindowCtx as LPARAM);
+    }
+    ctx.count
 }
 
 // ---------- 原生进程查询 / 等待 / 终止（第 2 批，不再启动 PowerShell） ----------

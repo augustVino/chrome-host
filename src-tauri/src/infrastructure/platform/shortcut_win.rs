@@ -1,13 +1,14 @@
-//! Windows 任务栏/开始菜单辨识（仅 `cfg(windows)`）：
+//! Windows 任务栏辨识（仅 `cfg(windows)`）：
 //! 1. 写环境色标 ICO 到 `<root>/icons/<ins_id>.ico`；
-//! 2. 用 PowerShell COM 在开始菜单建 `.lnk`（只进开始菜单，不建桌面快捷方式），
-//!    写入 `IconLocation` 与 `PKEY_AppUserModel_ID`（`Chrome.{short_id}.Default`），
-//!    期望（best-effort）让 Chrome 窗口归到该图标下；
-//! 3. 启动后轮询该 pid 的顶层窗口，用 `WM_SETICON` 设置大/小窗口图标。
+//! 2. 启动后轮询该 pid 的顶层窗口，用 `WM_SETICON` 设置大/小窗口图标。
 //!
-//! 全部 best-effort：失败仅 warn，不阻断实例启动。AppUserModelID 归组与窗口图标
-//! 效果依赖 Windows/Chrome 行为，尚未在 Windows 真机验证（仅保证代码可编译与
-//! 失败不阻断）。
+//! 历史版本还会用 PowerShell COM 写开始菜单 `.lnk`（AppUserModelID 归组）。该路径在
+//! Windows 上每次启动实例都会拉起 powershell.exe，用户实测在默认终端/隐藏标志失效时
+//! 反复弹出 PowerShell 窗口（打开应用/启动实例时尤其明显，应用几乎不可用），且该归组
+//! 效果依赖 Windows/Chrome 行为、从未在真机验证——已整体移除，改为零子进程的原生
+//! ICO + `WM_SETICON`；Profile 名/主题色/内置角标等其它辨识手段不受影响。
+//!
+//! 全部 best-effort：失败仅 warn，不阻断实例启动。
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE, WM_SETICON,
 };
 
-use crate::infrastructure::platform::{badge_icon, win32};
+use crate::infrastructure::platform::badge_icon;
 
 /// ICO 落盘路径：`<root>/icons/<ins_id>.ico`
 pub fn ico_path(root: &Path, ins_id: &str) -> PathBuf {
@@ -47,154 +48,27 @@ fn sanitize_file_name(s: &str) -> String {
     }
 }
 
-/// PowerShell 单引号字符串转义
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-/// 准备实例辨识产物：写 ICO + 创建开始菜单快捷方式（写入 AppUserModelID 属性，
-/// 归组为 best-effort，Windows 真机未验证）。
-/// 返回 ICO 路径（供后续 `apply_window_icon` 使用）；写 ICO 失败返回 None。
+/// 准备实例辨识产物：写色标 ICO（供启动后 `apply_window_icon` 原生 `WM_SETICON` 使用）。
+/// 不再创建开始菜单快捷方式（PowerShell 启动会在 Windows 上弹控制台窗口，已移除）。
+/// 返回 ICO 路径；写 ICO 失败返回 None。
 pub fn prepare_instance_shortcut(
     root: &Path,
     ins_id: &str,
-    display_name: &str,
+    _display_name: &str,
     rgb: (u8, u8, u8),
 ) -> Option<PathBuf> {
     let ico = ico_path(root, ins_id);
     if let Some(parent) = ico.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::warn!("[identity] 创建图标目录失败（跳过开始菜单快捷方式）: {e}");
+            tracing::warn!("[identity] 创建图标目录失败（跳过色标图标）: {e}");
             return None;
         }
     }
     if let Err(e) = std::fs::write(&ico, badge_icon::build_badge_ico(rgb)) {
-        tracing::warn!("[identity] 写色标 ICO 失败（跳过开始菜单快捷方式）: {e}");
+        tracing::warn!("[identity] 写色标 ICO 失败: {e}");
         return None;
     }
-
-    if let Err(e) = create_start_menu_shortcut(root, ins_id, display_name, &ico) {
-        tracing::warn!("[identity] 创建开始菜单快捷方式失败（忽略，后续启动仍带 WM_SETICON 图标）: {e}");
-    }
     Some(ico)
-}
-
-fn create_start_menu_shortcut(
-    root: &Path,
-    ins_id: &str,
-    display_name: &str,
-    ico: &Path,
-) -> Result<(), String> {
-    let appdata = std::env::var_os("APPDATA")
-        .ok_or_else(|| "APPDATA 未设置".to_string())?;
-    let programs = PathBuf::from(appdata)
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-        .join("Chrome Host");
-    let lnk_name = format!("Chrome Host - {}.lnk", sanitize_file_name(display_name));
-    let lnk_path = programs.join(lnk_name);
-    let target = std::env::current_exe().map_err(|e| format!("current_exe 失败: {e}"))?;
-    let aumid = format!(
-        "Chrome.{}.Default",
-        crate::infrastructure::platform::instance_short_id(ins_id)
-    );
-
-    let script = format!(
-        r#"$ErrorActionPreference = 'Stop'
-$lnkPath = {lnk}
-$target = {target}
-$icon = {icon}
-$aumid = {aumid}
-$dir = Split-Path -Parent $lnkPath
-if (-not (Test-Path -LiteralPath $dir)) {{ New-Item -ItemType Directory -Force -Path $dir | Out-Null }}
-$ws = New-Object -ComObject WScript.Shell
-$sc = $ws.CreateShortcut($lnkPath)
-$sc.TargetPath = $target
-$sc.IconLocation = "$icon,0"
-$sc.Save()
-$code = @'
-using System;
-using System.Runtime.InteropServices;
-
-public static class ChromeHostLnk {{
-    [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    struct PropertyKey {{ public Guid fmtid; public uint pid; }}
-
-    [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    struct PropVariant {{ public ushort vt; public ushort r1; public ushort r2; public ushort r3; public IntPtr p; public IntPtr p2; }}
-
-    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IPropertyStore {{
-        void GetCount(out uint count);
-        void GetAt(uint index, out PropertyKey key);
-        void GetValue(ref PropertyKey key, out PropVariant value);
-        void SetValue(ref PropertyKey key, ref PropVariant value);
-        void Commit();
-    }}
-
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
-    static extern void SHGetPropertyStoreFromParsingName(string path, IntPtr pbc, uint flags, ref Guid iid, out IPropertyStore store);
-    [DllImport("propsys.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
-    static extern void PSGetPropertyKeyFromName(string name, out PropertyKey key);
-    [DllImport("propsys.dll", CharSet = CharSet.Unicode)]
-    static extern int InitPropVariantFromString(string value, out PropVariant pv);
-    [DllImport("ole32.dll")]
-    static extern int PropVariantClear(ref PropVariant pv);
-
-    public static void SetAppUserModelId(string path, string aumid) {{
-        Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
-        IPropertyStore store;
-        SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 2, ref iid, out store);
-        PropertyKey key;
-        PSGetPropertyKeyFromName("System.AppUserModel.ID", out key);
-        PropVariant pv;
-        if (InitPropVariantFromString(aumid, out pv) != 0) throw new Exception("InitPropVariantFromString failed");
-        store.SetValue(ref key, ref pv);
-        store.Commit();
-        PropVariantClear(ref pv);
-        Marshal.ReleaseComObject(store);
-    }}
-}}
-'@
-Add-Type -TypeDefinition $code -ErrorAction Stop
-[ChromeHostLnk]::SetAppUserModelId($lnkPath, $aumid)
-"#,
-        lnk = ps_quote(&lnk_path.to_string_lossy()),
-        target = ps_quote(&target.to_string_lossy()),
-        icon = ps_quote(&ico.to_string_lossy()),
-        aumid = ps_quote(&aumid),
-    );
-
-    // 脚本写临时文件再 -File 执行：避免 -Command 长内联/引号转义问题
-    let script_path = root
-        .join("icons")
-        .join(format!("shortcut-{}.ps1", sanitize_file_name(ins_id)));
-    std::fs::write(&script_path, script).map_err(|e| format!("写临时脚本失败: {e}"))?;
-    let output = win32::hidden_command("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
-        .arg(&script_path)
-        .output();
-    let _ = std::fs::remove_file(&script_path);
-    match output {
-        Ok(o) if o.status.success() => {
-            tracing::info!("[identity] 开始菜单快捷方式已写入: {}", lnk_path.display());
-            Ok(())
-        }
-        Ok(o) => Err(format!(
-            "powershell 退出码 {:?}: {}",
-            o.status.code(),
-            String::from_utf8_lossy(&o.stderr).trim()
-        )),
-        Err(e) => Err(format!("powershell 启动失败: {e}")),
-    }
 }
 
 struct EnumCtx {
