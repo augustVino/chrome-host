@@ -124,7 +124,7 @@ function WorkbenchFallback({ loading }: { loading: boolean }) {
   usePageEnter(root);
   return (
     <div ref={root} className="mx-auto max-w-5xl">
-      <Link to="/instances" className="rv inline-flex items-center gap-1 text-xs font-semibold text-ink-3 transition hover:text-ink-2">
+      <Link to="/?view=all" className="rv inline-flex items-center gap-1 text-xs font-semibold text-ink-3 transition hover:text-ink-2">
         ← 实例列表
       </Link>
       {loading ? (
@@ -386,7 +386,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   return (
     <div ref={root} className="mx-auto max-w-5xl">
       <nav className="rv mb-3 flex flex-wrap items-center gap-1.5 text-xs text-ink-3">
-        <Link to="/instances" className="font-semibold transition hover:text-ink-2">
+        <Link to="/?view=all" className="font-semibold transition hover:text-ink-2">
           ← 实例列表
         </Link>
         <span>/</span>
@@ -881,7 +881,7 @@ function ConfigTab({
           <h2 className="text-sm font-medium text-ink">开发者模式</h2>
           <div className="mt-2 space-y-2">
             <div>
-              <p className="text-[11px] text-ink-3">profileDir</p>
+              <p className="text-[11px] text-ink-3">配置目录</p>
               <p className="mt-0.5 break-all font-mono text-[11px] text-ink-2">{ins.profileDir}</p>
             </div>
             <div>
@@ -1343,7 +1343,7 @@ function NetworkTab({
           </button>
           <p className="text-[11px] text-ink-3">
             复制走系统剪贴板（无剪贴板的环境会提示改走 API）；需要落成 .har 文件或 HAR 很大时经{' '}
-            <Link to="/agent-api" className="text-brand hover:underline">
+            <Link to="/access" className="text-brand hover:underline">
               Agent API
             </Link>{' '}
             获取：<code className="font-mono">GET /instances/{ins.id}/har</code>

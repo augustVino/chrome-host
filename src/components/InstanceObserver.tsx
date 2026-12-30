@@ -5,7 +5,7 @@ import { copyText } from '../lib/clipboard';
 import { useStore } from '../store';
 import { qMode } from '../motion/quality';
 import { btnGhostSm } from './ui';
-import { InstanceEvidence, type EvidenceSummary } from './InstanceEvidence';
+import { EVIDENCE_LIMIT, InstanceEvidence, type EvidenceSummary } from './InstanceEvidence';
 
 const MAX_TABS = 5;
 const EMPTY_SUMMARY: EvidenceSummary = {
@@ -158,31 +158,39 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
 
   const showErrors = running && summary.errors > 0;
   const showFailed = running && summary.failed > 0;
+  const errorsAtLimit = summary.errors >= EVIDENCE_LIMIT;
+  const failedAtLimit = summary.failed >= EVIDENCE_LIMIT;
   const visibleTabs = tabs ? (tabsExpanded ? tabs : tabs.slice(0, MAX_TABS)) : [];
 
   return (
     <section className="gcard p-4">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-sm font-medium text-ink">实例观察</h2>
-        <span className="text-[11px] text-ink-3">按需拉取，不轮询</span>
+        <span className="text-[11px] text-ink-3">最近数据 · 可手动刷新</span>
         {showErrors && (
           <button
             type="button"
             className="rounded-full bg-coral/15 px-2 py-0.5 text-[11px] font-bold text-coral transition hover:bg-coral/25"
-            title="站点自身 console error，不是 chrome-host 故障；点击查看证据"
+            title={`站点自身 console error，不是 chrome-host 故障；${
+              errorsAtLimit ? `至少 ${EVIDENCE_LIMIT} 条（已到查询上限）` : '点击查看证据'
+            }`}
             onClick={() => scrollToEvidence('console')}
           >
             站点报错 {summary.errors}
+            {errorsAtLimit ? '+' : ''}
           </button>
         )}
         {showFailed && (
           <button
             type="button"
             className="rounded-full bg-coral/15 px-2 py-0.5 text-[11px] font-bold text-coral transition hover:bg-coral/25"
-            title="站点自身失败请求（失败或 HTTP≥400），不是 chrome-host 故障；点击查看证据"
+            title={`站点自身失败请求（失败或 HTTP≥400），不是 chrome-host 故障；${
+              failedAtLimit ? `至少 ${EVIDENCE_LIMIT} 条（已到查询上限）` : '点击查看证据'
+            }`}
             onClick={() => scrollToEvidence('network')}
           >
             请求失败 {summary.failed}
+            {failedAtLimit ? '+' : ''}
           </button>
         )}
         <div className="ml-auto flex items-center gap-1.5">

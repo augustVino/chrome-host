@@ -6,6 +6,9 @@ import { btnGhostSm } from './ui';
 const fmtTime = (ts: number | null | undefined) =>
   typeof ts === 'number' ? new Date(ts).toLocaleTimeString() : '—';
 
+/** 单次查询上限（与观察条徽标 N+ 判据共用；后端环容量 console 500 / network 1000） */
+export const EVIDENCE_LIMIT = 200;
+
 /** 供观察条（异常徽标）消费的摘要：同一份 console/network 请求结果，避免两处重复请求 */
 export interface EvidenceSummary {
   errors: number;
@@ -85,8 +88,8 @@ export function InstanceEvidence({
     setErr(null);
     try {
       const [c, n] = await Promise.all([
-        api.getInstanceConsole(insId, 'error', 50),
-        api.getInstanceNetwork(insId, true, 50),
+        api.getInstanceConsole(insId, 'error', EVIDENCE_LIMIT),
+        api.getInstanceNetwork(insId, true, EVIDENCE_LIMIT),
       ]);
       if (seq !== loadSeq.current) return;
       setErrors(c.entries ?? []);
@@ -209,7 +212,9 @@ export function InstanceEvidence({
               )}
               <div className="min-w-0 flex-1 space-y-2">
                 <div id={`instance-evidence-console-${insId}`}>
-                  <p className="text-[11px] font-medium text-ink-2">console 错误（最近 {errors.length} 条）</p>
+                  <p className="text-[11px] font-medium text-ink-2">
+                    console 错误（最近 {errors.length} 条{errors.length >= EVIDENCE_LIMIT ? '，已达查询上限' : ''}）
+                  </p>
                   {errorsMeta && (
                     <p
                       className={`mt-0.5 text-[10.5px] leading-4 ${
@@ -233,7 +238,8 @@ export function InstanceEvidence({
                 </div>
                 <div id={`instance-evidence-network-${insId}`}>
                   <p className="text-[11px] font-medium text-ink-2">
-                    失败请求（失败或 HTTP≥400，最近 {failed.length} 条）
+                    失败请求（失败或 HTTP≥400，最近 {failed.length} 条
+                    {failed.length >= EVIDENCE_LIMIT ? '，已达查询上限' : ''}）
                   </p>
                   {failedMeta && (
                     <p
