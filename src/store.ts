@@ -40,6 +40,11 @@ interface AppStore {
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
+/** 最近一次环境列表拉取成功时刻（epoch ms，非响应式模块级时钟：展示用，不触发 store 通知/轮询重渲染） */
+let envFetchAt: number | null = null;
+export function getLastEnvFetchAt(): number | null {
+  return envFetchAt;
+}
 
 export const useStore = create<AppStore>((set, get) => ({
   envs: [],
@@ -65,6 +70,7 @@ export const useStore = create<AppStore>((set, get) => ({
     if (firstLoad) set({ envsLoading: true });
     try {
       const envs = (await api.listEnvironments()) as EnvironmentSummary[];
+      envFetchAt = Date.now();
       set((s) => {
         const same = JSON.stringify(s.envs) === JSON.stringify(envs);
         // 数据与标志位均未变化：返回原 state（同一引用，zustand 不通知），避免 3s 轮询的无谓重渲染

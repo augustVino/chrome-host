@@ -8,14 +8,13 @@ import { ConfirmDialog } from './components/confirm';
 import { Toast } from './components/Toast';
 import { SideHello } from './components/SideHello';
 import { Aurora } from './components/Aurora';
-import { GradientDefs, Icon, type IconName } from './components/icons';
+import { GradientDefs, Icon } from './components/icons';
 import logoUrl from './assets/logo.png';
 import { gsap, SplitText, useGSAP } from './motion/gsap';
 import { qMode, useQuality } from './motion/quality';
 import { startSilentCheck } from './lib/updater';
 import EnvironmentsPage from './pages/EnvironmentsPage';
 import EnvironmentDetailPage from './pages/EnvironmentDetailPage';
-import InstancesPage from './pages/InstancesPage';
 import InstanceWorkbenchPage from './pages/InstanceWorkbenchPage';
 import SettingsPage from './pages/SettingsPage';
 import ExtensionsPage from './pages/ExtensionsPage';
@@ -23,20 +22,13 @@ import ProxySetsPage from './pages/ProxySetsPage';
 import AgentApiPage from './pages/AgentApiPage';
 import PopoverPage from './pages/PopoverPage';
 
-const NAV: { to: string; label: string; icon: IconName; end?: boolean }[] = [
-  { to: '/', label: 'Environments', icon: 'envs', end: true },
-  { to: '/instances', label: 'Instances', icon: 'instances' },
-  { to: '/extensions', label: 'Extensions', icon: 'extensions' },
-  { to: '/proxy-sets', label: 'Proxy Sets', icon: 'proxy' },
-  { to: '/agent-api', label: 'Agent API', icon: 'api' },
-  { to: '/settings', label: 'Settings', icon: 'settings' },
-];
-
-/** 当前路径对应的导航项下标（环境详情归属 Environments） */
+/** 侧栏顶层 4 项：工作台 / 接入 / 扩展与网络（可展开分组） / 设置 */
 function activeIndex(pathname: string): number {
-  if (pathname.startsWith('/environments/')) return 0;
-  const i = NAV.findIndex((n) => (n.end ? pathname === n.to : pathname.startsWith(n.to)));
-  return i < 0 ? 0 : i;
+  if (pathname.startsWith('/environments/') || pathname.startsWith('/instances/')) return 0;
+  if (pathname.startsWith('/access') || pathname.startsWith('/agent-api')) return 1;
+  if (pathname.startsWith('/extensions') || pathname.startsWith('/proxy-sets')) return 2;
+  if (pathname.startsWith('/settings')) return 3;
+  return 0;
 }
 
 function Sidebar() {
@@ -48,14 +40,21 @@ function Sidebar() {
   const ind = useRef<HTMLElement>(null);
   const first = useRef(true);
   const idx = activeIndex(pathname);
+  const extRoute = pathname.startsWith('/extensions') || pathname.startsWith('/proxy-sets');
+  const [extOpen, setExtOpen] = useState(extRoute);
 
   useEffect(() => {
     void getVersion().then(setVersion).catch(() => {});
   }, []);
 
+  // 进入扩展 / 代理深链时自动展开分组
+  useEffect(() => {
+    if (extRoute) setExtOpen(true);
+  }, [extRoute]);
+
   // 滑动指示器：首次瞬时就位，之后 back.out 弹性滑动
   useLayoutEffect(() => {
-    const btn = nav.current?.querySelectorAll<HTMLElement>('.nav-item')[idx];
+    const btn = nav.current?.querySelectorAll<HTMLElement>('.nav-top')[idx];
     if (!btn || !ind.current) return;
     const animate = !first.current && qMode() !== 'static';
     first.current = false;
@@ -65,13 +64,15 @@ function Sidebar() {
       ease: animate ? 'back.out(1.5)' : 'none',
       overwrite: 'auto',
     });
-  }, [idx]);
+  }, [idx, extOpen]);
 
   // 悬停：图标描边重绘 + 轻微磁吸（full 档）
   const onOver = (e: RPointerEvent) => {
     const b = (e.target as HTMLElement).closest('.nav-item');
     if (!b || qMode() === 'static') return;
-    gsap.fromTo(b.querySelectorAll('svg > *'), { drawSVG: '0%' }, { drawSVG: '100%', duration: 0.5, stagger: 0.05, ease: 'power2.out', overwrite: true });
+    const shapes = b.querySelectorAll('svg > *');
+    if (!shapes.length) return;
+    gsap.fromTo(shapes, { drawSVG: '0%' }, { drawSVG: '100%', duration: 0.5, stagger: 0.05, ease: 'power2.out', overwrite: true });
   };
   const onMove = (e: RPointerEvent) => {
     const b = (e.target as HTMLElement).closest<HTMLElement>('.nav-item');
@@ -99,13 +100,41 @@ function Sidebar() {
       </div>
       <nav className="nav" ref={nav} onPointerOver={onOver} onPointerMove={onMove} onPointerOut={onLeave}>
         <i className="nav-ind" ref={ind} />
-        {NAV.map((item, i) => (
-          <NavLink key={item.to} to={item.to} end={item.end} className={`nav-item ${i === idx ? 'on' : ''}`}>
-            <Icon name={item.icon} />
-            <span>{item.label}</span>
-            {item.to === '/instances' && running > 0 && <em className="nav-badge">{running}</em>}
-          </NavLink>
-        ))}
+        <NavLink to="/" end className={`nav-item nav-top ${idx === 0 ? 'on' : ''}`}>
+          <Icon name="envs" />
+          <span className="nav-label">工作台</span>
+          {running > 0 && <em className="nav-badge">{running}</em>}
+        </NavLink>
+        <NavLink to="/access" className={`nav-item nav-top ${idx === 1 ? 'on' : ''}`}>
+          <Icon name="api" />
+          <span className="nav-label">接入</span>
+        </NavLink>
+        <button
+          type="button"
+          className={`nav-item nav-top nav-group ${idx === 2 ? 'on' : ''} ${extOpen ? 'open' : ''}`}
+          aria-expanded={extOpen}
+          onClick={() => setExtOpen((v) => !v)}
+        >
+          <Icon name="extensions" />
+          <span className="nav-label">扩展与网络</span>
+          <span className="nav-caret" aria-hidden>
+            ▾
+          </span>
+        </button>
+        {extOpen && (
+          <div className="nav-sub">
+            <NavLink to="/extensions" className={({ isActive }) => `nav-item nav-sub-item ${isActive ? 'active' : ''}`}>
+              <span className="nav-label">扩展</span>
+            </NavLink>
+            <NavLink to="/proxy-sets" className={({ isActive }) => `nav-item nav-sub-item ${isActive ? 'active' : ''}`}>
+              <span className="nav-label">代理套组</span>
+            </NavLink>
+          </div>
+        )}
+        <NavLink to="/settings" className={`nav-item nav-top ${idx === 3 ? 'on' : ''}`}>
+          <Icon name="settings" />
+          <span className="nav-label">设置</span>
+        </NavLink>
       </nav>
       <div className="side-bottom">
         <SideHello />
@@ -153,7 +182,7 @@ function Shell() {
   // 启动静默检查更新：6h 间隔；发现新版 Toast 提示去 Settings 安装；失败静默
   useEffect(() => {
     const stop = startSilentCheck((version) => {
-      showToast('ok', `发现新版本 v${version}，可在 Settings 页更新`);
+      showToast('ok', `发现新版本 v${version}，可在设置页更新`);
     });
     return stop;
   }, [showToast]);
@@ -189,7 +218,7 @@ function Shell() {
     () =>
       useQuality.subscribe((s, p) => {
         if (p.mode === 'full' && s.mode === 'lite' && s.pref === 'auto') {
-          showToast('ok', '帧率偏低，已自动切换到 Lite 动效档位（可在 Settings 调整）');
+          showToast('ok', '帧率偏低，已自动切换到轻量动效档位（可在设置页调整）');
         }
       }),
     [showToast],
@@ -261,12 +290,13 @@ function Shell() {
               <Routes location={shown}>
                 <Route path="/" element={<EnvironmentsPage />} />
                 <Route path="/environments/:id" element={<EnvironmentDetailPage />} />
-                <Route path="/instances" element={<InstancesPage />} />
+                <Route path="/instances" element={<Navigate to="/?view=all" replace />} />
                 <Route path="/instances/:id" element={<InstanceWorkbenchPage />} />
                 <Route path="/login-profiles" element={<Navigate to="/" replace />} />
                 <Route path="/extensions" element={<ExtensionsPage />} />
                 <Route path="/proxy-sets" element={<ProxySetsPage />} />
-                <Route path="/agent-api" element={<AgentApiPage />} />
+                <Route path="/access" element={<AgentApiPage />} />
+                <Route path="/agent-api" element={<Navigate to="/access" replace />} />
                 <Route path="/settings" element={<SettingsPage />} />
                 <Route path="*" element={<EnvironmentsPage />} />
               </Routes>
