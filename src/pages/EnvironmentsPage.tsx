@@ -139,7 +139,7 @@ function Deck({ envs }: { envs: EnvironmentSummary[] }) {
               </div>
               <div>
                 <small>hosts</small>
-                <b>{hostsBadge(e)}</b>
+                <b>{hostsBadge(e) === 'OFF' ? '未配置' : hostsBadge(e)}</b>
               </div>
             </div>
           </div>

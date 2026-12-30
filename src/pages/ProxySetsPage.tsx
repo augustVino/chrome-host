@@ -126,7 +126,7 @@ export default function ProxySetsPage() {
   /** 创建空套组：先落库拿到 id，再进入编辑 */
   const create = useCallback(async () => {
     try {
-      const r = await api.saveProxySet({ name: `新套组 ${new Date().toLocaleTimeString()}`, localMaps: [], remoteMaps: [], upstream: null });
+      const r = await api.saveProxySet({ name: `新套组 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`, localMaps: [], remoteMaps: [], upstream: null });
       setSets((prev) => [...(prev ?? []), r.set]);
       setDrafts((prev) => ({ ...prev, [r.set.id]: r.set }));
       savedSnap.current[r.set.id] = JSON.stringify(r.set);

@@ -24,7 +24,7 @@ const POLICY_OPTIONS = [
   ['always', SESSION_POLICY_LABEL.always],
 ] as const;
 
-const fmtDT = (ts: number | null | undefined) => (ts ? new Date(ts).toLocaleString() : '—');
+const fmtDT = (ts: number | null | undefined) => (ts ? new Date(ts).toLocaleString('zh-CN') : '—');
 
 function shortId(id: string): string {
   return id.length > 14 ? `${id.slice(0, 10)}…${id.slice(-4)}` : id;

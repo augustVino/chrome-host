@@ -516,7 +516,7 @@ export default function SettingsPage() {
                     <h2 className="text-sm font-medium text-ink">动效档位</h2>
                     <p className="mt-0.5 text-xs text-ink-3">
                       自动按帧率自动降级；轻量关闭视差/倾斜/粒子；静态无环境动画与模糊。系统开启「减少动态效果」时强制静态。
-                      当前生效：<span className="font-mono">{motionMode}</span>
+                      当前生效：{[motionMode === 'full' ? '完整' : motionMode === 'lite' ? '轻量' : '静态']}
                     </p>
                   </div>
                   <Seg<QualityPref>
@@ -534,7 +534,7 @@ export default function SettingsPage() {
         <section className="gcard row-in p-5">
                 <h2 className="text-sm font-medium text-ink">环境标识</h2>
                 <p className="mt-0.5 text-xs text-ink-3">
-                  实例页面角落显示环境标签，便于区分多实例。角标颜色跟随环境/实例身份色（在环境详情与实例工作台配置）。修改后对新启动的实例生效。
+                  实例页面角落显示环境标签，便于区分多实例。角标颜色跟随环境/实例身份色（在环境详情与实例详情「配置」段配置）。修改后对新启动的实例生效。
                 </p>
                 <div className="mt-3 space-y-3 text-xs">
                   <div>

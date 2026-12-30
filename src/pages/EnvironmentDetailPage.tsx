@@ -17,6 +17,7 @@ import {
 } from '../components/LoginState';
 import { envGradient, envInitial } from '../lib/envColor';
 import { instanceDisplayName } from '../lib/instanceName';
+import { activityLabel } from '../lib/activityLabel';
 import { copyText } from '../lib/clipboard';
 import { EnvColorPicker } from '../components/EnvColorPicker';
 import { Flip, useGSAP } from '../motion/gsap';
@@ -25,7 +26,7 @@ import { usePageEnter } from '../motion/hooks';
 import { useInstanceActions } from '../hooks/useInstanceActions';
 import { markLaunch, peekPendingFlip } from '../motion/launch';
 
-const fmtDT = (ts: number | null | undefined) => (ts ? new Date(ts).toLocaleString() : '—');
+const fmtDT = (ts: number | null | undefined) => (ts ? new Date(ts).toLocaleString('zh-CN') : '—');
 
 /** shell 单引号转义：' → '\''（hosts 文本可含换行/单引号，单引号内换行是合法字面量） */
 function shellSingleQuote(value: string): string {
@@ -322,9 +323,16 @@ export default function EnvironmentDetailPage() {
 
   const loginStatus = profile ? loginProfileStatus(profile) : null;
   const capturing = profile?.status === 'capturing';
-  /** 需要登录 / 保存失败：恢复区自动展开；保存中不算故障态 */
+  /**
+   * 恢复区自动展开条件：保存失败，或需要登录但确实存在可恢复素材（已停止实例 / Cookie 历史代）。
+   * 全新环境的「需要登录」是正常初始态，不弹空恢复区（避免默认视图出现不可用控件）。
+   */
   const needsRecovery = Boolean(
-    profile && profile.status !== 'capturing' && (profile.status === 'error' || profile.snapshotVersion === 0),
+    profile &&
+      profile.status !== 'capturing' &&
+      (profile.status === 'error' ||
+        (profile.snapshotVersion === 0 &&
+          (stoppedInstances.length > 0 || (session?.history?.length ?? 0) > 0))),
   );
   const notInherited = profile?.status === 'ready' ? instances.filter((i) => !i.loginProfileId) : [];
 
@@ -568,7 +576,7 @@ export default function EnvironmentDetailPage() {
             {activity.map((e, i) => (
               <li key={i} className="flex items-baseline gap-2 text-xs">
                 <span className="shrink-0 font-mono text-[10px] text-ink-3">
-                  {new Date(e.ts).toLocaleTimeString()}
+                  {new Date(e.ts).toLocaleTimeString('zh-CN', { hour12: false })}
                 </span>
                 <span
                   className={
@@ -579,7 +587,7 @@ export default function EnvironmentDetailPage() {
                         : 'text-ink-2'
                   }
                 >
-                  {e.event}
+                  {activityLabel(e.event)}
                 </span>
                 {e.message && <span className="truncate text-ink-3">{e.message}</span>}
               </li>

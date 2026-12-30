@@ -4,7 +4,7 @@ import type { DiagnosticsMeta, InstanceConsoleEntry, InstanceNetworkEntry } from
 import { btnGhostSm } from './ui';
 
 const fmtTime = (ts: number | null | undefined) =>
-  typeof ts === 'number' ? new Date(ts).toLocaleTimeString() : '—';
+  typeof ts === 'number' ? new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
 
 /** 单次查询上限（与观察条徽标 N+ 判据共用；后端环容量 console 500 / network 1000） */
 export const EVIDENCE_LIMIT = 200;

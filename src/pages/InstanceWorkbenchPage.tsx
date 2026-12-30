@@ -36,16 +36,17 @@ import { usePageEnter } from '../motion/hooks';
 import { useInstanceActions } from '../hooks/useInstanceActions';
 import { INSTANCE_ROW_LABELS, useInstanceRowActions } from '../components/InstanceRow';
 import { instanceDisplayName } from '../lib/instanceName';
+import { activityLabel } from '../lib/activityLabel';
 
-const fmtDT = (ts: number | null | undefined) => (ts ? new Date(ts).toLocaleString() : '—');
+const fmtDT = (ts: number | null | undefined) => (ts ? new Date(ts).toLocaleString('zh-CN') : '—');
 const fmtClock = (ts: string | number | null | undefined) => {
   if (ts === null || ts === undefined || ts === '') return '—';
   const d = new Date(ts);
-  return Number.isNaN(d.getTime()) ? String(ts) : d.toLocaleTimeString();
+  return Number.isNaN(d.getTime()) ? String(ts) : d.toLocaleTimeString('zh-CN', { hour12: false });
 };
 const fmtFull = (ts: string | number) => {
   const d = new Date(ts);
-  return Number.isNaN(d.getTime()) ? String(ts) : d.toLocaleString();
+  return Number.isNaN(d.getTime()) ? String(ts) : d.toLocaleString('zh-CN');
 };
 
 function shortId(id: string): string {
@@ -755,7 +756,7 @@ function ObserveTab({
             {activity.map((e, i) => (
               <li key={`${e.ts}-${i}`} className="flex items-baseline gap-2 text-xs">
                 <span className="shrink-0 font-mono text-[10px] text-ink-3">
-                  {new Date(e.ts).toLocaleTimeString()}
+                  {new Date(e.ts).toLocaleTimeString('zh-CN', { hour12: false })}
                 </span>
                 <span
                   className={
@@ -766,7 +767,7 @@ function ObserveTab({
                         : 'text-ink-2'
                   }
                 >
-                  {e.event}
+                  {activityLabel(e.event)}
                 </span>
                 {e.message && <span className="truncate text-ink-3">{e.message}</span>}
               </li>

@@ -644,6 +644,7 @@ kbd {
   .seg {
     position: relative;
     display: inline-flex;
+    flex-shrink: 0;
     padding: 4px;
     border-radius: 99px;
     background: var(--glass-2);
@@ -652,6 +653,7 @@ kbd {
   .seg button {
     position: relative;
     z-index: 1;
+    white-space: nowrap;
     padding: 7px 16px;
     border-radius: 99px;
     font-weight: 700;
