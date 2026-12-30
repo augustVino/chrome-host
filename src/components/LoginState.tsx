@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { api, errorText } from '../api/client';
-import type { LoginProfileView, SessionCapture, SessionStatusView } from '../api/types';
+import type { Instance, LoginProfileView, SessionCapture, SessionStatusView } from '../api/types';
 import { useStore } from '../store';
 import { confirm } from './confirm';
-import { Seg, btnGhostSm } from './ui';
+import { Seg, btnGhostSm, btnPrimary } from './ui';
 
 export const SESSION_POLICY_LABEL: Record<SessionCapture, string> = {
   off: '不保存',
@@ -81,9 +81,66 @@ export function loginProfileStatus(profile: LoginProfileView): { label: string; 
     return { label: '保存失败', cls: 'bg-coral/15 text-coral' };
   }
   if (profile.snapshotVersion > 0) {
-    return { label: `已登录 v${profile.snapshotVersion}`, cls: 'bg-mint/15 text-run-text' };
+    return { label: '已保存登录 ✓', cls: 'bg-mint/15 text-run-text' };
   }
-  return { label: '未保存（未登录）', cls: 'bg-surface-inset text-ink-2' };
+  return { label: '需要登录', cls: 'bg-surface-inset text-ink-2' };
+}
+
+/**
+ * 打开登录实例（P2-2）：起一个实例 → 打开 defaultStartUrl（仅合法 http/https）→ 提示关窗自动保存。
+ * create 的失败提示由 useInstanceActions 统一 toast；openTab 失败不阻塞主流程。
+ */
+export function OpenLoginInstanceButton({
+  envId,
+  create,
+  disabled,
+  emphasis = 'primary',
+}: {
+  envId: string;
+  create: (envId: string, name?: string) => Promise<Instance | null>;
+  disabled?: boolean;
+  /** primary = 需要登录/保存失败时的唯一主动作；ghost = 已保存登录时的弱化入口 */
+  emphasis?: 'primary' | 'ghost';
+}) {
+  const showToast = useStore((s) => s.showToast);
+  const [busy, setBusy] = useState(false);
+
+  const open = async () => {
+    if (busy || disabled) return;
+    setBusy(true);
+    try {
+      const created = await create(envId);
+      if (!created) return;
+      let settings = useStore.getState().settings;
+      if (!settings) {
+        await useStore.getState().fetchSettings();
+        settings = useStore.getState().settings;
+      }
+      const url = settings?.defaultStartUrl?.trim() ?? '';
+      if (/^https?:\/\//i.test(url)) {
+        try {
+          await api.openTab(created.id, url);
+        } catch {
+          /* 打开起始页失败不阻塞主流程：实例已启动，仍可手动导航登录 */
+        }
+      }
+      showToast('ok', '已打开登录实例：登录完成后关闭窗口即自动保存');
+    } catch {
+      /* create 的失败已由其内部 toast；这里只兜底防止异常穿透 */
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <button
+      className={emphasis === 'primary' ? btnPrimary : btnGhostSm}
+      disabled={busy || disabled}
+      onClick={() => void open()}
+    >
+      {busy ? '打开中…' : '打开登录实例'}
+    </button>
+  );
 }
 
 /** 登录态两层摘要：文件快照信息 + Cookie 保险库（代 / 历史代） */

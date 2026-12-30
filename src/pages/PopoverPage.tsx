@@ -11,6 +11,7 @@ import { GradientDefs } from '../components/icons';
 import logoUrl from '../assets/logo.png';
 import { Toast } from '../components/Toast';
 import { envGradient } from '../lib/envColor';
+import { instanceDisplayName } from '../lib/instanceName';
 import { gsap, useGSAP } from '../motion/gsap';
 import { qMode } from '../motion/quality';
 import { enterDelay, useGhostList, type GhostItem } from '../motion/hooks';
@@ -19,12 +20,6 @@ import { markLaunch } from '../motion/launch';
 /** Popover 高度自适应：内容决定高度，540 封顶（超出后列表区内部滚动）；宽度固定由 Rust 持有 */
 const POPOVER_MAX_HEIGHT = 540;
 const POPOVER_MIN_HEIGHT = 280;
-
-/** 实例显示名：环境内创建顺序序号 */
-function displayName(list: Instance[], id: string): string {
-  const idx = list.findIndex((i) => i.id === id);
-  return `Chrome #${idx + 1}`;
-}
 
 /** 占用中的实例计数（删除前需先停止的范围）：含 starting，与后端 DELETE 预检（running + starting）一致 */
 function aliveCount(list: Instance[]): number {
@@ -408,7 +403,7 @@ function PopEnv({ g, instances, loaded, isBusy, onRelease, onNew, onDelete, run 
             <PopRow
               key={r.key}
               ins={r.item}
-              name={r.leaving ? `Chrome #${idx + 1}` : displayName(instances, r.key)}
+              name={r.leaving ? r.item.name?.trim() || `Chrome #${idx + 1}` : instanceDisplayName(instances, r.key)}
               envId={env.id}
               busy={isBusy(r.key)}
               g={r}

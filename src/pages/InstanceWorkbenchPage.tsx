@@ -11,7 +11,6 @@ import type {
   ProxySetApplied,
   ProxySetView,
   ProxyStatsView,
-  SessionStatusView,
 } from '../api/types';
 import { useStore } from '../store';
 import { copyText } from '../lib/clipboard';
@@ -32,18 +31,11 @@ import {
   inputCls,
 } from '../components/ui';
 import { InstanceEvidence } from '../components/InstanceEvidence';
-import {
-  LoginResetButton,
-  LoginStateSummary,
-  SESSION_POLICY_LABEL,
-  SessionPolicyControl,
-  SessionRestoreControl,
-  loginProfileStatus,
-  useEnvLoginState,
-} from '../components/LoginState';
+import { SESSION_POLICY_LABEL, useEnvLoginState } from '../components/LoginState';
 import { usePageEnter } from '../motion/hooks';
 import { useInstanceActions } from '../hooks/useInstanceActions';
 import { confirmDeleteInstance } from '../lib/instanceDelete';
+import { instanceDisplayName } from '../lib/instanceName';
 
 const fmtDT = (ts: number | null | undefined) => (ts ? new Date(ts).toLocaleString() : '—');
 const fmtClock = (ts: string | number | null | undefined) => {
@@ -90,7 +82,6 @@ const KIND_CLASS: Record<ProxyLogEntry['kind'], string> = {
 const TAB_OPTIONS = [
   ['overview', '概览 / 绑定'],
   ['network', '网络'],
-  ['login', '登录态'],
   ['extensions', '扩展'],
 ] as const;
 type Tab = (typeof TAB_OPTIONS)[number][0];
@@ -156,7 +147,8 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   const fetchSettings = useStore((s) => s.fetchSettings);
   const showToast = useStore((s) => s.showToast);
 
-  const { profile, session, refresh: refreshLogin } = useEnvLoginState(env.id);
+  const { profile, refresh: refreshLogin } = useEnvLoginState(env.id);
+  const envInstances = useStore((s) => s.instancesByEnv[env.id]);
   const [tab, setTab] = useState<Tab>('overview');
   /** 仅打开标签页弹窗自身提交中的忙碌态（实例级操作忙碌在 useInstanceActions.busy） */
   const [tabBusy, setTabBusy] = useState(false);
@@ -301,7 +293,9 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
     onDeleted: () => navigate('/instances'),
   });
 
-  const displayName = ins.name?.trim() || shortId(ins.id);
+  const displayName = envInstances?.some((i) => i.id === ins.id)
+    ? instanceDisplayName(envInstances, ins.id)
+    : ins.name?.trim() || shortId(ins.id);
   const stopped = ins.status === 'stopped';
 
   const remove = async () => {
@@ -550,7 +544,6 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
           env={env}
           settings={settings}
           profile={profile}
-          session={session}
           extView={extView}
           activity={activity}
           onGoTab={setTab}
@@ -567,16 +560,6 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
           proxyErr={proxyErr}
           onRefresh={() => void fetchProxy()}
           onClear={() => void clearProxyLogs()}
-        />
-      )}
-      {tab === 'login' && (
-        <LoginTab
-          ins={ins}
-          env={env}
-          profile={profile}
-          session={session}
-          refreshLogin={refreshLogin}
-          onChanged={refreshAll}
         />
       )}
       {tab === 'extensions' && (
@@ -731,7 +714,6 @@ function OverviewTab({
   env,
   settings,
   profile,
-  session,
   extView,
   activity,
   onGoTab,
@@ -741,7 +723,6 @@ function OverviewTab({
   env: Environment;
   settings: ReturnType<typeof useStore.getState>['settings'];
   profile: ReturnType<typeof useEnvLoginState>['profile'];
-  session: SessionStatusView | null;
   extView: InstanceExtensionsView | null;
   activity: AppEvent[] | null;
   onGoTab: (tab: Tab) => void;
@@ -864,12 +845,11 @@ function OverviewTab({
             </p>
             <p className="mt-1 text-[11px] text-ink-3">
               {profile ? `快照 v${profile.snapshotVersion}` : '快照读取中'}
-              {' · '}策略 {SESSION_POLICY_LABEL[session?.policy ?? env.sessionCapture]}
-              {session ? ` · Cookie ${session.cookieCount} 条` : ''}
+              {' · '}策略 {SESSION_POLICY_LABEL[env.sessionCapture]}
             </p>
-            <button className={`${btnGhostSm} mt-2`} onClick={() => onGoTab('login')}>
+            <Link to={`/environments/${env.id}`} className={`${btnGhostSm} mt-2`}>
               查看登录态
-            </button>
+            </Link>
           </div>
           <div className="rounded-2xl bg-surface-inset p-3">
             <p className="text-[11px] font-medium text-ink-2">实例扩展绑定</p>
@@ -1328,111 +1308,6 @@ function NetworkTab({
         </div>
       </section>
     </div>
-  );
-}
-
-function LoginTab({
-  ins,
-  env,
-  profile,
-  session,
-  refreshLogin,
-  onChanged,
-}: {
-  ins: Instance;
-  env: Environment;
-  profile: ReturnType<typeof useEnvLoginState>['profile'];
-  session: SessionStatusView | null;
-  refreshLogin: () => Promise<void>;
-  onChanged: () => void;
-}) {
-  const showToast = useStore((s) => s.showToast);
-  const fetchEnvs = useStore((s) => s.fetchEnvs);
-  const fetchInstances = useStore((s) => s.fetchInstances);
-  const [capturing, setCapturing] = useState(false);
-
-  const afterChange = async () => {
-    await refreshLogin();
-    fetchEnvs();
-    fetchInstances(env.id);
-    onChanged();
-  };
-
-  const capture = async () => {
-    setCapturing(true);
-    try {
-      await api.captureLoginProfile(env.id, ins.id);
-      showToast('ok', '已从本实例固化登录态');
-    } catch (e) {
-      showToast('err', errorText(e));
-    } finally {
-      setCapturing(false);
-      await afterChange();
-    }
-  };
-
-  const canCapture = ins.status === 'stopped';
-
-  return (
-    <section className="gcard space-y-4 p-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="text-sm font-medium text-ink">环境登录态</h2>
-          <p className="mt-1 text-xs text-ink-3">在实例里登录 → 关闭实例 → 新实例自动免登录</p>
-        </div>
-        {profile && (
-          <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10.5px] font-bold ${loginProfileStatus(profile).cls}`}>
-            {loginProfileStatus(profile).label}
-          </span>
-        )}
-      </div>
-
-      <div className="rounded-2xl bg-surface-inset p-3 text-xs">
-        <p className={ins.loginProfileId ? 'font-medium text-run-text' : 'text-ink-2'}>
-          {ins.loginProfileId ? '创建时继承环境登录态' : '未继承（创建时无可用快照或策略）'}
-        </p>
-        <p className="mt-1 text-[11px] text-ink-3">
-          策略：{SESSION_POLICY_LABEL[session?.policy ?? env.sessionCapture]}
-          {profile ? ` · 快照 v${profile.snapshotVersion}` : ''}
-          {session ? ` · Cookie ${session.cookieCount} 条` : ''}
-        </p>
-      </div>
-
-      {profile ? (
-        <LoginStateSummary profile={profile} session={session} />
-      ) : (
-        <p className="text-xs text-ink-3">环境登录态加载中…</p>
-      )}
-
-      <SessionPolicyControl
-        envId={env.id}
-        value={env.sessionCapture}
-        onSaved={() => void afterChange()}
-      />
-
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          className={btnGhostSm}
-          disabled={!canCapture || capturing || profile?.status === 'capturing'}
-          title={canCapture ? '从本实例的 profile 固化环境登录态' : '先停止本实例再固化'}
-          onClick={() => void capture()}
-        >
-          {capturing ? '固化中…' : '从本实例固化'}
-        </button>
-        {!canCapture && <span className="text-[11px] text-ink-3">先停止本实例再固化</span>}
-        <LoginResetButton
-          envId={env.id}
-          disabled={profile?.status === 'capturing'}
-          onDone={afterChange}
-        />
-      </div>
-
-      <SessionRestoreControl envId={env.id} history={session?.history ?? []} onDone={afterChange} />
-
-      <p className="text-[11px] leading-4 text-ink-3">
-        单 session 站点多实例共享同一登录态可能互踢；需要独立会话时把策略设为「不保存」，或每环境只开一个实例。
-      </p>
-    </section>
   );
 }
 
