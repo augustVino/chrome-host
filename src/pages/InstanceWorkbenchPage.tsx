@@ -34,7 +34,7 @@ import { InstanceObserver } from '../components/InstanceObserver';
 import { SESSION_POLICY_LABEL, useEnvLoginState } from '../components/LoginState';
 import { usePageEnter } from '../motion/hooks';
 import { useInstanceActions } from '../hooks/useInstanceActions';
-import { confirmDeleteInstance } from '../lib/instanceDelete';
+import { INSTANCE_ROW_LABELS, useInstanceRowActions } from '../components/InstanceRow';
 import { instanceDisplayName } from '../lib/instanceName';
 
 const fmtDT = (ts: number | null | undefined) => (ts ? new Date(ts).toLocaleString() : '—');
@@ -306,10 +306,14 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
     : ins.name?.trim() || shortId(ins.id);
   const stopped = ins.status === 'stopped';
 
-  const remove = async () => {
-    if (!(await confirmDeleteInstance(displayName))) return;
-    await run(ins, 'delete');
-  };
+  // 实例头动作复用共享动作层（与工作台/环境详情/Popover 同源：可用态、文案、确认逻辑一致）
+  const rowActions = useInstanceRowActions({
+    ins,
+    displayName,
+    busy: busy.has(ins.id) || tabBusy,
+    onRun: (i, a, o) => void run(i, a, o),
+    onOpenDetail: () => {},
+  });
 
   // Open tab 弹窗：默认起始页合法才预填，否则留空由用户输入
   const [tabDialogOpen, setTabDialogOpen] = useState(false);
@@ -429,16 +433,16 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
                 <button
                   className={btnGhostSm}
                   disabled={busy.has(ins.id) || tabBusy}
-                  onClick={() => void run(ins, 'focus')}
+                  onClick={rowActions.focus}
                 >
-                  打开
+                  {INSTANCE_ROW_LABELS.focus}
                 </button>
                 <button
                   className={btnGhostSm}
                   disabled={busy.has(ins.id) || tabBusy}
-                  onClick={() => void run(ins, 'cdp')}
+                  onClick={rowActions.cdp}
                 >
-                  复制 CDP
+                  {INSTANCE_ROW_LABELS.cdp}
                 </button>
                 <button
                   className={btnGhostSm}
@@ -451,16 +455,16 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
                 <button
                   className={btnGhostSm}
                   disabled={busy.has(ins.id) || tabBusy}
-                  onClick={() => void run(ins, 'restart')}
+                  onClick={rowActions.restart}
                 >
-                  重启
+                  {INSTANCE_ROW_LABELS.restart}
                 </button>
                 <button
                   className={btnGhostSm}
                   disabled={busy.has(ins.id) || tabBusy}
-                  onClick={() => void run(ins, 'stop')}
+                  onClick={rowActions.stop}
                 >
-                  停止
+                  {INSTANCE_ROW_LABELS.stop}
                 </button>
               </>
             )}
@@ -469,16 +473,16 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
                 <button
                   className={btnGhostSm}
                   disabled={busy.has(ins.id) || tabBusy}
-                  onClick={() => void run(ins, 'start')}
+                  onClick={rowActions.start}
                 >
-                  启动
+                  {INSTANCE_ROW_LABELS.start}
                 </button>
                 <button
                   className={btnQuietDanger}
                   disabled={busy.has(ins.id) || tabBusy}
-                  onClick={() => void remove()}
+                  onClick={rowActions.remove}
                 >
-                  删除
+                  {INSTANCE_ROW_LABELS.delete}
                 </button>
               </>
             )}

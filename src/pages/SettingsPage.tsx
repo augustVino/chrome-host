@@ -690,7 +690,7 @@ export default function SettingsPage() {
                 <h2 className="text-sm font-medium text-ink">远程 hosts 启动策略</h2>
                 <p className="mt-0.5 text-xs text-ink-3">
                   实例启动时远程 hosts 拉取/解析失败怎么办。<b>strict</b>（默认）：失败即启动失败，不起缺环境的实例；
-                  <b>fallback-cache</b>：改用该实例上次成功解析的规则快照启动，并记 Activity
+                  <b>fallback-cache</b>：改用该实例上次成功解析的规则快照启动，并记录到活动流
                   hosts-fallback-used（无快照/快照空仍失败）。修改对之后的启动生效。
                 </p>
                 <div className="mt-3">
