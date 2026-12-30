@@ -170,7 +170,12 @@ export const api = {
 
   // instances
   listInstances: (envId: string) => request<Instance[]>(`/environments/${envId}/instances`),
-  createInstance: (envId: string) => request<Instance>(`/environments/${envId}/instances`, { method: 'POST', timeoutMs: 120_000 }),
+  createInstance: (envId: string, opts?: { name?: string }) =>
+    request<Instance>(`/environments/${envId}/instances`, {
+      method: 'POST',
+      timeoutMs: 120_000,
+      ...(opts?.name ? { body: JSON.stringify({ name: opts.name }) } : {}),
+    }),
   getInstance: (id: string) => request<Instance>(`/instances/${id}`),
   startInstance: (id: string) => request(`/instances/${id}/start`, { method: 'POST', timeoutMs: 120_000 }),
   stopInstance: (id: string) => request(`/instances/${id}/stop`, { method: 'POST', timeoutMs: 120_000 }),
