@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { copyText } from '../lib/clipboard';
 import { API_CATALOG, type CatalogItem } from '../api/catalog';
 import { PageHeader, btnGhostSm, btnPrimary } from '../components/ui';
+import { AccessWizard } from '../components/AccessWizard';
 import { usePageEnter } from '../motion/hooks';
 
 const BASE = 'http://127.0.0.1:17890/api/v1';
@@ -15,7 +16,7 @@ const METHOD_COLOR: Record<string, string> = {
 };
 
 /**
- * Agent API 页：endpoint + Copy + 分组 API 清单 + 最小 Explorer。
+ * 接入页（/access）：接入向导 + 端点 + 分组 API 清单 + 最小 Explorer。
  * 不做全功能 Postman，只做"可试"：点击条目 → 可编辑 path/body → 发起真实请求。
  */
 export default function AgentApiPage() {
@@ -73,13 +74,13 @@ export default function AgentApiPage() {
   return (
     <div ref={root} className="mx-auto max-w-5xl">
       <PageHeader
-        title="Agent API"
-        sub="供 AI Agent / CLI / MCP 调用的本地 HTTP 接口"
+        title="接入"
+        sub="AI Agent / CLI / MCP 接入与本地 API 调试"
         right={
           <>
             <span className={`pill ${apiUp === false ? 'err' : apiUp === null ? '' : 'ok'}`}>
               <i />
-              {apiUp === false ? 'API 未连接' : 'Running'}
+              {apiUp === false ? 'API 未连接' : apiUp === null ? '检测中…' : '运行中'}
             </span>
             <span className="mono text-xs text-ink-3">{BASE}</span>
             <button
@@ -88,37 +89,14 @@ export default function AgentApiPage() {
                 await copyText(BASE);
               }}
             >
-              Copy
+              复制
             </button>
           </>
         }
       />
 
-      {/* MCP 说明卡（与 REST 平行的协议视图，不混入 REST 目录） */}
-      <section className="gcard rv mb-4 flex items-center justify-between gap-4 px-4 py-3">
-        <div className="min-w-0">
-          <h2 className="text-xs font-semibold text-ink">MCP（AI 客户端接入）</h2>
-          <p className="mt-1 text-[11px] leading-5 text-ink-2">
-            内嵌 MCP over Streamable HTTP，随应用启动。tools 覆盖环境/实例/标签页/CDP/登录态/扩展管理，以及页面操控 page_* 全族（snap @eN 引用、点击/双击/右键、hover/scroll/drag/select/check/tap、fill/press/wait、弹窗接管、eval/CDP 透传、截图/PDF/仿真、diff 与 diff-shot 回归比对、profiler 性能采样、record 录屏），业务错误结构化透传。
-          </p>
-          <p className="mt-1.5 truncate font-mono text-[10px] text-ink-3">
-            claude mcp add --transport http chrome-host http://127.0.0.1:17890/mcp
-          </p>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <code className="rounded-lg bg-surface-inset px-2.5 py-1 font-mono text-[10px] text-ink">
-            http://127.0.0.1:17890/mcp
-          </code>
-          <button
-            className={btnGhostSm}
-            onClick={async () => {
-              await copyText('http://127.0.0.1:17890/mcp');
-            }}
-          >
-            Copy
-          </button>
-        </div>
-      </section>
+      {/* 接入向导：探活 / CLI 安装 / MCP 复制 / 远程接入链接（MCP 说明与端点复制并入步骤 3） */}
+      <AccessWizard apiUp={apiUp} />
 
       <div className="rv flex gap-4">
         {/* 分组清单 */}
@@ -186,7 +164,7 @@ export default function AgentApiPage() {
 
           <div className="flex items-center gap-2">
             <button className={btnPrimary} disabled={running} onClick={run}>
-              {running ? '请求中…' : 'Run'}
+              {running ? '请求中…' : '运行'}
             </button>
             {selected.note && <p className="text-[11px] text-amber">{selected.note}</p>}
           </div>
