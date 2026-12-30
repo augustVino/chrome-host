@@ -1,12 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as RKeyboardEvent, type MouseEvent as RMouseEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { api, errorText } from '../api/client';
-import type { EnvironmentSummary, HostsSourceType, Instance } from '../api/types';
+import type { EnvironmentSummary, HostsSourceType } from '../api/types';
 import { useStore } from '../store';
 import { useFeed, type FeedItem } from '../feed';
 import { confirmDeleteEnv, deleteEnv } from '../lib/deleteEnv';
-import { envGradient, envInitial, hostsBadge } from '../lib/envColor';
+import { envGradient, hostsBadge } from '../lib/envColor';
+import { instanceDisplayName } from '../lib/instanceName';
 import { EnvColorPicker } from '../components/EnvColorPicker';
+import { EnvSummary } from '../components/EnvSummary';
+import { InstanceRow } from '../components/InstanceRow';
 import {
   EmptyState,
   Field,
@@ -14,18 +17,15 @@ import {
   Modal,
   PageHeader,
   Seg,
-  StatusDot,
+  btnGhostSm,
   btnGhost,
-  btnMint,
   btnPrimary,
-  btnQuietDanger,
   inputCls,
 } from '../components/ui';
 import { Odometer } from '../components/Odometer';
-import { gsap, Flip, useGSAP } from '../motion/gsap';
-import { AMB, qMode } from '../motion/quality';
-import { enterDelay, useFlipOnChange, useGhostList, usePageEnter, useTilt, type GhostItem } from '../motion/hooks';
-import { markLaunch, setPendingFlip } from '../motion/launch';
+import { gsap, useGSAP } from '../motion/gsap';
+import { qMode } from '../motion/quality';
+import { useFlipOnChange, useGhostList, usePageEnter } from '../motion/hooks';
 import { useInstanceActions } from '../hooks/useInstanceActions';
 
 /**
@@ -53,166 +53,7 @@ const COLORS: Record<FeedItem['kind'], string> = {
   info: 'rgb(var(--brand))',
 };
 
-/* ───────────── 环境卡 ───────────── */
-
-function InstanceChip({ ins, idx, envId, enter, leaving, onGone }: {
-  ins: Instance;
-  idx: number;
-  envId: string;
-  enter: GhostItem<Instance>['enter'];
-  leaving: boolean;
-  onGone: () => void;
-}) {
-  const ref = useRef<HTMLSpanElement>(null);
-  useGSAP(
-    () => {
-      if (!ref.current || qMode() === 'static') return;
-      if (enter.mode === 'pop') gsap.from(ref.current, { scale: 0, duration: 0.6, ease: 'back.out(2.4)' });
-      else if (enter.mode === 'stagger')
-        gsap.from(ref.current, { scale: 0, autoAlpha: 0, duration: 0.5, delay: enterDelay() + 0.5 + enter.i * 0.05, ease: 'back.out(2)' });
-    },
-    { scope: ref },
-  );
-  useGSAP(
-    () => {
-      if (!leaving || !ref.current) return;
-      gsap.to(ref.current, { scale: 0, autoAlpha: 0, duration: 0.25, ease: 'power2.in', onComplete: onGone });
-    },
-    { dependencies: [leaving], scope: ref },
-  );
-  return (
-    <span ref={ref} className="chip" data-leaving={leaving || undefined}>
-      <StatusDot status={ins.status} label={false} insId={ins.id} flyFromEnv={enter.mode === 'pop' ? envId : undefined} />#{idx + 1}
-    </span>
-  );
-}
-
-function EnvCard({ g, instances, loaded, busy, onNew, onDelete, onRelease }: {
-  g: GhostItem<EnvironmentSummary>;
-  instances: Instance[];
-  loaded: boolean;
-  busy: boolean;
-  onNew: (envId: string, el: Element) => void;
-  onDelete: (env: EnvironmentSummary) => void;
-  onRelease: (key: string) => void;
-}) {
-  const env = g.item;
-  const navigate = useNavigate();
-  const li = useRef<HTMLLIElement>(null);
-  const card = useRef<HTMLElement>(null);
-  const edge = useRef<HTMLElement>(null);
-  const run = env.runningInstances;
-  const bad = instances.filter((i) => i.status === 'error' || i.status === 'crashed').length;
-  const gi = envGradient(env.id, env.color);
-  useTilt(card);
-
-  // 入场（首批错峰上浮 / 运行期新增弹出）
-  useGSAP(
-    () => {
-      const el = li.current;
-      if (!el || qMode() === 'static') return;
-      if (g.enter.mode === 'stagger')
-        gsap.from(el, { autoAlpha: 0, y: 30, scale: 0.94, duration: 0.75, delay: enterDelay() + 0.3 + g.enter.i * 0.06, clearProps: 'transform,opacity,visibility' });
-      else if (g.enter.mode === 'pop')
-        gsap.from(el, { autoAlpha: 0, scale: 0.8, y: 30, duration: 0.8, ease: 'back.out(1.6)', clearProps: 'transform,opacity,visibility' });
-    },
-    { scope: li },
-  );
-  // 退场（数据已删除 → 幽灵播完退场再释放）
-  useGSAP(
-    () => {
-      const el = li.current;
-      if (!g.leaving || !el) return;
-      if (qMode() === 'static') return onRelease(g.key);
-      gsap.to(el, { autoAlpha: 0, scale: 0.88, y: 20, rotationX: -12, duration: 0.35, ease: 'power2.in', onComplete: () => onRelease(g.key) });
-    },
-    { dependencies: [g.leaving], scope: li },
-  );
-  // 运行中：描边光环旋转（无限 tween 挂 AMB：失焦 / 隐藏 / static 随常驻时间线暂停，DESIGN §3.2）
-  useGSAP(
-    () => {
-      const c = card.current;
-      const e = edge.current;
-      if (!c || !e) return;
-      if (run > 0) {
-        gsap.to(e, { autoAlpha: 1, duration: 0.7 });
-        if (qMode() !== 'static') AMB.fromTo(c, { '--ang': '0deg' }, { '--ang': '360deg', duration: 7, repeat: -1, ease: 'none' }, 0);
-      } else {
-        gsap.to(e, { autoAlpha: 0, duration: 0.7 });
-      }
-    },
-    { dependencies: [run > 0], scope: card },
-  );
-  // 运行数徽标弹跳
-  const badge = useRef<HTMLSpanElement>(null);
-  const prevRun = useRef(run);
-  useLayoutEffect(() => {
-    if (run > prevRun.current && badge.current && qMode() !== 'static')
-      gsap.fromTo(badge.current, { scale: 0.8 }, { scale: 1, duration: 0.55, ease: 'back.out(3)' });
-    prevRun.current = run;
-  }, [run]);
-
-  const chips = useGhostList(instances, (i) => i.id, loaded);
-
-  const open = (e: RMouseEvent | RKeyboardEvent) => {
-    if ((e.target as HTMLElement).closest('button')) return;
-    if (g.leaving) return;
-    const el = card.current;
-    if (el) setPendingFlip(Flip.getState(el.querySelectorAll('[data-flip-id]')));
-    navigate(`/environments/${env.id}`);
-  };
-
-  const total = env.totalInstances;
-  const badgeCls = bad ? 'err' : run ? 'on' : '';
-  const badgeText = bad ? `${bad} error` : run ? `${run} running` : total ? 'idle' : 'empty';
-
-  return (
-    <li ref={li} className="env-li" data-flip data-leaving={g.leaving || undefined}>
-      <article
-        ref={card}
-        className={`env-card g${gi}`}
-        role="link"
-        tabIndex={0}
-        onClick={open}
-        onKeyDown={(e) => e.key === 'Enter' && open(e)}
-      >
-        <i className="edge" ref={edge} />
-        <i className="shine" />
-        <header className="env-h">
-          <span className="tile" data-flip-id={`tile-${env.id}`}>
-            {envInitial(env.name)}
-          </span>
-          <div className="env-t">
-            <h3 data-flip-id={`name-${env.id}`}>{env.name}</h3>
-            <p className="meta">
-              {env.hostsSourceType === 'local' ? 'hosts 本地 · ' : env.hostsSourceUrl ? 'hosts 远程 · ' : ''}
-              {total} instance{total === 1 ? '' : 's'}
-            </p>
-          </div>
-          <span ref={badge} className={`badge ${badgeCls}`}>
-            {badgeText}
-          </span>
-        </header>
-        <div className="chips">
-          {chips.list.length === 0 && (loaded || total === 0) && <span className="chip-empty">还没有实例 — 点击 New 启动一个</span>}
-          {chips.list.map((c, i) => (
-            <InstanceChip key={c.key} ins={c.item} idx={i} envId={env.id} enter={c.enter} leaving={c.leaving} onGone={() => chips.release(c.key)} />
-          ))}
-        </div>
-        <footer className="env-f">
-          <button className={`${btnMint} btn-xs`} disabled={busy} onClick={(e) => onNew(env.id, e.currentTarget)}>
-            <Icon name="plus" /> {busy ? '…' : 'New'}
-          </button>
-          <button className={btnQuietDanger} title="删除环境" onClick={() => onDelete(env)}>
-            删除
-          </button>
-        </footer>
-      </article>
-    </li>
-  );
-}
-
-/* ───────────── Deck（卡片叠放，左右翻页） ───────────── */
+/* ───────────── Deck（折叠面板：卡片叠放，左右翻页） ───────────── */
 
 function Deck({ envs }: { envs: EnvironmentSummary[] }) {
   const wrap = useRef<HTMLDivElement>(null);
@@ -230,9 +71,25 @@ function Deck({ envs }: { envs: EnvironmentSummary[] }) {
       lastCur.current = idx;
       cards.forEach((c, i) => {
         const d = (i - idx + n) % n;
-        const vars = { y: d * 17, scale: 1 - d * 0.065, autoAlpha: d > 2 ? 0 : 1 - d * 0.3, zIndex: 10 - d, rotationX: 0, x: 0, rotation: 0, duration: anim ? 0.6 : 0, ease: 'ch-out', overwrite: 'auto' as const };
+        const vars = {
+          y: d * 17,
+          scale: 1 - d * 0.065,
+          autoAlpha: d > 2 ? 0 : 1 - d * 0.3,
+          zIndex: 10 - d,
+          rotationX: 0,
+          x: 0,
+          rotation: 0,
+          duration: anim ? 0.6 : 0,
+          ease: 'ch-out',
+          overwrite: 'auto' as const,
+        };
         if (anim && d === (dir.current > 0 ? n - 1 : 0) && n > 1) {
-          if (dir.current > 0) gsap.timeline().to(c, { x: -170, rotation: -10, autoAlpha: 0.5, duration: 0.26, ease: 'power2.in' }).set(c, { zIndex: 10 - d }).to(c, vars);
+          if (dir.current > 0)
+            gsap
+              .timeline()
+              .to(c, { x: -170, rotation: -10, autoAlpha: 0.5, duration: 0.26, ease: 'power2.in' })
+              .set(c, { zIndex: 10 - d })
+              .to(c, vars);
           else gsap.timeline().set(c, { x: 170, rotation: 10, zIndex: 10 }).to(c, { ...vars, autoAlpha: 1 });
         } else gsap.to(c, vars);
       });
@@ -247,9 +104,9 @@ function Deck({ envs }: { envs: EnvironmentSummary[] }) {
   };
 
   return (
-    <div className="side-card rv">
+    <div className="side-card deck-panel">
       <p className="eyebrow">
-        Your deck
+        环境卡片叠
         <span className="deck-nav">
           <button className="ib" aria-label="上一张" onClick={() => step(-1)}>
             <Icon name="back" />
@@ -263,24 +120,24 @@ function Deck({ envs }: { envs: EnvironmentSummary[] }) {
         {envs.map((e) => (
           <div key={e.id} className={`dk g${envGradient(e.id, e.color)}`} data-env={e.id}>
             <div className="dk-top">
-              <span className="dk-chip">ENVIRONMENT</span>
+              <span className="dk-chip">环境</span>
               <svg className="dk-logo" viewBox="0 0 24 24">
                 <path d="M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18" />
-                <circle cx="12" cy="12" r="3" fill="#fff" stroke="none" />
+                <circle cx="12" cy="12" r="3" fill="currentColor" stroke="none" />
               </svg>
             </div>
             <div className="dk-name">{e.name}</div>
             <div className="dk-row">
               <div>
-                <small>RUNNING</small>
+                <small>运行中</small>
                 <b>{String(e.runningInstances).padStart(2, '0')}</b>
               </div>
               <div>
-                <small>TOTAL</small>
+                <small>总数</small>
                 <b>{String(e.totalInstances).padStart(2, '0')}</b>
               </div>
               <div>
-                <small>HOSTS</small>
+                <small>hosts</small>
                 <b>{hostsBadge(e)}</b>
               </div>
             </div>
@@ -296,7 +153,7 @@ function Deck({ envs }: { envs: EnvironmentSummary[] }) {
   );
 }
 
-/* ───────────── Live Feed ───────────── */
+/* ───────────── Live Feed（事件抽屉） ───────────── */
 
 function FeedRow({ f, initial }: { f: FeedItem; initial: boolean }) {
   const ref = useRef<HTMLLIElement>(null);
@@ -322,8 +179,8 @@ function FeedPane() {
   useFlipOnChange(ul, items[0]?.id ?? '');
   useGSAP(
     () => {
-      if (qMode() === 'static') return;
-      gsap.from(ul.current!.children, { autoAlpha: 0, y: 16, stagger: 0.04, duration: 0.45, clearProps: 'transform,opacity,visibility' });
+      if (qMode() === 'static' || !ul.current) return;
+      gsap.from(ul.current.children, { autoAlpha: 0, y: 16, stagger: 0.04, duration: 0.45, clearProps: 'transform,opacity,visibility' });
     },
     { scope: ul },
   );
@@ -336,32 +193,117 @@ function FeedPane() {
   );
 }
 
+function EventDrawer({ onClose }: { onClose: () => void }) {
+  const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  useGSAP(
+    () => {
+      if (!panel.current || qMode() === 'static') return;
+      gsap.from(panel.current, { y: 60, autoAlpha: 0, duration: 0.5, ease: 'ch-out' });
+    },
+    { scope: panel },
+  );
+  return (
+    <div className="drawer-host" onClick={onClose}>
+      <div className="drawer-veil" />
+      <aside ref={panel} className="drawer" role="dialog" aria-label="事件抽屉" onClick={(e) => e.stopPropagation()}>
+        <header className="drawer-h">
+          <div>
+            <p className="eyebrow">事件抽屉</p>
+            <h2 className="text-sm font-medium text-ink">实时事件</h2>
+          </div>
+          <button type="button" className={btnGhostSm} onClick={onClose}>
+            关闭
+          </button>
+        </header>
+        <div className="drawer-body">
+          <FeedPane />
+        </div>
+      </aside>
+    </div>
+  );
+}
+
 /* ───────────── 页面 ───────────── */
 
+type WsView = 'env' | 'all';
+type StatusFilter = 'all' | 'running' | 'error';
+
 export default function EnvironmentsPage() {
-  const { envs, envsLoading, envsLoaded, instancesByEnv, kernel, fetchEnvs, showToast } = useStore();
+  const {
+    envs,
+    envsLoading,
+    envsLoaded,
+    instancesByEnv,
+    kernel,
+    fetchEnvs,
+    showToast,
+    envsFetchFailed,
+    instancesFetchFailed,
+    lastEnvFetchAt,
+  } = useStore();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const searchView: WsView = new URLSearchParams(location.search).get('view') === 'all' ? 'all' : 'env';
+  const [view, setView] = useState<WsView>(searchView);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [search, setSearch] = useState('');
+  const [heroOpen, setHeroOpen] = useState(false);
+  const [deckOpen, setDeckOpen] = useState(false);
+  const [feedOpen, setFeedOpen] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [form, setForm] = useState<{ name: string; hostsType: HostsSourceType; hostsSourceUrl: string; hostsLocalText: string; color: string | null }>({
+  const [form, setForm] = useState<{
+    name: string;
+    hostsType: HostsSourceType;
+    hostsSourceUrl: string;
+    hostsLocalText: string;
+    color: string | null;
+  }>({
     name: '',
     hostsType: 'remote',
     hostsSourceUrl: '',
     hostsLocalText: '',
     color: null,
   });
-  const emptyForm = { name: '', hostsType: 'remote' as HostsSourceType, hostsSourceUrl: '', hostsLocalText: '', color: null as string | null };
+  const emptyForm = {
+    name: '',
+    hostsType: 'remote' as HostsSourceType,
+    hostsSourceUrl: '',
+    hostsLocalText: '',
+    color: null as string | null,
+  };
   const [submitting, setSubmitting] = useState(false);
   /** 上次自动预填的名称：仅当名称仍为空或仍等于它（用户未手动改过）时，URL 变化才重填 */
   const autoFilledName = useRef('');
-  const [tab, setTab] = useState<'envs' | 'feed'>('envs');
-  const [quickEnv, setQuickEnv] = useState('');
   const root = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLUListElement>(null);
   usePageEnter(root);
-  const { busy, create } = useInstanceActions();
+  const { busy, create, run } = useInstanceActions();
+  const [, setTick] = useState(0);
 
   useEffect(() => {
     fetchEnvs();
   }, [fetchEnvs]);
+
+  // 每秒只驱动「最后刷新 Ns 前」展示
+  useEffect(() => {
+    const t = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  // URL `?view=all` ↔ 视图切换（旧 /instances 重定向入口也走这里）
+  useEffect(() => {
+    setView(searchView);
+  }, [searchView]);
+
+  const changeView = (next: WsView) => {
+    setView(next);
+    navigate(next === 'all' ? '/?view=all' : '/', { replace: true });
+  };
 
   const submit = async () => {
     setSubmitting(true);
@@ -398,10 +340,9 @@ export default function EnvironmentsPage() {
     fetchEnvs();
   };
 
-  /** 新建实例：光点飞入动画属页面行为，创建/错误提示/刷新由 useInstanceActions 统一 */
-  const launch = (envId: string, el: Element) => {
-    markLaunch(envId, el);
-    void create(envId);
+  /** 启动实例：光点飞入动画属页面行为（EnvSummary 内 markLaunch），创建/错误提示/刷新由 useInstanceActions 统一 */
+  const launch = (envId: string, name?: string) => {
+    void create(envId, name);
   };
 
   // ── 汇总（只读派生） ──
@@ -410,160 +351,292 @@ export default function EnvironmentsPage() {
   const bad = Object.values(instancesByEnv).reduce((a, l) => a + l.filter((i) => i.status === 'error' || i.status === 'crashed').length, 0);
   const pct = totalIns ? Math.round((totalRun / totalIns) * 100) : 0;
 
-  useEffect(() => {
-    if (!envs.some((e) => e.id === quickEnv)) setQuickEnv(envs[0]?.id ?? '');
-  }, [envs, quickEnv]);
+  // ── 连接诚实度（只读展示） ──
+  const connected = !envsFetchFailed && !instancesFetchFailed;
+  const lastAgo = lastEnvFetchAt ? Math.max(0, Math.floor((Date.now() - lastEnvFetchAt) / 1000)) : null;
 
-  // Hero 环与百分比
+  // ── 搜索 / 状态过滤（纯前端） ──
+  const q = search.trim().toLowerCase();
+  const envRows = envs.filter((e) => {
+    const matchQ = !q || e.name.toLowerCase().includes(q);
+    const matchStatus =
+      statusFilter === 'all'
+        ? true
+        : statusFilter === 'running'
+          ? e.runningInstances > 0
+          : (instancesByEnv[e.id] ?? []).some((i) => i.status === 'error' || i.status === 'crashed');
+    return matchQ && matchStatus;
+  });
+
+  const allRows = envs.flatMap((env) => {
+    const list = instancesByEnv[env.id] ?? [];
+    return list.map((ins) => ({ env, ins, displayName: instanceDisplayName(list, ins.id) }));
+  });
+  const filteredAllRows = allRows.filter(({ env, ins, displayName }) => {
+    const hay = `${env.name} ${displayName} ${ins.name ?? ''}`.toLowerCase();
+    const matchQ = !q || hay.includes(q);
+    const matchStatus =
+      statusFilter === 'all' ? true : statusFilter === 'running' ? ins.status === 'running' : ins.status === 'error' || ins.status === 'crashed';
+    return matchQ && matchStatus;
+  });
+
+  // Hero 环与百分比（概览条展开时完整播放 drawSVG / 数字滚动 / 100% 迸发 / sheen）
   const ringP = useRef<SVGPathElement>(null);
   const pctEl = useRef<HTMLSpanElement>(null);
   const burstEl = useRef<HTMLElement>(null);
   const sheen = useRef<HTMLElement>(null);
-  const firstHero = useRef(true);
+  const wasHeroOpen = useRef(false);
   const prevRun = useRef(0);
   useGSAP(
     () => {
-      const init = firstHero.current;
-      firstHero.current = false;
-      gsap.to(ringP.current, { drawSVG: `0% ${pct}%`, duration: init ? 1.3 : 0.9, delay: init ? enterDelay() + 0.3 : 0, ease: 'power2.inOut', overwrite: 'auto' });
-      const o = { v: Number(pctEl.current?.textContent) || 0 };
-      gsap.to(o, { v: pct, duration: 0.9, delay: init ? enterDelay() + 0.3 : 0, ease: 'power2.out', onUpdate: () => pctEl.current && (pctEl.current.textContent = String(Math.round(o.v))) });
-      if (!init && pct === 100 && totalIns && qMode() !== 'static') gsap.fromTo(burstEl.current, { scale: 1, autoAlpha: 0.8 }, { scale: 1.4, autoAlpha: 0, duration: 0.9, ease: 'power2.out' });
-      if (!init && totalRun > prevRun.current && qMode() === 'full') gsap.fromTo(sheen.current, { x: '-160%' }, { x: '520%', duration: 1.3, ease: 'power2.inOut' });
+      if (!heroOpen) {
+        wasHeroOpen.current = false;
+        prevRun.current = totalRun;
+        return;
+      }
+      const expanded = !wasHeroOpen.current;
+      wasHeroOpen.current = true;
+      const mode = qMode();
+      if (mode === 'static') {
+        if (ringP.current) gsap.set(ringP.current, { drawSVG: `0% ${pct}%` });
+        if (pctEl.current) pctEl.current.textContent = String(pct);
+        prevRun.current = totalRun;
+        return;
+      }
+      if (expanded) {
+        if (ringP.current) gsap.set(ringP.current, { drawSVG: '0%' });
+        if (pctEl.current) pctEl.current.textContent = '0';
+        gsap.to(ringP.current, { drawSVG: `0% ${pct}%`, duration: 1.3, ease: 'power2.inOut', overwrite: 'auto' });
+        const o = { v: 0 };
+        gsap.to(o, {
+          v: pct,
+          duration: 1,
+          ease: 'power2.out',
+          onUpdate: () => {
+            if (pctEl.current) pctEl.current.textContent = String(Math.round(o.v));
+          },
+        });
+        if (mode === 'full' && sheen.current)
+          gsap.fromTo(sheen.current, { x: '-160%' }, { x: '520%', duration: 1.3, ease: 'power2.inOut' });
+        if (pct === 100 && totalIns && burstEl.current)
+          gsap.fromTo(
+            burstEl.current,
+            { scale: 1, autoAlpha: 0.8 },
+            { scale: 1.4, autoAlpha: 0, duration: 0.9, ease: 'power2.out', delay: 0.9 },
+          );
+      } else {
+        gsap.to(ringP.current, { drawSVG: `0% ${pct}%`, duration: 0.9, ease: 'power2.inOut', overwrite: 'auto' });
+        const o = { v: Number(pctEl.current?.textContent) || 0 };
+        gsap.to(o, {
+          v: pct,
+          duration: 0.9,
+          ease: 'power2.out',
+          onUpdate: () => {
+            if (pctEl.current) pctEl.current.textContent = String(Math.round(o.v));
+          },
+        });
+        if (pct === 100 && totalIns && burstEl.current)
+          gsap.fromTo(burstEl.current, { scale: 1, autoAlpha: 0.8 }, { scale: 1.4, autoAlpha: 0, duration: 0.9, ease: 'power2.out' });
+        if (totalRun > prevRun.current && mode === 'full' && sheen.current)
+          gsap.fromTo(sheen.current, { x: '-160%' }, { x: '520%', duration: 1.3, ease: 'power2.inOut' });
+      }
       prevRun.current = totalRun;
     },
-    { dependencies: [pct, totalRun, totalIns], scope: root, revertOnUpdate: false },
+    { dependencies: [heroOpen, pct, totalRun, totalIns], scope: root, revertOnUpdate: false },
   );
 
-  const { list, release } = useGhostList(envs, (e) => e.id, envsLoaded);
-  useFlipOnChange(grid, list.map((g) => g.key + (g.leaving ? '~' : '')).join(','));
+  const { list: envGhostList, release } = useGhostList(envRows, (e) => e.id, envsLoaded);
+  useFlipOnChange(grid, envGhostList.map((g) => g.key + (g.leaving ? '~' : '')).join(','));
 
   const pillOk = kernel?.found;
   const major = kernel?.version?.split('.')[0];
 
   return (
-    <div ref={root} className="mx-auto max-w-[1060px]">
+    <div ref={root} className={`mx-auto max-w-[1060px] ${connected ? '' : 'workspace-offline'}`}>
       <PageHeader
-        title="Environments"
-        sub={`${envs.length} 个环境 · ${totalRun} 个运行中实例`}
+        title="工作台"
+        sub={`${envs.length} 个环境 · ${totalRun} 个运行中实例${bad ? ` · ${bad} 个异常` : ''}`}
         right={
-          kernel && (
-            <span className={`pill ${pillOk ? 'ok' : 'err'}`}>
+          <div className="ws-status">
+            <span className={`pill ${connected ? 'ok' : 'err'}`} title={connected ? '后端连接正常' : '与后端失联'}>
               <i />
-              {pillOk ? `Chrome${major ? ` ${major}` : ''} · ready` : '未找到 Google Chrome'}
+              {connected ? '已连接后端' : '与后端失联（数据可能过期）'}
             </span>
-          )
+            <span className="ws-refresh mono">{lastAgo === null ? '尚未刷新' : `最后刷新 ${lastAgo}s 前`}</span>
+            {kernel && (
+              <span className={`pill ${pillOk ? 'ok' : 'err'}`}>
+                <i />
+                {pillOk ? `Chrome${major ? ` ${major}` : ''} · 就绪` : '未找到 Google Chrome'}
+              </span>
+            )}
+          </div>
         }
       />
 
-      <div className="ov-grid">
-        <div className="min-w-0">
-          <div className="hero rv">
-            <i className="hero-sheen" ref={sheen} />
-            <div className="relative z-[2]">
-              <p className="eyebrow">Running instances</p>
-              <div className="odo-row">
-                <Odometer value={totalRun} />
-                <span className="odo-sep">/</span>
-                <Odometer value={totalIns} className="dim" />
-              </div>
-              <p className="hero-sub">{bad ? `⚠ ${bad} 个实例异常，请检查` : totalRun ? `${totalRun} 个实例在线，CDP 端口已就绪` : '暂无运行中的实例'}</p>
-              <div className="hero-chips">
-                <span>
-                  Environments <b>{envs.length}</b>
-                </span>
-                <span>
-                  Agent API <b>127.0.0.1:17890</b>
-                </span>
-              </div>
-            </div>
-            <div className="hero-ring relative z-[2]">
-              <svg viewBox="0 0 128 128">
-                <path className="t" d="M64 10a54 54 0 1 1 0 108a54 54 0 1 1 0-108" />
-                <path className="p" ref={ringP} d="M64 10a54 54 0 1 1 0 108a54 54 0 1 1 0-108" />
-              </svg>
-              <i className="ring-burst" ref={burstEl} />
-              <div className="ring-pct">
-                <span>
-                  <span ref={pctEl}>0</span>
-                  <small>%</small>
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="tabs-row rv">
-            <Seg
-              value={tab}
-              onChange={setTab}
-              options={[
-                ['envs', 'Environments'],
-                ['feed', 'Live Feed'],
-              ]}
-            />
-            <button className={`${btnPrimary} btn-lg`} onClick={() => setCreating(true)}>
-              <Icon name="plus" /> Add Environment
-            </button>
-          </div>
-
-          {tab === 'feed' ? (
-            <FeedPane />
-          ) : envsLoading && envs.length === 0 ? (
-            <p className="py-20 text-center text-xs text-ink-3">加载中…</p>
-          ) : envs.length === 0 ? (
-            <EmptyState
-              title="No environments yet"
-              desc="创建你的第一个 Chrome 环境。环境可携带 hosts 配置源，实现实例级域名映射。"
-              action={
-                <button className={btnPrimary} onClick={() => setCreating(true)}>
-                  + Add Environment
-                </button>
-              }
-            />
-          ) : (
-            <ul className="env-grid" ref={grid}>
-              {list.map((g) => (
-                <EnvCard
-                  key={g.key}
-                  g={g}
-                  instances={instancesByEnv[g.key] ?? []}
-                  loaded={g.key in instancesByEnv}
-                  busy={busy.has(g.key)}
-                  onNew={launch}
-                  onDelete={(e) => remove(e.id, e.name, e.runningInstances)}
-                  onRelease={release}
-                />
-              ))}
-            </ul>
-          )}
+      {!connected && (
+        <div className="offline-banner" role="status">
+          与后端失联，显示的数据可能已过期；恢复连接后会自动刷新。
         </div>
+      )}
 
-        <div className="col-r">
-          <div className="side-card rv">
-            <p className="eyebrow">Quick launch</p>
-            <div className="select">
-              <select value={quickEnv} onChange={(e) => setQuickEnv(e.target.value)} disabled={envs.length === 0}>
-                {envs.map((e) => (
-                  <option key={e.id} value={e.id}>
-                    {e.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <button
-              className={`${btnMint} btn-lg w-full`}
-              disabled={!quickEnv || busy.has(quickEnv)}
-              onClick={(e) => launch(quickEnv, e.currentTarget)}
-            >
-              <Icon name="plus" /> New Chrome
-            </button>
-            <p className="hint">新实例会以光点沿曲线飞入对应环境卡，并在启动成功时迸发粒子。</p>
-          </div>
-          {envs.length > 0 && <Deck envs={envs} />}
+      <div className="ws-toolbar rv">
+        <Seg<WsView>
+          value={view}
+          onChange={changeView}
+          options={[
+            ['env', '按环境'],
+            ['all', '全部实例'],
+          ]}
+        />
+        <div className="ws-filter">
+          <input
+            className={`${inputCls} ws-search`}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={view === 'env' ? '搜索环境名称' : '搜索环境名或实例名'}
+            aria-label="搜索"
+          />
+          <Seg<StatusFilter>
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={[
+              ['all', '全部'],
+              ['running', '运行中'],
+              ['error', '异常'],
+            ]}
+          />
+        </div>
+        <div className="ws-actions">
+          <button type="button" className={btnGhostSm} onClick={() => setFeedOpen(true)}>
+            事件
+          </button>
+          <button type="button" className={`${btnPrimary} btn-lg`} onClick={() => setCreating(true)}>
+            <Icon name="plus" /> 新建环境
+          </button>
         </div>
       </div>
 
-      <Modal open={creating} title="Add Environment" onClose={() => setCreating(false)}>
+      <div className="ws-overview-row rv">
+        <button
+          type="button"
+          className={`hero-summary ${heroOpen ? 'open' : ''}`}
+          aria-expanded={heroOpen}
+          onClick={() => setHeroOpen((v) => !v)}
+        >
+          <span className="hero-summary-text">
+            运行 <b>{totalRun}</b> 个实例 / 异常 <b className={bad ? 'coral' : ''}>{bad}</b>
+          </span>
+          <span className="hero-summary-act">{heroOpen ? '收起概览' : '展开概览'} ▾</span>
+        </button>
+        {envs.length > 0 && (
+          <button type="button" className="deck-toggle" aria-expanded={deckOpen} onClick={() => setDeckOpen((v) => !v)}>
+            {deckOpen ? '收起环境卡片叠' : '展开环境卡片叠'}
+          </button>
+        )}
+      </div>
+
+      <div className={heroOpen ? 'ws-hero' : 'ws-hero hidden'}>
+        <div className="hero">
+          <i className="hero-sheen" ref={sheen} />
+          <div className="relative z-[2]">
+            <p className="eyebrow">运行概览</p>
+            <div className="odo-row">
+              <Odometer value={heroOpen ? totalRun : 0} />
+              <span className="odo-sep">/</span>
+              <Odometer value={heroOpen ? totalIns : 0} className="dim" />
+            </div>
+            <p className="hero-sub">{bad ? `⚠ ${bad} 个实例异常，请检查` : totalRun ? `${totalRun} 个实例在线，CDP 端口已就绪` : '暂无运行中的实例'}</p>
+            <div className="hero-chips">
+              <span>
+                环境 <b>{envs.length}</b>
+              </span>
+              <span>
+                Agent API <b>127.0.0.1:17890</b>
+              </span>
+            </div>
+          </div>
+          <div className="hero-ring relative z-[2]">
+            <svg viewBox="0 0 128 128">
+              <path className="t" d="M64 10a54 54 0 1 1 0 108a54 54 0 1 1 0-108" />
+              <path className="p" ref={ringP} d="M64 10a54 54 0 1 1 0 108a54 54 0 1 1 0-108" />
+            </svg>
+            <i className="ring-burst" ref={burstEl} />
+            <div className="ring-pct">
+              <span>
+                <span ref={pctEl}>0</span>
+                <small>%</small>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {deckOpen && envs.length > 0 && (
+        <div className="deck-panel-wrap">
+          <Deck envs={envs} />
+        </div>
+      )}
+
+      {view === 'env' ? (
+        envsLoading && envs.length === 0 ? (
+          <p className="py-20 text-center text-xs text-ink-3">加载中…</p>
+        ) : envs.length === 0 ? (
+          <EmptyState
+            title="还没有环境"
+            desc="创建你的第一个 Chrome 环境。环境可携带 hosts 配置源，实现实例级域名映射。"
+            action={
+              <button type="button" className={btnPrimary} onClick={() => setCreating(true)}>
+                <Icon name="plus" /> 新建环境
+              </button>
+            }
+          />
+        ) : envRows.length === 0 ? (
+          <EmptyState title="没有匹配的环境" desc="换个关键词或状态过滤试试。" />
+        ) : (
+          <ul className="env-grid" ref={grid}>
+            {envGhostList.map((g) => (
+              <EnvSummary
+                key={g.key}
+                env={g.item}
+                instances={instancesByEnv[g.key] ?? []}
+                loaded={g.key in instancesByEnv}
+                busy={busy.has(g.key)}
+                onLaunch={launch}
+                onDelete={(e) => remove(e.id, e.name, e.runningInstances)}
+                onOpenDetail={(id) => navigate(`/environments/${id}`)}
+                leaving={g.leaving}
+                enter={g.enter}
+                onLeaveDone={() => release(g.key)}
+              />
+            ))}
+          </ul>
+        )
+      ) : filteredAllRows.length === 0 ? (
+        allRows.length === 0 ? (
+          <EmptyState title="暂无实例" desc="在「按环境」视图里点击「启动实例」后，这里会跨环境平铺显示。" />
+        ) : (
+          <EmptyState title="没有匹配的实例" desc="换个关键词或状态过滤试试。" />
+        )
+      ) : (
+        <ul className="all-ins-list">
+          {filteredAllRows.map(({ env, ins, displayName }) => (
+            <li key={ins.id} className="row-in">
+              <InstanceRow
+                ins={ins}
+                displayName={displayName}
+                envName={env.name}
+                busy={busy.has(ins.id)}
+                onRun={run}
+                onOpenDetail={(i) => navigate(`/instances/${i.id}`)}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {feedOpen && <EventDrawer onClose={() => setFeedOpen(false)} />}
+
+      <Modal open={creating} title="新建环境" onClose={() => setCreating(false)}>
         {/* 包 form：名称框按 Enter 即可提交（隐式提交），与鼠标点「创建」等价 */}
         <form
           onSubmit={(e) => {
@@ -572,80 +645,80 @@ export default function EnvironmentsPage() {
             void submit();
           }}
         >
-        <Field label="名称">
-          <input
-            className={inputCls}
-            value={form.name}
-            onChange={(e) => {
-              autoFilledName.current = '';
-              setForm({ ...form, name: e.target.value });
-            }}
-            placeholder="Staging"
-            autoFocus
-          />
-        </Field>
-        <Field
-          label="环境颜色"
-          hint="不选则创建后按环境自动派生（创建前不预览具体色号，避免与创建后不一致）；选中色块即预览，新启动的实例按此色上主题/头像/色标"
-        >
-          {/* 自动项走中性占位：环境 id 创建时才生成，用名称冒充 id 算出的预览色和创建后必然不同 */}
-          <EnvColorPicker id="new-env" name={form.name} value={form.color} onChange={(color) => setForm({ ...form, color })} neutralAutoPreview />
-        </Field>
-        <Field label="hosts 来源">
-          <Seg
-            value={form.hostsType}
-            onChange={(hostsType) => setForm({ ...form, hostsType })}
-            options={[
-              ['local', '本地文本'],
-              ['remote', '远程 URL'],
-            ]}
-          />
-        </Field>
-        {form.hostsType === 'local' ? (
-          <Field
-            label="hosts 文本（可选）"
-            hint="支持 hosts 文本或 JSON 包装（content / hosts / list / data）。hosts 文本每行「IP 域名…」，# 注释；创建时解析一次校验（全无效 → 拒绝）；实例启动时与系统 hosts 合并注入"
-          >
-            <textarea
-              className={`${inputCls} h-28 resize-y font-mono text-xs`}
-              value={form.hostsLocalText}
-              onChange={(e) => setForm({ ...form, hostsLocalText: e.target.value })}
-              placeholder={'192.0.2.1  api.example.com\n192.0.2.2  web.example.com'}
-              spellCheck={false}
-            />
-          </Field>
-        ) : (
-          <Field
-            label="hosts 配置源 URL（可选）"
-            hint="返回 hosts 文本或 JSON 包装的 http(s) URL；创建时拉一次校验，实例启动时现拉最新配置并注入。query 含 name / env 时自动预填环境名称"
-          >
+          <Field label="名称">
             <input
               className={inputCls}
-              value={form.hostsSourceUrl}
+              value={form.name}
               onChange={(e) => {
-                const url = e.target.value;
-                const suggested = suggestedEnvNameFromUrl(url);
-                setForm((prev) => {
-                  // 不覆盖用户已填值：仅当名称为空，或仍为上次自动预填的值
-                  if (!suggested || (prev.name !== '' && prev.name !== autoFilledName.current)) {
-                    return { ...prev, hostsSourceUrl: url };
-                  }
-                  autoFilledName.current = suggested;
-                  return { ...prev, hostsSourceUrl: url, name: suggested };
-                });
+                autoFilledName.current = '';
+                setForm({ ...form, name: e.target.value });
               }}
-              placeholder="https://example.com/hosts?env=qa"
+              placeholder="例如：Staging"
+              autoFocus
             />
           </Field>
-        )}
-        <div className="mf">
-          <button type="button" className={btnGhost} onClick={() => setCreating(false)}>
-            取消
-          </button>
-          <button type="submit" className={btnPrimary} disabled={!form.name.trim() || submitting}>
-            {submitting ? '创建中…' : '创建'}
-          </button>
-        </div>
+          <Field
+            label="环境颜色"
+            hint="不选则创建后按环境自动派生（创建前不预览具体色号，避免与创建后不一致）；选中色块即预览，新启动的实例按此色上主题/头像/色标"
+          >
+            {/* 自动项走中性占位：环境 id 创建时才生成，用名称冒充 id 算出的预览色和创建后必然不同 */}
+            <EnvColorPicker id="new-env" name={form.name} value={form.color} onChange={(color) => setForm({ ...form, color })} neutralAutoPreview />
+          </Field>
+          <Field label="hosts 来源">
+            <Seg<HostsSourceType>
+              value={form.hostsType}
+              onChange={(hostsType) => setForm({ ...form, hostsType })}
+              options={[
+                ['local', '本地文本'],
+                ['remote', '远程 URL'],
+              ]}
+            />
+          </Field>
+          {form.hostsType === 'local' ? (
+            <Field
+              label="hosts 文本（可选）"
+              hint="支持 hosts 文本或 JSON 包装（content / hosts / list / data）。hosts 文本每行「IP 域名…」，# 注释；创建时解析一次校验（全无效 → 拒绝）；实例启动时与系统 hosts 合并注入"
+            >
+              <textarea
+                className={`${inputCls} h-28 resize-y font-mono text-xs`}
+                value={form.hostsLocalText}
+                onChange={(e) => setForm({ ...form, hostsLocalText: e.target.value })}
+                placeholder={'192.0.2.1  api.example.com\n192.0.2.2  web.example.com'}
+                spellCheck={false}
+              />
+            </Field>
+          ) : (
+            <Field
+              label="hosts 配置源 URL（可选）"
+              hint="返回 hosts 文本或 JSON 包装的 http(s) URL；创建时拉一次校验，实例启动时现拉最新配置并注入。query 含 name / env 时自动预填环境名称"
+            >
+              <input
+                className={inputCls}
+                value={form.hostsSourceUrl}
+                onChange={(e) => {
+                  const url = e.target.value;
+                  const suggested = suggestedEnvNameFromUrl(url);
+                  setForm((prev) => {
+                    // 不覆盖用户已填值：仅当名称为空，或仍为上次自动预填的值
+                    if (!suggested || (prev.name !== '' && prev.name !== autoFilledName.current)) {
+                      return { ...prev, hostsSourceUrl: url };
+                    }
+                    autoFilledName.current = suggested;
+                    return { ...prev, hostsSourceUrl: url, name: suggested };
+                  });
+                }}
+                placeholder="https://example.com/hosts?env=qa"
+              />
+            </Field>
+          )}
+          <div className="mf">
+            <button type="button" className={btnGhost} onClick={() => setCreating(false)}>
+              取消
+            </button>
+            <button type="submit" className={btnPrimary} disabled={!form.name.trim() || submitting}>
+              {submitting ? '创建中…' : '创建'}
+            </button>
+          </div>
         </form>
       </Modal>
     </div>
