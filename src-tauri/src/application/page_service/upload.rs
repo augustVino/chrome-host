@@ -119,16 +119,24 @@ fn ensure_file_input(desc_resp: &Value, target_desc: &str) -> Result<(), AppErro
     }
 }
 
-/// DOM.querySelector 的 CDP 错误归一：非法选择器（Chrome 报 "Illegal selector"
-/// 或 "... is not a valid selector"）→ 400 INVALID_REQUEST，与 click/fill 等
-/// 选择器解析点同语义（调用方按码区分语法错与控制面故障）；其余 CDP 错误
-/// 原样返回，保留 500 CDP_COMMAND_FAILED，不误伤控制面故障。
+/// DOM.querySelector 的 CDP 错误归一：非法选择器 → 400 INVALID_REQUEST，与
+/// click/fill 等选择器解析点同语义（调用方按码区分语法错与控制面故障）；其余 CDP
+/// 错误原样返回，保留 500 CDP_COMMAND_FAILED，不误伤控制面故障。
+///
+/// 文案形态：kit 侧 JS 校验报 "Invalid selector"，Chrome 直查 DOM.querySelector 则报
+/// "Illegal selector" / "... is not a valid selector"；真机（Chrome 159）实测是
+/// `-32000 DOM Error while querying`——同一语法错的不同披露，故一并归一。该文案
+/// 只在选择器语法非法时出现：有效选择器无匹配返回 nodeId 0（走 element_not_found），
+/// 不会落到这里，因此按文案匹配不会吞掉其它 CDP 控制面故障。
 fn map_query_selector_error(e: AppError) -> AppError {
     let raw = e.to_string();
     let m = raw.to_lowercase();
     if m.contains("invalid selector") {
         map_kit_error(&raw, "upload")
-    } else if m.contains("illegal selector") || m.contains("not a valid selector") {
+    } else if m.contains("illegal selector")
+        || m.contains("not a valid selector")
+        || m.contains("dom error while querying")
+    {
         // refs::map_kit_error 的 Invalid selector 规则同码（400 INVALID_REQUEST）；
         // 该函数只认 "invalid selector" 文案，Chrome 实际报的是 "Illegal selector" /
         // "... is not a valid selector"，此处补齐同一语义（不误伤其它 CDP 错误）
@@ -232,13 +240,16 @@ mod tests {
         (e.code(), e.status())
     }
 
-    /// 非法选择器的 CDP 拒绝（Illegal selector / not a valid selector）→
-    /// 400 INVALID_REQUEST，与 click/fill 等保持一致，不落 500 控制面故障。
+    /// 非法选择器的 CDP 拒绝（Illegal selector / not a valid selector /
+    /// 真机 Chrome 159 的 "DOM Error while querying"）→ 400 INVALID_REQUEST，
+    /// 与 click/fill 等保持一致，不落 500 控制面故障。
     #[test]
     fn query_selector_invalid_selector_maps_to_400() {
         for raw in [
             "CDP 命令 DOM.querySelector 被拒绝: Illegal selector",
             "CDP 命令 DOM.querySelector 被拒绝: DOM.querySelector: 'div[' is not a valid selector",
+            // 真机完整文案（Chrome 159）：page upload <ins> \"div[\" 实测 500 打回
+            "CDP 命令 DOM.querySelector 被拒绝: -32000 DOM Error while querying",
         ] {
             let e = AppError::business(500, "CDP_COMMAND_FAILED", raw);
             let mapped = map_query_selector_error(e);
@@ -253,6 +264,8 @@ mod tests {
         for raw in [
             "CDP 命令 DOM.querySelector 超时（15000ms）",
             "CDP 命令 DOM.getDocument 被拒绝: boom",
+            "CDP 命令 DOM.querySelector 被拒绝: -32000 Execution context was destroyed",
+            "CDP 命令 DOM.getDocument 被拒绝: -32000 No node with given id",
         ] {
             let e = AppError::business(500, "CDP_COMMAND_FAILED", raw);
             assert_eq!(code(&map_query_selector_error(e)), ("CDP_COMMAND_FAILED", 500), "{raw}");
