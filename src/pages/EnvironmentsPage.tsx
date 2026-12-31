@@ -78,8 +78,8 @@ interface FormError {
 
 const COLORS: Record<FeedItem['kind'], string> = {
   ok: 'rgb(var(--mint))',
-  warn: 'rgb(var(--amber))',
-  err: 'rgb(var(--coral))',
+  warn: 'rgb(var(--amber-fill))',
+  err: 'rgb(var(--coral-fill))',
   info: 'rgb(var(--brand))',
 };
 
@@ -303,12 +303,12 @@ function OverviewPanel({
       <div className="relative z-[2]">
         <p className="eyebrow">运行概览</p>
         <div className="odo-row flex-wrap">
-          <span className="text-xs font-bold" style={{ opacity: 0.8 }}>
+          <span className="text-xs font-bold" style={{ opacity: 0.95 }}>
             运行中
           </span>
           <Odometer value={totalRun} digits={runDigits} />
           <span className="odo-sep">/</span>
-          <span className="text-xs font-bold" style={{ opacity: 0.8 }}>
+          <span className="text-xs font-bold" style={{ opacity: 0.95 }}>
             全部
           </span>
           <Odometer value={totalIns} digits={totalDigits} className="dim" />
@@ -1019,7 +1019,7 @@ export default function EnvironmentsPage() {
               <div
                 className="mt-2 rounded-xl px-3 py-2 text-xs"
                 role="alert"
-                style={{ background: 'rgb(var(--coral) / 0.12)', color: 'rgb(var(--coral))' }}
+                style={{ background: 'rgb(var(--coral-fill) / 0.12)', color: 'rgb(var(--coral))' }}
               >
                 <p className="line-clamp-2" style={{ color: 'inherit' }}>
                   {formError.text}
@@ -1061,7 +1061,7 @@ export default function EnvironmentsPage() {
             <div
               className="mt-1 rounded-xl px-3 py-2 text-xs"
               role="alert"
-              style={{ background: 'rgb(var(--coral) / 0.12)', color: 'rgb(var(--coral))' }}
+              style={{ background: 'rgb(var(--coral-fill) / 0.12)', color: 'rgb(var(--coral))' }}
             >
               <p className="line-clamp-2" style={{ color: 'inherit' }}>
                 {formError.text}

@@ -170,7 +170,7 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
         {showErrors && (
           <button
             type="button"
-            className="rounded-full bg-coral/15 px-2 py-0.5 text-xs font-bold text-coral transition hover:bg-coral/25"
+            className="rounded-full bg-coral-fill/15 px-2 py-0.5 text-xs font-bold text-coral transition hover:bg-coral-fill/25"
             title={`站点自身 console error，不是 chrome-host 故障；${
               errorsAtLimit ? `至少 ${EVIDENCE_LIMIT} 条（已到查询上限）` : '点击查看证据'
             }`}
@@ -183,7 +183,7 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
         {showFailed && (
           <button
             type="button"
-            className="rounded-full bg-coral/15 px-2 py-0.5 text-xs font-bold text-coral transition hover:bg-coral/25"
+            className="rounded-full bg-coral-fill/15 px-2 py-0.5 text-xs font-bold text-coral transition hover:bg-coral-fill/25"
             title={`站点自身失败请求（失败或 HTTP≥400），不是 chrome-host 故障；${
               failedAtLimit ? `至少 ${EVIDENCE_LIMIT} 条（已到查询上限）` : '点击查看证据'
             }`}

@@ -132,8 +132,6 @@ export function EnvSummary({
   const insList = useRef<HTMLUListElement>(null);
   const [naming, setNaming] = useState(false);
   const [nameVal, setNameVal] = useState('');
-  const [launchMenuOpen, setLaunchMenuOpen] = useState(false);
-  const launchMenuRef = useRef<HTMLDivElement>(null);
   /** 常驻主启动按钮：命名启动提交后输入区会卸载，光点起点仍必须指向常驻元素 */
   const launchBtn = useRef<HTMLButtonElement>(null);
   const runCount = env.runningInstances;
@@ -218,20 +216,16 @@ export function EnvSummary({
   };
 
   useEffect(() => {
-    if (!launchMenuOpen) return;
-    const onDown = (e: PointerEvent) => {
-      if (!launchMenuRef.current?.contains(e.target as Node)) setLaunchMenuOpen(false);
-    };
+    if (!naming) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLaunchMenuOpen(false);
+      if (e.key === 'Escape') {
+        setNaming(false);
+        setNameVal('');
+      }
     };
-    document.addEventListener('pointerdown', onDown, true);
     document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('pointerdown', onDown, true);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [launchMenuOpen]);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [naming]);
 
   const open = (e: RMouseEvent | RKeyboardEvent) => {
     if ((e.target as HTMLElement).closest(INTERACTIVE)) return;
@@ -297,6 +291,7 @@ export function EnvSummary({
           <OverflowMenu
             ariaLabel={`环境操作：${env.name}`}
             items={[
+              { key: 'launch-named', label: '命名后启动…', onClick: () => setNaming(true) },
               { key: 'delete-env', label: '删除环境', danger: true, onClick: () => onDelete(env) },
             ]}
           />
@@ -326,60 +321,21 @@ export function EnvSummary({
 
         <footer className="env-f">
           <div className="env-f-main">
-            <div ref={launchMenuRef} className="relative flex items-center gap-1.5">
-              <button
-                ref={launchBtn}
-                type="button"
-                className={`${btnMint} btn-xs`}
-                disabled={busy}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setLaunchMenuOpen(false);
-                  launch(undefined, launchBtn.current);
-                }}
-              >
-                <Icon name="plus" /> {busy ? '启动中…' : '启动新实例'}
-              </button>
-              <button
-                type="button"
-                className={`${btnGhostSm} px-2`}
-                aria-label="更多启动方式"
-                aria-haspopup="menu"
-                aria-expanded={launchMenuOpen}
-                title="更多启动方式"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setLaunchMenuOpen((v) => !v);
-                }}
-              >
-                ▾
-              </button>
-              {launchMenuOpen && (
-                <div
-                  role="menu"
-                  aria-label="更多启动方式"
-                  className="absolute bottom-full left-0 z-30 mb-1.5 min-w-[168px] rounded-[14px] p-1.5"
-                  style={{
-                    background: 'var(--glass-solid)',
-                    boxShadow: 'inset 0 0 0 1px var(--line), 0 18px 40px -14px rgb(var(--ink) / 0.32)',
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="om-item w-full"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setLaunchMenuOpen(false);
-                      setNaming(true);
-                    }}
-                  >
-                    命名后启动…
-                  </button>
-                </div>
-              )}
-            </div>
+            {/* 单一口：直接启动；命名启动等次要入口收进右上角「⋯」溢出菜单，不再做分裂下拉 */}
+            <button
+              ref={launchBtn}
+              type="button"
+              className={`${btnMint} btn-xs`}
+              disabled={busy}
+              title={busy ? '正在启动，请稍候' : '创建并启动一个新实例'}
+              aria-label={busy ? '正在启动新实例' : '启动新实例'}
+              onClick={(e) => {
+                e.stopPropagation();
+                launch(undefined, launchBtn.current);
+              }}
+            >
+              <Icon name="plus" /> {busy ? '启动中…' : '启动新实例'}
+            </button>
           </div>
         </footer>
 

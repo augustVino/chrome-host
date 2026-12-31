@@ -41,9 +41,13 @@ body,
   --peach: 255 208 196;
   /* sky 在亮/暗主题中均取淡薰衣草紫（极光左下色块），名称沿用以免改动引用处 */
   --sky: 196 186 255;
-  /* coral / amber 同时充当下标文字与淡底色，取深值保证在卡片与淡底上都 ≥ 4.5:1 */
-  --coral: 176 44 50;
-  --amber: 136 86 4;
+  /* coral / amber 是文字色：取深值保证在卡片底与淡色底上都 ≥ 4.5:1 */
+  --coral: 184 42 50;
+  --amber: 150 82 0;
+  /* coral-fill / amber-fill 是非文字装饰色（状态点 / 徽标淡底 / 光晕）：取鲜亮原值，
+     与文字色分开后圆点不再跟着文字色一起发暗发脏。文字仍一律用 --coral / --amber */
+  --coral-fill: 238 108 112;
+  --amber-fill: 240 163 40;
   --run-text: 13 114 88;
   /* 承载白色文字的危险填充色（危险按钮 / 错误 Toast） */
   --danger-fill: var(--coral);
@@ -66,6 +70,8 @@ body,
   --popover-line: rgba(0, 0, 0, 0.08);
   --popover-btn: rgba(255, 255, 255, 0.75);
   --popover-btn-hover: rgba(255, 255, 255, 1);
+  /* Hero 上的胶囊底色：白 16% 会把底提亮到白字只剩 ~3.8:1，改用压暗的黑色淡底 */
+  --hero-chip: rgba(0, 0, 0, 0.16);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -87,6 +93,8 @@ body,
     --sky: 150 140 230;
     --coral: 240 128 128;
     --amber: 244 178 60;
+    --coral-fill: 240 128 128;
+    --amber-fill: 244 178 60;
     --run-text: 58 208 175;
     --danger-fill: 180 52 58;
     --toast: 43 44 66;
@@ -195,7 +203,7 @@ kbd {
   .b-peach { --c: var(--peach); --s: 46%; --x: 62%; --y: -18%; opacity: 0.85; }
   .b-sky { --c: var(--sky); --s: 40%; --x: -8%; --y: 62%; opacity: 0.7; }
   .b-mint { --c: var(--mint); --s: 44%; --x: 34%; --y: 38%; opacity: calc(var(--a-mint) * var(--k, 1)); }
-  .b-coral { --c: var(--coral); --s: 38%; --x: 52%; --y: 20%; opacity: calc(var(--a-coral) * var(--k, 1)); }
+  .b-coral { --c: var(--coral-fill); --s: 38%; --x: 52%; --y: 20%; opacity: calc(var(--a-coral) * var(--k, 1)); }
   @media (prefers-color-scheme: dark) {
     .b-peach { opacity: 0.35; }
     .b-sky { opacity: 0.3; }
@@ -463,8 +471,8 @@ kbd {
     box-shadow: 0 0 8px rgb(var(--mint));
   }
   .pill.err i {
-    background: rgb(var(--coral));
-    box-shadow: 0 0 8px rgb(var(--coral));
+    background: rgb(var(--coral-fill));
+    box-shadow: 0 0 8px rgb(var(--coral-fill));
   }
   .eyebrow {
     font-size: 12px;
@@ -544,7 +552,7 @@ kbd {
   .btn-danger {
     color: #fff;
     background: linear-gradient(135deg, rgb(var(--danger-fill)), color-mix(in srgb, rgb(var(--danger-fill)) 88%, black));
-    box-shadow: 0 10px 24px -8px rgb(var(--coral) / 0.42);
+    box-shadow: 0 10px 24px -8px rgb(var(--coral-fill) / 0.42);
   }
   /* 无底色的危险文字按钮（删除环境等低强调破坏性操作） */
   .btn-quiet-danger {
@@ -553,7 +561,7 @@ kbd {
   }
   .btn-quiet-danger:hover {
     color: rgb(var(--coral));
-    background: rgb(var(--coral) / 0.12);
+    background: rgb(var(--coral-fill) / 0.12);
   }
   /* 流光扫过（品牌/薄荷主按钮 hover，纯 CSS） */
   .btn-brand::after,
@@ -721,9 +729,10 @@ kbd {
     opacity: 0.07;
     pointer-events: none;
   }
+  /* 会落进 .panel 的 hero 里所有 <p>（含 eyebrow）一律实心白：见下方 .panel .hero p */
   .hero .eyebrow {
     color: #fff;
-    opacity: 0.75;
+    opacity: 1;
   }
   .hero-sheen {
     position: absolute;
@@ -768,16 +777,22 @@ kbd {
     font-style: normal;
   }
   .odo-sep {
-    opacity: 0.45;
+    opacity: 0.55;
     font-weight: 500;
   }
   .odo.dim {
-    opacity: 0.55;
+    opacity: 0.72;
     font-size: 0.62em;
+  }
+  /* Hero 会落进 .panel（运行概览模态）里，而 .panel p 的灰字后声明会盖掉继承来的白色：
+     这里显式指定白色并去掉透明度，保证亮/暗主题下对渐变底都 ≥ 4.5:1 */
+  .hero .hero-sub,
+  .panel .hero p {
+    color: #fff;
+    opacity: 1;
   }
   .hero-sub {
     font-size: 13px;
-    opacity: 0.85;
   }
   .hero-chips {
     display: flex;
@@ -789,7 +804,8 @@ kbd {
     font-size: 12px;
     padding: 5px 11px;
     border-radius: 99px;
-    background: rgba(255, 255, 255, 0.16);
+    background: var(--hero-chip);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
     font-weight: 600;
     display: inline-flex;
     gap: 6px;
@@ -833,7 +849,7 @@ kbd {
   .ring-pct small {
     font-size: 12px;
     font-weight: 600;
-    opacity: 0.7;
+    opacity: 0.9;
   }
   .ring-burst {
     position: absolute;
@@ -955,11 +971,11 @@ kbd {
     color: rgb(var(--run-text));
   }
   .badge.err {
-    background: rgb(var(--coral) / 0.15);
+    background: rgb(var(--coral-fill) / 0.15);
     color: rgb(var(--coral));
   }
   .badge.warn {
-    background: rgb(var(--amber) / 0.16);
+    background: rgb(var(--amber-fill) / 0.16);
     color: rgb(var(--amber));
   }
   .chips {
@@ -1049,10 +1065,13 @@ kbd {
   }
   .st.s-running { color: rgb(var(--mint)); }
   .st.s-running .st-label { color: rgb(var(--run-text)); }
+  /* 点/环走 fill token（鲜亮），标签文字走文字 token（深色可读） */
   .st.s-starting,
-  .st.s-stopping { color: rgb(var(--amber)); }
+  .st.s-stopping { color: rgb(var(--amber-fill)); }
+  .st.s-starting .st-label,
+  .st.s-stopping .st-label { color: rgb(var(--amber)); }
   .st.s-error,
-  .st.s-crashed { color: rgb(var(--coral)); }
+  .st.s-crashed { color: rgb(var(--coral-fill)); }
   .st.s-error .st-label,
   .st.s-crashed .st-label { color: rgb(var(--coral)); }
   .st.s-stopped,
@@ -1377,8 +1396,8 @@ kbd {
   .mtag-get { background: rgb(var(--mint) / 0.18); color: rgb(var(--run-text)); }
   .mtag-post { background: rgb(var(--brand) / 0.15); color: rgb(var(--brand)); }
   .mtag-put,
-  .mtag-patch { background: rgb(var(--amber) / 0.18); color: rgb(var(--amber)); }
-  .mtag-delete { background: rgb(var(--coral) / 0.16); color: rgb(var(--coral)); }
+  .mtag-patch { background: rgb(var(--amber-fill) / 0.18); color: rgb(var(--amber)); }
+  .mtag-delete { background: rgb(var(--coral-fill) / 0.16); color: rgb(var(--coral)); }
 
   /* ───────── Modal / Toast / FX ───────── */
   .modal {
@@ -1429,7 +1448,7 @@ kbd {
     height: 44px;
     margin-bottom: 12px;
     fill: none;
-    stroke: rgb(var(--coral));
+    stroke: rgb(var(--coral-fill));
     stroke-width: 2;
     stroke-linecap: round;
     stroke-linejoin: round;
@@ -1608,11 +1627,11 @@ kbd {
     margin: -8px 0 14px;
     padding: 8px 14px;
     border-radius: 14px;
-    background: rgb(var(--coral) / 0.12);
+    background: rgb(var(--coral-fill) / 0.12);
     color: rgb(var(--coral));
     font-size: 12px;
     font-weight: 600;
-    box-shadow: inset 0 0 0 1px rgb(var(--coral) / 0.25);
+    box-shadow: inset 0 0 0 1px rgb(var(--coral-fill) / 0.25);
   }
   .onboard-bar {
     display: flex;
@@ -1638,7 +1657,7 @@ kbd {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: rgb(var(--amber));
+    background: rgb(var(--amber-fill));
     flex: none;
   }
   .onboard-link {
@@ -1932,7 +1951,7 @@ kbd {
     color: rgb(var(--coral));
   }
   .om-item.danger:hover:not(:disabled) {
-    background: rgb(var(--coral) / 0.12);
+    background: rgb(var(--coral-fill) / 0.12);
     color: rgb(var(--coral));
   }
   .om-item:disabled {
