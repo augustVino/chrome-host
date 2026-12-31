@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -60,6 +61,8 @@ const GRACEFUL_EXIT_WAIT: Duration = Duration::from_secs(5);
 const PAGE_PUSH_RETRY_DELAY: Duration = Duration::from_millis(300);
 /// 优雅关闭：进程探活轮询间隔
 const GRACEFUL_EXIT_POLL: Duration = Duration::from_millis(200);
+/// 等 CDP 就绪期间检查启动代次是否失主的轮询拍（与 wait_until_ready 同节奏）
+const LAUNCH_GEN_POLL: Duration = Duration::from_millis(150);
 
 /// create 路径等待母本在途固化的上限：超过则不再等、按 clone_for_instance 的 try_lock 降级，
 /// 并记 Activity warn `login-clone-degraded`（gate 卡死时「实例永远能创建」的承诺仍成立）
@@ -237,6 +240,119 @@ pub struct InstanceService {
     /// 否则反复建/删实例会让 PageService 的登记表缓慢累积（含 4096 容量
     /// 事件通道与命令锁）。main 里 page 先于本服务构造，无 Arc 循环。
     page: Arc<PageService>,
+    /// 启动代次所有权：在途 launch 只对自己那一代负责（见 LaunchOwnership）
+    launch: LaunchOwnership,
+}
+
+/// 启动代次所有权：stop/restart/delete 后仍在途的旧 launch 不得覆盖新代状态、
+/// 不得关新代代理、不得发新代事件，只能回收自己 spawn 的 pid（否则孤儿 Chrome
+/// 与新代共用同一 profile_dir，Cookies SQLite 撕裂）。纯内存（进程生命周期内有效），
+/// 应用重启后的遗留 starting 行由 reconciler 兜底。
+///
+/// 单锁设计：current（当前启动代次）与 proxy_owner（代理归属代次）同一临界区，
+/// 让「检查代次 + 同步写库」与「代次失效 / 新代接管」互斥（见 if_current）。
+#[derive(Default)]
+pub(crate) struct LaunchOwnership {
+    next: AtomicU64,
+    state: Mutex<LaunchOwnershipState>,
+}
+
+#[derive(Default)]
+struct LaunchOwnershipState {
+    /// 每实例当前启动代次；缺失 = 无在途启动或已被 stop / delete 失效
+    current: HashMap<String, u64>,
+    /// 最近一次接管实例代理的代次：只有它有权 shutdown 该实例代理。
+    /// 新代 claim 之后旧代取不到 shutdown 权，防旧代收尾掐断新代刚起的端口
+    proxy_owner: HashMap<String, u64>,
+}
+
+/// 启动失败收尾的结果（launch_abort 返回值，供行为测试断言与日志分流）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaunchAbort {
+    /// 收尾时是否仍是当前代次（false = 旧代：不碰行、不发事件）
+    pub current: bool,
+    /// 是否由本次收尾把行从 starting CAS 成 error
+    pub marked_error: bool,
+}
+
+impl LaunchOwnership {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LaunchOwnershipState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 开启新一代启动并返回代次 token（同时令上一代失主）
+    fn begin(&self, id: &str) -> u64 {
+        let gen = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        self.lock().current.insert(id.to_string(), gen);
+        gen
+    }
+
+    /// 令在途启动失主。不动 proxy_owner：旧代收尾时仍要靠它判断自己是否还是
+    /// 代理主人（在途的 proxies.start 可能在 stop 的 shutdown 之后才 bind 成功）
+    fn invalidate(&self, id: &str) {
+        self.lock().current.remove(id);
+    }
+
+    fn is_current(&self, id: &str, gen: u64) -> bool {
+        self.lock().current.get(id) == Some(&gen)
+    }
+
+    /// 检查并接管实例代理（proxies.start 之前调用）：仍持有启动权才把代理归属
+    /// 记到本代。接管先于 start 落定，旧代收尾时便拿不到 shutdown 权
+    fn claim_proxy(&self, id: &str, gen: u64) -> bool {
+        let mut st = self.lock();
+        if st.current.get(id) != Some(&gen) {
+            return false;
+        }
+        st.proxy_owner.insert(id.to_string(), gen);
+        true
+    }
+
+    /// 起代理失败时回滚归属（仅当仍归本代）
+    fn release_proxy(&self, id: &str, gen: u64) {
+        let mut st = self.lock();
+        if st.proxy_owner.get(id) == Some(&gen) {
+            st.proxy_owner.remove(id);
+        }
+    }
+
+    /// 原子取走 shutdown 权：仅当代理仍归本代才返回 true 并摘除归属。
+    /// 新代一旦 claim 过，旧代在此拿不到权限，也就关不掉新代代理
+    fn take_proxy(&self, id: &str, gen: u64) -> bool {
+        let mut st = self.lock();
+        if st.proxy_owner.get(id) == Some(&gen) {
+            st.proxy_owner.remove(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 代理归属查询（单测断言用）
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn owns_proxy(&self, id: &str, gen: u64) -> bool {
+        self.lock().proxy_owner.get(id) == Some(&gen)
+    }
+
+    /// 在同一临界区内执行同步动作（仅当仍是当前代次）：使「检查代次」与「写库 /
+    /// 置状态」原子，堵住「检查通过 → 并发 stop/start → 旧代写库」的 ABA 窗口。
+    /// 闭包内不得再进本结构（同一把锁会自锁）
+    fn if_current<T>(&self, id: &str, gen: u64, f: impl FnOnce() -> T) -> Option<T> {
+        let st = self.lock();
+        if st.current.get(id) != Some(&gen) {
+            return None;
+        }
+        Some(f())
+    }
+}
+
+/// 启动代次失主（启动过程中被 stop / delete / 新代 start 顶掉）的统一错误：
+/// 对调用方表现为「启动被停止」，与旧实现 spawn 后复查分支的错误码一致
+fn launch_lost_error(id: &str) -> AppError {
+    AppError::conflict(
+        "INSTANCE_NOT_RUNNING",
+        format!("实例 {id} 在启动过程中已被停止"),
+    )
 }
 
 /// hosts 热更新结果：`updated` = 规则表已替换的存活实例；`skipped` = 存活但没有代理的实例
@@ -353,7 +469,104 @@ impl InstanceService {
             paths,
             cdp_port_lock: tokio::sync::Mutex::new(()),
             page,
+            launch: LaunchOwnership::default(),
         }
+    }
+
+    /// 开启新一代启动并返回代次 token：start / create 在拿到启动权
+    /// （mark_starting 成功）之后调用，旧代（若有）随即失主
+    fn begin_launch(&self, id: &str) -> u64 {
+        self.launch.begin(id)
+    }
+
+    /// 令在途启动失主：stop / stop_all_for_env / delete 决定停止或删除后立即调用，
+    /// 不等待旧 launch 结束（旧代随后在每个检查点自行退出并回收自身资源）
+    fn invalidate_launch(&self, id: &str) {
+        self.launch.invalidate(id);
+    }
+
+    fn is_current_launch(&self, id: &str, gen: u64) -> bool {
+        self.launch.is_current(id, gen)
+    }
+
+    /// 代次守卫写（同步结果）：仍持有启动权才在同一临界区执行闭包并返回 Some；
+    /// 失主返回 None（调用方决定如何收尾）
+    fn write_if_current<T>(&self, id: &str, gen: u64, f: impl FnOnce() -> T) -> Option<T> {
+        self.launch.if_current(id, gen, f)
+    }
+
+    /// 代次守卫写（失败语义）：同 write_if_current，失主按「启动被停止」冲突错误返回
+    fn write_launch<T>(
+        &self,
+        id: &str,
+        gen: u64,
+        f: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        self.write_if_current(id, gen, f)
+            .unwrap_or_else(|| Err(launch_lost_error(id)))
+    }
+
+    /// 代次守卫检查点：仍持有启动权且行未被别的路径推向非存活态 → Ok；否则按失主收尾：
+    /// 不写行、不发事件，只回收自己 spawn 的 pid（若有）与仍归本代的代理。
+    /// 行允许 starting / running 两态：reconciler 的 starting 超时兜底可能已补置 running，
+    /// 那不算失主（实例确实活着）
+    async fn check_current(&self, id: &str, gen: u64, pid: Option<u32>) -> Result<(), AppError> {
+        let owned = self.launch.is_current(id, gen)
+            && matches!(
+                self.instances.get(id),
+                Ok(row)
+                    if matches!(
+                        row.status,
+                        InstanceStatus::Starting | InstanceStatus::Running
+                    )
+            );
+        if owned {
+            return Ok(());
+        }
+        Err(self
+            .fail_launch(id, gen, pid, launch_lost_error(id))
+            .await)
+    }
+
+    /// 启动失败收尾（所有 launch 失败分支的唯一出口）：把原错误送回调用方之前完成
+    /// 「置 error（仅当前代次）+ 回收自己 spawn 的 pid + 回收仍归本代的代理」
+    async fn fail_launch(
+        &self,
+        id: &str,
+        gen: u64,
+        pid: Option<u32>,
+        reason: AppError,
+    ) -> AppError {
+        let out = launch_abort(
+            &self.instances,
+            self.process.as_ref(),
+            self.proxies.as_ref(),
+            &self.launch,
+            id,
+            gen,
+            pid,
+        )
+        .await;
+        if out.current {
+            tracing::warn!("[instance] 启动失败 {id}: {} {}", reason.code(), reason);
+        } else {
+            // 旧代已失主：失败原因只留日志，不记 error 级事件误导排查（行属于新代 / 用户 stopped）
+            tracing::info!(
+                "[instance] 启动代次已失主（{id} gen={gen}），只回收自身资源: {} {}",
+                reason.code(),
+                reason
+            );
+        }
+        if out.marked_error {
+            self.activity.record(
+                "error",
+                "instance-error",
+                None,
+                Some(id),
+                &format!("{}: {}", reason.code(), reason),
+            );
+        }
+        reason
     }
 
     /// 创建并启动 Instance。创建非幂等：每调用一次新增一个 Instance。
@@ -460,8 +673,11 @@ impl InstanceService {
         };
 
         // 4. 公共启动流程（内核 → hosts → spawn → CDP）
-        let running = self.launch_and_wait(&env, &draft).await?;
-        if self.keep_alive_enabled(&running.environment_id) {
+        let gen = self.begin_launch(&id);
+        let running = self.launch_and_wait(&env, &draft, gen).await?;
+        if self.is_current_launch(&running.id, gen)
+            && self.keep_alive_enabled(&running.environment_id)
+        {
             self.keep_alive.register(&running.id);
         }
         Ok(running)
@@ -650,8 +866,14 @@ impl InstanceService {
             ));
         }
 
-        let running = self.launch_and_wait(&env, &ins).await?;
-        if self.keep_alive_enabled(&running.environment_id) {
+        // 启动权已到手：开新一代 token（旧代若有随即失主），launch 全程只对本代负责
+        let gen = self.begin_launch(id);
+        let running = self.launch_and_wait(&env, &ins, gen).await?;
+        // 收尾守卫：launch 返回前后 stop 可能已 cancel 掉 keepAlive——不得把已停实例重新登记
+        // 进监控（monitor 看到未 cancel 的 stopped 实例会把它当崩溃自动拉起）
+        if self.is_current_launch(&running.id, gen)
+            && self.keep_alive_enabled(&running.environment_id)
+        {
             // start 路径统一注册监控（restart / 手动 start / 熔断后再 start）；keepAlive monitor
             // 内部重启时 register 命中已存在 entry 为 no-op，熔断计数得以保留
             self.keep_alive.register(&running.id);
@@ -673,12 +895,15 @@ impl InstanceService {
     }
 
     /// 公共启动流程：内核定位 → hosts 解析注入 → spawn → 等 CDP。
-    /// 调用方保证实例记录已存在（starting 状态），失败路径由本方法统一置 error
-    /// 并把原因落到日志与 Activity（`instance-error`，error 级，`CODE: message`）。
+    /// 调用方保证实例记录已存在（starting 状态）且已通过 [Self::begin_launch] 拿到代次
+    /// token；本方法全程受代次守卫：失主（stop / delete / 新代 start）后不写行、不发事件、
+    /// 不关新代代理，只回收自己 spawn 的 pid。失败路径统一经 [Self::fail_launch] 置 error
+    /// （仅当前代次）并把原因落到日志与 Activity（`instance-error`，error 级，`CODE: message`）。
     async fn launch_and_wait(
         &self,
         env: &Environment,
         ins: &Instance,
+        gen: u64,
     ) -> Result<Instance, AppError> {
         // 等在途登录态保存完成：stop 返回后 watcher 的 promote 可能仍在
         // 异步复制本实例 profile → 母本，此时 spawn 同一 profile_dir 的新 Chrome 会撕裂母本；
@@ -686,18 +911,21 @@ impl InstanceService {
         self.sessions.wait_idle().await;
         self.profiles.wait_idle().await;
 
+        // 代次检查点 1：上面两段等待（秒级到十秒级）期间可能已被 stop / restart
+        self.check_current(&ins.id, gen, None).await?;
+
         // 0. 内核定位最先做：Chrome 未安装 / 路径无效时不必先等 hosts 拉取（最长 30s）
         let executable = match self.chrome.locate() {
             Ok(path) => path,
-            Err(e) => {
-                self.mark_error(&ins.id, &e);
-                return Err(e);
-            }
+            Err(e) => return Err(self.fail_launch(&ins.id, gen, None, e).await),
         };
 
         // 1. hosts 解析（在 spawn 之前）：strict（默认）失败即失败，不起"缺环境"的实例；
         //    fallback-cache 时可用实例 DB 的 host_rules 快照降级（见 fallback_snapshot_for）
-        let rules = match hosts::resolver::resolve(&env.hosts_source()).await {
+        let resolved_hosts = hosts::resolver::resolve(&env.hosts_source()).await;
+        // 代次检查点 2：hosts 解析是长 await（远程源最长 30s），期间可能被 stop / restart
+        self.check_current(&ins.id, gen, None).await?;
+        let rules = match resolved_hosts {
             Ok(r) => r,
             Err(e) => {
                 let policy = self
@@ -727,28 +955,30 @@ impl InstanceService {
                     );
                     Some(snapshot_rules)
                 } else {
-                    self.mark_error(&ins.id, &e);
-                    return Err(e);
+                    return Err(self.fail_launch(&ins.id, gen, None, e).await);
                 }
             }
         };
         if let Some(rules) = &rules {
-            if let Err(e) = self.instances.update_runtime(
-                &ins.id,
-                RuntimeUpdate {
-                    host_rules: Some(rules.to_snapshot_json()),
-                    ..Default::default()
-                },
-            ) {
-                // 代理尚未启动、进程尚未 spawn：只需置 error 留痕，无资源可回收
-                self.mark_error(&ins.id, &e);
-                return Err(e);
+            // 代次守卫写：失主时既不写快照也不发事件，只收尾退出
+            if let Err(e) = self.write_launch(&ins.id, gen, || {
+                self.instances.update_runtime(
+                    &ins.id,
+                    RuntimeUpdate {
+                        host_rules: Some(rules.to_snapshot_json()),
+                        ..Default::default()
+                    },
+                )
+            }) {
+                return Err(self.fail_launch(&ins.id, gen, None, e).await);
             }
-            self.emit_with(
-                "hosts-resolved",
-                &ins.id,
-                &format!("{} 条映射", rules.len()),
-            );
+            if self.is_current_launch(&ins.id, gen) {
+                self.emit_with(
+                    "hosts-resolved",
+                    &ins.id,
+                    &format!("{} 条映射", rules.len()),
+                );
+            }
         }
         // 实例绑定的代理套组：读 → 编译（规则非法不阻断启动——落库前已校验过，损坏只可能
         // 是外部改库；按「无套组」降级并 warn，与「套组不存在按空处理」同口径）
@@ -762,8 +992,7 @@ impl InstanceService {
             // 与 hosts 解析失败同纪律）。先于 spawn：Chrome 带 --proxy-server 启动，代理必须已在监听
             let Some(proxy_port) = ins.proxy_port else {
                 let e = AppError::internal(format!("实例 {} 需要代理但缺少代理端口", ins.id));
-                self.mark_error(&ins.id, &e);
-                return Err(e);
+                return Err(self.fail_launch(&ins.id, gen, None, e).await);
             };
             // 套组级上游：URL 串 → Upstream（缺省端口/合法性由 parse_upstream 兜底）
             let upstream = match bound_set.as_ref().and_then(|s| s.upstream_url.as_deref()) {
@@ -772,8 +1001,7 @@ impl InstanceService {
                     Ok(u) => u,
                     Err(m) => {
                         let e = AppError::business(400, "UPSTREAM_PROXY_INVALID", m);
-                        self.mark_error(&ins.id, &e);
-                        return Err(e);
+                        return Err(self.fail_launch(&ins.id, gen, None, e).await);
                     }
                 },
             };
@@ -783,10 +1011,22 @@ impl InstanceService {
                 remote_maps: bound_set.as_ref().map(|s| s.remote_maps.clone()).unwrap_or_default(),
                 upstream,
             };
-            if let Err(e) = self.proxies.start(&ins.id, proxy_port, config).await {
-                self.mark_error(&ins.id, &e);
-                return Err(e);
+            // 代理接管先于 start 落定：新代一旦 claim，仍可能在途的旧代收尾时拿不到
+            // shutdown 权，不会把新代刚起的端口关掉
+            if !self.launch.claim_proxy(&ins.id, gen) {
+                return Err(self
+                    .fail_launch(&ins.id, gen, None, launch_lost_error(&ins.id))
+                    .await);
             }
+            if let Err(e) = self.proxies.start(&ins.id, proxy_port, config).await {
+                // 起代理失败：归还归属（仅当仍归本代），随后统一失败收尾
+                self.launch.release_proxy(&ins.id, gen);
+                return Err(self.fail_launch(&ins.id, gen, None, e).await);
+            }
+            // 代次检查点 3：proxies.start 是 await——期间被 stop / restart 时，旧代
+            // 在途 start 可能晚于 stop 的 shutdown 才 bind 成功，必须在此回收（尾行由
+            // fail_launch 的 take_proxy 判定是否仍归本代）
+            self.check_current(&ins.id, gen, None).await?;
         }
         // 3. 启动参数：hosts 注入改走本地代理（LaunchSpec.proxy_port），此处只剩
         //    startupArgs + 扩展调试开关。环境辨识由下方身份段统一装配：
@@ -918,10 +1158,7 @@ impl InstanceService {
         } else {
             match self.settings.resolve_start_url() {
                 Ok(u) => Some(u),
-                Err(e) => {
-                    self.cleanup_failed_launch(&ins.id, &e).await;
-                    return Err(e);
-                }
+                Err(e) => return Err(self.fail_launch(&ins.id, gen, None, e).await),
             }
         };
 
@@ -949,13 +1186,14 @@ impl InstanceService {
             ),
         }
 
+        // 代次检查点 4：spawn 之前最后一次确认（之前的 branding / 扩展解析都是同步的，
+        // 但预留一步，保证「旧代不得 spawn 第二个 Chrome 共用同一 profile」）
+        self.check_current(&ins.id, gen, None).await?;
+
         // 4. spawn（detached，pid 落库）+ 挂退出监听（事件驱动的退出检测）
         let pid = match self.process.launch(&spec) {
             Ok(pid) => pid,
-            Err(e) => {
-                self.cleanup_failed_launch(&ins.id, &e).await;
-                return Err(e);
-            }
+            Err(e) => return Err(self.fail_launch(&ins.id, gen, None, e).await),
         };
         // Windows：启动后延迟给 Chrome 顶层窗口设色标图标（best-effort，独立线程）
         #[cfg(target_os = "windows")]
@@ -963,65 +1201,49 @@ impl InstanceService {
             platform::shortcut_win::apply_window_icon(pid, ico);
         }
         self.attach_exit_watcher(&ins.id, pid);
-        // spawn 后复查：用户在 spawn 之前（starting 且无 pid 的窗口）调用了 stop——
-        // 不再推进，否则会把用户刚停掉的实例复活成 running。回收刚起的进程（watcher 已挂，
-        // 可回收），不置 error（用户意图是 stopped）
-        match self.instances.get(&ins.id) {
-            Ok(row) if row.status == InstanceStatus::Starting => {}
-            Ok(_) => {
-                let _ = self.process.terminate(pid);
-                // 代理先于 spawn 启动（绑端口 + 常驻 task），此分支不继续启动必须回收，
-                // 否则实例已 stopped 但端口 LISTEN、proxy/stats 仍报 running
-                self.proxies.shutdown(&ins.id).await;
-                return Err(AppError::conflict(
-                    "INSTANCE_NOT_RUNNING",
-                    format!("实例 {} 在启动过程中已被停止", ins.id),
-                ));
-            }
-            Err(e) => {
-                // 与其它失败分支口径一致：先置 error 再 terminate（防 watcher 抢先置
-                // stopped 吞掉 instance-error），最后回收代理
-                self.mark_error(&ins.id, &e);
-                let _ = self.process.terminate(pid);
-                self.proxies.shutdown(&ins.id).await;
-                return Err(e);
-            }
-        }
-        if let Err(e) = self
-            .instances
-            .update_runtime(
+        // spawn 后复查（代次守卫）：spawn 之前（starting 且无 pid 的窗口）或 spawn 期间被
+        // stop / restart / delete 顶掉 → 不再推进（不置新代 error、不发新代事件），但必须
+        // 回收自己刚 spawn 的 pid（否则孤儿 Chrome 与新代共用同一 profile_dir 撕裂 Cookies）
+        self.check_current(&ins.id, gen, Some(pid)).await?;
+        // Chrome 已起：pid 落库同样受代次守卫（检查与写库原子，防检查后被 stop/start 插进）
+        if let Err(e) = self.write_launch(&ins.id, gen, || {
+            self.instances.update_runtime(
                 &ins.id,
                 RuntimeUpdate {
                     pid: Some(pid),
                     ..Default::default()
                 },
             )
-        {
-            // Chrome 已起而 pid 没落库：回收进程，否则成为无主实例
-            // 先置 error 再 terminate（防退出 watcher 抢先置 stopped 吞掉 instance-error）
-            self.mark_error(&ins.id, &e);
-            let _ = self.process.terminate(pid);
-            self.proxies.shutdown(&ins.id).await;
-            return Err(e);
+        }) {
+            // Chrome 已起而 pid 没落库（或已失主）：回收进程，否则成为无主实例
+            return Err(self.fail_launch(&ins.id, gen, Some(pid), e).await);
         }
 
-        // 5. 等 CDP 就绪（不能仅凭 spawn 成功判断 Runtime 成功）
+        // 5. 等 CDP 就绪（不能仅凭 spawn 成功判断 Runtime 成功）。
+        // 与「失主监视」select：stop/restart 后旧代下一拍就退出，不白等满 10s 超时，
+        // 也不把「被停止」误报成 INSTANCE_START_FAILED
         let cdp_port = ins.cdp_port.unwrap_or_default();
-        let version = match cdp::client::wait_until_ready(cdp_port, CDP_READY_TIMEOUT).await {
-            Ok(v) => v,
-            Err(e) => {
-                // 起了但 CDP 不可达：先置 error（防 watcher 抢先置 stopped），再杀进程 + 停代理
-                let err = AppError::business(
-                    500,
-                    "INSTANCE_START_FAILED",
-                    format!("实例 {} 的 CDP 端口未在超时内就绪，已回收进程（{e}）", ins.id),
-                );
-                self.mark_error(&ins.id, &err);
-                let _ = self.process.terminate(pid);
-                self.proxies.shutdown(&ins.id).await;
-                return Err(err);
+        let version = tokio::select! {
+            r = cdp::client::wait_until_ready(cdp_port, CDP_READY_TIMEOUT) => match r {
+                Ok(v) => v,
+                Err(e) => {
+                    // 起了但 CDP 不可达：先置 error（防 watcher 抢先置 stopped），再杀进程 + 停代理
+                    let err = AppError::business(
+                        500,
+                        "INSTANCE_START_FAILED",
+                        format!("实例 {} 的 CDP 端口未在超时内就绪，已回收进程（{e}）", ins.id),
+                    );
+                    return Err(self.fail_launch(&ins.id, gen, Some(pid), err).await);
+                }
+            },
+            _ = wait_launch_lost(&self.launch, &ins.id, gen) => {
+                return Err(self
+                    .fail_launch(&ins.id, gen, Some(pid), launch_lost_error(&ins.id))
+                    .await);
             }
         };
+        // 代次检查点 5：CDP 就绪与后续注入之间再确认一次（失主时回收进程，不往新代 Chrome 灌 Cookie）
+        self.check_current(&ins.id, gen, Some(pid)).await?;
 
         // 身份层注入：CDP 就绪后、置 running 前灌入保险库 Cookie。
         // 必须先于 agent 看到.running 后的首次 open_tab；失败降级——
@@ -1038,6 +1260,9 @@ impl InstanceService {
         // 生效扩展并写回新映射。单条/连接级失败只告警 + Activity，不阻断启动
         // （个别扩展坏不应让实例起不来）；写回映射失败也仅 warn（记录用途）。
         let sync = reconcile_runtime_extensions(cdp_port, &previous_installed, &resolved_exts).await;
+        // 代次检查点 6：扩展同步全是 CDP await——期间失主时不再把旧代的扩展结果
+        // 写回 DB / 记 Activity（新代的映射不得被旧代覆盖）
+        self.check_current(&ins.id, gen, Some(pid)).await?;
         if let Some(reason) = &sync.uninstall_unsupported {
             tracing::warn!(
                 "[extensions] 实例 {} 当前 Chrome 不支持 Extensions.uninstall（跳过卸载，继续启动）: {reason}",
@@ -1126,14 +1351,20 @@ impl InstanceService {
                 &format!("CDP: {err}"),
             );
         }
-        if let Err(e) = self
-            .instances
-            .set_installed_chrome_ids(&ins.id, &sync.installed)
-        {
-            tracing::warn!(
+        match self.write_if_current(&ins.id, gen, || {
+            self.instances
+                .set_installed_chrome_ids(&ins.id, &sync.installed)
+        }) {
+            None => {
+                return Err(self
+                    .fail_launch(&ins.id, gen, Some(pid), launch_lost_error(&ins.id))
+                    .await);
+            }
+            Some(Ok(())) => {}
+            Some(Err(e)) => tracing::warn!(
                 "[extensions] 实例 {} 写回已装扩展映射失败（忽略，不影响启动）: {e}",
                 ins.id
-            );
+            ),
         }
 
         // 恢复会话标签补扩展：老 profile 的恢复标签由 Chrome 在 spawn 阶段即创建并加载，
@@ -1168,6 +1399,9 @@ impl InstanceService {
             }
         }
 
+        // 代次检查点 7：恢复标签 reload（≤3s）与启动页之前再确认；失主时不往新代 Chrome 开页
+        self.check_current(&ins.id, gen, Some(pid)).await?;
+
         // 5c. 启动页：扩展就位后再开。失败即启动失败（不能让实例 running
         // 却没有页面）——与 CDP 未就绪分支同款回收。老 profile 走会话恢复，跳过强开页
         if let Some(start_url) = &start_url {
@@ -1177,30 +1411,30 @@ impl InstanceService {
                     "INSTANCE_START_FAILED",
                     format!("实例 {} 启动页 {start_url} 打开失败，已回收进程: {e}", ins.id),
                 );
-                self.mark_error(&ins.id, &err);
-                let _ = self.process.terminate(pid);
-                self.proxies.shutdown(&ins.id).await;
-                return Err(err);
+                return Err(self.fail_launch(&ins.id, gen, Some(pid), err).await);
             }
         }
 
-        // 置 running 是启动流程最后一步，但同样可能失败（DB 写失败）：此时 Chrome 已起、
-        // 代理在跑、watcher 已挂，不能带着活进程返回 Err 留下无主实例——与 CDP 超时分支同款回收
-        let marked = self.instances.update_runtime(
-            &ins.id,
-            RuntimeUpdate {
-                status: Some(InstanceStatus::Running),
-                started_at: Some(chrono::Utc::now().timestamp_millis()),
-                browser_version: Some(version.browser),
-                ..Default::default()
-            },
-        );
+        // 置 running 是启动流程最后一步，但同样可能失败（DB 写失败或已失主）：此时 Chrome
+        // 已起、代理在跑、watcher 已挂，不能带着活进程返回 Err 留下无主实例——与 CDP 超时
+        // 分支同款回收。代次守卫写：失主时不得把新代 / 已停的行写回 running
+        let marked = self.write_launch(&ins.id, gen, || {
+            self.instances.update_runtime(
+                &ins.id,
+                RuntimeUpdate {
+                    status: Some(InstanceStatus::Running),
+                    started_at: Some(chrono::Utc::now().timestamp_millis()),
+                    browser_version: Some(version.browser),
+                    ..Default::default()
+                },
+            )
+        });
         if let Err(e) = marked {
-            self.mark_error(&ins.id, &e);
-            let _ = self.process.terminate(pid);
-            self.proxies.shutdown(&ins.id).await;
-            return Err(e);
+            return Err(self.fail_launch(&ins.id, gen, Some(pid), e).await);
         }
+        // 代次检查点 8：置 running 与事件之间（stop 紧接着到达时失主）：已失主则
+        // 不发 instance-started / 不挂诊断 watcher / 不下发页面层 maps（那些属于新代）
+        self.check_current(&ins.id, gen, Some(pid)).await?;
         self.emit("instance-started", &ins.id);
         // 常驻诊断 watcher：置 running 后 spawn，不阻塞启动返回路径；
         // 只订阅不操作，与外部 agent 的 CDP 会话共存
@@ -1636,8 +1870,10 @@ impl InstanceService {
             }
         }
 
-        // 用户显式 stop：先取消 keepAlive 监控（与 stop_all_for_env 同位置）——monitor 新语义下
+        // 用户显式 stop：先令在途启动失主（不等旧 launch 结束——它随后在每个检查点
+        // 失效并只回收自身资源），再取消 keepAlive 监控——monitor 新语义下
         // 「未被 cancel 却不在 running」即视为崩溃拉起，cancel 必须先于 terminate 触发的退出 watcher
+        self.invalidate_launch(id);
         self.keep_alive.cancel(id);
         // 停代理（停 accept；已建立连接不动，Chrome 退出自然断）。在 terminate 之前：
         // stop 语义已定，无需再为将退出的 Chrome 接受新连接
@@ -1691,6 +1927,8 @@ impl InstanceService {
             if !ins.status.is_alive_status() {
                 continue;
             }
+            // 同 stop：先令在途启动失主，再取消监控 / 停代理 / 终止进程
+            self.invalidate_launch(&ins.id);
             self.keep_alive.cancel(&ins.id);
             self.proxies.shutdown(&ins.id).await;
             // 身份层挂钩（同 stop：导出 → 停止 → 策略升级）；CAS 置位防与
@@ -1924,6 +2162,9 @@ impl InstanceService {
                 format!("实例 {id} 运行中，必须先停止再删除"),
             ));
         }
+        // 删除前不得在此失主：wait_idle 是全局等待（秒级到十秒级），期间并发 start(同一实例)
+        // 完全可以通过 mark_starting 并开启新代——提前失主会把新代直接作废（行停在 starting
+        // 直到 reconciler 兜底）。失主移到 wait_idle 之后的复检通过后才做（见 delete_row）
         self.keep_alive.cancel(id);
         // 代理随实例删除（停实例时已 shutdown；此处兼底 error/stopped 残留）
         self.proxies.shutdown(id).await;
@@ -1936,32 +2177,10 @@ impl InstanceService {
         // wait_idle 是全局等待：其它实例在途 promote（秒级到十秒级）会让本实例在「已判 stopped」
         // 状态下挂起这段时间，期间并发 start(同一实例) 可通过 mark_starting 并 spawn Chrome 到
         // 同一 profile_dir。等待返回后、删目录前再查一次：存活则 409（与开头同码），
-        // 不得删掉正在运行的 Chrome 的 profile
-        if self.instances.get(id)?.status.is_alive_status() {
-            return Err(AppError::conflict(
-                "INSTANCE_ALREADY_RUNNING",
-                format!("实例 {id} 运行中，必须先停止再删除"),
-            ));
-        }
-
-        // 条件删行**先于文件删除**：CAS 在删目录之前
-        // 落定输赢——赢 = 行已删，keepAlive monitor / 并发 start 的 mark_starting 必
-        // 匹配 0 行（行都不在了），不会 spawn Chrome 到即将被清空的目录；输 = 409
-        // 且文件未动。先删后 CAS 的旧顺序里，输家拿到 409 时 profile 已被清空、
-        // monitor 赢家随后 spawn 出登录态为空的实例——「响亮失败」却已静默丢登录态。
-        // SQLite 写串行下不存在双双通过
-        if !self.instances.delete_if_not_alive(id)? {
-            let fresh = self.instances.get(id)?; // 行已被并发路径删除 → INSTANCE_NOT_FOUND 原样上抛
-            return Err(AppError::conflict(
-                "INSTANCE_ALREADY_RUNNING",
-                if fresh.status == InstanceStatus::Starting {
-                    format!("实例 {id} 启动流程进行中，稍后重试")
-                } else {
-                    format!("实例 {id} 已在运行")
-                },
-            ));
-        }
-
+        // 不得删掉正在运行的 Chrome 的 profile。
+        // 删行段（delete_row，同步、无 await）：活着复检 → 令在途启动失主 → 条件删行 CAS。
+        // 失主只能在复检通过之后（见 delete_row 的注释与残余窗口说明）
+        delete_row(&self.instances, &self.launch, id)?;
         let dir = std::path::Path::new(&ins.profile_dir);
         if let Err(e) = std::fs::remove_dir_all(dir) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -2254,7 +2473,10 @@ impl InstanceService {
             Box::new(move |_code| {
                 let Ok(row) = instances.get(&id) else { return };
                 // Starting 阶段同样生效：spawn 到置 running 之间（CDP 等待 / 注入 / 扩展加载 /
-                // 启动页）进程死掉也要立即收尾（关代理 + 置 stopped），否则要等满 CDP 超时
+                // 启动页）进程死掉也要立即收尾（关代理 + 置 stopped），否则要等满 CDP 超时。
+                // pid 匹配即代次隔离：新代 start 的 mark_starting 会先清 pid（后续落新 pid），
+                // 旧进程的迟到回调因 row.pid != Some(pid) 直接退场，不会把新代 starting/running
+                // 置 stopped、也不会关新代代理
                 if row.pid == Some(pid) && row.status.is_alive_status() {
                     // 实例已死：停本实例代理（停 accept），否则 listener 残留到应用退出
                     // （Chrome 已不在，无人再连）。keepAlive 重启路径会在同端口重新 bind。
@@ -2318,37 +2540,6 @@ impl InstanceService {
         }
     }
 
-    /// 启动失败落库 + 日志 + Activity（error 级，`CODE: message`）。原因必须带上：
-    /// CLI/API 只拿到本次调用的错误，Activity/日志是事后排查「实例为什么起不来」的唯一线索。
-    /// 落库为 CAS（仅 starting → error）：用户在启动过程中 stop 抢先置的 stopped 不被覆盖
-    fn mark_error(&self, id: &str, reason: &AppError) {
-        let marked = self
-            .instances
-            .mark_error_if_starting(id)
-            .unwrap_or(false);
-        tracing::warn!("[instance] 启动失败 {id}: {} {}", reason.code(), reason);
-        if !marked {
-            // 实例已被用户停止/其它路径处置：失败原因只留日志，不记 error 级事件误导排查
-            return;
-        }
-        self.activity.record(
-            "error",
-            "instance-error",
-            None,
-            Some(id),
-            &format!("{}: {}", reason.code(), reason),
-        );
-    }
-
-    /// 启动失败收尾：置 error + 停本实例代理。代理先于 spawn 启动，spawn 之前
-    /// （内核下载）与 CDP 未就绪两条路径都必须回收，否则监听端口残留到下次
-    /// start 被 ensure_port_ready 误判为「被占用」。同步等待：调用方就在 async
-    /// 上下文，返回前必须已释放端口
-    async fn cleanup_failed_launch(&self, id: &str, reason: &AppError) {
-        self.mark_error(id, reason);
-        self.proxies.shutdown(id).await;
-    }
-
     /// emit 与 Activity 落库同点：服务层禁止直接调 app.emit
     fn emit(&self, event: &str, id: &str) {
         self.emit_with(event, id, "");
@@ -2356,6 +2547,94 @@ impl InstanceService {
 
     fn emit_with(&self, event: &str, id: &str, message: &str) {
         self.activity.record("info", event, None, Some(id), message);
+    }
+}
+
+/// 启动失败收尾（代次守卫，与 InstanceService 解耦便于并发行为单测）：
+/// 1. 仍是当前代次 → 同一临界区内 CAS starting→error（先于 terminate，防退出 watcher
+///    抢先置 stopped 吞掉 instance-error）；
+/// 2. 已失主 → 不碰行（新代不得被旧代置 error、已停实例不得被旧代写状态）；
+/// 3. 自己 spawn 的 pid 无论是否失主都要 terminate（否则孤儿 Chrome 与新代共用同一
+///    profile_dir，Cookies SQLite 撕裂）；
+/// 4. 只有代理仍归本代（新代未 claim）才 shutdown——旧代关掉新代代理会掐断新代启动。
+async fn launch_abort(
+    instances: &InstanceRepository,
+    process: &dyn ProcessManager,
+    proxies: &dyn ProxyManager,
+    launch: &LaunchOwnership,
+    id: &str,
+    gen: u64,
+    pid: Option<u32>,
+) -> LaunchAbort {
+    let marked_error = launch
+        .if_current(id, gen, || {
+            instances.mark_error_if_starting(id).unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let current = launch.is_current(id, gen);
+    if let Some(pid) = pid {
+        let _ = process.terminate(pid);
+    }
+    if launch.take_proxy(id, gen) {
+        proxies.shutdown(id).await;
+    }
+    LaunchAbort {
+        current,
+        marked_error,
+    }
+}
+
+/// delete 的删行段（同步、无 await，与 InstanceService 解耦便于用真实仓储 +
+/// LaunchOwnership 做并发交错行为测试）：活着复检 → 令在途启动失主 → 条件删行 CAS。
+///
+/// 失主必须在这里（复检通过之后、删行 CAS 之前）：
+/// - 太早（如 wait_idle 之前）：wait_idle 期间并发 start 已 mark_starting + begin_launch
+///   的新代会被误作废，行停在 starting 直到 reconciler 兜底；
+/// - 删行段内三步均为同步 DB / 内存操作、中间无 await，且先于后续文件删除
+///   （CAS 在删目录之前落定输赢：赢 = 行已删，keepAlive monitor / 并发 start 的
+///   mark_starting 必匹配 0 行，不会 spawn Chrome 到即将被清空的目录；输 = 409 且文件未动）。
+///
+/// 残余窗口：虽然三步无 await，并发 start 仍可能在另一线程插进「复检看到非存活」与
+/// 「失主」之间完成 mark_starting + begin_launch；此时删行 CAS 必输（行已 starting →
+/// 返回 409 INSTANCE_ALREADY_RUNNING），但新代已被失主（只能靠 reconciler 兜底）。
+/// 量级为几条同步语句的指令窗口（纳秒级），且仅在「删除与启动同一实例同时按下」的
+/// 误用场景出现；彻底关闭需把三步收进 LaunchOwnership 临界区。
+fn delete_row(
+    instances: &InstanceRepository,
+    launch: &LaunchOwnership,
+    id: &str,
+) -> Result<(), AppError> {
+    if instances.get(id)?.status.is_alive_status() {
+        return Err(AppError::conflict(
+            "INSTANCE_ALREADY_RUNNING",
+            format!("实例 {id} 运行中，必须先停止再删除"),
+        ));
+    }
+    // 复检通过：此后删行若赢，旧代不得再写行 / 发事件，只回收自己 spawn 的 pid 与代理
+    launch.invalidate(id);
+    if instances.delete_if_not_alive(id)? {
+        return Ok(());
+    }
+    // 行已被并发路径删除 → INSTANCE_NOT_FOUND 原样上抛
+    let fresh = instances.get(id)?;
+    Err(AppError::conflict(
+        "INSTANCE_ALREADY_RUNNING",
+        if fresh.status == InstanceStatus::Starting {
+            format!("实例 {id} 启动流程进行中，稍后重试")
+        } else {
+            format!("实例 {id} 已在运行")
+        },
+    ))
+}
+
+/// 等启动代次失主（轮询拍）：与 `wait_until_ready` select 使用，让 stop / restart 后的
+/// 旧 launch 在下一拍就退出，不白等满 CDP 超时
+async fn wait_launch_lost(launch: &LaunchOwnership, id: &str, gen: u64) {
+    loop {
+        if !launch.is_current(id, gen) {
+            return;
+        }
+        tokio::time::sleep(LAUNCH_GEN_POLL).await;
     }
 }
 
@@ -3037,9 +3316,18 @@ mod tests {
     fn delete_clears_page_proxy_maps_via_forget() {
         let src = include_str!("instance_service.rs");
         let delete = method_block(src, "pub async fn delete(");
-        let cas = delete.find("self.instances.delete_if_not_alive(id)?").expect("CAS 删行");
+        let row = delete
+            .find("delete_row(&self.instances, &self.launch, id)?;")
+            .expect("delete 走 delete_row（活着复检 + 失主 + CAS 删行）");
         let forget = delete.find("self.page.forget(id);").expect("delete 调 PageService::forget");
-        assert!(cas < forget, "forget 在删行之后（删行成功才丢弃运行态）");
+        assert!(row < forget, "forget 在删行之后（删行成功才丢弃运行态）");
+        let f = { 
+            let s = src.find("fn delete_row(").expect("delete_row 存在");
+            let rest = &src[s..];
+            let e = rest.find("\n}\n").expect("delete_row 收尾");
+            &rest[..e]
+        };
+        assert!(f.contains("instances.delete_if_not_alive(id)?"), "delete_row 内含 CAS 删行");
         let page = include_str!("page_service/mod.rs");
         let f = method_block(page, "pub fn forget(");
         let watched = f.find("self.watched.lock().unwrap().remove(ins_id)").expect("摘 Watched");
@@ -3155,7 +3443,7 @@ mod tests {
         assert!(terminate < clear, "锁清理必须在 terminate 之后");
         assert!(graceful.find("alive()").is_some(), "锁清理必须受存活检查守护");
         // 退出 watcher 回调：begin_promote 在 spawn 之前；CAS 输的分支直接 return、不碰登记
-        let watcher = body("fn attach_exit_watcher(", "fn mark_error(");
+        let watcher = body("fn attach_exit_watcher(", "async fn launch_abort(");
         let cas_lost_return = watcher.find("if !won").unwrap();
         let begin = watcher.find("begin_promote").unwrap();
         let spawn = watcher.find("tauri::async_runtime::spawn").unwrap();
@@ -3455,9 +3743,13 @@ mod tests {
         assert_eq!(got.stopped_at, None, "watcher 的 stopped_at 未写入");
     }
 
-    /// B4/B5 源码守卫：spawn 后已 stop / Err 分支必须停代理；
-    /// 三条启动失败路径必须先 mark_error 再 terminate，防退出 watcher 抢先置 stopped
-    /// 吞掉 instance-error。
+    /// 源码守卫：启动失败/失主的收尾只允许走 fail_launch（→ launch_abort）这一条路：
+    /// - 所有失败分支统一 `self.fail_launch(&ins.id, gen, ...)`，launch_and_wait 内不再有裸的
+    ///   mark_error / proxies.shutdown / cleanup_failed_launch / process.terminate（否则必有一条
+    ///   分支忘加代次守卫，旧代就能破坏新代）；
+    /// - launch_abort 内顺序：置 error（同一临界区内判代次 + CAS）→ terminate 自己 spawn 的
+    ///   pid（失主时也必须回收，否则孤儿 Chrome 与新代共用 profile）→ 仅当代理仍归本代
+    ///   （take_proxy 原子取权）才 shutdown（不关新代代理）。
     #[test]
     fn launch_failure_paths_stop_proxy_and_mark_error_before_terminate() {
         let src = include_str!("instance_service.rs");
@@ -3466,57 +3758,150 @@ mod tests {
         let e = body[1..].find("pub async fn get(").map(|i| i + 1).unwrap();
         let body = &body[..e];
 
-        // spawn 后已 stop 分支：terminate 后必须 shutdown 代理
-        let stopped = body
-            .find("在启动过程中已被停止")
-            .expect("已 stop 分支存在");
-        let stopped_back = &body[..stopped];
-        let stopped_branch_start = stopped_back.rfind("Ok(_) =>").expect("Ok(_) 分支");
-        let branch = &body[stopped_branch_start..stopped + 80];
-        assert!(branch.contains("self.proxies.shutdown(&ins.id).await"), "已 stop 分支必须停代理");
+        for forbidden in [
+            "self.mark_error(",
+            "cleanup_failed_launch(",
+            "self.proxies.shutdown(&ins.id).await",
+            "self.process.terminate(",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "launch_and_wait 不得绕过代次守卫直接调用 {forbidden}（统一走 fail_launch）"
+            );
+        }
+        assert!(
+            body.matches("self.fail_launch(&ins.id, gen,").count() >= 8,
+            "失败分支（含失主分支）统一经 fail_launch 收尾"
+        );
 
-        // get Err 分支：mark_error + terminate + shutdown
-        let err_branch = body.find("Err(e) => {
-                // 与其它失败分支口径一致").expect("Err 分支");
-        let err_end = body[err_branch..].find("}
-        }").unwrap() + err_branch;
-        let err_body = &body[err_branch..err_end];
-        let mk = err_body.find("self.mark_error(").expect("Err 分支 mark_error");
-        let term = err_body.find("terminate(pid)").expect("Err 分支 terminate");
-        let shut = err_body.find("self.proxies.shutdown(&ins.id).await").expect("Err 分支 shutdown");
-        assert!(mk < term && term < shut);
+        let abort_start = src.find("async fn launch_abort(").expect("launch_abort 存在");
+        let abort_rest = &src[abort_start..];
+        let abort_end = abort_rest.find("\n}\n").expect("launch_abort 收尾");
+        let abort = &abort_rest[..abort_end];
+        let guard = abort.find(".if_current(id, gen,").expect("置 error 前判代次");
+        let mark = abort.find("instances.mark_error_if_starting(id)").expect("CAS 置 error");
+        let term = abort.find("process.terminate(pid)").expect("回收自己 spawn 的 pid");
+        let take = abort.find("if launch.take_proxy(id, gen) {").expect("代理归属判定");
+        let shut = abort.find("proxies.shutdown(id).await").expect("停代理");
+        assert!(guard < mark, "置 error 必须在代次临界区内（失主时不碰行）");
+        assert!(mark < term, "先置 error 再 terminate（防 watcher 抢先置 stopped 吞掉 instance-error）");
+        assert!(term < shut, "terminate 早于代理回收");
+        assert!(take < shut, "shutdown 只在 take_proxy 取到归属时执行（不关新代代理）");
+        assert_eq!(abort.matches("if launch.take_proxy(id, gen) {").count(), 1, "shutdown 只有一个受归属门控的出口");
+        assert!(
+            abort.contains("if let Some(pid) = pid {\n        let _ = process.terminate(pid);\n    }"),
+            "terminate 不受代次门控（失主时自己 spawn 的 pid 也必须回收）"
+        );
+    }
 
-        // 三条路径：CDP 未就绪 / 启动页失败 / 置 running 写库失败
-        let cdp_s = body
-            .find("let version = match cdp::client::wait_until_ready")
-            .expect("CDP 等待");
-        let cdp_e = body
-            .find("// 身份层注入")
-            .expect("身份层注入边界");
-        let cdp_region = &body[cdp_s..cdp_e];
-        let mk = cdp_region.find("self.mark_error(&ins.id").expect("CDP 未就绪缺 mark_error");
-        let term = cdp_region.find("terminate(pid)").expect("CDP 未就绪缺 terminate");
-        let shut = cdp_region.find("self.proxies.shutdown(&ins.id).await").expect("CDP 未就绪缺 shutdown");
-        assert!(mk < term && term < shut, "CDP 未就绪：先 mark_error 再 terminate 再 shutdown");
+    /// 源码守卫：代次守卫的覆盖面——
+    /// ① start 在 mark_starting 成功之后才 begin_launch，create 也取 gen 并传给 launch；
+    /// ② stop / stop_all_for_env 决定停止后尽早 invalidate_launch（早于取消监控 / 停代理 /
+    ///    终止），不等待旧 launch 结束；
+    /// ③ delete 不提前失主（wait_idle 期间并发 start 的新代会被误作废），失主在删行段
+    ///    delete_row 内：活着复检之后、delete_if_not_alive 之前（同步、无 await）；
+    /// ④ launch_and_wait 的状态写（host_rules / pid / running / 扩展映射）全部走
+    ///    write_launch / write_if_current（判代次与写库同一临界区），不再裸调 update_runtime；
+    /// ⑤ 事件与运行期资源（instance-started / diagnostics / push_page_maps / keep_alive register）
+    ///    都受代次守卫。
+    #[test]
+    fn launch_checkpoints_are_generation_guarded() {
+        let src = include_str!("instance_service.rs");
 
-        let page_s = body
-            .find("if let Some(start_url) = &start_url")
-            .expect("启动页分支");
-        let page_e = body
-            .find("// 置 running 是启动流程最后一步")
-            .expect("置 running 边界");
-        let page_region = &body[page_s..page_e];
-        let mk = page_region.find("self.mark_error(&ins.id").expect("启动页失败缺 mark_error");
-        let term = page_region.find("terminate(pid)").expect("启动页失败缺 terminate");
-        let shut = page_region.find("self.proxies.shutdown(&ins.id).await").expect("启动页失败缺 shutdown");
-        assert!(mk < term && term < shut, "启动页失败：先 mark_error 再 terminate 再 shutdown");
-        let marked = body.find("if let Err(e) = marked").expect("置 running 失败分支");
-        let marked_end = body[marked..].find("return Err(e);").unwrap() + marked;
-        let marked_body = &body[marked..marked_end];
-        let mk = marked_body.find("self.mark_error(&ins.id, &e)").expect("mark_error");
-        let term = marked_body.find("terminate(pid)").expect("terminate");
-        let shut = marked_body.find("self.proxies.shutdown(&ins.id).await").expect("shutdown");
-        assert!(mk < term && term < shut, "置 running 失败：先 error 再 terminate 再 shutdown");
+        // ① start / create
+        let start = method_block(src, "pub async fn start(");
+        let marking = start.find("self.instances.mark_starting(id)?").expect("start 走 mark_starting CAS");
+        let begin = start.find("let gen = self.begin_launch(id);").expect("start 取启动代次");
+        let launch = start.find("self.launch_and_wait(&env, &ins, gen)").expect("代次传入 launch");
+        assert!(marking < begin && begin < launch, "start: 拿到启动权之后才取 gen，再传入 launch");
+        let create = method_block(src, "pub async fn create(");
+        let begin = create.find("let gen = self.begin_launch(&id);").expect("create 取启动代次");
+        let launch = create.find("self.launch_and_wait(&env, &draft, gen)").expect("代次传入 launch");
+        assert!(begin < launch, "create: 取 gen 后传入 launch");
+        for (name, m) in [("start", &start), ("create", &create)] {
+            let register = m.find("self.keep_alive.register(").expect("keepAlive 注册");
+            let gate = m.find("self.is_current_launch(&running.id, gen)").expect("注册前判代次");
+            assert!(gate < register, "{name}: keepAlive 注册必须受代次守卫（不得重登记已停实例）");
+        }
+
+        // ② stop / stop_all_for_env：决定停止后立即失主（早于取消监控 / 停代理 / 终止）
+        for (name, start_str, end_str, teardown) in [
+            ("stop", "pub async fn stop(", "pub async fn stop_all_for_env(", "self.proxies.shutdown(id).await;"),
+            ("stop_all_for_env", "pub async fn stop_all_for_env(", "pub async fn restart(", "self.proxies.shutdown(&ins.id).await;"),
+        ] {
+            let s = src.find(start_str).unwrap_or_else(|| panic!("{name} 存在"));
+            let body = &src[s..];
+            let e = body.find(end_str).expect("{name} 边界");
+            let body = &body[..e];
+            let inv = body.find("self.invalidate_launch(").unwrap_or_else(|| panic!("{name}: 必须 invalidate_launch"));
+            let cancel = body.find("self.keep_alive.cancel(").expect("cancel keepAlive");
+            let td = body.find(teardown).expect("收尾动作");
+            assert!(inv < cancel, "{name}: 先令在途启动失主，再取消 keepAlive");
+            assert!(inv < td, "{name}: invalidate 必须早于资源/行收尾");
+        }
+
+        // ③ delete：不提前失主；失主在 wait_idle 之后的复检与删行 CAS 之间（delete_row 内）
+        let delete = method_block(src, "pub async fn delete(");
+        assert!(
+            !delete.contains("invalidate_launch("),
+            "delete 不得在 wait_idle 之前失主（会把期间并发 start 的新代误作废，行停在 starting）"
+        );
+        let wait = delete.find("profiles.wait_idle().await").expect("等完在途固化");
+        let row = delete.find("delete_row(&self.instances, &self.launch, id)?;").expect("delete 走 delete_row");
+        let rm = delete.find("remove_dir_all(dir)").expect("删 profile 目录");
+        assert!(wait < row, "delete: 删行段必须在 wait_idle 之后（等待期间并发 start 不得被误作废）");
+        assert!(row < rm, "delete: 删行段（含失主与 CAS）在删目录之前");
+        let dr_start = src.find("fn delete_row(").expect("delete_row 存在");
+        let dr_rest = &src[dr_start..];
+        let dr = &dr_rest[..dr_rest.find("\n}\n").expect("delete_row 收尾")];
+        let recheck = dr.find("if instances.get(id)?.status.is_alive_status()").expect("活着复检");
+        let inv = dr.find("launch.invalidate(id);").expect("令在途启动失主");
+        let cas = dr.find("instances.delete_if_not_alive(id)?").expect("CAS 删行");
+        assert!(recheck < inv, "失主必须在活着复检通过之后（复检 409 时不得碰新代）");
+        assert!(inv < cas, "失主必须在删行 CAS 之前");
+        assert!(
+            !dr.contains(".await"),
+            "活着复检 → 失主 → 删行 CAS 三步之间不得有 await（残余窗口限在几条同步语句内）"
+        );
+
+        // ④ launch 内的状态写全部走代次守卫
+        let s = src.find("async fn launch_and_wait(").unwrap();
+        let body = &src[s..];
+        let e = body[1..].find("pub async fn get(").map(|i| i + 1).unwrap();
+        let body = &body[..e];
+        assert_eq!(
+            body.matches("self.instances.update_runtime(").count(),
+            body.matches("self.write_launch(&ins.id, gen, || {").count(),
+            "launch 里的 update_runtime 必须全部包在 write_launch 里（检查代次与写库原子）"
+        );
+        assert_eq!(
+            body.matches("self.instances.update_runtime(").count(),
+            3,
+            "launch 的状态写：host_rules / pid / running 三处"
+        );
+        assert!(
+            body.contains("self.write_if_current(&ins.id, gen, || {"),
+            "扩展映射写回同样受代次守卫"
+        );
+
+        // ⑤ 事件与运行期资源受代次守卫
+        let emit = body.find("self.emit(\"instance-started\", &ins.id);").expect("发 instance-started");
+        let guard = body[..emit]
+            .rfind("self.check_current(&ins.id, gen, Some(pid)).await?;")
+            .expect("发事件前判代次");
+        let running = body.find("status: Some(InstanceStatus::Running),").expect("置 running");
+        assert!(running < guard && guard < emit, "置 running → 判代次 → 发 instance-started");
+        let diag = body.find("self.diagnostics.spawn(&ins.id, cdp_port);").expect("诊断 watcher");
+        let push = body.find(".push_page_maps(ins, bound_set.as_ref(), &rules.unwrap_or_default())").expect("页面层下发");
+        assert!(emit < diag && diag < push, "事件 → watcher → 页面层下发同属代次守卫后的收尾段");
+        // 失主时 CDP 等待提前退出（不白等 10s 超时）
+        assert!(body.contains("wait_launch_lost(&self.launch, &ins.id, gen)"), "CDP 等待需 select 失主监视");
+        // 代理接管先于 start（旧代收尾时拿不到 shutdown 权）
+        let claim = body.find("self.launch.claim_proxy(&ins.id, gen)").expect("代理接管");
+        let proxy_start = body.find("self.proxies.start(&ins.id, proxy_port, config)").expect("proxies.start");
+        assert!(claim < proxy_start, "claim_proxy 必须早于 proxies.start");
+        let release = body.find("self.launch.release_proxy(&ins.id, gen);").expect("起代理失败归还归属");
+        assert!(proxy_start < release, "代理起失败后归还归属");
     }
 
     /// 启动页编排：about:blank 零 CDP 往返；其它 URL 先 createTarget 再逐个
@@ -4362,5 +4747,417 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status(), 404);
         assert_eq!(err.code(), "INSTANCE_NOT_FOUND");
+    }
+
+    /// 代次状态机（单测）：begin 开启代次 → invalidate 立即失主；新代 begin 后旧代
+    /// is_current 为 false / 新代为 true；代理归属只归最近一次 claim 的代次，take 原子
+    /// 取权后旧代拿不到 shutdown 权（否则会关掉新代刚起的代理）。
+    #[test]
+    fn launch_ownership_generation_and_proxy_owner_state_machine() {
+        let own = LaunchOwnership::default();
+        let g1 = own.begin("ins_a");
+        assert!(own.is_current("ins_a", g1), "begin 后当前代次持有启动权");
+        assert!(!own.is_current("ins_a", g1 + 1), "未使用的代次不是当前代次");
+        assert!(own.claim_proxy("ins_a", g1), "当前代次可接管代理");
+        assert!(own.owns_proxy("ins_a", g1));
+        assert!(own
+            .if_current("ins_a", g1, || "wrote")
+            .is_some(), "临界区内可执行同步写");
+
+        own.invalidate("ins_a");
+        assert!(!own.is_current("ins_a", g1), "stop/delete 后旧代立即失主");
+        assert!(
+            own.if_current("ins_a", g1, || "wrote").is_none(),
+            "失主后守卫写必须拒绝（旧代不得写库）"
+        );
+        assert!(!own.claim_proxy("ins_a", g1), "失主代次不得再接管代理");
+        assert!(
+            own.owns_proxy("ins_a", g1),
+            "invalidate 不清代理归属：在途 proxies.start 仍需自己收尾"
+        );
+
+        let g2 = own.begin("ins_a");
+        assert_ne!(g2, g1, "代次单调递增，不复用（防 ABA）");
+        assert!(!own.is_current("ins_a", g1), "新代 begin 后旧代 false");
+        assert!(own.is_current("ins_a", g2), "新代 begin 后新代 true");
+        assert!(own.claim_proxy("ins_a", g2), "新代接管代理（覆盖 owner）");
+        assert!(own.owns_proxy("ins_a", g2));
+        assert!(
+            !own.take_proxy("ins_a", g1),
+            "旧代已取不到 shutdown 权（不关新代代理）"
+        );
+        assert!(!own.owns_proxy("ins_a", g1));
+        assert!(own.take_proxy("ins_a", g2), "当前主人可原子取走 shutdown 权");
+        assert!(!own.owns_proxy("ins_a", g2), "take 后归属摘除（不重复 shutdown）");
+        assert!(!own.take_proxy("ins_a", g2), "again 取不到 → 幂等");
+
+        // 起代理失败回滚归属（仅当仍归本代）
+        let g3 = own.begin("ins_a");
+        assert!(own.claim_proxy("ins_a", g3));
+        own.release_proxy("ins_a", g1);
+        assert!(own.owns_proxy("ins_a", g3), "非本代的 release 不得动当前归属");
+        own.release_proxy("ins_a", g3);
+        assert!(!own.owns_proxy("ins_a", g3));
+        assert!(!own.take_proxy("ins_a", g3), "已归还的代理无 shutdown 权");
+
+        // 实例间互不影响
+        let other = own.begin("ins_b");
+        assert!(own.is_current("ins_b", other));
+        assert!(!own.is_current("ins_a", other));
+        own.invalidate("ins_a");
+        assert!(own.is_current("ins_b", other), "invalidate 只作用目标实例");
+    }
+
+    /// 可编程进程管理器（代次行为测试用）：只记录 terminate，不 spawn 真进程
+    struct GenTestProcess {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl GenTestProcess {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ProcessManager for GenTestProcess {
+        fn launch(&self, _spec: &LaunchSpec) -> Result<u32, AppError> {
+            unreachable!("代次行为测试不 spawn 真实进程")
+        }
+
+        fn attach_exit_watcher(
+            &self,
+            _pid: u32,
+            _on_exit: Box<dyn FnOnce(Option<i32>) + Send + Sync>,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn terminate(&self, pid: u32) -> Result<(), AppError> {
+            self.calls.lock().unwrap().push(format!("terminate:{pid}"));
+            Ok(())
+        }
+
+        fn is_alive(&self, _pid: u32, _profile_dir: &std::path::Path) -> Result<bool, AppError> {
+            Ok(false)
+        }
+
+        fn command_line_contains(&self, _pid: u32, _needle: &str) -> bool {
+            false
+        }
+    }
+
+    /// 代次行为测试：在真实实例行上起一个真监听代理（ProxyRegistry 登记，is_running 可断言）
+    async fn start_test_proxy(proxy: &crate::infrastructure::proxy::ProxyRegistry, id: &str) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        proxy
+            .start(
+                id,
+                port,
+                crate::infrastructure::proxy::InstanceProxyConfig::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// 代次行为测试的最小环境：一个环境 + 一个 starting 实例行
+    fn gen_setup() -> (Ctx, String) {
+        let ctx = setup();
+        ctx.envs.insert(&sample_env("env_g", "gen")).unwrap();
+        let mut ins = sample_ins("ins_g", "env_g", 1);
+        ins.status = InstanceStatus::Starting;
+        ins.proxy_port = Some(18299);
+        ctx.instances.insert(&ins).unwrap();
+        (ctx, ins.id)
+    }
+
+    /// 并发复现（R1 核心）：旧 launch 在途（已起代理、已 spawn 并落 pid）→ stop → 新 start
+    /// 在途（新代理、新 pid，仍 starting）→ 旧 launch 失败收尾。
+    /// 断言：新代状态不被置 error（旧实现 mark_error_if_starting 会命中新行）、新 pid 不被
+    /// 覆盖、新代代理不被 shutdown（旧实现无条件 shutdown 会掉新代理）、旧代自己 spawn 的
+    /// pid 被 terminate。
+    #[tokio::test]
+    async fn stale_launch_failure_does_not_touch_new_generation() {
+        use crate::infrastructure::proxy::ProxyRegistry;
+
+        let (ctx, id) = gen_setup();
+        let own = LaunchOwnership::default();
+        let process = GenTestProcess::new();
+        let proxy = ProxyRegistry::new();
+
+        // 旧代 gen1：接管代理、spawn 出 pid=1111 并落库（还没置 running）
+        let g1 = own.begin(&id);
+        assert!(own.claim_proxy(&id, g1));
+        start_test_proxy(&proxy, &id).await;
+        ctx.instances
+            .update_runtime(
+                &id,
+                RuntimeUpdate {
+                    pid: Some(1111),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 用户 stop：立即失主 + 停代理 + 置 stopped（不等在途旧 launch 结束）
+        own.invalidate(&id);
+        proxy.shutdown(&id).await;
+        assert!(ctx.instances.mark_stopped_if_alive(&id, 10).unwrap());
+
+        // 用户立刻 start：CAS 拿到启动权 → 新代 gen2 接管代理、落新 pid，但仍在途（starting）
+        assert!(ctx.instances.mark_starting(&id).unwrap());
+        let g2 = own.begin(&id);
+        assert!(own.claim_proxy(&id, g2));
+        start_test_proxy(&proxy, &id).await;
+        ctx.instances
+            .update_runtime(
+                &id,
+                RuntimeUpdate {
+                    pid: Some(2222),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 旧 launch 这时才走到失败分支（CDP 超时 / 启动页失败 / 写库失败）：统一走 launch_abort
+        let out = launch_abort(&ctx.instances, &process, &proxy, &own, &id, g1, Some(1111)).await;
+        assert!(!out.current, "旧代已失主");
+        assert!(!out.marked_error, "失主代次不得把新代行置 error");
+        let row = ctx.instances.get(&id).unwrap();
+        assert_eq!(row.status, InstanceStatus::Starting, "新代 starting 不被旧代置 error");
+        assert_eq!(row.pid, Some(2222), "新 pid 不被旧 pid 覆盖");
+        assert!(proxy.is_running(&id), "新代代理不得被旧代 shutdown");
+        assert_eq!(
+            process.calls(),
+            vec!["terminate:1111".to_string()],
+            "旧代自己 spawn 的 pid 必须被回收（否则孤儿 Chrome 共用同一 profile）"
+        );
+        assert!(own.owns_proxy(&id, g2), "新代代理归属仍在（旧代没取走 shutdown 权）");
+
+        // 旧代即使继续推进到下一次写库（置 running），也被同一临界区的代次守卫拒绝
+        let stale_write = own.if_current(&id, g1, || {
+            ctx.instances
+                .update_runtime(
+                    &id,
+                    RuntimeUpdate {
+                        status: Some(InstanceStatus::Running),
+                        pid: Some(1111),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        });
+        assert!(stale_write.is_none(), "失主代次的写库必须在临界区内被拒");
+        let row = ctx.instances.get(&id).unwrap();
+        assert_eq!(row.status, InstanceStatus::Starting, "新代状态不被旧代推进");
+        assert_eq!(row.pid, Some(2222), "新 pid 不被旧 pid 覆盖");
+    }
+
+    /// 失主代次不得复活已停实例：stop 之后旧 launch 即使走到「写 running」的代码点，
+    /// 代次守卫也拒绝，行保持 stopped（否则用户停掉的实例会变成幽灵 running）
+    #[tokio::test]
+    async fn stale_launch_write_cannot_resurrect_stopped_instance() {
+        let (ctx, id) = gen_setup();
+        let own = LaunchOwnership::default();
+        let g1 = own.begin(&id);
+        ctx.instances
+            .update_runtime(
+                &id,
+                RuntimeUpdate {
+                    pid: Some(1111),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 用户 stop（无新 start）：失主 + 置 stopped
+        own.invalidate(&id);
+        assert!(ctx.instances.mark_stopped_if_alive(&id, 10).unwrap());
+
+        let stale = own.if_current(&id, g1, || {
+            ctx.instances
+                .update_runtime(
+                    &id,
+                    RuntimeUpdate {
+                        status: Some(InstanceStatus::Running),
+                        started_at: Some(1),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        });
+        assert!(stale.is_none(), "失主代次写 running 必须被拒");
+        let row = ctx.instances.get(&id).unwrap();
+        assert_eq!(row.status, InstanceStatus::Stopped, "已停实例不得被旧代复活");
+        assert_eq!(row.stopped_at, Some(10));
+        assert_eq!(row.started_at, None);
+    }
+
+    /// 旧 launch spawn 后才发现失主（stop → 新 start 顶掉，pid 从未落库）：
+    /// 必须回收自己 spawn 的 pid（否则孤儿 Chrome 与新代共用 profile_dir），
+    /// 但不得碰新代状态、不得关新代代理。
+    #[tokio::test]
+    async fn lost_launch_after_spawn_reclaims_own_pid_without_shutting_new_proxy() {
+        use crate::infrastructure::proxy::ProxyRegistry;
+
+        let (ctx, id) = gen_setup();
+        let own = LaunchOwnership::default();
+        let process = GenTestProcess::new();
+        let proxy = ProxyRegistry::new();
+
+        // 旧代 gen1 接管代理并 spawn 出 pid=1111，但写 pid 前就被 stop + restart 顶掉
+        let g1 = own.begin(&id);
+        assert!(own.claim_proxy(&id, g1));
+        start_test_proxy(&proxy, &id).await;
+
+        own.invalidate(&id);
+        proxy.shutdown(&id).await;
+        assert!(ctx.instances.mark_stopped_if_alive(&id, 10).unwrap());
+        // 新代 start：mark_starting 清 pid → gen2 接管代理并起新代理
+        assert!(ctx.instances.mark_starting(&id).unwrap());
+        let g2 = own.begin(&id);
+        assert!(own.claim_proxy(&id, g2));
+        start_test_proxy(&proxy, &id).await;
+
+        // 旧代 spawn 后复查失主 → launch_abort
+        let out = launch_abort(&ctx.instances, &process, &proxy, &own, &id, g1, Some(1111)).await;
+        assert!(!out.current && !out.marked_error);
+        assert_eq!(
+            process.calls(),
+            vec!["terminate:1111".to_string()],
+            "自己 spawn 的 pid 必须被回收"
+        );
+        assert!(proxy.is_running(&id), "不得关新代代理");
+        let row = ctx.instances.get(&id).unwrap();
+        assert_eq!(row.status, InstanceStatus::Starting, "新代 starting 不被旧代污染");
+        assert_eq!(row.pid, None);
+        assert!(own.owns_proxy(&id, g2));
+    }
+
+    /// 失主但新代尚未接管代理：在途 proxies.start 可能晚于 stop 的 shutdown 才 bind 成功，
+    /// 旧代收尾必须把自己起的旧代理关掉（否则端口残留 LISTEN），但不得写行
+    #[tokio::test]
+    async fn stale_launch_reclaims_own_proxy_when_new_generation_has_not_claimed() {
+        use crate::infrastructure::proxy::ProxyRegistry;
+
+        let (ctx, id) = gen_setup();
+        let own = LaunchOwnership::default();
+        let process = GenTestProcess::new();
+        let proxy = ProxyRegistry::new();
+
+        let g1 = own.begin(&id);
+        assert!(own.claim_proxy(&id, g1));
+        own.invalidate(&id);
+        assert!(ctx.instances.mark_stopped_if_alive(&id, 10).unwrap());
+        // 旧代在途 start 晚于 stop 的 shutdown 才 bind 成功：旧代理此刻还在 LISTEN
+        start_test_proxy(&proxy, &id).await;
+
+        let out = launch_abort(&ctx.instances, &process, &proxy, &own, &id, g1, None).await;
+        assert!(!out.current && !out.marked_error, "失主不碰行（保持用户 stopped）");
+        assert!(!proxy.is_running(&id), "仍归本代的旧代理必须回收");
+        assert_eq!(
+            ctx.instances.get(&id).unwrap().status,
+            InstanceStatus::Stopped
+        );
+        assert!(process.calls().is_empty(), "未 spawn 过进程则不得 terminate");
+    }
+
+    /// 当前代次的正常失败路径不变：CAS starting→error、回收自己 spawn 的 pid、
+    /// 回收自己接管的代理；行已是 error 时再收尾不再置位（幂等）
+    #[tokio::test]
+    async fn current_launch_failure_marks_error_reclaims_pid_and_own_proxy() {
+        use crate::infrastructure::proxy::ProxyRegistry;
+
+        let (ctx, id) = gen_setup();
+        let own = LaunchOwnership::default();
+        let process = GenTestProcess::new();
+        let proxy = ProxyRegistry::new();
+
+        let g1 = own.begin(&id);
+        assert!(own.claim_proxy(&id, g1));
+        start_test_proxy(&proxy, &id).await;
+        ctx.instances
+            .update_runtime(
+                &id,
+                RuntimeUpdate {
+                    pid: Some(1111),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let out = launch_abort(&ctx.instances, &process, &proxy, &own, &id, g1, Some(1111)).await;
+        assert!(out.current && out.marked_error, "当前代次失败照旧置 error");
+        assert_eq!(ctx.instances.get(&id).unwrap().status, InstanceStatus::Error);
+        assert_eq!(process.calls(), vec!["terminate:1111".to_string()]);
+        assert!(!proxy.is_running(&id), "当前代次也要回收自己起的代理");
+        assert!(!own.owns_proxy(&id, g1), "take 后归属摘除，不重复 shutdown");
+
+        // 再收尾一次（幂等）：行已 error，CAS 不得再置位
+        let again = launch_abort(&ctx.instances, &process, &proxy, &own, &id, g1, None).await;
+        assert!(again.current && !again.marked_error, "行已 error，CAS 不得再置位");
+    }
+
+    /// 行为测试：delete 在 wait_idle 期间被并发 start 插入——start 拿到新代并已接管代理，
+    /// delete 的删行段复检必须看到 starting → 409，且**不得**失主新代（否则新代被误作废，
+    /// 行停在 starting 直到 reconciler 兜底）。
+    #[tokio::test]
+    async fn delete_row_does_not_revoke_generation_started_while_waiting() {
+        let (ctx, id) = gen_setup();
+        let own = LaunchOwnership::default();
+        // delete 开头门卫通过：行非存活（用户已 stop）
+        assert!(ctx.instances.mark_stopped_if_alive(&id, 10).unwrap());
+
+        // delete 在 wait_idle（全局等母本固化）期间，并发 start 拿到启动权并开启新代
+        assert!(ctx.instances.mark_starting(&id).unwrap());
+        let g2 = own.begin(&id);
+        assert!(own.claim_proxy(&id, g2));
+
+        // delete 走到删行段：复检看到 starting → 409（不删行、不失主新代）
+        let err = delete_row(&ctx.instances, &own, &id).unwrap_err();
+        assert_eq!(err.status(), 409);
+        assert_eq!(err.code(), "INSTANCE_ALREADY_RUNNING");
+        assert!(err.to_string().contains("必须先停止再删除"), "复检 409 与原开头门卫同码同文案: {err}");
+        assert!(own.is_current(&id, g2), "新代不得被 delete 误作废");
+        assert!(own.owns_proxy(&id, g2), "新代代理归属仍在");
+        let row = ctx.instances.get(&id).unwrap();
+        assert_eq!(row.status, InstanceStatus::Starting, "新代行未被删除也未被作废");
+    }
+
+    /// 行为测试：删行段赢家（行非存活且无并发 start）——先失主旧代再 CAS 删行；
+    /// 旧代随后收尾不得再写行（行已不存在）但仍回收自己接管的代理
+    #[tokio::test]
+    async fn delete_row_revokes_stale_generation_and_removes_row() {
+        use crate::infrastructure::proxy::ProxyRegistry;
+
+        let (ctx, id) = gen_setup();
+        let own = LaunchOwnership::default();
+        let process = GenTestProcess::new();
+        let proxy = ProxyRegistry::new();
+
+        // 在途旧代：已接管代理，但行已被 reconciler starting 超时兑底置 error
+        let g1 = own.begin(&id);
+        assert!(own.claim_proxy(&id, g1));
+        start_test_proxy(&proxy, &id).await;
+        assert!(ctx.instances.mark_error_if_starting(&id).unwrap());
+
+        delete_row(&ctx.instances, &own, &id).unwrap();
+        assert!(!own.is_current(&id, g1), "CAS 删行之前必须令在途启动失主");
+        assert!(
+            ctx.instances.get(&id).unwrap_err().code() == "INSTANCE_NOT_FOUND",
+            "行已删除"
+        );
+
+        // 旧代随后收尾：行不存在 → 不写行/不发事件；仍归本代的代理必须回收
+        let out = launch_abort(&ctx.instances, &process, &proxy, &own, &id, g1, None).await;
+        assert!(!out.current && !out.marked_error);
+        assert!(!proxy.is_running(&id), "自己接管的代理仍要被回收");
     }
 }
