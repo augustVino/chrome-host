@@ -35,6 +35,12 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
     ];
+    if cfg!(target_os = "macos") {
+        // 隔离自动化实例不走系统 Keychain：macOS 上 Chrome 默认把 "Chrome Safe Storage"
+        // 密钥存进登录钥匙串，钥匙串不可用时会弹系统对话框卡住启动；mock keychain 用
+        // 确定性 mock key（不碰系统钥匙串、跨重启稳定），profile 仍隔离，登录态与快照不受影响
+        args.push("--use-mock-keychain".to_string());
+    }
     if let Some(port) = spec.proxy_port {
         // hosts 注入走本地正向代理：查表在代理内完成，规则热更新即刻生效。
         // 回环绕过：Chrome 新版对回环地址隐式绕过代理，但 <-loopback> 会把这个隐式规则
@@ -388,6 +394,26 @@ mod tests {
             extra_args: extra,
             theme_rgb: None,
             restore_session: false,
+        }
+    }
+
+    /// macOS 隔离实例必须走 mock keychain：Chrome 默认在系统 Keychain 存取
+    /// "Chrome Safe Storage"，缺登录钥匙串或自动化隔离 profile 时会弹「找不到用于储存
+    /// "Chrome"的钥匙串」系统对话框卡住启动；该 flag 用确定性 mock key，不触碰系统钥匙串，
+    /// 跨重启稳定（登录态持久化/快照克隆不受影响）。其它平台 Chrome 不使用 Keychain，不加。
+    #[test]
+    fn mock_keychain_flag_only_on_macos() {
+        let args = build_args(&spec(None, vec![]));
+        if cfg!(target_os = "macos") {
+            assert!(
+                args.contains(&"--use-mock-keychain".to_string()),
+                "macOS 自动化隔离实例不应触碰系统 Keychain"
+            );
+        } else {
+            assert!(
+                !args.iter().any(|a| a == "--use-mock-keychain"),
+                "非 macOS 无需该 flag"
+            );
         }
     }
 
