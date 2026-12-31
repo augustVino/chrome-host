@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { copyText } from '../lib/clipboard';
+import { errorText } from '../api/client';
 import { API_CATALOG, type CatalogItem } from '../api/catalog';
 import { PageHeader, Seg, btnGhostSm, btnPrimary } from '../components/ui';
 import { AccessWizard } from '../components/AccessWizard';
@@ -87,7 +88,8 @@ export default function AgentApiPage() {
       }
       setResp({ status: res.status, text: pretty });
     } catch (e) {
-      setResp({ status: 0, text: String(e) });
+      // 与界面其它错误一致：不让 Failed to fetch 这类英文技术文案出现在响应区
+      setResp({ status: 0, text: errorText(e) });
     } finally {
       setRunning(false);
     }
