@@ -45,9 +45,21 @@ impl Upstream {
     /// 连回实例代理自己（或另一个实例代理）形成递归直到 fd 耗尽——保存时与建连时
     /// 都要据此拦（见 ProxyRegistry::set_upstream / server::connect_upstream）
     pub fn is_loopback(&self) -> bool {
-        self.host.eq_ignore_ascii_case("localhost")
-            || self.host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
-            || self.host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+        if self.host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        if let Ok(ip) = self.host.parse::<std::net::Ipv4Addr>() {
+            // 0.0.0.0 绑定所有本地接口，连回去仍是本机（含实例代理自身）
+            return ip.is_loopback() || ip.is_unspecified();
+        }
+        if let Ok(ip) = self.host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>() {
+            return ip.is_loopback()
+                || ip.is_unspecified()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified());
+        }
+        false
     }
 }
 
@@ -340,6 +352,44 @@ mod tests {
         let mut got = [0u8; 8];
         let n = s.read(&mut got).await.unwrap();
         assert_eq!(&got[..n], b"ping\n", "握手后裸字节直达目标并原样返回");
+    }
+
+    /// 回环判定必须覆盖 unspecified 与 IPv4-mapped IPv6：0.0.0.0 / [::] /
+    /// [::ffff:127.0.0.1] 若误判非回环，可绕过 check_loopback_collision / reserved_ports /
+    /// server 自连防护，未命中流量连回实例代理递归直到 fd 耗尽。
+    #[test]
+    fn is_loopback_covers_unspecified_and_mapped_ipv6() {
+        let upstream = |host: &str| Upstream {
+            scheme: UpstreamScheme::Http,
+            host: host.to_string(),
+            port: 8899,
+        };
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "127.0.0.53",
+            "0.0.0.0",
+            "::1",
+            "[::1]",
+            "::",
+            "[::]",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "::ffff:0.0.0.0",
+            "[::ffff:0.0.0.0]",
+        ] {
+            assert!(upstream(host).is_loopback(), "{host} 应判定为回环");
+        }
+        for host in [
+            "192.0.2.10",
+            "198.51.100.7",
+            "example.com",
+            "::ffff:192.0.2.10",
+            "[2001:db8::1]",
+        ] {
+            assert!(!upstream(host).is_loopback(), "{host} 不应判定为回环");
+        }
     }
 
     /// 回写设置字符串（错误信息里能让用户一眼看出用的哪个上游）
