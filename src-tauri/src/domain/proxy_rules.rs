@@ -393,7 +393,8 @@ fn parse_local_map(v: &Value, at: &str) -> Result<LocalMapRule, AppError> {
         return Err(invalid(at, "host 不支持通配（* 只能出现在 path 尾部）"));
     }
     validate_rule_host(&host, at)?;
-    let path = path.unwrap_or_else(|| "/*".to_string());
+    // 与 remoteMap 同口径：`/` 与空 ≡ `/*`（整站）
+    let path = effective_rule_path(&path.unwrap_or_default());
     check_wildcard_tail(&path, at)?;
     let local_dir = match opt_str(obj, "localDir", at)? {
         Some(d) => d,
@@ -1046,6 +1047,29 @@ mod tests {
         // 未写端口：保持不带端口（任意端口命中）
         let (_, host, _) = parse_match_url("http://example.com/app/*").unwrap();
         assert_eq!(host, "example.com");
+    }
+
+    /// localMap 的 match 形态裸 origin（无路径）：`/` 必须与 `/*` 归一，否则
+    /// 精确路径 `/` 不命中 `/a.js`，与结构化缺省 path / remoteMap 口径不一致
+    #[test]
+    fn local_map_match_bare_origin_normalizes_root_to_wildcard() {
+        let r = local(&json!({"match": "http://example.com", "targetDir": "/d"}));
+        assert_eq!(r.path, "/*", "裸 origin 归一为整站通配");
+        assert!(
+            rule_matches(&r.protocol, &r.host, &r.path, r.case_sensitive, &url("http://example.com/a.js")).is_some(),
+            "裸 origin 必须能命中任意路径"
+        );
+        // 结构化显式 path 语义不变
+        let exact = local(&json!({"protocol": "http", "host": "example.com", "path": "/x", "localDir": "/d"}));
+        assert_eq!(exact.path, "/x");
+        assert!(
+            rule_matches(&exact.protocol, &exact.host, &exact.path, exact.case_sensitive, &url("http://example.com/x")).is_some(),
+            "精确路径仍能命中自身"
+        );
+        assert!(
+            rule_matches(&exact.protocol, &exact.host, &exact.path, exact.case_sensitive, &url("http://example.com/y")).is_none(),
+            "精确路径不得退化成整站通配"
+        );
     }
 
     // 2. 校验拒绝矩阵
