@@ -25,14 +25,24 @@ export function ModalShell({
   const root = useRef<HTMLDivElement>(null);
   const tl = useRef<gsap.core.Timeline | null>(null);
 
+  // open=true 时 mounted 必为 true：即使退场已把 mounted 置 false（或读取到
+  // 旧状态），下一拍也回到挂载态；open 不变时 mounted 不会卡在 false
   useEffect(() => {
-    if (open) setMounted(true);
-  }, [open]);
+    if (open && !mounted) setMounted(true);
+  }, [open, mounted]);
 
   // 入场
   useGSAP(
     () => {
       if (!open || !mounted || !root.current) return;
+      // 退场期间重开：旧时间线可能仍在倒放且挂着 onReverseComplete 卸载
+      // 回调，稍后会把刚重开的弹窗 setMounted(false)（open 不变 → 永不
+      // 恢复挂载，confirm Promise 永久挂起）。先摘回调并杀掉旧时间线
+      const prev = tl.current;
+      if (prev) {
+        prev.eventCallback('onReverseComplete', null);
+        prev.kill();
+      }
       const el = root.current;
       const mode = qMode();
       const t = gsap.timeline();
@@ -68,6 +78,11 @@ export function ModalShell({
     }
     t.eventCallback('onReverseComplete', () => setMounted(false));
     t.timeScale(qMode() === 'static' ? 6 : 1.7).reverse();
+    return () => {
+      // 退场被打断（重开 / 卸载 / StrictMode 复跑）：撤销卸载回调，防旧
+      // 时间线在 open 已变 true 后仍把 mounted 置 false
+      t.eventCallback('onReverseComplete', null);
+    };
   }, [open, mounted]);
 
   if (!mounted) return null;
