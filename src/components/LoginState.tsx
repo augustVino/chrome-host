@@ -83,7 +83,7 @@ export function loginProfileStatus(profile: LoginProfileView): { label: string; 
   if (profile.snapshotVersion > 0) {
     return { label: '已保存登录 ✓', cls: 'bg-mint/15 text-run-text' };
   }
-  return { label: '需要登录', cls: 'bg-surface-inset text-ink-2' };
+  return { label: '尚未保存登录态', cls: 'bg-surface-inset text-ink-2' };
 }
 
 /**
@@ -99,7 +99,7 @@ export function OpenLoginInstanceButton({
   envId: string;
   create: (envId: string, name?: string) => Promise<Instance | null>;
   disabled?: boolean;
-  /** primary = 需要登录/保存失败时的唯一主动作；ghost = 已保存登录时的弱化入口 */
+  /** primary = 尚未保存/保存失败时的唯一主动作；ghost = 已保存登录时的弱化入口 */
   emphasis?: 'primary' | 'ghost';
 }) {
   const showToast = useStore((s) => s.showToast);
@@ -154,7 +154,7 @@ export function LoginStateSummary({
   return (
     <div className="space-y-1.5 text-xs text-ink-2">
       <p className="leading-5">
-        <span className="text-ink-3">文件快照：</span>
+        <span className="text-ink-2">文件快照：</span>
         {profile.snapshotVersion > 0 ? (
           <>
             已登录 <span className="font-medium text-run-text">v{profile.snapshotVersion}</span>
@@ -169,23 +169,23 @@ export function LoginStateSummary({
       {session ? (
         <>
           <p className="leading-5">
-            <span className="text-ink-3">Cookie 保险库：</span>
+            <span className="text-ink-2">Cookie 保险库：</span>
             {session.cookieCount} 条 Cookie
             {' · '}第 {session.generation} 代
             {session.exportedAt ? ` · 导出于 ${fmtDT(session.exportedAt)}` : ''}
             {session.sourceInstanceId && (
               <>
-                {' · '}来源实例 <span className="font-mono text-[11px]">{shortId(session.sourceInstanceId)}</span>
+                {' · '}来源实例 <span className="font-mono text-xs">{shortId(session.sourceInstanceId)}</span>
               </>
             )}
           </p>
           {session.history.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-              <span className="text-[11px] text-ink-3">历史代：</span>
+              <span className="text-xs text-ink-2">历史代：</span>
               {session.history.map((h) => (
                 <span
                   key={h.generation}
-                  className="rounded-full bg-surface-inset px-2 py-0.5 text-[10.5px] text-ink-3"
+                  className="rounded-full bg-surface-inset px-2 py-0.5 text-xs text-ink-2"
                   title={`来源实例：${h.sourceInstanceId ?? '—'} · 导出于 ${fmtDT(h.exportedAt)}`}
                 >
                   第 {h.generation} 代 · {h.cookieCount} 条 Cookie · {fmtDT(h.exportedAt)}
@@ -196,7 +196,7 @@ export function LoginStateSummary({
         </>
       ) : (
         <p className="leading-5">
-          <span className="text-ink-3">Cookie 保险库：</span>读取中…
+          <span className="text-ink-2">Cookie 保险库：</span>读取中…
         </p>
       )}
       {profile.status === 'error' && (
@@ -240,10 +240,10 @@ export function SessionPolicyControl({
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs font-medium text-ink">回写策略</span>
         <Seg<SessionCapture> value={value} options={POLICY_OPTIONS} onChange={(v) => void change(v)} />
-        {saving && <span className="text-[11px] text-ink-3">保存中…</span>}
+        {saving && <span className="text-xs text-ink-2">保存中…</span>}
       </div>
-      <p className="mt-1.5 text-[11px] leading-4 text-ink-3">{SESSION_POLICY_EXPLAIN[value]}</p>
-      <p className="mt-1 text-[11px] leading-4 text-ink-3">
+      <p className="mt-1.5 text-xs leading-4 text-ink-2">{SESSION_POLICY_EXPLAIN[value]}</p>
+      <p className="mt-1 text-xs leading-4 text-ink-2">
         单会话站点多实例共享同一登录态可能互踢；需要独立会话时把策略设为「不保存」，或每环境只开一个实例。
       </p>
     </div>
@@ -359,7 +359,7 @@ export function SessionRestoreControl({
       <button className={btnGhostSm} disabled={busy || gen === ''} onClick={() => void restore()}>
         {busy ? '回滚中…' : '回滚'}
       </button>
-      <span className="text-[11px] text-ink-3">仅回滚 Cookie 层，文件层保留当前</span>
+      <span className="text-xs text-ink-2">仅回滚 Cookie 层，文件层保留当前</span>
     </div>
   );
 }
