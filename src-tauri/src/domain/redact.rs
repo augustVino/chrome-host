@@ -153,67 +153,212 @@ fn redact_userinfo(url: &str) -> String {
 /// fragment 与 query 同构处理：OAuth implicit flow 的 access_token 恰走
 /// fragment（#access_token=eyJ...），只保 query 会留整段明文。
 fn redact_query(url: &str) -> String {
+    apply_replacements(url, &query_replacements(url, 0))
+}
+
+/// query/fragment 内敏感值的区间替换计划（字节区间，作用于传入文本）：
+/// 脱敏点用区间表达而不直接拼接字符串——percent-encoded 内嵌视图需要把
+/// 区间映射回原串字节偏移，未命中字节才能字节级原样。
+fn query_replacements(url: &str, depth: usize) -> Vec<(usize, usize, String)> {
     let qpos = url.find('?');
     let hpos = url.find('#');
-    if qpos.is_none() && hpos.is_none() {
-        return url.to_string();
-    }
-    let mut out = String::with_capacity(url.len());
+    let mut repls = Vec::new();
     match (qpos, hpos) {
         (Some(q), Some(h)) if q < h => {
-            out.push_str(&url[..=q]);
-            out.push_str(&redact_pairs(&url[q + 1..h]));
-            out.push('#');
-            out.push_str(&redact_pairs(&url[h + 1..]));
+            collect_pair_replacements(&url[q + 1..h], q + 1, depth, &mut repls);
+            collect_pair_replacements(&url[h + 1..], h + 1, depth, &mut repls);
         }
-        (Some(q), None) => {
-            out.push_str(&url[..=q]);
-            out.push_str(&redact_pairs(&url[q + 1..]));
-        }
+        (Some(q), None) => collect_pair_replacements(&url[q + 1..], q + 1, depth, &mut repls),
         // '#' 在 '?' 之前（或无 '?'）：'?' 属 fragment 内容，'#' 后整段按
-        // fragment 处理（redact_pairs 对无 '=' 的段原样）
-        (_, Some(h)) => {
-            out.push_str(&url[..=h]);
-            out.push_str(&redact_pairs(&url[h + 1..]));
-        }
-        (None, None) => unreachable!("入口已排除"),
+        // fragment 处理（无 '=' 的段原样）
+        (_, Some(h)) => collect_pair_replacements(&url[h + 1..], h + 1, depth, &mut repls),
+        (None, None) => {}
     }
-    out
+    repls
 }
 
-/// '&' / ';' 分隔的 pair 序列逐段脱敏，分隔符形态原样保留（'&' 与 ';' 混用
-/// 时各归各）。';' 也作分隔符：部分框架/网关按分号解析 query，
+/// '&' / ';' 分隔的 pair 序列逐段规划替换，分隔符形态原样保留（'&' 与 ';'
+/// 混用时各归各）。';' 也作分隔符：部分框架/网关按分号解析 query，
 /// `?file=x;access_token=abc` 若只按 '&' 切分会整段漏判。
-fn redact_pairs(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn collect_pair_replacements(
+    s: &str,
+    base: usize,
+    depth: usize,
+    out: &mut Vec<(usize, usize, String)>,
+) {
+    let mut off = 0usize;
     for chunk in s.split_inclusive(|c: char| c == '&' || c == ';') {
-        let (pair, sep) = match chunk.as_bytes().last() {
-            Some(b'&') => (&chunk[..chunk.len() - 1], '&'),
-            Some(b';') => (&chunk[..chunk.len() - 1], ';'),
-            _ => (chunk, '\0'),
+        let pair = match chunk.as_bytes().last() {
+            Some(b'&') | Some(b';') => &chunk[..chunk.len() - 1],
+            _ => chunk,
         };
-        out.push_str(&redact_pair(pair));
-        if sep != '\0' {
-            out.push(sep);
+        collect_one_pair(pair, base + off, depth, out);
+        off += chunk.len();
+    }
+}
+
+/// 单个 pair：键（首个 '=' 前）命中敏感词 → 值替换；非敏感键的值若内嵌
+/// URL（含内嵌 query/fragment，原形或 percent-encoded）则下钻脱敏其内
+/// 嵌敏感值（回跳 / next 参数携带 OAuth token 的常见形态）；其余原样。
+/// 键名判定前做 percent-decode（`%74oken` → `token`），输出形态保持原样
+fn collect_one_pair(
+    pair: &str,
+    base: usize,
+    depth: usize,
+    out: &mut Vec<(usize, usize, String)>,
+) {
+    let Some(epos) = pair.find('=') else {
+        return;
+    };
+    let (k, v) = pair.split_at(epos);
+    let value = &v[1..];
+    if is_sensitive_key(&percent_decode_key(k)) {
+        out.push((base + epos + 1, base + pair.len(), REDACTED.to_string()));
+    } else {
+        let redacted = redact_embedded_value(value, depth);
+        if redacted != value {
+            out.push((base + epos + 1, base + pair.len(), redacted));
         }
     }
+}
+
+/// 区间替换套用：未命中字节原样保留（替换按升序、互不重叠；越界或非字符
+/// 边界区间丢弃）
+fn apply_replacements(s: &str, repls: &[(usize, usize, String)]) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0usize;
+    for (start, end, rep) in repls {
+        if *start < last
+            || *end > s.len()
+            || *start > *end
+            || !s.is_char_boundary(*start)
+            || !s.is_char_boundary(*end)
+        {
+            continue;
+        }
+        out.push_str(&s[last..*start]);
+        out.push_str(rep);
+        last = *end;
+    }
+    out.push_str(&s[last..]);
     out
 }
 
-/// 单个 pair：键（首个 '=' 前）命中敏感词 → 值替换；非敏感 pair 原样。
-/// 键名判定前做 percent-decode（`%74oken` → `token`），输出形态保持原样
-fn redact_pair(pair: &str) -> String {
-    match pair.find('=') {
-        Some(epos) => {
-            let (k, _v) = pair.split_at(epos);
-            if is_sensitive_key(&percent_decode_key(k)) {
-                format!("{k}={REDACTED}")
-            } else {
-                pair.to_string()
+/// 内嵌 URL 脱敏的最大下钻深度（raw 层级 / percent 解码层级共用）：
+/// 超过后不再逐层下钻而是整值替换——防嵌套 URL 递归炸弹，同时不因深度
+/// 上限放弃脱敏（否则深层藏密钥即可绕过）
+const MAX_EMBED_DEPTH: usize = 8;
+
+/// 非敏感键值的下钻脱敏：值形如 URL 或带 `?`/`#`（含 percent-encoded 形态
+/// `%3F`/`%23`）时，递归脱敏其内嵌 query/fragment 的敏感值；普通文本值
+/// （无分界特征）原样返回。
+fn redact_embedded_value(value: &str, depth: usize) -> String {
+    let has_raw = value.contains('?') || value.contains('#');
+    // 含 '%' 即可能是 percent-encoded 内嵌值（含多层 %25 编码）：交给解码链
+    // 自判，无分界/无命中时原样返回（普通值不误伤）
+    let has_pct = value.contains('%');
+    if !has_raw && !has_pct {
+        return value.to_string();
+    }
+    if depth >= MAX_EMBED_DEPTH {
+        // 深度上限：拒绝语义优先于部分保留（继续递归是递归炸弹；原样返回
+        // 则深层密钥明文入环）
+        return REDACTED.to_string();
+    }
+    if has_raw {
+        let next = apply_replacements(value, &query_replacements(value, depth + 1));
+        if next != value {
+            return next;
+        }
+    }
+    if has_pct {
+        return redact_encoded_embedded(value, depth + 1);
+    }
+    value.to_string()
+}
+
+/// 是否存在 percent-encoded 的 query/fragment 分界（`%3F` / `%23`，大小写不敏感）
+fn has_encoded_delimiter(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.windows(3).any(|w| {
+        w[0] == b'%'
+            && ((w[1].eq_ignore_ascii_case(&b'3') && w[2].eq_ignore_ascii_case(&b'f'))
+                || (w[1] == b'2' && w[2].eq_ignore_ascii_case(&b'3')))
+    })
+}
+
+/// percent-encoded 内嵌值：迭代解码到最深层视图，在解码视图上定位敏感值
+/// 区间并映射回原串字节偏移回写。取舍：未命中字节原样保留（不整串重编码，
+/// 避免把无关转义大小写/形式规范化）；解码产物不是合法 UTF-8（截断的多字节
+/// 转义）时放弃下钻（宁少改不错位）。
+fn redact_encoded_embedded(value: &str, depth: usize) -> String {
+    let mut cur = value.to_string();
+    // 当前视图字节 → 原串字节区间（初始为恒等映射）
+    let mut map: Vec<(usize, usize)> = (0..cur.len()).map(|i| (i, i + 1)).collect();
+    let mut level = depth;
+    while level < MAX_EMBED_DEPTH {
+        let Some((decoded, spans)) = percent_decode_with_map(&cur) else {
+            return value.to_string();
+        };
+        if decoded == cur {
+            break; // 无更多转义（或非法转义原样透传）
+        }
+        let composed: Vec<(usize, usize)> =
+            spans.iter().map(|&(s, e)| (map[s].0, map[e - 1].1)).collect();
+        cur = decoded;
+        map = composed;
+        level += 1;
+    }
+    if has_encoded_delimiter(&cur) {
+        // 解码层数已达上限仍残留编码分界：无法安全定界，整值替换
+        return REDACTED.to_string();
+    }
+    let repls = query_replacements(&cur, level);
+    if repls.is_empty() {
+        return value.to_string();
+    }
+    let mut mapped: Vec<(usize, usize, String)> = Vec::with_capacity(repls.len());
+    let mut last_end = 0usize;
+    for (start, end, rep) in repls {
+        if start >= end || end > map.len() {
+            continue;
+        }
+        let orig_start = map[start].0;
+        let orig_end = map[end - 1].1;
+        if orig_start < last_end {
+            continue;
+        }
+        mapped.push((orig_start, orig_end, rep));
+        last_end = orig_end;
+    }
+    apply_replacements(value, &mapped)
+}
+
+/// percent-decode + 源字节区间映射：`spans[i]` = 解码后第 i 字节在原串中的
+/// `[start, end)` 区间。非法转义按原字节透传（与 `percent_decode_key` 同口径）；
+/// 解码产物非合法 UTF-8 返回 None（调用方放弃下钻）。
+fn percent_decode_with_map(s: &str) -> Option<(String, Vec<(usize, usize)>)> {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                spans.push((i, i + 3));
+                i += 3;
+                continue;
             }
         }
-        None => pair.to_string(),
+        out.push(bytes[i]);
+        spans.push((i, i + 1));
+        i += 1;
     }
+    let decoded = String::from_utf8(out).ok()?;
+    Some((decoded, spans))
 }
 
 /// 键名用 percent-decode（`%XX`）；非法序列原样保留
@@ -581,13 +726,50 @@ pub fn redact_text_body(src: &str) -> Result<String, RedactReject> {
     Ok(redact_text_patterns(src))
 }
 
-/// 文本模式集（Bearer → k=v / k:v → HTML input → XML 文本节点，逐层收敛）：
-/// JSON 路径的非敏感字符串值也复用同一模式集——同一份凭证不因载体 mime 不同而漏网
+/// 文本模式集（Bearer → k=v / k:v → HTML input → XML 文本节点 → percent-encoded 内嵌 URL，
+/// 逐层收敛）：JSON 路径的非敏感字符串值也复用同一模式集——同一份凭证
+/// 不因载体 mime 不同而漏网
 fn redact_text_patterns(src: &str) -> String {
     let pass1 = redact_bearer_tokens(src);
     let pass2 = redact_kv_patterns(&pass1);
     let pass3 = redact_html_input_values(&pass2);
-    redact_xml_text_nodes(&pass3)
+    let pass4 = redact_xml_text_nodes(&pass3);
+    redact_encoded_url_tokens(&pass4)
+}
+
+/// percent-encoded 内嵌 URL 形态（`next=https%3A%2F%2Fb%2Fx%3Ftoken%3DSECRET`）：
+/// 按分隔符切 token，带 `%3F`/`%23` 的 token 走与 redact_url 相同的下钻
+/// 脱敏（同一 class 输入在 URL / 文本 / JSON 路径结论一致）；其它字节原样。
+fn redact_encoded_url_tokens(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut start: Option<usize> = None;
+    for (idx, ch) in src.char_indices() {
+        let sep = ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '<' | '>' | ',' | ';' | '&' | '|' | '(' | ')' | '[' | ']' | '{' | '}'
+            );
+        if !sep {
+            start.get_or_insert(idx);
+            continue;
+        }
+        if let Some(a) = start.take() {
+            push_drilled_token(&mut out, &src[a..idx]);
+        }
+        out.push(ch);
+    }
+    if let Some(a) = start {
+        push_drilled_token(&mut out, &src[a..]);
+    }
+    out
+}
+
+fn push_drilled_token(out: &mut String, token: &str) {
+    if token.contains('%') {
+        out.push_str(&redact_embedded_value(token, 0));
+    } else {
+        out.push_str(token);
+    }
 }
 
 /// `Bearer xxx`（词首大小写不敏感）→ `Bearer [redacted]`
@@ -1482,6 +1664,135 @@ mod tests {
         assert_eq!(redact_text_body(" [1,2]"), Err(RedactReject::Uncertain));
         // 普通文本不受影响
         assert!(redact_text_body("hello world").is_ok());
+    }
+
+    // ---------- 非敏感键内嵌 URL（回跳 / next 参数） ----------
+
+    /// 非敏感键的值是完整 URL / 裸 query 时，其内嵌 query/fragment 里的敏感
+    /// 值同样脱敏（OAuth 回跳参数携带 token 是常见形态）；外层键名/分隔符/
+    /// 值形态原样
+    #[test]
+    fn redact_url_redacts_embedded_url_secrets_in_non_sensitive_values() {
+        assert_eq!(
+            redact_url("https://a.example/cb?next=https://b.example/x?access_token=SECRET"),
+            "https://a.example/cb?next=https://b.example/x?access_token=[redacted]"
+        );
+        // fragment 承载的内嵌 URL（OAuth implicit 走 fragment）
+        assert_eq!(
+            redact_url("https://a.example/cb#next=https://b.example/x#access_token=SECRET"),
+            "https://a.example/cb#next=https://b.example/x#access_token=[redacted]"
+        );
+        // 内嵌 URL 带多参：内层敏感参数脱敏、内层非敏感参数原样
+        assert_eq!(
+            redact_url("https://a.example/cb?next=https://b.example/x?access_token=SECRET&page=2"),
+            "https://a.example/cb?next=https://b.example/x?access_token=[redacted]&page=2"
+        );
+        // 外层键敏感仍整体替换（现行为不变，即使值里嵌 URL）
+        assert_eq!(
+            redact_url("https://a.example/cb?token=https://b.example/x?token=SECRET"),
+            "https://a.example/cb?token=[redacted]"
+        );
+        // 普通值不误伤（无 URL 特征 / 内层无敏感键）
+        for unchanged in [
+            "https://a.example/x?q=hello%20world",
+            "https://a.example/x?next=/path?a=1",
+            "https://a.example/x?q=color#fff",
+            "https://a.example/x?q=what?",
+            "https://a.example/x?page=2&size=10",
+        ] {
+            assert_eq!(redact_url(unchanged), unchanged, "不得误改: {unchanged}");
+        }
+    }
+
+    /// percent-encoded 嵌套形态：`next=https%3A%2F%2Fb%2Fx%3Faccess_token%3DSECRET`
+    /// ——编码视图定位敏感值区间，按原串区间回写（未命中字节原样，不整串重编码）
+    #[test]
+    fn redact_url_redacts_percent_encoded_embedded_url_secrets() {
+        assert_eq!(
+            redact_url("https://a.example/cb?next=https%3A%2F%2Fb.example%2Fx%3Faccess_token%3DSECRET"),
+            "https://a.example/cb?next=https%3A%2F%2Fb.example%2Fx%3Faccess_token%3D[redacted]"
+        );
+        // 小写转义形态同判
+        assert_eq!(
+            redact_url("https://a.example/cb?next=https%3a%2f%2fb.example%2fx%3faccess_token%3dSECRET"),
+            "https://a.example/cb?next=https%3a%2f%2fb.example%2fx%3faccess_token%3d[redacted]"
+        );
+        // 二次编码（回跳参数整串再编码一次）
+        assert_eq!(
+            redact_url("https://a.example/cb?next=https%253A%252F%252Fb.example%252Fx%253Faccess_token%253DSECRET"),
+            "https://a.example/cb?next=https%253A%252F%252Fb.example%252Fx%253Faccess_token%253D[redacted]"
+        );
+        // fragment 编码分界 %23 同样覆盖
+        assert_eq!(
+            redact_url("https://a.example/cb?next=https%3A%2F%2Fb.example%2Fx%23access_token%3DSECRET"),
+            "https://a.example/cb?next=https%3A%2F%2Fb.example%2Fx%23access_token%3D[redacted]"
+        );
+        // 普通 percent-encoded 值不误伤
+        for unchanged in [
+            "https://a.example/x?q=hello%20world",
+            "https://a.example/x?next=%2Fpath%3Fa%3D1",
+        ] {
+            assert_eq!(redact_url(unchanged), unchanged, "不得误改: {unchanged}");
+        }
+    }
+
+    /// 多层嵌套：阈值内逐层脱敏；超过深度上限不再逐层下钻而是整值替换 （防递归炸弹且不留明文）
+    #[test]
+    fn redact_url_embedded_nesting_is_bounded() {
+        // 阈值内（两层嵌套）逐层保留结构
+        assert_eq!(
+            redact_url("https://a.example/cb?next=https://b.example/cb?next=https://c.example/x?access_token=SECRET"),
+            "https://a.example/cb?next=https://b.example/cb?next=https://c.example/x?access_token=[redacted]"
+        );
+        // 深度炸弹：20 层嵌套必须终止、无明文、输出长度受控
+        let mut nested = "https://a.example/x?access_token=SECRET".to_string();
+        for _ in 0..20 {
+            nested = format!("https://a.example/cb?next={nested}");
+        }
+        let out = redact_url(&nested);
+        assert!(!out.contains("SECRET"), "深度上限下仍不得留明文: {out}");
+        assert!(out.contains(REDACTED), "至少外层被脱敏: {out}");
+        assert!(out.len() < nested.len() + 64, "输出不因嵌套膨胀");
+        // percent-encoded 深度嵌套：整串编码一次后仍终止且无明文
+        let enc = nested
+            .replace('?', "%3F")
+            .replace('#', "%23")
+            .replace('=', "%3D");
+        let out = redact_url(&format!("https://a.example/cb?next={enc}"));
+        assert!(!out.contains("SECRET"), "编码深度嵌套仍不得留明文: {out}");
+    }
+
+    /// JSON / 文本模式与 redact_url 对同形输入一致：内嵌编码 URL 的敏感值
+    /// 同样脱敏，输出仍可正常解析；普通值不误伤
+    #[test]
+    fn json_and_text_redact_embedded_encoded_url_secrets_consistently() {
+        let out = redact_json_body(
+            r#"{"next":"https%3A%2F%2Fb.example%2Fx%3Faccess_token%3DSECRET","note":"hello%20world"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            r#"{"next":"https%3A%2F%2Fb.example%2Fx%3Faccess_token%3D[redacted]","note":"hello%20world"}"#
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed["next"],
+            "https%3A%2F%2Fb.example%2Fx%3Faccess_token%3D[redacted]",
+            "输出仍是合法 JSON"
+        );
+        assert_eq!(
+            redact_text_body("next=https%3A%2F%2Fb.example%2Fx%3Faccess_token%3DSECRET").unwrap(),
+            "next=https%3A%2F%2Fb.example%2Fx%3Faccess_token%3D[redacted]"
+        );
+        assert_eq!(
+            redact_text_body("next=https://b.example/x?access_token=SECRET").unwrap(),
+            "next=https://b.example/x?access_token=[redacted]"
+        );
+        assert_eq!(
+            redact_text_body("note=hello%20world").unwrap(),
+            "note=hello%20world",
+            "普通值不误伤"
+        );
     }
 
     // ---------- mime ----------

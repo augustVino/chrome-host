@@ -800,6 +800,13 @@ pub(crate) async fn scroll_tool(
     dy: f64,
 ) -> Result<Value, AppError> {
     let target = target.filter(|t| !t.is_empty());
+    // ref 目标先过表内前置判定（存在 + 所属帧仍登记）：scroll 是唯一不经
+    // require_ref/target_subject 的 ref 入口，不补会绕过失帧 stale 判定
+    if let Some(t) = target {
+        if is_ref_target(t) {
+            require_ref(watched, tid, t)?;
+        }
+    }
     let client = kit_client(watched)?;
     let (ref_map, iframe_sessions) = ref_maps(watched, tid);
     interaction::scroll(&client, sid, &ref_map, target, dx, dy, &iframe_sessions)

@@ -4250,6 +4250,89 @@ async fn hover_reports_blocked_element() {
     assert_eq!(calls_of(&calls, "Input.dispatchMouseEvent").len(), 0);
 }
 
+/// 失帧 ref 不得回退主会话解析：iframe 帧分离后帧内 @e5 → 409
+/// PAGE_REF_STALE（提示重 snap），不向主文档发 DOM.resolveNode / AX 查询
+/// （外域 backendNodeId 与主文档撞号时会误点主文档里无关的同号元素）
+#[tokio::test]
+async fn detached_frame_ref_is_stale_and_never_hits_main_session() {
+    let (svc, watched, calls, script) = armed();
+    // 主文档解析成功模板：若发生错误回退，就会撞号点到主文档同号元素
+    given(&script, "DOM.resolveNode", vec![resolve_node_ok("obj101")]);
+    given(
+        &script,
+        "Runtime.callFunctionOn",
+        vec![fn_value(json!({ "connected": true, "x": 1.0, "y": 2.0 }))],
+    );
+    // 帧内 ref 与主文档 ref 后端节点号相同（撞号形态）
+    seed_ref(&watched, "T1", "e5", 101, Some("FRM_A"));
+    seed_ref(&watched, "T1", "e1", 101, None);
+    // 失帧形态一：refs 表条目仍在，但帧表无此帧（根导航重建 / 分离竞态）
+    let err = svc.click(INS, "T1", "@e5", false, false).await.unwrap_err();
+    assert_eq!(
+        (err.status(), err.code()),
+        (409, "PAGE_REF_STALE"),
+        "失帧 ref 必须报 stale，不得回落主会话"
+    );
+    assert!(err.to_string().contains("snapshot"), "提示重 snap: {}", err);
+    assert!(calls_of(&calls, "DOM.resolveNode").is_empty(), "零主文档解析");
+    assert!(calls_of(&calls, "Input.dispatchMouseEvent").is_empty(), "零输入派发");
+    assert!(calls_of(&calls, "Accessibility.getFullAXTree").is_empty(), "无 AX 恢复调用");
+
+    // 失帧形态二：frameAttached → frameDetached —— 帧登记与帧内 ref 条目
+    // 一并摘除，再点旧 ref 同样是 stale（曾存在、已随帧死亡），仍不碰主文档
+    handle_event(
+        &watched,
+        &json!({ "method": "Page.frameAttached", "sessionId": "S1",
+            "params": { "frameId": "FRM_A", "parentFrameId": "F_ROOT" } }),
+    )
+    .await;
+    handle_event(
+        &watched,
+        &json!({ "method": "Page.frameDetached", "sessionId": "S1",
+            "params": { "frameId": "FRM_A", "reason": "removed" } }),
+    )
+    .await;
+    {
+        let refs = watched.refs.lock().unwrap();
+        let m = refs.get("T1").unwrap();
+        assert!(m.get("e5").is_none(), "帧内 ref 随帧摘除");
+        assert!(m.get("e1").is_some(), "主文档 ref 保留");
+    }
+    let err = svc.click(INS, "T1", "@e5", false, false).await.unwrap_err();
+    assert_eq!((err.status(), err.code()), (409, "PAGE_REF_STALE"));
+    assert!(calls_of(&calls, "DOM.resolveNode").is_empty(), "零主文档解析");
+    assert!(calls_of(&calls, "Input.dispatchMouseEvent").is_empty(), "零输入派发");
+
+    // 主文档 ref 不受影响：仍可正常点击
+    let resp = svc.click(INS, "T1", "@e1", false, false).await.unwrap();
+    assert!(resp["result"].as_str().unwrap().contains("Clicked @e1"));
+    assert_eq!(calls_of(&calls, "DOM.resolveNode").len(), 1);
+}
+
+/// scroll 的 ref 路径同样过帧存活前置判定（不得绕开 require_ref 回退主会话）
+#[tokio::test]
+async fn scroll_detached_frame_ref_is_stale() {
+    let (svc, watched, calls, _script) = armed();
+    register_frame(&watched, "T1", "F_ROOT", "FRM_A", Some("S_FRM_A"), "F_ROOT", None);
+    seed_ref(&watched, "T1", "e7", 701, Some("FRM_A"));
+    handle_event(
+        &watched,
+        &json!({ "method": "Page.frameDetached", "sessionId": "S1",
+            "params": { "frameId": "FRM_A", "reason": "removed" } }),
+    )
+    .await;
+    let err = svc
+        .scroll(INS, "T1", Some("@e7"), 0.0, -300.0)
+        .await
+        .unwrap_err();
+    assert_eq!((err.status(), err.code()), (409, "PAGE_REF_STALE"));
+    assert!(
+        calls_of(&calls, "Runtime.evaluate").is_empty()
+            && calls_of(&calls, "Runtime.callFunctionOn").is_empty(),
+        "失帧 ref 不派发任何解析/滚动命令"
+    );
+}
+
 /// scroll：有目标滚元素（callFunctionOn scrollBy），无目标滚页面
 ///（window.scrollBy）
 #[tokio::test]
@@ -6194,8 +6277,8 @@ fn register_frame(
     );
 }
 
-/// frameAttached → iframe attach 认领 → frameDetached 摘除登记（不
-/// 标记 ref 失效：durable refs，帧死亡由解析链自然判定）；attach 先于
+/// frameAttached → iframe attach 认领 → frameDetached 摘除登记 + 帧内
+/// ref 条目（主文档 ref 保留；被摘条目记墓碑供 stale 判定）；attach 先于
 /// frameAttached 的孤儿路径同样收敛
 #[tokio::test]
 async fn frame_registry_lifecycle_via_events() {
@@ -6276,7 +6359,8 @@ async fn frame_registry_lifecycle_via_events() {
     })
     .await;
 
-    // frameDetached：登记摘除；refs 保持 durable（条目不动，stale 由解析判定）
+    // frameDetached：登记摘除 + 帧内 ref 条目一并清理（主文档 ref 保留）；
+    // 被摘条目记墓碑（后续解析报 stale 而非 404）
     tx.send(json!({ "method": "Page.frameDetached", "sessionId": "SES1",
             "params": { "frameId": "FRM_A", "reason": "replaced" } }))
         .unwrap();
@@ -6292,10 +6376,9 @@ async fn frame_registry_lifecycle_via_events() {
     .await;
     let refs = watched.refs.lock().unwrap();
     let m = refs.get("TAB1").unwrap();
-    assert!(
-        m.get("e1").is_some() && m.get("e2").is_some(),
-        "refs 不随帧摘除被动失效"
-    );
+    assert!(m.get("e1").is_some(), "主文档 ref 不随帧摘除失效");
+    assert!(m.get("e2").is_none(), "帧内 ref 随帧摘除清理");
+    assert!(m.was_lost("e2"), "被摘条目记墓碑（stale 语义）");
 }
 
 /// 帧导航（durable 语义）：子帧导航只换该帧文档（帧表登记不动、refs

@@ -163,7 +163,8 @@ pub(crate) async fn upload_tool(
     let conn = require_conn(watched)?;
     // 定位：(参数键, 节点 id, 发送会话, 描述)。ref 路径 = RefMap 直查
     //（无 CDP 往返，miss → 404 PAGE_REF_NOT_FOUND）；帧内 ref 经
-    // iframe_sessions 路由（无登记 = 同源帧/会话已死 → 主会话，同 kit 语义）。
+    // iframe_sessions 路由（无登记 = 同源帧 → 主会话 + frameId 语义，同
+    // kit；帧已死亡的在 require_ref 层已 409 stale，不会走到这里）。
     // selector 路径：nodeId，同 fill 的定位链。
     let (key, node_id, esid, desc) = if is_ref_target(target) {
         let entry = require_ref(watched, tid, target)?;

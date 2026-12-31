@@ -609,26 +609,36 @@ async fn probe_reconnected_dialog(watched: &Watched, conn: &SharedPageConn, tid:
 /// detachedFromTarget / targetDestroyed 的共同清理：page target → 整 tab
 /// 摘除（映射 + RefMap / DialogBuffer / load 等待者一起删——会话已死，
 /// 状态随之作废；等待中的导航命令各自走到自己的超时分支）；
-/// frame target → 仅摘除该帧登记（不标记 ref 失效：durable refs 由
-/// 解析链自行判定，帧会话死亡会让帧内 ref 的恢复解析自然失败）。
+/// frame target → 摘除该帧登记并把帧内 ref 条目一并作废（帧已死，帧内
+/// backendNodeId 属于已销毁的渲染上下文，留在表里会回退主会话解析）。
 pub(crate) fn drop_target(watched: &Watched, tid: &str) {
     if watched.tabs.lock().unwrap().contains_target(tid) {
         drop_tab(watched, tid);
         return;
     }
+    let mut removed = false;
     {
         let mut tables = watched.frames.lock().unwrap();
         for (_tab_tid, table) in tables.iter_mut() {
             if table.frames.remove(tid).is_some() {
+                removed = true;
                 break;
             }
+        }
+    }
+    // 帧登记了才清 ref（未登记的孤儿帧本就没有 ref 条目；墓碑留给解析
+    // 链报 stale）
+    if removed {
+        for refs in watched.refs.lock().unwrap().values_mut() {
+            refs.remove_frame(tid);
         }
     }
     watched.orphan_frame_sessions.lock().unwrap().remove(tid);
 }
 
-/// 摘除单个 OOPIF 帧登记（frameDetached / drop_target 共用）
-/// 摘除单个 OOPIF 帧登记（frameDetached / drop_target 共用）
+/// 摘除单个 OOPIF 帧登记（frameDetached / drop_target 共用）：帧表摘除 +
+/// 帧内 ref 条目一并清理。不清会让帧内 @eN 解析时落回主 page session（
+/// 跨域 backendNodeId 丢给主进程 DOM agent 会撞号点到主文档同号元素）
 fn drop_frame(watched: &Watched, tab_tid: &str, fid: &str) {
     watched
         .frames
@@ -636,6 +646,9 @@ fn drop_frame(watched: &Watched, tab_tid: &str, fid: &str) {
         .unwrap()
         .get_mut(tab_tid)
         .map(|t| t.frames.remove(fid));
+    if let Some(refs) = watched.refs.lock().unwrap().get_mut(tab_tid) {
+        refs.remove_frame(fid);
+    }
 }
 
 fn on_detached(watched: &Watched, params: &Value) {

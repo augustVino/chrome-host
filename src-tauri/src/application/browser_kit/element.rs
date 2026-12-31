@@ -18,7 +18,7 @@
 //   选择器报 "Invalid selector '<sel>': <detail>"（description 优先、text 兜底）——此前
 //   不看异常，落成 "Element not found"（404），与「页面上没有」不可区分。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -48,6 +48,10 @@ pub struct RefMap {
     map: HashMap<String, RefEntry>,
     documents: HashMap<(String, Option<String>), DocumentRefs>,
     next_ref: usize,
+    /// 因所属帧分离而被摘除的 ref id（墓碑）：曾存在、已随帧死亡。留着让
+    /// 后续解析报 stale（提示重 snap）而不是 404 not_found（拼错/从未 snap）。
+    /// 任何整表重置（新 snap / 页面失效）随之清空，不会与新生 ref 撞号。
+    lost: HashSet<String>,
 }
 
 impl RefMap {
@@ -56,6 +60,7 @@ impl RefMap {
             map: HashMap::new(),
             documents: HashMap::new(),
             next_ref: 1,
+            lost: HashSet::new(),
         }
     }
 
@@ -162,8 +167,33 @@ impl RefMap {
         self.map.remove(ref_id);
     }
 
+    /// 摘除属于指定帧（frame_id == fid）的全部 ref 条目与其帧文档桶，返回
+    /// 摘除条数；被摘条目记墓碑（后续解析报 stale 而非 404）。主文档条目
+    /// （frame_id = None）与其它帧条目不受影响。
+    pub fn remove_frame(&mut self, frame_id: &str) -> usize {
+        let ids: Vec<String> = self
+            .map
+            .iter()
+            .filter(|(_, entry)| entry.frame_id.as_deref() == Some(frame_id))
+            .map(|(ref_id, _)| ref_id.clone())
+            .collect();
+        for ref_id in &ids {
+            self.map.remove(ref_id);
+            self.lost.insert(ref_id.clone());
+        }
+        self.documents
+            .retain(|(_, frame), _| frame.as_deref() != Some(frame_id));
+        ids.len()
+    }
+
+    /// ref 是否因所属帧分离被摘除（stale 语义）
+    pub fn was_lost(&self, ref_id: &str) -> bool {
+        self.lost.contains(ref_id)
+    }
+
     pub fn begin_snapshot(&mut self) {
         self.map.clear();
+        self.lost.clear();
     }
 
     /// Observe the document behind a page/frame pair. Unknown documents never
@@ -243,12 +273,14 @@ impl RefMap {
         self.documents
             .retain(|(entry_page, _), _| entry_page != page_session);
         self.map.clear();
+        self.lost.clear();
     }
 
     /// Drop all document identities while preserving the monotonic ref counter.
     pub fn invalidate_all_documents(&mut self) {
         self.documents.clear();
         self.map.clear();
+        self.lost.clear();
     }
 
     pub fn next_ref_num(&self) -> usize {
@@ -1900,6 +1932,54 @@ mod tests {
 
         assert!(map.get("e1").is_none());
         assert_eq!(map.next_ref_num(), 2);
+    }
+
+    /// 按帧摘除：只删 frame_id == fid 的条目与其帧文档桶，主文档与其它帧
+    /// 条目保留；被摘条目记墓碑（供 stale 判定），新 snap 清墓碑
+    #[test]
+    fn ref_map_remove_frame_drops_only_target_frame_entries() {
+        let mut map = RefMap::new();
+        map.add_with_frame("e1".to_string(), Some(101), "button", "Main", None, None);
+        map.add_with_frame(
+            "e2".to_string(),
+            Some(202),
+            "button",
+            "FrameA",
+            None,
+            Some("FRM_A"),
+        );
+        map.add_with_frame(
+            "e3".to_string(),
+            Some(303),
+            "button",
+            "FrameB",
+            None,
+            Some("FRM_B"),
+        );
+        assert!(map.observe_document("page-a", Some("FRM_A"), "session-a", Some("loader-a")));
+        map.remember_durable_ref("page-a", Some("FRM_A"), 202, "e2");
+        assert!(map.observe_document("page-a", Some("FRM_B"), "session-b", Some("loader-b")));
+        map.remember_durable_ref("page-a", Some("FRM_B"), 303, "e3");
+
+        assert_eq!(map.remove_frame("FRM_A"), 1);
+        assert!(map.get("e2").is_none(), "目标帧条目删除");
+        assert!(map.get("e1").is_some(), "主文档条目保留");
+        assert!(map.get("e3").is_some(), "其它帧条目保留");
+        assert_eq!(
+            map.durable_ref("page-a", Some("FRM_A"), 202),
+            None,
+            "帧文档桶一并摘除"
+        );
+        assert_eq!(map.durable_ref("page-a", Some("FRM_B"), 303), Some("e3"));
+        assert!(map.was_lost("e2"), "被摘条目记墓碑");
+
+        // 无匹配帧 → 0，不动任何条目
+        assert_eq!(map.remove_frame("FRM_NOPE"), 0);
+        assert!(map.get("e1").is_some() && map.get("e3").is_some());
+
+        // 新 snap 清墓碑
+        map.begin_snapshot();
+        assert!(!map.was_lost("e2"));
     }
 
     #[test]
