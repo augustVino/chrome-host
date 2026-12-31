@@ -78,9 +78,10 @@ function RemoteCliIndicator({
   if (!s.upToDate) {
     return (
       <>
-        {dot('bg-status-starting')}
-        <span className="text-amber">
-          已安装 v{s.version}，与应用 v{s.appVersion} 不一致
+        {dot('bg-amber-fill')}
+        {/* 警示只落在短标签上，正文用 ink-2：整段深棕在长句上观感重 */}
+        <span className="text-ink-2">
+          <span className="text-amber">版本不一致</span>：已安装 v{s.version}，应用 v{s.appVersion}
         </span>
         {path}
       </>
@@ -92,7 +93,7 @@ function RemoteCliIndicator({
     s.apiExit === 0
       ? ['bg-status-running', 'text-run-text', '隧道与令牌正常']
       : s.apiExit === 10
-        ? ['bg-status-starting', 'text-amber', '令牌未同步或已失效']
+        ? ['bg-amber-fill', 'text-amber', '令牌未同步或已失效']
         : s.apiExit === 8
           ? ['bg-status-stopped', 'text-ink-2', '隧道未就绪，暂无法校验令牌']
           : s.apiExit === null
@@ -109,6 +110,33 @@ function RemoteCliIndicator({
       <span className="text-ink-2">· {text}</span>
       {path}
     </>
+  );
+}
+
+/** 隧道 lastError 是后端透传的 SSH stderr 原文，直接铺在界面上既难懂又会撑破行宽；
+ *  展示层收敛为中文摘要，原文只出现在 title 与「详情」里（后端契约不变）。 */
+function sshErrorSummary(raw: string): string {
+  const s = raw.toLowerCase();
+  if (/connection closed|closed by remote host|broken pipe|unknown port/.test(s)) return 'SSH 连接被远端关闭';
+  if (/timed out/.test(s)) return 'SSH 连接超时';
+  if (/permission denied|publickey|host key verification failed/.test(s)) return 'SSH 认证失败（请检查密钥或目标）';
+  if (/could not resolve hostname|name or service not known|nodename nor servname/.test(s))
+    return '无法解析 SSH 目标主机名';
+  if (/connection refused/.test(s)) return '目标主机拒绝连接';
+  if (/no route to host|network is unreachable/.test(s)) return '网络不可达';
+  return '隧道连接中断';
+}
+
+/** 隧道错误行：中文摘要 + 可展开原文（等宽小字 break-all，长英文不撑破布局） */
+function TunnelError({ raw }: { raw: string }) {
+  return (
+    <details className="min-w-0 flex-1">
+      <summary className="flex cursor-pointer select-none list-none items-center gap-1.5" title={raw}>
+        <span className="min-w-0 truncate text-status-error">{sshErrorSummary(raw)}</span>
+        <span className="shrink-0 text-ink-3">详情</span>
+      </summary>
+      <p className="mt-1 break-all font-mono text-xs leading-4 text-ink-2">{raw}</p>
+    </details>
   );
 }
 
@@ -768,16 +796,18 @@ export default function SettingsPage() {
                     ) : remoteStatus.state === 'unsupported' ? (
                       // 非 unix 主机：后端不 spawn 不重试，红点 + 原因（不再落入「重连中」分支）
                       <>
-                        <span className="size-2 shrink-0 rounded-full bg-status-error" />
-                        <span className="truncate text-status-error" title={remoteStatus.lastError ?? undefined}>
-                          {remoteStatus.lastError ?? '当前平台不支持远程接入隧道'}
-                        </span>
+                        <span className="size-2 shrink-0 rounded-full bg-coral-fill" />
+                        {remoteStatus.lastError ? (
+                          <TunnelError raw={remoteStatus.lastError} />
+                        ) : (
+                          <span className="truncate text-status-error">当前平台不支持远程接入隧道</span>
+                        )}
                       </>
                     ) : remoteStatus.state === 'connected' ? (
                       // connected 但本机落地监听器未就绪（17891 被占/尚未启动）：远端流量到不了本应用，黄点提示
                       remoteStatus.landingReady === false ? (
                         <>
-                          <span className="size-2 shrink-0 rounded-full bg-status-starting" />
+                          <span className="size-2 shrink-0 rounded-full bg-amber-fill" />
                           <span className="text-ink-2">已连接 {remoteStatus.target}，但本机落地监听器未就绪</span>
                         </>
                       ) : (
@@ -788,19 +818,14 @@ export default function SettingsPage() {
                       )
                     ) : (
                       <>
-                        <span className="size-2 shrink-0 animate-pulse rounded-full bg-status-starting" />
-                        <span className="text-ink-2">
+                        <span className="size-2 shrink-0 animate-pulse rounded-full bg-amber-fill" />
+                        <span className="shrink-0 text-ink-2">
                           {remoteStatus.state === 'connecting'
                             ? '连接中…'
                             : `重连中（第 ${remoteStatus.restarts} 次）`}
                         </span>
                         {remoteStatus.state === 'reconnecting' && remoteStatus.lastError && (
-                          <span
-                            className="truncate text-status-error"
-                            title={remoteStatus.lastError}
-                          >
-                            {remoteStatus.lastError}
-                          </span>
+                          <TunnelError raw={remoteStatus.lastError} />
                         )}
                       </>
                     )}
@@ -943,7 +968,7 @@ export default function SettingsPage() {
                   <p className="flex items-center gap-2">
                     <span
                       className={`size-2 rounded-full ${
-                        apiUp === false ? 'bg-status-error' : apiUp === null ? 'bg-status-stopped' : 'bg-status-running'
+                        apiUp === false ? 'bg-coral-fill' : apiUp === null ? 'bg-status-stopped' : 'bg-status-running'
                       }`}
                     />
                     {apiUp === false ? (
