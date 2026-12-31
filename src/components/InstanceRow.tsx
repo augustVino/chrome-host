@@ -4,8 +4,8 @@ import type { Instance } from '../api/types';
 import type { InstanceAction, RunOptions } from '../hooks/useInstanceActions';
 import { useStore } from '../store';
 import { copyText } from '../lib/clipboard';
+import { confirmDeleteInstance } from '../lib/instanceDelete';
 import { StatusDot, btnGhostSm, btnMint } from './ui';
-import { confirm } from './confirm';
 import { OverflowMenu, type OverflowMenuItem } from './OverflowMenu';
 
 /** 复制命令里的 url：仅 http/https 可执行（CLI instance open 缺协议/非 http 会被拒），否则占位 */
@@ -104,12 +104,7 @@ export function useInstanceRowActions({
 
   const remove = useCallback(async () => {
     if (busy) return;
-    const ok = await confirm({
-      title: '删除实例',
-      message: [`将删除实例「${displayName}」及其本地 profile 数据，不可恢复。`, '确定删除？'],
-      confirmText: '删除实例',
-    });
-    if (!ok) return;
+    if (!(await confirmDeleteInstance(displayName))) return;
     onRun(ins, 'delete');
   }, [busy, displayName, ins, onRun]);
 
@@ -182,6 +177,7 @@ export function InstanceRow({
   compact?: boolean;
 }) {
   const actions = useInstanceRowActions({ ins, displayName, busy, onRun, onOpenDetail });
+  const developerMode = useStore((s) => s.settings?.developerMode);
 
   const open = (e: RMouseEvent | RKeyboardEvent) => {
     if ((e.target as HTMLElement).closest('button, a, input, textarea, select, [role="menu"]')) return;
@@ -208,10 +204,12 @@ export function InstanceRow({
           {envName}
         </span>
       )}
-      <span className="ins-port mono text-xs text-ink-2 max-[900px]:hidden">
-        CDP：{ins.cdpPort ?? '—'}
-        {ins.proxyPort ? ` · 代理：${ins.proxyPort}` : ''}
-      </span>
+      {developerMode && (
+        <span className="ins-port mono text-xs text-ink-2 max-[900px]:hidden">
+          CDP：{ins.cdpPort ?? '—'}
+          {ins.proxyPort ? ` · 代理：${ins.proxyPort}` : ''}
+        </span>
+      )}
       <span className="ins-actions">
         {actions.running && (
           <>

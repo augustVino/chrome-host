@@ -4,8 +4,7 @@ import { api, errorText, RequestError } from '../api/client';
 import type { EnvironmentSummary, HostsSourceType } from '../api/types';
 import { getLastEnvFetchAt, useStore } from '../store';
 import { useFeed, type FeedItem } from '../feed';
-import { deleteEnv } from '../lib/deleteEnv';
-import { confirm } from '../components/confirm';
+import { confirmDeleteEnv, deleteEnv } from '../lib/deleteEnv';
 import { envGradient, hostsBadge } from '../lib/envColor';
 import { instanceDisplayName } from '../lib/instanceName';
 import { EnvColorPicker } from '../components/EnvColorPicker';
@@ -561,15 +560,7 @@ export default function EnvironmentsPage() {
 
   const remove = async (id: string, name: string, running: number) => {
     // 计数用后端 list_summary 的 runningInstances（已含 starting）；执行体无条件 stop-all
-    const confirmed = await confirm({
-      title: `删除环境「${name}」`,
-      message: [
-        ...(running > 0 ? [`该环境有 ${running} 个运行中实例，删除前将自动停止它们。`] : []),
-        '登录快照与全部实例数据将被清除，不可恢复。',
-      ],
-      confirmText: running > 0 ? '停止并删除环境' : '删除环境',
-    });
-    if (!confirmed) return;
+    if (!(await confirmDeleteEnv(name, running))) return;
     try {
       await deleteEnv(id);
       showToast('ok', '环境已删除');
@@ -723,8 +714,7 @@ export default function EnvironmentsPage() {
                       >
                         <button
                           type="button"
-                          role="menuitemcheckbox"
-                          aria-checked={heroOpen}
+                          role="menuitem"
                           className="om-item flex w-full items-center justify-between gap-3"
                           onClick={() => {
                             setViewMenuOpen(false);
@@ -732,13 +722,11 @@ export default function EnvironmentsPage() {
                           }}
                         >
                           <span>运行概览</span>
-                          {heroOpen && <span aria-hidden>✓</span>}
                         </button>
                         {view === 'env' && envs.length > 0 && (
                           <button
                             type="button"
-                            role="menuitemcheckbox"
-                            aria-checked={deckOpen}
+                            role="menuitem"
                             className="om-item flex w-full items-center justify-between gap-3"
                             onClick={() => {
                               setViewMenuOpen(false);
@@ -746,7 +734,6 @@ export default function EnvironmentsPage() {
                             }}
                           >
                             <span>卡片叠（演示模式）</span>
-                            {deckOpen && <span aria-hidden>✓</span>}
                           </button>
                         )}
                       </div>

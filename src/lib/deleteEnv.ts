@@ -16,7 +16,7 @@ export async function confirmDeleteEnv(name: string, runningInstances: number): 
       ...(running ? [`该环境有 ${runningInstances} 个运行中实例，删除前将自动停止它们。`] : []),
       '登录快照与全部实例数据将被清除，不可恢复。',
     ],
-    confirmText: running ? '停止并删除' : '删除',
+    confirmText: running ? '停止并删除环境' : '删除环境',
   });
 }
 

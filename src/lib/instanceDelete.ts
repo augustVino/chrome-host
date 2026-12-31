@@ -12,6 +12,6 @@ export async function confirmDeleteInstance(name: string): Promise<boolean> {
   return confirm({
     title: '删除实例',
     message: [`将删除实例「${name}」及其本地 profile 数据，不可恢复。`, '确定删除？'],
-    confirmText: '删除',
+    confirmText: '删除实例',
   });
 }
