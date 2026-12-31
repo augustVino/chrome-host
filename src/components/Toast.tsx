@@ -56,8 +56,8 @@ export function Toast({ compact = false }: { compact?: boolean }) {
   const cur = toast ?? leaving;
   if (!cur) return null;
   return (
-    <div className="toast-host" style={compact ? { bottom: 14 } : undefined}>
-      <div ref={el} key={seq.current} className={`toast ${cur.kind}`} style={compact ? { fontSize: 11.5, padding: '9px 16px 11px' } : undefined}>
+    <div className="toast-host" role="status" aria-live="polite" style={compact ? { bottom: 14 } : undefined}>
+      <div ref={el} key={seq.current} className={`toast ${cur.kind}`} style={compact ? { fontSize: 12, padding: '9px 16px 11px' } : undefined}>
         <span>{cur.kind === 'err' ? '✕' : '✓'}</span>
         {cur.text}
         <i className="tp" />

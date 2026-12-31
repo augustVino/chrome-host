@@ -1,29 +1,61 @@
 import type { ReactNode } from 'react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { gsap, useGSAP } from '../motion/gsap';
 import { qMode, AMB } from '../motion/quality';
 import { Icon } from './icons';
 
 export { StatusDot } from './StatusDot';
 
+/** 弹层内可聚焦元素（按 DOM 顺序） */
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function focusableIn(panel: HTMLElement): HTMLElement[] {
+  return Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE));
+}
+
+/** 背景 inert：把弹层根节点之外的祖先兄弟节点全部置为不可交互/不可聚焦 */
+function inertBackground(host: HTMLElement): { el: HTMLElement; prev: boolean }[] {
+  const changed: { el: HTMLElement; prev: boolean }[] = [];
+  for (let node: HTMLElement | null = host; node?.parentElement; node = node.parentElement) {
+    for (const sib of Array.from(node.parentElement.children)) {
+      if (sib === node || !(sib instanceof HTMLElement)) continue;
+      const prev = sib.inert === true;
+      if (prev) continue;
+      sib.inert = true;
+      changed.push({ el: sib, prev });
+    }
+  }
+  return changed;
+}
+
 /**
  * 动画弹层壳（Modal 与 ConfirmDialog 共用，§5.8）：
  * 遮罩淡入 + 渐进模糊（--vb，仅 full 档）→ 面板 3D 翻入（back.out）→ 内容错峰；关闭时时间线倒放。
+ * 同时是所有弹层的无障碍入口：dialog 语义、背景 inert、焦点进入/循环/归还、Escape 关闭。
  */
 export function ModalShell({
   open,
   onBackdrop,
   children,
   width,
+  labelledBy,
 }: {
   open: boolean;
   onBackdrop: () => void;
   children: ReactNode;
   width?: number | string;
+  /** 标题元素 id（aria-labelledby）；ConfirmDialog 与 Modal 各自传入 */
+  labelledBy?: string;
 }) {
   const [mounted, setMounted] = useState(open);
   const root = useRef<HTMLDivElement>(null);
   const tl = useRef<gsap.core.Timeline | null>(null);
+  /** 已触发过关闭：退场动画期间避免重复回调（否则 Confirm 会被连点成两次 answer） */
+  const closing = useRef(false);
+  /** 回调走 ref：调用方多传内联箭头函数，进 effect 依赖会让每次重渲染都拆装 inert/焦点 */
+  const onBackdropRef = useRef(onBackdrop);
+  onBackdropRef.current = onBackdrop;
 
   // open=true 时 mounted 必为 true：即使退场已把 mounted 置 false（或读取到
   // 旧状态），下一拍也回到挂载态；open 不变时 mounted 不会卡在 false
@@ -85,11 +117,87 @@ export function ModalShell({
     };
   }, [open, mounted]);
 
+  // 无障碍：背景 inert + 焦点进入面板 + Tab 循环 + Escape + 关闭归还焦点
+  useEffect(() => {
+    if (!open) return;
+    const host = root.current;
+    const panel = host?.querySelector<HTMLElement>('.panel');
+    if (!host || !panel) return;
+    closing.current = false;
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const inerted = inertBackground(host);
+
+    // 首选显式标记的元素（如 Confirm 的取消按钮、表单首个输入），否则面板内首个可聚焦元素
+    const target = (): HTMLElement =>
+      panel.querySelector<HTMLElement>('[data-autofocus]') ?? focusableIn(panel)[0] ?? panel;
+
+    // 入场动画把面板从 visibility:hidden 翻上来，期间 focus() 会被浏览器丢掉：
+    // 逐帧重试直到焦点真的落在面板内（React autoFocus 已生效时不再抢焦点）
+    let raf = 0;
+    let tries = 0;
+    const grab = () => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && panel.contains(active)) return;
+      target().focus({ preventScroll: true });
+      const now = document.activeElement;
+      if (now instanceof HTMLElement && panel.contains(now)) return;
+      if (++tries < 40) raf = requestAnimationFrame(grab);
+    };
+    raf = requestAnimationFrame(grab);
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        if (closing.current) return;
+        closing.current = true;
+        onBackdropRef.current();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const list = focusableIn(panel);
+      const active = document.activeElement;
+      if (!list.length) {
+        e.preventDefault();
+        panel.focus({ preventScroll: true });
+        return;
+      }
+      const first = list[0];
+      const last = list[list.length - 1];
+      if (!(active instanceof HTMLElement) || !panel.contains(active) || active === panel) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus({ preventScroll: true });
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus({ preventScroll: true });
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus({ preventScroll: true });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('keydown', onKey);
+      for (const { el, prev } of inerted.reverse()) el.inert = prev;
+      // 焦点归还到触发元素（退场动画不影响：先把 inert 拆掉再聚焦）
+      if (prevFocus?.isConnected) prevFocus.focus({ preventScroll: true });
+    };
+  }, [open]);
+
   if (!mounted) return null;
   return (
-    <div ref={root} className="modal" onClick={onBackdrop}>
+    <div ref={root} className="modal" aria-hidden={!open} onClick={onBackdrop}>
       <div className="veil" />
-      <div className="panel" style={width ? { width } : undefined} onClick={(e) => e.stopPropagation()}>
+      <div
+        className="panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={labelledBy}
+        tabIndex={-1}
+        style={width ? { width } : undefined}
+        onClick={(e) => e.stopPropagation()}
+      >
         {children}
       </div>
     </div>
@@ -107,15 +215,10 @@ export function Modal({
   onClose: () => void;
   children: ReactNode;
 }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    if (open) window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
-
+  const titleId = useId();
   return (
-    <ModalShell open={open} onBackdrop={onClose}>
-      <h2>{title}</h2>
+    <ModalShell open={open} onBackdrop={onClose} labelledBy={titleId}>
+      <h2 id={titleId}>{title}</h2>
       <div className="mt-3">{children}</div>
     </ModalShell>
   );
@@ -124,9 +227,9 @@ export function Modal({
 export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
   return (
     <label className="mb-3 block">
-      <span className="mb-1.5 block text-[11.5px] font-bold text-ink-2">{label}</span>
+      <span className="mb-1.5 block text-xs font-bold text-ink-2">{label}</span>
       {children}
-      {hint && <span className="mt-1.5 block text-[11px] leading-4 text-ink-3">{hint}</span>}
+      {hint && <span className="mt-1.5 block text-xs leading-4 text-ink-2">{hint}</span>}
     </label>
   );
 }
@@ -160,7 +263,7 @@ export function EmptyState({ title, desc, action }: { title: string; desc: strin
         <circle className="e-orb" r="4.5" cx="0" cy="0" style={{ fill: 'rgb(var(--mint))', stroke: 'none' }} />
       </svg>
       <b>{title}</b>
-      <p className="mt-1.5 max-w-xs text-xs text-ink-3">{desc}</p>
+      <p className="mt-1.5 max-w-xs text-xs text-ink-2">{desc}</p>
       {action && <div className="mt-5">{action}</div>}
     </div>
   );
@@ -252,7 +355,7 @@ export function Seg<T extends string>({
   }, []);
   // options 通常是 JSX 内联字面量（每次渲染新引用）：压成原始值签名再进依赖。
   // 否则 effect 每次渲染都触发 → 每次都新建 tween；窗口隐藏（rAF 暂停）时 tween 只积压不消化
-  const optSig = options.map(([v, label]) => `${v}\u0000${label}`).join('\u0001');
+  const optSig = options.map(([v, l]) => `${v}\u0000${l}`).join('\u0001');
   useLayoutEffect(move, [value, move, optSig]);
   useEffect(() => {
     // 字体加载完成后宽度会变化，重新对齐
@@ -261,11 +364,30 @@ export function Seg<T extends string>({
       move();
     });
   }, [move]);
+  // radiogroup 习惯：左右方向键切项并跟随焦点（roving tabindex，Tab 只停在选中项）
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+    const i = options.findIndex(([v]) => v === value);
+    if (i < 0) return;
+    const step = e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 1;
+    const next = (i + step + options.length) % options.length;
+    e.preventDefault();
+    onChange(options[next][0]);
+    wrap.current?.querySelectorAll<HTMLButtonElement>('button')[next]?.focus();
+  };
   return (
-    <div className={`seg ${className}`} ref={wrap}>
-      <i className="seg-ind" />
+    <div className={`seg ${className}`} ref={wrap} role="radiogroup" onKeyDown={onKeyDown}>
+      <i className="seg-ind" aria-hidden />
       {options.map(([v, label]) => (
-        <button key={v} type="button" className={v === value ? 'on' : ''} onClick={() => onChange(v)}>
+        <button
+          key={v}
+          type="button"
+          role="radio"
+          aria-checked={v === value}
+          tabIndex={v === value ? 0 : -1}
+          className={v === value ? 'on' : ''}
+          onClick={() => onChange(v)}
+        >
           {label}
         </button>
       ))}

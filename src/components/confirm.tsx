@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useId, useRef } from 'react';
 import { create } from 'zustand';
 import { ModalShell, btnDanger, btnGhost } from './ui';
 
@@ -48,25 +48,27 @@ export function confirm(opts: ConfirmOptions): Promise<boolean> {
 
 export function ConfirmDialog() {
   const { st, answer } = useConfirmStore();
+  const titleId = useId();
   // 退场动画期间 st 已为 null：保留最后一次内容，直到弹层卸载
   const last = useRef<ConfirmOptions | null>(null);
   if (st) last.current = st.options;
   const options = last.current;
   if (!options) return null;
   return (
-    <ModalShell open={!!st} onBackdrop={() => answer(false)} width="min(400px, 100%)">
+    <ModalShell open={!!st} onBackdrop={() => answer(false)} width="min(400px, 100%)" labelledBy={titleId}>
       <svg className="m-ic" viewBox="0 0 24 24" aria-hidden>
         <path d="M12 3.5l9.5 16.5h-19z" />
         <path d="M12 10v4.5M12 17.4v.1" />
       </svg>
-      <h2>{options.title}</h2>
+      <h2 id={titleId}>{options.title}</h2>
       <div className="space-y-0.5">
         {options.message.map((m, i) => (
           <p key={i}>{m}</p>
         ))}
       </div>
       <div className="mf">
-        <button className={btnGhost} onClick={() => answer(false)}>
+        {/* 破坏性确认默认聚焦取消：误按 Enter 不会直接执行 */}
+        <button className={btnGhost} data-autofocus onClick={() => answer(false)}>
           取消
         </button>
         <button className={btnDanger} onClick={() => answer(true)}>
