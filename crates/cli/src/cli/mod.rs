@@ -155,13 +155,13 @@ pub struct GlobalArgs {
 
     /// Agent API 基地址。隐藏出帮助正文（运维参数，非日常使用），
     /// 解析顺序见 [`GlobalArgs::api_url`]；环境变量回退在 after_help 中说明。
-    #[arg(long, hide = true, value_name = "URL")]
+    #[arg(long, hide = true, global = true, value_name = "URL")]
     pub api_url: Option<String>,
 
     /// 远程访问令牌（Bearer）。隐藏出帮助正文；经 SSH 隧道接入（目标机 127.0.0.1:17890
     /// → 本机 17891 鉴权监听器）时必需，本地直连无需。
     /// 解析顺序与 --api-url 同构：flag > 环境变量 > 令牌文件 > 不携带。
-    #[arg(long, hide = true, value_name = "TOKEN")]
+    #[arg(long, hide = true, global = true, value_name = "TOKEN")]
     pub token: Option<String>,
 }
 
@@ -344,5 +344,25 @@ mod tests {
         std::fs::write(&p, "  \n").unwrap();
         assert!(read_token_file(&p).is_none(), "空白文件 → 未设置（不携带令牌）");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// --api-url / --token 必须可写在子命令之后（CLI.md 用法 `status --token abc`）：
+    /// 漏加 global=true 时 clap 报 unexpected argument（exit 2）
+    #[test]
+    fn hidden_global_flags_parse_after_subcommand() {
+        let cli = Cli::try_parse_from(["chrome-host", "status", "--token", "abc"]).unwrap();
+        assert_eq!(cli.globals.token.as_deref(), Some("abc"));
+        assert!(matches!(cli.command, Some(Commands::Status)));
+
+        let cli = Cli::try_parse_from([
+            "chrome-host", "status", "--api-url", "http://127.0.0.1:17890", "--token", "abc",
+        ])
+        .unwrap();
+        assert_eq!(cli.globals.api_url.as_deref(), Some("http://127.0.0.1:17890"));
+        assert_eq!(cli.globals.token.as_deref(), Some("abc"));
+
+        // 子命令前仍可用（保持既有行为）
+        let cli = Cli::try_parse_from(["chrome-host", "--token", "abc", "status"]).unwrap();
+        assert_eq!(cli.globals.token.as_deref(), Some("abc"));
     }
 }
