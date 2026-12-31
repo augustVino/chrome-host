@@ -247,8 +247,8 @@ export default function ProxySetsPage() {
 
   /** 左栏计数文案 */
   const countLine = (s: ProxySetView) =>
-    `本地 ${s.localMaps.filter((r) => r.enabled).length} · 远程 ${s.remoteMaps.filter((r) => r.enabled).length} · ${
-      s.upstream?.enabled ? `${s.upstream.scheme}://${s.upstream.host}${s.upstream.port ? `:${s.upstream.port}` : ''}` : '上游跟随全局'
+    `本地映射：${s.localMaps.filter((r) => r.enabled).length} · 远程映射：${s.remoteMaps.filter((r) => r.enabled).length} · 上游：${
+      s.upstream?.enabled ? `${s.upstream.scheme}://${s.upstream.host}${s.upstream.port ? `:${s.upstream.port}` : ''}` : '跟随全局'
     }`;
 
   return (

@@ -56,6 +56,15 @@ export function ModalShell({
   /** 回调走 ref：调用方多传内联箭头函数，进 effect 依赖会让每次重渲染都拆装 inert/焦点 */
   const onBackdropRef = useRef(onBackdrop);
   onBackdropRef.current = onBackdrop;
+  /** 打开前的聚焦元素（关闭后归还）。必须在渲染期抓：React 的 autoFocus 在 commit
+   *  阶段就把焦点移进了面板，等到 effect 里再读已经是面板内的输入框了 */
+  const returnFocus = useRef<HTMLElement | null>(null);
+  // 初值为 false：ConfirmDialog 的 ModalShell 是“已打开才挂载”，首次挂载就必须抓触发点
+  const wasOpen = useRef(false);
+  if (open && !wasOpen.current && document.activeElement instanceof HTMLElement) {
+    returnFocus.current = document.activeElement;
+  }
+  wasOpen.current = open;
 
   // open=true 时 mounted 必为 true：即使退场已把 mounted 置 false（或读取到
   // 旧状态），下一拍也回到挂载态；open 不变时 mounted 不会卡在 false
@@ -118,30 +127,33 @@ export function ModalShell({
   }, [open, mounted]);
 
   // 无障碍：背景 inert + 焦点进入面板 + Tab 循环 + Escape + 关闭归还焦点
+  // mounted 必须进依赖：open 翻 true 的那次提交里 mounted 仍为 false（面板未渲染、root 为空），
+  // 等 setMounted(true) 重新提交后才拿得到 .panel
   useEffect(() => {
-    if (!open) return;
+    if (!open || !mounted) return;
     const host = root.current;
     const panel = host?.querySelector<HTMLElement>('.panel');
     if (!host || !panel) return;
     closing.current = false;
-    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const prevFocus = returnFocus.current;
     const inerted = inertBackground(host);
 
     // 首选显式标记的元素（如 Confirm 的取消按钮、表单首个输入），否则面板内首个可聚焦元素
     const target = (): HTMLElement =>
       panel.querySelector<HTMLElement>('[data-autofocus]') ?? focusableIn(panel)[0] ?? panel;
 
-    // 入场动画把面板从 visibility:hidden 翻上来，期间 focus() 会被浏览器丢掉：
-    // 逐帧重试直到焦点真的落在面板内（React autoFocus 已生效时不再抢焦点）
+    // 入场动画把面板从 visibility:hidden 翻上来，期间浏览器会把落在面板内的焦点甩回 body
+    // （React 的 autoFocus 也逃不掉）：在入场窗口内持续兜底——焦点掉回 body 就重新落位，
+    // 已经移到面板内其它元素时不抢焦点，边得到窗口结束（≈50 帧）后停止
     let raf = 0;
-    let tries = 0;
+    let frames = 0;
     const grab = () => {
       const active = document.activeElement;
-      if (active instanceof HTMLElement && panel.contains(active)) return;
-      target().focus({ preventScroll: true });
-      const now = document.activeElement;
-      if (now instanceof HTMLElement && panel.contains(now)) return;
-      if (++tries < 40) raf = requestAnimationFrame(grab);
+      const inside = active instanceof HTMLElement && panel.contains(active);
+      if (!inside && (active === document.body || active === null)) {
+        target().focus({ preventScroll: true });
+      }
+      if (++frames < 50) raf = requestAnimationFrame(grab);
     };
     raf = requestAnimationFrame(grab);
 
@@ -183,7 +195,7 @@ export function ModalShell({
       // 焦点归还到触发元素（退场动画不影响：先把 inert 拆掉再聚焦）
       if (prevFocus?.isConnected) prevFocus.focus({ preventScroll: true });
     };
-  }, [open]);
+  }, [open, mounted]);
 
   if (!mounted) return null;
   return (

@@ -103,7 +103,7 @@ export function CliInstallCard({ compact = false }: { compact?: boolean }) {
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 {cliTool.installedPath && (
-                  <button className={btnGhostSm} disabled={cliBusy} onClick={uninstallCli}>
+                  <button className={btnGhostSm} disabled={cliBusy} title={cliBusy ? '正在处理，请稍候' : undefined} onClick={uninstallCli}>
                     卸载
                   </button>
                 )}
@@ -155,13 +155,13 @@ export function CliInstallCard({ compact = false }: { compact?: boolean }) {
         ) : !cliTool.installSupported ? (
           <span className="shrink-0 text-xs text-ink-2">请手动将 CLI 加入 PATH</span>
         ) : cliTool.upToDate ? (
-          <button className={btnGhost} disabled={cliBusy} onClick={uninstallCli}>
+          <button className={btnGhost} disabled={cliBusy} title={cliBusy ? '正在处理，请稍候' : undefined} onClick={uninstallCli}>
             卸载
           </button>
         ) : (
           <div className="flex shrink-0 gap-2">
             {cliTool.installedPath && (
-              <button className={btnGhost} disabled={cliBusy} onClick={uninstallCli}>
+              <button className={btnGhost} disabled={cliBusy} title={cliBusy ? '正在处理，请稍候' : undefined} onClick={uninstallCli}>
                 卸载
               </button>
             )}
