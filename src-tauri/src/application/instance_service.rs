@@ -2162,9 +2162,9 @@ impl InstanceService {
                 format!("实例 {id} 运行中，必须先停止再删除"),
             ));
         }
-        // 删除前先令在途启动失主：旧 launch 随后不得写行 / 发事件 / 新起资源，
-        // 只回收自己 spawn 的 pid（否则可能在已删实例的 profile 目录上继续启动）
-        self.invalidate_launch(id);
+        // 删除前不得在此失主：wait_idle 是全局等待（秒级到十秒级），期间并发 start(同一实例)
+        // 完全可以通过 mark_starting 并开启新代——提前失主会把新代直接作废（行停在 starting
+        // 直到 reconciler 兜底）。失主移到 wait_idle 之后的复检通过后才做（见 delete_row）
         self.keep_alive.cancel(id);
         // 代理随实例删除（停实例时已 shutdown；此处兼底 error/stopped 残留）
         self.proxies.shutdown(id).await;
@@ -2177,32 +2177,10 @@ impl InstanceService {
         // wait_idle 是全局等待：其它实例在途 promote（秒级到十秒级）会让本实例在「已判 stopped」
         // 状态下挂起这段时间，期间并发 start(同一实例) 可通过 mark_starting 并 spawn Chrome 到
         // 同一 profile_dir。等待返回后、删目录前再查一次：存活则 409（与开头同码），
-        // 不得删掉正在运行的 Chrome 的 profile
-        if self.instances.get(id)?.status.is_alive_status() {
-            return Err(AppError::conflict(
-                "INSTANCE_ALREADY_RUNNING",
-                format!("实例 {id} 运行中，必须先停止再删除"),
-            ));
-        }
-
-        // 条件删行**先于文件删除**：CAS 在删目录之前
-        // 落定输赢——赢 = 行已删，keepAlive monitor / 并发 start 的 mark_starting 必
-        // 匹配 0 行（行都不在了），不会 spawn Chrome 到即将被清空的目录；输 = 409
-        // 且文件未动。先删后 CAS 的旧顺序里，输家拿到 409 时 profile 已被清空、
-        // monitor 赢家随后 spawn 出登录态为空的实例——「响亮失败」却已静默丢登录态。
-        // SQLite 写串行下不存在双双通过
-        if !self.instances.delete_if_not_alive(id)? {
-            let fresh = self.instances.get(id)?; // 行已被并发路径删除 → INSTANCE_NOT_FOUND 原样上抛
-            return Err(AppError::conflict(
-                "INSTANCE_ALREADY_RUNNING",
-                if fresh.status == InstanceStatus::Starting {
-                    format!("实例 {id} 启动流程进行中，稍后重试")
-                } else {
-                    format!("实例 {id} 已在运行")
-                },
-            ));
-        }
-
+        // 不得删掉正在运行的 Chrome 的 profile。
+        // 删行段（delete_row，同步、无 await）：活着复检 → 令在途启动失主 → 条件删行 CAS。
+        // 失主只能在复检通过之后（见 delete_row 的注释与残余窗口说明）
+        delete_row(&self.instances, &self.launch, id)?;
         let dir = std::path::Path::new(&ins.profile_dir);
         if let Err(e) = std::fs::remove_dir_all(dir) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -2604,6 +2582,49 @@ async fn launch_abort(
         current,
         marked_error,
     }
+}
+
+/// delete 的删行段（同步、无 await，与 InstanceService 解耦便于用真实仓储 +
+/// LaunchOwnership 做并发交错行为测试）：活着复检 → 令在途启动失主 → 条件删行 CAS。
+///
+/// 失主必须在这里（复检通过之后、删行 CAS 之前）：
+/// - 太早（如 wait_idle 之前）：wait_idle 期间并发 start 已 mark_starting + begin_launch
+///   的新代会被误作废，行停在 starting 直到 reconciler 兜底；
+/// - 删行段内三步均为同步 DB / 内存操作、中间无 await，且先于后续文件删除
+///   （CAS 在删目录之前落定输赢：赢 = 行已删，keepAlive monitor / 并发 start 的
+///   mark_starting 必匹配 0 行，不会 spawn Chrome 到即将被清空的目录；输 = 409 且文件未动）。
+///
+/// 残余窗口：虽然三步无 await，并发 start 仍可能在另一线程插进「复检看到非存活」与
+/// 「失主」之间完成 mark_starting + begin_launch；此时删行 CAS 必输（行已 starting →
+/// 返回 409 INSTANCE_ALREADY_RUNNING），但新代已被失主（只能靠 reconciler 兜底）。
+/// 量级为几条同步语句的指令窗口（纳秒级），且仅在「删除与启动同一实例同时按下」的
+/// 误用场景出现；彻底关闭需把三步收进 LaunchOwnership 临界区。
+fn delete_row(
+    instances: &InstanceRepository,
+    launch: &LaunchOwnership,
+    id: &str,
+) -> Result<(), AppError> {
+    if instances.get(id)?.status.is_alive_status() {
+        return Err(AppError::conflict(
+            "INSTANCE_ALREADY_RUNNING",
+            format!("实例 {id} 运行中，必须先停止再删除"),
+        ));
+    }
+    // 复检通过：此后删行若赢，旧代不得再写行 / 发事件，只回收自己 spawn 的 pid 与代理
+    launch.invalidate(id);
+    if instances.delete_if_not_alive(id)? {
+        return Ok(());
+    }
+    // 行已被并发路径删除 → INSTANCE_NOT_FOUND 原样上抛
+    let fresh = instances.get(id)?;
+    Err(AppError::conflict(
+        "INSTANCE_ALREADY_RUNNING",
+        if fresh.status == InstanceStatus::Starting {
+            format!("实例 {id} 启动流程进行中，稍后重试")
+        } else {
+            format!("实例 {id} 已在运行")
+        },
+    ))
 }
 
 /// 等启动代次失主（轮询拍）：与 `wait_until_ready` select 使用，让 stop / restart 后的
@@ -3295,9 +3316,18 @@ mod tests {
     fn delete_clears_page_proxy_maps_via_forget() {
         let src = include_str!("instance_service.rs");
         let delete = method_block(src, "pub async fn delete(");
-        let cas = delete.find("self.instances.delete_if_not_alive(id)?").expect("CAS 删行");
+        let row = delete
+            .find("delete_row(&self.instances, &self.launch, id)?;")
+            .expect("delete 走 delete_row（活着复检 + 失主 + CAS 删行）");
         let forget = delete.find("self.page.forget(id);").expect("delete 调 PageService::forget");
-        assert!(cas < forget, "forget 在删行之后（删行成功才丢弃运行态）");
+        assert!(row < forget, "forget 在删行之后（删行成功才丢弃运行态）");
+        let f = { 
+            let s = src.find("fn delete_row(").expect("delete_row 存在");
+            let rest = &src[s..];
+            let e = rest.find("\n}\n").expect("delete_row 收尾");
+            &rest[..e]
+        };
+        assert!(f.contains("instances.delete_if_not_alive(id)?"), "delete_row 内含 CAS 删行");
         let page = include_str!("page_service/mod.rs");
         let f = method_block(page, "pub fn forget(");
         let watched = f.find("self.watched.lock().unwrap().remove(ins_id)").expect("摘 Watched");
@@ -3766,11 +3796,13 @@ mod tests {
 
     /// 源码守卫：代次守卫的覆盖面——
     /// ① start 在 mark_starting 成功之后才 begin_launch，create 也取 gen 并传给 launch；
-    /// ② stop / stop_all_for_env / delete 决定停止/删除后尽早 invalidate_launch（早于停代理 /
-    ///    终止 / 删行），不等待旧 launch 结束；
-    /// ③ launch_and_wait 的状态写（host_rules / pid / running / 扩展映射）全部走
+    /// ② stop / stop_all_for_env 决定停止后尽早 invalidate_launch（早于取消监控 / 停代理 /
+    ///    终止），不等待旧 launch 结束；
+    /// ③ delete 不提前失主（wait_idle 期间并发 start 的新代会被误作废），失主在删行段
+    ///    delete_row 内：活着复检之后、delete_if_not_alive 之前（同步、无 await）；
+    /// ④ launch_and_wait 的状态写（host_rules / pid / running / 扩展映射）全部走
     ///    write_launch / write_if_current（判代次与写库同一临界区），不再裸调 update_runtime；
-    /// ④ 事件与运行期资源（instance-started / diagnostics / push_page_maps / keep_alive register）
+    /// ⑤ 事件与运行期资源（instance-started / diagnostics / push_page_maps / keep_alive register）
     ///    都受代次守卫。
     #[test]
     fn launch_checkpoints_are_generation_guarded() {
@@ -3792,11 +3824,10 @@ mod tests {
             assert!(gate < register, "{name}: keepAlive 注册必须受代次守卫（不得重登记已停实例）");
         }
 
-        // ② stop / stop_all_for_env / delete
+        // ② stop / stop_all_for_env：决定停止后立即失主（早于取消监控 / 停代理 / 终止）
         for (name, start_str, end_str, teardown) in [
             ("stop", "pub async fn stop(", "pub async fn stop_all_for_env(", "self.proxies.shutdown(id).await;"),
             ("stop_all_for_env", "pub async fn stop_all_for_env(", "pub async fn restart(", "self.proxies.shutdown(&ins.id).await;"),
-            ("delete", "pub async fn delete(", "pub fn prune_orphan_generated_extensions(", "self.instances.delete_if_not_alive(id)?"),
         ] {
             let s = src.find(start_str).unwrap_or_else(|| panic!("{name} 存在"));
             let body = &src[s..];
@@ -3809,7 +3840,31 @@ mod tests {
             assert!(inv < td, "{name}: invalidate 必须早于资源/行收尾");
         }
 
-        // ③ launch 内的状态写全部走代次守卫
+        // ③ delete：不提前失主；失主在 wait_idle 之后的复检与删行 CAS 之间（delete_row 内）
+        let delete = method_block(src, "pub async fn delete(");
+        assert!(
+            !delete.contains("invalidate_launch("),
+            "delete 不得在 wait_idle 之前失主（会把期间并发 start 的新代误作废，行停在 starting）"
+        );
+        let wait = delete.find("profiles.wait_idle().await").expect("等完在途固化");
+        let row = delete.find("delete_row(&self.instances, &self.launch, id)?;").expect("delete 走 delete_row");
+        let rm = delete.find("remove_dir_all(dir)").expect("删 profile 目录");
+        assert!(wait < row, "delete: 删行段必须在 wait_idle 之后（等待期间并发 start 不得被误作废）");
+        assert!(row < rm, "delete: 删行段（含失主与 CAS）在删目录之前");
+        let dr_start = src.find("fn delete_row(").expect("delete_row 存在");
+        let dr_rest = &src[dr_start..];
+        let dr = &dr_rest[..dr_rest.find("\n}\n").expect("delete_row 收尾")];
+        let recheck = dr.find("if instances.get(id)?.status.is_alive_status()").expect("活着复检");
+        let inv = dr.find("launch.invalidate(id);").expect("令在途启动失主");
+        let cas = dr.find("instances.delete_if_not_alive(id)?").expect("CAS 删行");
+        assert!(recheck < inv, "失主必须在活着复检通过之后（复检 409 时不得碰新代）");
+        assert!(inv < cas, "失主必须在删行 CAS 之前");
+        assert!(
+            !dr.contains(".await"),
+            "活着复检 → 失主 → 删行 CAS 三步之间不得有 await（残余窗口限在几条同步语句内）"
+        );
+
+        // ④ launch 内的状态写全部走代次守卫
         let s = src.find("async fn launch_and_wait(").unwrap();
         let body = &src[s..];
         let e = body[1..].find("pub async fn get(").map(|i| i + 1).unwrap();
@@ -3829,7 +3884,7 @@ mod tests {
             "扩展映射写回同样受代次守卫"
         );
 
-        // ④ 事件与运行期资源受代次守卫
+        // ⑤ 事件与运行期资源受代次守卫
         let emit = body.find("self.emit(\"instance-started\", &ins.id);").expect("发 instance-started");
         let guard = body[..emit]
             .rfind("self.check_current(&ins.id, gen, Some(pid)).await?;")
@@ -5048,5 +5103,61 @@ mod tests {
         // 再收尾一次（幂等）：行已 error，CAS 不得再置位
         let again = launch_abort(&ctx.instances, &process, &proxy, &own, &id, g1, None).await;
         assert!(again.current && !again.marked_error, "行已 error，CAS 不得再置位");
+    }
+
+    /// 行为测试：delete 在 wait_idle 期间被并发 start 插入——start 拿到新代并已接管代理，
+    /// delete 的删行段复检必须看到 starting → 409，且**不得**失主新代（否则新代被误作废，
+    /// 行停在 starting 直到 reconciler 兜底）。
+    #[tokio::test]
+    async fn delete_row_does_not_revoke_generation_started_while_waiting() {
+        let (ctx, id) = gen_setup();
+        let own = LaunchOwnership::default();
+        // delete 开头门卫通过：行非存活（用户已 stop）
+        assert!(ctx.instances.mark_stopped_if_alive(&id, 10).unwrap());
+
+        // delete 在 wait_idle（全局等母本固化）期间，并发 start 拿到启动权并开启新代
+        assert!(ctx.instances.mark_starting(&id).unwrap());
+        let g2 = own.begin(&id);
+        assert!(own.claim_proxy(&id, g2));
+
+        // delete 走到删行段：复检看到 starting → 409（不删行、不失主新代）
+        let err = delete_row(&ctx.instances, &own, &id).unwrap_err();
+        assert_eq!(err.status(), 409);
+        assert_eq!(err.code(), "INSTANCE_ALREADY_RUNNING");
+        assert!(err.to_string().contains("必须先停止再删除"), "复检 409 与原开头门卫同码同文案: {err}");
+        assert!(own.is_current(&id, g2), "新代不得被 delete 误作废");
+        assert!(own.owns_proxy(&id, g2), "新代代理归属仍在");
+        let row = ctx.instances.get(&id).unwrap();
+        assert_eq!(row.status, InstanceStatus::Starting, "新代行未被删除也未被作废");
+    }
+
+    /// 行为测试：删行段赢家（行非存活且无并发 start）——先失主旧代再 CAS 删行；
+    /// 旧代随后收尾不得再写行（行已不存在）但仍回收自己接管的代理
+    #[tokio::test]
+    async fn delete_row_revokes_stale_generation_and_removes_row() {
+        use crate::infrastructure::proxy::ProxyRegistry;
+
+        let (ctx, id) = gen_setup();
+        let own = LaunchOwnership::default();
+        let process = GenTestProcess::new();
+        let proxy = ProxyRegistry::new();
+
+        // 在途旧代：已接管代理，但行已被 reconciler starting 超时兑底置 error
+        let g1 = own.begin(&id);
+        assert!(own.claim_proxy(&id, g1));
+        start_test_proxy(&proxy, &id).await;
+        assert!(ctx.instances.mark_error_if_starting(&id).unwrap());
+
+        delete_row(&ctx.instances, &own, &id).unwrap();
+        assert!(!own.is_current(&id, g1), "CAS 删行之前必须令在途启动失主");
+        assert!(
+            ctx.instances.get(&id).unwrap_err().code() == "INSTANCE_NOT_FOUND",
+            "行已删除"
+        );
+
+        // 旧代随后收尾：行不存在 → 不写行/不发事件；仍归本代的代理必须回收
+        let out = launch_abort(&ctx.instances, &process, &proxy, &own, &id, g1, None).await;
+        assert!(!out.current && !out.marked_error);
+        assert!(!proxy.is_running(&id), "自己接管的代理仍要被回收");
     }
 }
