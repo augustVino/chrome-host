@@ -7,7 +7,7 @@ import { useStore } from '../store';
 import { openManager } from '../lib/windows';
 import { deleteEnv } from '../lib/deleteEnv';
 import { useInstanceActions, type RunInstance } from '../hooks/useInstanceActions';
-import { Icon, StatusDot, btnDanger, btnGhost, btnPrimary, btnQuietDanger } from '../components/ui';
+import { Icon, StatusDot, btnDanger, btnGhost, btnPrimary } from '../components/ui';
 import { GradientDefs } from '../components/icons';
 import logoUrl from '../assets/logo.png';
 import { Toast } from '../components/Toast';
@@ -447,7 +447,8 @@ function PopEnv({ g, instances, loaded, isBusy, onRelease, onNew, onDelete, run 
         </small>
         <button
           type="button"
-          className={armed ? `${btnDanger} btn-xs` : btnQuietDanger}
+          className={armed ? `${btnDanger} btn-xs` : 'ib'}
+          aria-label={armed ? (alive > 0 ? '停止并删除环境' : '确认删除环境') : '删除环境'}
           title={
             envBusy
               ? '正在处理，请稍候'
@@ -459,7 +460,7 @@ function PopEnv({ g, instances, loaded, isBusy, onRelease, onNew, onDelete, run 
           onBlur={disarm}
           onClick={() => (armed ? (disarm(), onDelete(env)) : arm())}
         >
-          {envBusy ? '…' : armed ? (alive > 0 ? '停止并删除环境' : '确认删除环境') : '删除环境'}
+          {envBusy ? '…' : armed ? (alive > 0 ? '停止并删除环境' : '确认删除环境') : <Icon name="trash" />}
         </button>
         <button
           type="button"
