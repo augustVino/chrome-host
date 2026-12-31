@@ -14,24 +14,66 @@ pub(crate) fn is_ref_target(target: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// 帧内 ref 的存活前置判定（纯函数，便于单测）：`frame_id = Some(fid)` 的
+/// 条目要求该帧仍在帧表登记（同源 iframe 在表中但 session 为 None；OOPIF
+/// 带自身 session）。帧已分离/根导航重建后不得落回主 page session——外域
+/// backendNodeId 丢给主进程 DOM agent 会撞号点到主文档同号元素。主文档
+/// ref（frame_id = None）恒通过。
+fn frame_ref_gate(
+    frame_id: Option<&str>,
+    is_live: impl Fn(&str) -> bool,
+    raw_ref: &str,
+) -> Result<(), AppError> {
+    match frame_id {
+        None => Ok(()),
+        Some(fid) if is_live(fid) => Ok(()),
+        Some(fid) => Err(PageControlError::ref_stale(Some(&format!(
+            "Element ref @{} belonged to frame {fid} which is no longer attached; run snapshot again and use fresh refs",
+            normalize_ref(raw_ref)
+        )))
+        .into()),
+    }
+}
+
 /// ref 路径的前置查表（RefMap 语义）。ref 不在表 → 404 PAGE_REF_NOT_FOUND
-/// （无表 = 从未 snap 同码；导航不主动失效，stale 不在此产生——
-/// 由 kit 解析链的 is_detached / AX 唯一匹配恢复判定产生）。查中返回条目
-/// clone（name 供结果文案用）。'@E3' 等大小写形态在这里自然失配 → 404，
-/// 不会被 kit 误读成 CSS 选择器。
+/// （无表 = 从未 snap 同码）；但帧分离时随帧摘除的条目留墓碑 → 409
+/// PAGE_REF_STALE（曾存在、已随帧死亡，语义区别于拼错/从未 snap）。导航
+/// 不主动失效其它 ref（stale 由本层帧存活判定 + kit 解析链的 is_detached /
+/// AX 唯一匹配恢复判定产生）。查中返回条目 clone（name 供结果文案用）。
+/// '@E3' 等大小写形态在这里自然失配 → 404，不会被 kit 误读成 CSS 选择器。
 pub(crate) fn require_ref(
     watched: &Watched,
     tid: &str,
     raw_ref: &str,
 ) -> Result<RefEntry, AppError> {
     let key = normalize_ref(raw_ref);
-    let tabs = watched.refs.lock().unwrap();
-    let entry = tabs.get(tid).and_then(|m| m.get(key)).cloned();
-    match entry {
-        Some(e) => Ok(e),
-        // 无表 = 从未 snap → ref_not_found
-        None => Err(PageControlError::ref_not_found(raw_ref).into()),
-    }
+    let (entry, lost) = {
+        let tabs = watched.refs.lock().unwrap();
+        match tabs.get(tid) {
+            Some(m) => (m.get(key).cloned(), m.was_lost(key)),
+            None => (None, false),
+        }
+    };
+    let Some(entry) = entry else {
+        return Err(if lost {
+            PageControlError::ref_stale(Some(&format!(
+                "Element ref @{key} belonged to a frame that was detached; run snapshot again and use fresh refs"
+            )))
+            .into()
+        } else {
+            // 无表 = 从未 snap → ref_not_found
+            PageControlError::ref_not_found(raw_ref).into()
+        });
+    };
+    // 帧内 ref 存活前置判定：帧表无此帧（分离竞态 / 根导航重建帧表）→
+    // stale，绝不回退主会话解析
+    let frames = watched.frames.lock().unwrap();
+    frame_ref_gate(
+        entry.frame_id.as_deref(),
+        |fid| frames.get(tid).is_some_and(|t| t.frames.contains_key(fid)),
+        raw_ref,
+    )?;
+    Ok(entry)
 }
 
 /// browser_kit 的 String 错误 → chrome-host 错误码体系（集成层契约，kit/mod.rs
@@ -65,6 +107,12 @@ pub(crate) fn map_kit_error(raw: &str, tool: &str) -> AppError {
     } else if m.contains("is stale")
         || m.contains("cannot be recovered")
         || m.contains("could not locate element")
+        // 失帧兜底：帧在 require_ref 与 kit 解析之间分离时，CDP 用死
+        // frameId 调 AX（getFullAXTree）会报这类错——按 stale 处理而不是
+        // 未分类 500（提示重 snap）
+        || m.contains("frame with the given id was not found")
+        || m.contains("no frame with given id")
+        || m.contains("no frame with the given id")
     {
         PageControlError::ref_stale(Some(raw)).into()
     } else if m.contains("is covered by") {
@@ -109,6 +157,35 @@ mod tests {
 
     fn code_ref(e: &AppError) -> (String, u16) {
         (e.code().to_string(), e.status())
+    }
+
+    /// 帧内 ref 存活前置判定：主文档 ref 恒通过；活帧 ref 放行；失帧 →
+    /// 409 PAGE_REF_STALE（提示重 snap），不回落主会话
+    #[test]
+    fn frame_ref_gate_rejects_detached_frames() {
+        let live = ["FRM_LIVE"];
+        let gate = |fid: Option<&str>| frame_ref_gate(fid, |f| live.contains(&f), "@e5");
+        assert!(gate(None).is_ok(), "主文档 ref 不受影响");
+        assert!(gate(Some("FRM_LIVE")).is_ok(), "活帧 ref 放行");
+        let err = gate(Some("FRM_GONE")).unwrap_err();
+        assert_eq!(code(err), ("PAGE_REF_STALE".to_string(), 409));
+        let msg = gate(Some("FRM_GONE")).unwrap_err().to_string();
+        assert!(msg.contains("FRM_GONE"), "message 带失帧 id: {msg}");
+        assert!(msg.contains("snapshot"), "message 提示重 snap: {msg}");
+    }
+
+    /// 失帧 CDP 错误（死 frameId 调 AX）→ stale 而不是未分类 500
+    #[test]
+    fn map_kit_error_dead_frame_cdp_error_is_stale() {
+        for raw in [
+            "CDP 命令 Accessibility.getFullAXTree 被拒绝: Frame with the given id was not found.",
+            "No frame with given id found",
+            "CDP 命令 Accessibility.getFullAXTree 被拒绝: No frame with the given id",
+        ] {
+            let e = map_kit_error(raw, "click");
+            assert_eq!(code_ref(&e), ("PAGE_REF_STALE".to_string(), 409), "{raw}");
+            assert!(e.to_string().contains("snap <target>"), "提示重 snap: {raw}");
+        }
     }
 
     /// map_kit_error 全模式矩阵（含单测全模式）——每条规则取 kit
