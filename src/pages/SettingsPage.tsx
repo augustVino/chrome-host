@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { api, errorText } from '../api/client';
@@ -51,14 +51,14 @@ function RemoteCliIndicator({
       </span>
     );
   }
-  if (!s) return <span className="text-ink-3">{busy ? '处理中…' : '尚未检测'}</span>;
+  if (!s) return <span className="text-ink-2">{busy ? '处理中…' : '尚未检测'}</span>;
   const dot = (cls: string) => <span className={`size-2 shrink-0 rounded-full ${cls}`} />;
   const platform = `${s.os}-${s.arch}`;
   if (!s.targetTriple) {
     return (
       <>
         {dot('bg-status-stopped')}
-        <span className="text-ink-3">该平台（{platform}）暂无 CLI 产物，请手动安装</span>
+        <span className="text-ink-2">该平台（{platform}）暂无 CLI 产物，请手动安装</span>
       </>
     );
   }
@@ -66,12 +66,12 @@ function RemoteCliIndicator({
     return (
       <>
         {dot('bg-status-stopped')}
-        <span className="text-ink-3">未安装（{platform}）</span>
+        <span className="text-ink-2">未安装（{platform}）</span>
       </>
     );
   }
   const path = (
-    <span className="truncate font-mono text-ink-3" title={s.installedPath}>
+    <span className="truncate font-mono text-ink-2" title={s.installedPath}>
       {s.installedPath}
     </span>
   );
@@ -106,86 +106,44 @@ function RemoteCliIndicator({
     <>
       {dot(dotCls)}
       <span className={textCls}>v{s.version}</span>
-      <span className="text-ink-3">· {text}</span>
+      <span className="text-ink-2">· {text}</span>
       {path}
     </>
   );
 }
 
-const GROUP_NAV = [
+const GROUP_TABS = [
   ['preferences', '偏好'],
   ['kernel', '浏览器内核'],
   ['network', '网络'],
   ['system', '系统集成'],
   ['advanced', '高级'],
 ] as const;
-
-/** 设置分组：标题 + 可折叠内容，默认只展开偏好，保证 5 个组标题首屏可见 */
-function SettingsGroup({
-  id,
-  title,
-  subtitle,
-  count,
-  open,
-  onOpenChange,
-  first = false,
-  children,
-}: {
-  id: string;
-  title: string;
-  subtitle: string;
-  count: number;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  first?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <div
-      id={`settings-group-${id}`}
-      className={`scroll-mt-4 ${first ? '' : 'mt-3 border-t border-hairline-soft pt-2'}`}
-    >
-      <details
-        open={open}
-        onToggle={(e) => onOpenChange(e.currentTarget.open)}
-        className="group"
-      >
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-xl px-1 py-2 hover:bg-ink/5 [&::-webkit-details-marker]:hidden">
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="w-3 shrink-0 text-[10px] text-ink-3" aria-hidden>
-              {open ? '▾' : '▸'}
-            </span>
-            <h2 className="text-sm font-medium text-ink">{title}</h2>
-            <span className="truncate text-[11px] text-ink-3">{subtitle}</span>
-          </div>
-          <span className="shrink-0 text-[11px] text-ink-3">{count} 项</span>
-        </summary>
-        <div className="mt-2 space-y-3 pb-1">{children}</div>
-      </details>
-    </div>
-  );
-}
+type GroupKey = (typeof GROUP_TABS)[number][0];
 
 export default function SettingsPage() {
   const { kernel, fetchKernel, showToast, settings, fetchSettings, updateSettings } = useStore();
   const root = useRef<HTMLDivElement>(null);
   usePageEnter(root);
   const { pref: motionPref, mode: motionMode, setPref: setMotionPref } = useQuality();
-  /** 设置分组展开状态：默认仅展开偏好，其余折叠（标题全部首屏可见） */
-  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({ preferences: true });
-  const setGroupOpen = useCallback((key: string, open: boolean) => {
-    setOpenGroups((g) => (g[key] === open ? g : { ...g, [key]: open }));
-  }, []);
-  const jumpToGroup = useCallback(
-    (key: string) => {
-      setGroupOpen(key, true);
-      requestAnimationFrame(() => {
-        document
-          .getElementById(`settings-group-${key}`)
-          ?.scrollIntoView({ behavior: motionMode === 'static' ? 'auto' : 'smooth', block: 'start' });
-      });
+  /** 当前设置分组：单组可见（tab 切换），sticky 导航始终高亮当前组 */
+  const [group, setGroup] = useState<GroupKey>('preferences');
+  const tabRefs = useRef<Partial<Record<GroupKey, HTMLButtonElement | null>>>({});
+  const onTabKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const idx = GROUP_TABS.findIndex(([k]) => k === group);
+      let next = idx;
+      if (e.key === 'ArrowRight') next = (idx + 1) % GROUP_TABS.length;
+      else if (e.key === 'ArrowLeft') next = (idx - 1 + GROUP_TABS.length) % GROUP_TABS.length;
+      else if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = GROUP_TABS.length - 1;
+      else return;
+      e.preventDefault();
+      const key = GROUP_TABS[next][0];
+      setGroup(key);
+      tabRefs.current[key]?.focus();
     },
-    [motionMode, setGroupOpen],
+    [group],
   );
   /** 开机自启：null=读取中，true/false=OS LoginItem 实际状态 */
   const [autoStart, setAutoStart] = useState<boolean | null>(null);
@@ -282,7 +240,12 @@ export default function SettingsPage() {
     async (policy: 'strict' | 'fallback-cache') => {
       // 错误由 store.updateSettings 统一 Toast；成功才正向反馈
       if (await updateSettings({ hostsStartupPolicy: policy })) {
-        showToast('ok', policy === 'fallback-cache' ? '远程 hosts 启动策略已设为 fallback-cache' : '远程 hosts 启动策略已设为 strict');
+        showToast(
+          'ok',
+          policy === 'fallback-cache'
+            ? '远程 hosts 启动策略已设为「降级：使用规则快照」'
+            : '远程 hosts 启动策略已设为「严格：拉取失败就不启动」',
+        );
       }
     },
     [updateSettings, showToast],
@@ -461,34 +424,52 @@ export default function SettingsPage() {
     <div ref={root} className="mx-auto max-w-3xl">
       <PageHeader title="设置" sub="偏好、内核、网络、系统集成与高级选项" />
 
-      {/* 顶部锚点：5 个分组标题在首屏始终可见，点击展开并滚动到目标分组 */}
-      <nav className="rv mb-4 flex flex-wrap items-center gap-1.5" aria-label="设置分组">
-        {GROUP_NAV.map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            className="rounded-full bg-surface-inset px-3 py-1 text-[11px] font-medium text-ink-2 transition hover:bg-ink/5 hover:text-ink"
-            onClick={() => jumpToGroup(key)}
-          >
-            {label}
-          </button>
-        ))}
-      </nav>
+      {/* sticky 分组 Tab：滚动时始终可见，当前分组高亮；左右方向键可切换 */}
+      <div
+        role="tablist"
+        aria-label="设置分组"
+        className="gcard rv sticky top-2 z-20 mb-4 flex flex-wrap items-center gap-1 p-1.5"
+        style={{ backdropFilter: 'blur(14px)', WebkitBackdropFilter: 'blur(14px)' }}
+        onKeyDown={onTabKeyDown}
+      >
+        {GROUP_TABS.map(([key, label]) => {
+          const on = group === key;
+          return (
+            <button
+              key={key}
+              ref={(el) => {
+                tabRefs.current[key] = el;
+              }}
+              id={`settings-tab-${key}`}
+              type="button"
+              role="tab"
+              aria-selected={on}
+              aria-controls={`settings-panel-${key}`}
+              tabIndex={on ? 0 : -1}
+              className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                on
+                  ? 'bg-gradient-to-br from-brand to-brand-2 text-white shadow-[0_8px_18px_-6px_rgb(var(--brand)/0.42)]'
+                  : 'text-ink-2 hover:bg-ink/5 hover:text-ink'
+              }`}
+              onClick={() => setGroup(key)}
+            >
+              {label}
+            </button>
+          );
+        })}
+      </div>
 
-      <SettingsGroup
-        id="preferences"
-        title="偏好"
-        subtitle="起始页 · 动效 · 环境标识"
-        count={3}
-        open={!!openGroups.preferences}
-        onOpenChange={(v) => setGroupOpen('preferences', v)}
-        first
+      <div
+        id="settings-panel-preferences"
+        role="tabpanel"
+        aria-labelledby="settings-tab-preferences"
+        hidden={group !== 'preferences'}
+        className="space-y-3"
       >
         <section className="gcard row-in p-5">
                 <h2 className="text-sm font-medium text-ink">默认起始页</h2>
-                <p className="mt-0.5 text-xs text-ink-3">
-                  新建环境无需再填起始页：实例与登录浏览器打开时使用此地址，留空则打开 about:blank。
-                  环境自身配置了专属 Host URL 时优先用环境配置。修改对之后的启动生效。
+                <p className="mt-0.5 text-xs text-ink-2">
+                  实例与登录浏览器打开时使用此地址；留空则打开 about:blank。环境配置了专属 Host URL 时优先用环境配置，修改对之后的启动生效。
                 </p>
                 <div className="mt-3 flex gap-2">
                   <input
@@ -507,16 +488,16 @@ export default function SettingsPage() {
                   </button>
                 </div>
                 {startUrl === null && (
-                  <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent 接口未连接）</p>
+                  <p className="mt-2 text-xs text-status-error">设置未加载（Agent 接口未连接）</p>
                 )}
               </section>
         <section className="gcard row-in p-5">
                 <div className="flex items-center justify-between gap-4">
                   <div>
                     <h2 className="text-sm font-medium text-ink">动效档位</h2>
-                    <p className="mt-0.5 text-xs text-ink-3">
-                      自动按帧率自动降级；轻量关闭视差/倾斜/粒子；静态无环境动画与模糊。系统开启「减少动态效果」时强制静态。
-                      当前生效：{[motionMode === 'full' ? '完整' : motionMode === 'lite' ? '轻量' : '静态']}
+                    <p className="mt-0.5 text-xs text-ink-2">
+                      自动按帧率降级；轻量关闭视差 / 倾斜 / 粒子；静态无环境动画与模糊。系统开启「减少动态效果」时强制静态。当前生效：
+                      {motionMode === 'full' ? '完整' : motionMode === 'lite' ? '轻量' : '静态'}
                     </p>
                   </div>
                   <Seg<QualityPref>
@@ -533,8 +514,8 @@ export default function SettingsPage() {
               </section>
         <section className="gcard row-in p-5">
                 <h2 className="text-sm font-medium text-ink">环境标识</h2>
-                <p className="mt-0.5 text-xs text-ink-3">
-                  实例页面角落显示环境标签，便于区分多实例。角标颜色跟随环境/实例身份色（在环境详情与实例详情「配置」段配置）。修改后对新启动的实例生效。
+                <p className="mt-0.5 text-xs text-ink-2">
+                  实例页面角落显示环境标识（Environment Label），便于区分多实例；颜色跟随环境 / 实例身份色。修改后对新启动的实例生效。
                 </p>
                 <div className="mt-3 space-y-3 text-xs">
                   <div>
@@ -548,6 +529,8 @@ export default function SettingsPage() {
                       ] as const).map(([value, label]) => (
                         <button
                           key={value}
+                          type="button"
+                          aria-pressed={settings?.envLabelPosition === value}
                           className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
                             settings?.envLabelPosition === value
                               ? 'bg-gradient-to-br from-brand to-brand-2 text-white shadow-[0_8px_18px_-6px_rgb(var(--brand)/0.42)]'
@@ -569,6 +552,8 @@ export default function SettingsPage() {
                       ] as const).map(([value, label]) => (
                         <button
                           key={value}
+                          type="button"
+                          aria-pressed={(settings?.instanceThemeColor ?? 'on') === value}
                           className={`rounded-full px-3.5 py-1.5 font-semibold transition ${
                             (settings?.instanceThemeColor ?? 'on') === value
                               ? 'bg-gradient-to-br from-brand to-brand-2 text-white shadow-[0_8px_18px_-6px_rgb(var(--brand)/0.42)]'
@@ -580,27 +565,26 @@ export default function SettingsPage() {
                         </button>
                       ))}
                     </div>
-                    <p className="mt-1 text-ink-3">修改后对新启动的实例生效；关闭仍保留 Profile 名/头像与系统色标。</p>
+                    <p className="mt-1 text-ink-2">修改后对新启动的实例生效；关闭仍保留 Profile 名/头像与系统色标。</p>
                   </div>
                 </div>
               </section>
-      </SettingsGroup>
+      </div>
 
-      <SettingsGroup
-        id="kernel"
-        title="浏览器内核"
-        subtitle="本机 Chrome 定位与路径"
-        count={1}
-        open={!!openGroups.kernel}
-        onOpenChange={(v) => setGroupOpen('kernel', v)}
+      <div
+        id="settings-panel-kernel"
+        role="tabpanel"
+        aria-labelledby="settings-tab-kernel"
+        hidden={group !== 'kernel'}
+        className="space-y-3"
       >
         <section className="gcard row-in p-5">
                 <h2 className="text-sm font-medium text-ink">浏览器内核（Google Chrome）</h2>
-                <p className="mt-0.5 text-xs text-ink-3">
-                  使用本机已安装的 Google Chrome；自动探测默认安装路径，未命中时可用下方 chromePath 指定可执行文件。
+                <p className="mt-0.5 text-xs text-ink-2">
+                  使用本机已安装的 Google Chrome；自动探测默认安装路径，未命中时可在下方指定可执行文件（chromePath）。
                 </p>
                 {!kernel ? (
-                  <p className="mt-2 text-xs text-ink-3">Agent 接口未连接，无法读取内核状态。</p>
+                  <p className="mt-2 text-xs text-ink-2">Agent 接口未连接，无法读取内核状态。</p>
                 ) : kernel.found ? (
                   <>
                     <p className="mt-2 text-run-text">✓ Chrome {kernel.version ?? '(版本未知)'} 已就绪</p>
@@ -637,29 +621,24 @@ export default function SettingsPage() {
                     {savingChromePath ? '保存中…' : '保存'}
                   </button>
                 </div>
-                <p className="mt-1.5 text-[11px] text-ink-3">
-                  须为已存在的可执行文件；修改后重启应用生效。
-                </p>
+                <p className="mt-1.5 text-xs text-ink-2">须为已存在的可执行文件；修改后重启应用生效。</p>
                 {chromePath === null && (
-                  <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent 接口未连接）</p>
+                  <p className="mt-2 text-xs text-status-error">设置未加载（Agent 接口未连接）</p>
                 )}
               </section>
-      </SettingsGroup>
+      </div>
 
-      <SettingsGroup
-        id="network"
-        title="网络"
-        subtitle="上游代理 · 远程 hosts 策略"
-        count={2}
-        open={!!openGroups.network}
-        onOpenChange={(v) => setGroupOpen('network', v)}
+      <div
+        id="settings-panel-network"
+        role="tabpanel"
+        aria-labelledby="settings-tab-network"
+        hidden={group !== 'network'}
+        className="space-y-3"
       >
         <section className="gcard row-in p-5">
                 <h2 className="text-sm font-medium text-ink">上游代理</h2>
-                <p className="mt-0.5 text-xs text-ink-3">
-                  实例内<b>未命中 hosts</b> 的流量和 hosts 源拉取经这台代理出去（命中 hosts 的流量永远直连映射 IP）。
-                  本机用 Whistle / Clash 等代理工具、或 VPN 分域 DNS 导致系统解析器解不出内网域名时配置它；留空 = 直连。
-                  保存即生效，运行中实例无需重启。
+                <p className="mt-0.5 text-xs text-ink-2">
+                  未命中 hosts 的流量与 hosts 源拉取经这台代理（命中 hosts 的流量直连映射 IP）；留空 = 直连，保存即生效，运行中实例无需重启。本机用 Whistle / Clash 或 VPN 分域 DNS 导致内网域名解析失败时配置。
                 </p>
                 <div className="mt-3 flex gap-2">
                   <input
@@ -683,50 +662,62 @@ export default function SettingsPage() {
                   </button>
                 </div>
                 {upstreamProxy === null && (
-                  <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent 接口未连接）</p>
+                  <p className="mt-2 text-xs text-status-error">设置未加载（Agent 接口未连接）</p>
                 )}
               </section>
         <section className="gcard row-in p-5">
                 <h2 className="text-sm font-medium text-ink">远程 hosts 启动策略</h2>
-                <p className="mt-0.5 text-xs text-ink-3">
-                  实例启动时远程 hosts 拉取/解析失败怎么办。<b>strict</b>（默认）：失败即启动失败，不起缺环境的实例；
-                  <b>fallback-cache</b>：改用该实例上次成功解析的规则快照启动，并记录到活动流
-                  hosts-fallback-used（无快照/快照空仍失败）。修改对之后的启动生效。
+                <p className="mt-0.5 text-xs text-ink-2">
+                  远程 hosts 拉取或解析失败时：<b>严格</b>（默认）不启动；<b>降级</b>用该实例上次成功的规则快照启动（规则可能不是最新）。修改对之后的启动生效。
                 </p>
                 <div className="mt-3">
                   <Seg<'strict' | 'fallback-cache'>
                     value={settings?.hostsStartupPolicy ?? 'strict'}
                     onChange={(v) => void changeHostsStartupPolicy(v)}
                     options={[
-                      ['strict', 'strict（默认）'],
-                      ['fallback-cache', 'fallback-cache（用快照降级）'],
+                      ['strict', '严格（默认）'],
+                      ['fallback-cache', '降级用快照'],
                     ]}
                   />
                 </div>
+                <details className="mt-2 group">
+                  <summary className="flex cursor-pointer select-none list-none items-center gap-1.5 text-xs text-ink-2">
+                    <span className="text-xs transition-transform group-open:rotate-90" aria-hidden>
+                      ▶
+                    </span>
+                    帮助：策略说明
+                  </summary>
+                  <p className="mt-1.5 text-xs leading-5 text-ink-2">
+                    严格（strict）：拉取失败就不启动，避免用过期规则开浏览器。降级（fallback-cache）：使用上次成功的规则快照启动；无快照或快照为空时仍会启动失败，活动记录中会标记「hosts 拉取失败，已用快照降级启动」。
+                  </p>
+                </details>
                 {settings === null && (
-                  <p className="mt-2 text-[11px] text-status-error">设置未加载（Agent 接口未连接）</p>
+                  <p className="mt-2 text-xs text-status-error">设置未加载（Agent 接口未连接）</p>
                 )}
               </section>
-      </SettingsGroup>
+      </div>
 
-      <SettingsGroup
-        id="system"
-        title="系统集成"
-        subtitle="远程接入 · 更新 · 开机自启 · CLI"
-        count={4}
-        open={!!openGroups.system}
-        onOpenChange={(v) => setGroupOpen('system', v)}
+      <div
+        id="settings-panel-system"
+        role="tabpanel"
+        aria-labelledby="settings-tab-system"
+        hidden={group !== 'system'}
+        className="space-y-3"
       >
         <section className="gcard row-in p-5">
                 <div className="flex items-center justify-between">
                   <div>
                     <h2 className="text-sm font-medium text-ink">远程接入（云桌面 / CI）</h2>
-                    <p className="mt-0.5 text-xs text-ink-3">
-                      仅转发 Agent 接口端口到目标机器（SSH 隧道，应用自动守护）；远程访问需持访问令牌，
-                      实例 CDP 由会话代理提供，不开放额外端口。
+                    <p className="mt-0.5 text-xs text-ink-2">
+                      把 Agent 接口端口经 SSH 隧道转发到目标机器（应用自动守护）；远程访问需持访问令牌，实例 CDP 由会话代理提供，不开放额外端口。
                     </p>
                   </div>
-                  <Switch checked={settings?.remoteAccessEnabled ?? false} onClick={toggleRemote} disabled={settings === null} />
+                  <Switch
+                    checked={settings?.remoteAccessEnabled ?? false}
+                    onClick={toggleRemote}
+                    disabled={settings === null}
+                    label="远程接入"
+                  />
                 </div>
                 <div className="mt-3 flex gap-2">
                   <input
@@ -770,7 +761,7 @@ export default function SettingsPage() {
                     {!remoteStatus.enabled ? (
                       <>
                         <span className="size-2 shrink-0 rounded-full bg-status-stopped" />
-                        <span className="text-ink-3">未启用</span>
+                        <span className="text-ink-2">未启用</span>
                       </>
                     ) : remoteStatus.state === 'unsupported' ? (
                       // 非 unix 主机：后端不 spawn 不重试，红点 + 原因（不再落入「重连中」分支）
@@ -852,9 +843,8 @@ export default function SettingsPage() {
                         </button>
                       )}
                     </div>
-                    <p className="text-[11px] text-ink-3">
-                      安装 = 本机下载与本应用同版本的 CLI 推送到云桌面并写入访问令牌，云桌面终端可直接使用
-                      chrome-host；仅 MCP / curl 直调需要上方的令牌文本。
+                    <p className="text-xs text-ink-2">
+                      安装会把与本应用同版本的 CLI 推送到云桌面并写入访问令牌，云桌面终端可直接使用 chrome-host；仅 MCP / curl 直调需要上方的令牌文本。
                     </p>
                   </div>
                 )}
@@ -863,7 +853,7 @@ export default function SettingsPage() {
                 <div className="flex items-center justify-between">
                   <div>
                     <h2 className="text-sm font-medium text-ink">应用更新</h2>
-                    <p className="mt-0.5 text-xs text-ink-3">
+                    <p className="mt-0.5 text-xs text-ink-2">
                       {updateState.phase === 'ready'
                         ? '新版本已安装，重启应用后生效'
                         : updateState.phase === 'downloading'
@@ -904,35 +894,40 @@ export default function SettingsPage() {
                 <div className="flex items-center justify-between">
                   <div>
                     <h2 className="text-sm font-medium text-ink">开机自启</h2>
-                    <p className="mt-0.5 text-xs text-ink-3">
+                    <p className="mt-0.5 text-xs text-ink-2">
                       登录系统后自动启动 Chrome Host：主窗口隐藏，仅托盘常驻
                     </p>
                   </div>
-                  <Switch checked={autoStart === true} onClick={toggleAutoStart} disabled={autoStart === null} />
+                  <Switch
+                    checked={autoStart === true}
+                    onClick={toggleAutoStart}
+                    disabled={autoStart === null}
+                    label="开机自启"
+                  />
                 </div>
               </section>
         <CliInstallCard />
-      </SettingsGroup>
+      </div>
 
-      <SettingsGroup
-        id="advanced"
-        title="高级"
-        subtitle="开发者模式 · Agent 接口"
-        count={2}
-        open={!!openGroups.advanced}
-        onOpenChange={(v) => setGroupOpen('advanced', v)}
+      <div
+        id="settings-panel-advanced"
+        role="tabpanel"
+        aria-labelledby="settings-tab-advanced"
+        hidden={group !== 'advanced'}
+        className="space-y-3"
       >
         <section className="gcard row-in p-5">
                 <div className="flex items-center justify-between">
                   <div>
                     <h2 className="text-sm font-medium text-ink">开发者模式</h2>
-                    <p className="mt-0.5 text-xs text-ink-3">
-                      开启后实例行显示 PID / CDP 端口 / Profile 目录等技术字段
+                    <p className="mt-0.5 text-xs text-ink-2">
+                      显示 PID / CDP 端口 / Profile 目录等技术信息
                     </p>
                   </div>
                   <Switch
                     checked={settings?.developerMode ?? false}
                     disabled={settings === null}
+                    label="开发者模式"
                     onClick={() => updateSettings({ developerMode: !settings?.developerMode })}
                   />
                 </div>
@@ -968,16 +963,14 @@ export default function SettingsPage() {
                     </button>
                   </p>
                   {apiUp === false && (
-                    <p className="text-[11px] text-status-error">
+                    <p className="text-xs text-status-error">
                       请完全退出应用后重新启动；若仍失败，检查 17890 端口是否被其他程序占用。
                     </p>
                   )}
-                  <p className="text-[11px] text-ink-3">
-                    仅绑定本机回环地址。Agent 通过 REST 管理环境与实例，经 CDP 直连浏览器。
-                  </p>
+                  <p className="text-xs text-ink-2">仅绑定本机回环地址；Agent 通过 REST 管环境与实例，经 CDP 直连浏览器。</p>
                 </div>
               </section>
-      </SettingsGroup>
+      </div>
     </div>
   );
 }
