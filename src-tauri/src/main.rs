@@ -293,6 +293,7 @@ fn main() {
             let reconciler = Arc::new(Reconciler::new(
                 ins_repo.clone(),
                 process.clone(),
+                proxies.clone(),
                 activity.clone(),
                 session_service.clone(),
                 diagnostics.clone(),

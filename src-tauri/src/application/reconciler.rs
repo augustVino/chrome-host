@@ -21,6 +21,7 @@ use crate::infrastructure::cdp;
 use crate::infrastructure::db::repositories::instance_repository::InstanceRepository;
 use crate::infrastructure::platform;
 use crate::infrastructure::process::ProcessManager;
+use crate::infrastructure::proxy::ProxyManager;
 
 /// starting 状态超过该时长仍无 pid → 兜底置 error（launch 从未成功完成的遗留，
 /// 如应用在内核下载期间崩溃；给足内核下载时间）
@@ -79,9 +80,63 @@ fn starting_timeout_action(
     StartingTimeoutAction::MarkError
 }
 
+/// 确认死亡后的 CAS 收尾（纯逻辑抽出便于用真实仓储 + ProxyRegistry 单测）：
+/// 旧对账快照与库里当前行状态/pid 已变（并发 start/stop 推进了一代）→ 放弃，不覆盖；
+/// 否则按状态走对应 CAS，只有抢到置位权的一方才 shutdown 代理并返回待发事件。
+async fn finalize_dead(
+    instances: &InstanceRepository,
+    proxies: &dyn ProxyManager,
+    id: &str,
+    status: InstanceStatus,
+    pid: Option<u32>,
+    now: i64,
+) -> Result<Option<&'static str>, AppError> {
+    let latest = match instances.get(id) {
+        Ok(row) => row,
+        Err(_) => return Ok(None),
+    };
+    if latest.status != status || latest.pid != pid {
+        return Ok(None);
+    }
+    if status == InstanceStatus::Starting {
+        if !instances.mark_error_if_starting(id)? {
+            return Ok(None);
+        }
+        proxies.shutdown(id).await;
+        Ok(Some("instance-error"))
+    } else {
+        if !instances.mark_stopped_if_alive(id, now)? {
+            return Ok(None);
+        }
+        proxies.shutdown(id).await;
+        Ok(Some("instance-stopped"))
+    }
+}
+
+/// starting 超时兜底补置 running 的 CAS 收尾：仅当行仍为 starting 且 pid 未变时置 running。
+/// CDP 探活 await 期间用户 stop（行已 stopped）或重新 start（换了 pid）时返回 false，
+/// 不允许旧对账把行写回 running 或发 instance-started / 挂 watcher。
+fn mark_running_if_still_starting(
+    instances: &InstanceRepository,
+    id: &str,
+    pid: Option<u32>,
+    started_at: i64,
+) -> Result<bool, AppError> {
+    let latest = match instances.get(id) {
+        Ok(row) => row,
+        Err(_) => return Ok(false),
+    };
+    if latest.status != InstanceStatus::Starting || latest.pid != pid {
+        return Ok(false);
+    }
+    instances.mark_running_if_starting(id, pid, started_at)
+}
+
 pub struct Reconciler {
     instances: Arc<InstanceRepository>,
     process: Arc<dyn ProcessManager>,
+    /// 实例代理注册表：停止/判死路径置位成功后 shutdown 代理，避免端口继续 LISTEN
+    proxies: Arc<dyn ProxyManager>,
     activity: Arc<Activity>,
     sessions: Arc<SessionService>,
     /// 常驻诊断 watcher：starting 超时被补置 running 时也要挂上（该路径不经过
@@ -93,11 +148,12 @@ impl Reconciler {
     pub fn new(
         instances: Arc<InstanceRepository>,
         process: Arc<dyn ProcessManager>,
+        proxies: Arc<dyn ProxyManager>,
         activity: Arc<Activity>,
         sessions: Arc<SessionService>,
         diagnostics: Arc<DiagnosticsService>,
     ) -> Self {
-        Reconciler { instances, process, activity, sessions, diagnostics }
+        Reconciler { instances, process, proxies, activity, sessions, diagnostics }
     }
 
     /// 单实例对账：以真实进程状态回写 DB，返回对账后的最新视图。
@@ -131,7 +187,7 @@ impl Reconciler {
         // pid 探活失败 ≠ 一定死亡：CDP 二次确认（端口有响应 = 浏览器必活着）
         let port = match ins.cdp_port {
             Some(p) => p,
-            None => return self.mark_dead(ins),
+            None => return self.mark_dead(ins).await,
         };
         if cdp::client::version(port).await.is_ok() {
             // 浏览器活着：尝试 pid 重关联（Chrome relaunch 换 pid 的场景）
@@ -151,7 +207,7 @@ impl Reconciler {
             return self.fresh(ins);
         }
 
-        self.mark_dead(ins)
+        self.mark_dead(ins).await
     }
 
     /// starting 状态的对账：pid 死 = 启动失败；无 pid 在宽限期内不动（内核下载中）；
@@ -188,46 +244,57 @@ impl Reconciler {
         match starting_timeout_action(alive, ins.pid.is_some(), elapsed, cdp_alive) {
             StartingTimeoutAction::Keep => ins.clone(),
             StartingTimeoutAction::MarkRunning => {
-                let _ = self.instances.update_runtime(
+                // CAS 置 InstanceStatus::Running（仅 starting 且 pid 未变）：CDP 探活 await
+                // 期间被并发 stop / 新 start 抢先时不得覆盖、不发事件、不挂 watcher
+                let won = mark_running_if_still_starting(
+                    &self.instances,
                     &ins.id,
-                    RuntimeUpdate {
-                        status: Some(InstanceStatus::Running),
-                        started_at: Some(ins.started_at.unwrap_or(now)),
-                        ..Default::default()
-                    },
-                );
-                tracing::info!(
-                    "[reconcile] starting 超时但进程存活且 CDP 可达，补置 running: ins={} pid={:?} updated_at 距今 {}ms",
-                    ins.id,
                     ins.pid,
-                    elapsed
-                );
-                self.emit("instance-started", &ins.id);
-                // 补挂常驻诊断 watcher：该路径绕过了 launch_and_wait 的 spawn，
-                // 不补则被救回的实例 console/network 查询面一直是假空数据/409
-                if let Some(port) = ins.cdp_port {
-                    self.diagnostics.spawn(&ins.id, port);
+                    ins.started_at.unwrap_or(now),
+                )
+                .unwrap_or(false);
+                if won {
+                    tracing::info!(
+                        "[reconcile] starting 超时但进程存活且 CDP 可达，补置 running: ins={} pid={:?} updated_at 距今 {}ms",
+                        ins.id,
+                        ins.pid,
+                        elapsed
+                    );
+                    self.emit("instance-started", &ins.id);
+                    // 补挂常驻诊断 watcher：该路径绕过了 launch_and_wait 的 spawn，
+                    // 不补则被救回的实例 console/network 查询面一直是假空数据/409
+                    if let Some(port) = ins.cdp_port {
+                        self.diagnostics.spawn(&ins.id, port);
+                    }
+                } else {
+                    tracing::info!(
+                        "[reconcile] starting 补置 running 的 CAS 输给并发状态变更，保留最新状态: ins={} status={:?}",
+                        ins.id,
+                        ins.status
+                    );
                 }
                 self.fresh(ins)
             }
             StartingTimeoutAction::MarkError => {
-                // 先落 error 再 terminate：退出 watcher 的 is_alive_status 门卫看到 error
-                // 后自然跳过，避免 stopped 抢先覆盖 error 并丢掉 instance-error 事件
-                let _ = self.instances.update_runtime(
-                    &ins.id,
-                    RuntimeUpdate { status: Some(InstanceStatus::Error), ..Default::default() },
-                );
-                tracing::warn!(
-                    "[reconcile] starting 兕底判失败: ins={} pid={:?} alive={} updated_at 距今 {}ms（宽限期外）",
-                    ins.id,
-                    ins.pid,
-                    alive,
-                    elapsed
-                );
-                self.emit("instance-error", &ins.id);
-                if alive {
-                    if let Some(pid) = ins.pid {
-                        let _ = self.process.terminate(pid);
+                // CAS 仅 starting → error：并发的 start 已推进/重新拉起时不得覆盖，也不得发事件
+                // 或 shutdown 代理（否则误关新代的代理）；只有抢到置位权才收尾。
+                // 先落 InstanceStatus::Error 再 terminate：退出 watcher 的 is_alive_status 门卫
+                // 看到 error 后自然跳过，避免 stopped 抢先覆盖 error 并丢掉 instance-error 事件
+                let won = self.instances.mark_error_if_starting(&ins.id).unwrap_or(false);
+                if won {
+                    tracing::warn!(
+                        "[reconcile] starting 兕底判失败: ins={} pid={:?} alive={} updated_at 距今 {}ms（宽限期外）",
+                        ins.id,
+                        ins.pid,
+                        alive,
+                        elapsed
+                    );
+                    self.emit("instance-error", &ins.id);
+                    self.proxies.shutdown(&ins.id).await;
+                    if alive {
+                        if let Some(pid) = ins.pid {
+                            let _ = self.process.terminate(pid);
+                        }
                     }
                 }
                 self.fresh(ins)
@@ -302,30 +369,29 @@ impl Reconciler {
         {
             self.emit("instance-stopped", &ins.id);
             self.sessions.on_instance_stopped(&ins.environment_id, &ins.id).await;
+            self.proxies.shutdown(&ins.id).await;
         }
         drop(inflight);
     }
 
-    /// 确认死亡：running → stopped；带 started_at 的按用户关闭语义记 stopped_at
-    fn mark_dead(&self, ins: &Instance) -> Instance {
+    /// 确认死亡：running → stopped；starting → error。CAS 输（并发已推进新状态）时不覆盖、
+    /// 不重复发事件，返回最新行视图
+    async fn mark_dead(&self, ins: &Instance) -> Instance {
         let now = chrono::Utc::now().timestamp_millis();
-        let update = if ins.status == InstanceStatus::Starting {
-            RuntimeUpdate { status: Some(InstanceStatus::Error), ..Default::default() }
-        } else {
-            RuntimeUpdate {
-                status: Some(InstanceStatus::Stopped),
-                stopped_at: Some(now),
-                ..Default::default()
+        match finalize_dead(&self.instances, self.proxies.as_ref(), &ins.id, ins.status, ins.pid, now).await {
+            Ok(Some(event)) => {
+                tracing::warn!("[reconcile] 确认死亡: ins={} status={:?} pid={:?} → {event}", ins.id, ins.status, ins.pid);
+                self.emit(event, &ins.id);
             }
-        };
-        let event = if ins.status == InstanceStatus::Starting {
-            "instance-error"
-        } else {
-            "instance-stopped"
-        };
-        let _ = self.instances.update_runtime(&ins.id, update);
-        tracing::warn!("[reconcile] 确认死亡: ins={} status={:?} pid={:?} → {event}", ins.id, ins.status, ins.pid);
-        self.emit(event, &ins.id);
+            Ok(None) => {
+                tracing::info!(
+                    "[reconcile] 死亡置位 CAS 输给并发状态变更，保留最新状态: ins={} status={:?}",
+                    ins.id,
+                    ins.status
+                );
+            }
+            Err(e) => tracing::warn!("[reconcile] 死亡置位失败: ins={} {e}", ins.id),
+        }
         self.fresh(ins)
     }
 
@@ -420,6 +486,52 @@ mod tests {
         assert!(body.contains("instance-started"), "CDP 探活成功时补置 running 并记录事件");
     }
 
+    /// 源码守卫：Reconciler 必须注入 ProxyManager，并在三条置死/停止路径成功收尾时
+    /// shutdown 实例代理（否则 macOS 关全部窗口 / 启动兜底判死后代理端口仍 LISTEN）。
+    /// main 装配必须传入 proxies.clone()。
+    #[test]
+    fn reconciler_shuts_down_proxy_on_dead_paths_and_main_injects_it() {
+        let src = include_str!("reconciler.rs");
+        let st = src.find("pub struct Reconciler").expect("Reconciler 定义");
+        let st_end = src[st..].find('}').unwrap() + st;
+        assert!(
+            src[st..st_end].contains("proxies: Arc<dyn ProxyManager>"),
+            "Reconciler 持有 ProxyManager"
+        );
+
+        let check = src.find("async fn check_tabs_closed(").expect("check_tabs_closed");
+        let check_end = src[check..].find("fn mark_dead(").map(|i| i + check).expect("mark_dead 边界");
+        let check_body = &src[check..check_end];
+        let cas = check_body.find("mark_stopped_if_alive").expect("关窗停止走 CAS");
+        let shutdown = check_body.find("self.proxies.shutdown(&ins.id).await").expect("关窗停止后 shutdown 代理");
+        assert!(cas < shutdown, "check_tabs_closed 仅在 CAS 成功后 shutdown");
+
+        let mark_error = src.find("StartingTimeoutAction::MarkError =>").expect("MarkError 分支");
+        let mark_error_end = src[mark_error..]
+            .find("async fn check_tabs_closed(")
+            .map(|i| i + mark_error)
+            .expect("MarkError 边界");
+        let branch = &src[mark_error..mark_error_end];
+        assert!(branch.contains("mark_error_if_starting"), "starting 判死走 CAS");
+        assert!(branch.contains("self.proxies.shutdown(&ins.id).await"), "starting 判死后 shutdown 代理");
+
+        let md = src.find("fn mark_dead(").expect("mark_dead");
+        let md_end = src[md..].find("pub async fn reconcile_all(").map(|i| i + md).expect("mark_dead 边界");
+        let md_body = &src[md..md_end];
+        assert!(!md_body.contains("update_runtime"), "mark_dead 不得再用无条件 update_runtime 覆盖并发新状态");
+
+        let finalize = src.find("async fn finalize_dead(").expect("finalize_dead CAS 收尾");
+        let finalize_end = src[finalize..].find("impl Reconciler").or_else(|| src[finalize..].find("pub struct Reconciler")).map(|i| i + finalize).unwrap();
+        let fbody = &src[finalize..finalize_end];
+        assert!(fbody.contains("mark_error_if_starting") && fbody.contains("mark_stopped_if_alive"));
+        assert!(fbody.contains("proxies.shutdown(id).await"), "CAS 成功后 shutdown 代理");
+
+        let main_src = include_str!("../main.rs");
+        let s = main_src.find("Reconciler::new(").expect("main 装配 Reconciler");
+        let call = &main_src[s..s + 400.min(main_src.len() - s)];
+        assert!(call.contains("proxies.clone()"), "main 必须把 ProxyManager 注入 Reconciler");
+    }
+
     /// MarkRunning 兜底路径必须补挂常驻诊断 watcher（与 launch_and_wait 的
     /// diagnostics.spawn 对齐），且 main 装配把 DiagnosticsService 注入 Reconciler。
     #[test]
@@ -443,5 +555,202 @@ mod tests {
             call.contains("diagnostics.clone()"),
             "main 必须把 Arc<DiagnosticsService> 注入 Reconciler"
         );
+    }
+
+    fn setup_instance(status: InstanceStatus, pid: Option<u32>) -> (InstanceRepository, String) {
+        use crate::domain::environment::Environment;
+        use crate::infrastructure::db::client;
+        use crate::infrastructure::db::schema;
+        use crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository;
+
+        let dir = std::env::temp_dir().join(format!("cem-reconciler-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = client::init_pool(&dir.join("test.db")).unwrap();
+        schema::init_schema(&pool).unwrap();
+        let envs = EnvironmentRepository::new(pool.clone());
+        envs.insert(&Environment {
+            id: "env_a".into(),
+            name: "qa".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
+            hosts_source_url: None,
+            icon: None,
+            startup_args: None,
+            keep_alive: false,
+            session_capture: Default::default(),
+            color: None,
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+        let instances = InstanceRepository::new(pool);
+        let ins = Instance {
+            id: "ins_a".into(),
+            name: None,
+            environment_id: "env_a".into(),
+            login_profile_id: None,
+            profile_dir: "/tmp/cem-reconciler-profile".into(),
+            pid,
+            cdp_port: Some(9333),
+            proxy_port: Some(18299),
+            color: None,
+            proxy_set_id: None,
+            status,
+            host_rules: None,
+            browser_version: None,
+            started_at: Some(1),
+            stopped_at: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        instances.insert(&ins).unwrap();
+        (instances, ins.id)
+    }
+
+    async fn start_proxy_for(proxy: &crate::infrastructure::proxy::ProxyRegistry, id: &str) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        proxy
+            .start(id, port, crate::infrastructure::proxy::InstanceProxyConfig::default())
+            .await
+            .unwrap();
+    }
+
+    /// 死亡置位成功：状态落库且代理 shutdown（端口不再 LISTEN）
+    #[tokio::test]
+    async fn finalize_dead_marks_state_and_shuts_down_proxy_on_cas_win() {
+        use crate::infrastructure::proxy::ProxyRegistry;
+
+        let (repo, id) = setup_instance(InstanceStatus::Running, Some(4001));
+        let proxy = ProxyRegistry::new();
+        start_proxy_for(&proxy, &id).await;
+        let event = finalize_dead(&repo, &proxy, &id, InstanceStatus::Running, Some(4001), 1_700_000_000_123)
+            .await
+            .unwrap();
+        assert_eq!(event, Some("instance-stopped"));
+        let row = repo.get(&id).unwrap();
+        assert_eq!(row.status, InstanceStatus::Stopped);
+        assert_eq!(row.stopped_at, Some(1_700_000_000_123));
+        assert!(!proxy.is_running(&id), "运行中判死后代理必须 shutdown");
+        assert_eq!(proxy.port_of(&id), None);
+
+        let (repo2, id2) = setup_instance(InstanceStatus::Starting, Some(4002));
+        let proxy2 = ProxyRegistry::new();
+        start_proxy_for(&proxy2, &id2).await;
+        let event = finalize_dead(&repo2, &proxy2, &id2, InstanceStatus::Starting, Some(4002), 99)
+            .await
+            .unwrap();
+        assert_eq!(event, Some("instance-error"));
+        assert_eq!(repo2.get(&id2).unwrap().status, InstanceStatus::Error);
+        assert!(!proxy2.is_running(&id2), "starting 判死后代理必须 shutdown");
+    }
+
+    /// 并发新代（starting/running）已落到行上时，旧对账不得覆盖状态、不得发事件、
+    /// 也不得误关新一代的代理
+    #[tokio::test]
+    async fn finalize_dead_keeps_concurrent_state_and_skips_shutdown() {
+        use crate::infrastructure::proxy::ProxyRegistry;
+
+        let (repo, id) = setup_instance(InstanceStatus::Starting, Some(5001));
+        repo.update_runtime(
+            &id,
+            RuntimeUpdate {
+                status: Some(InstanceStatus::Running),
+                pid: Some(5002),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let proxy = ProxyRegistry::new();
+        start_proxy_for(&proxy, &id).await;
+        let event = finalize_dead(&repo, &proxy, &id, InstanceStatus::Starting, Some(5001), 1)
+            .await
+            .unwrap();
+        assert_eq!(event, None, "旧 starting 对账不得覆盖已成 running 的新代");
+        let row = repo.get(&id).unwrap();
+        assert_eq!(row.status, InstanceStatus::Running);
+        assert_eq!(row.pid, Some(5002));
+        assert!(proxy.is_running(&id), "不得误关新代代理");
+
+        let (repo2, id2) = setup_instance(InstanceStatus::Running, Some(6001));
+        repo2
+            .update_runtime(
+                &id2,
+                RuntimeUpdate {
+                    status: Some(InstanceStatus::Starting),
+                    pid: Some(6002),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let proxy2 = ProxyRegistry::new();
+        start_proxy_for(&proxy2, &id2).await;
+        let event = finalize_dead(&repo2, &proxy2, &id2, InstanceStatus::Running, Some(6001), 1)
+            .await
+            .unwrap();
+        assert_eq!(event, None, "旧 running 对账不得覆盖并发 start 的 starting 新代");
+        let row2 = repo2.get(&id2).unwrap();
+        assert_eq!(row2.status, InstanceStatus::Starting);
+        assert_eq!(row2.pid, Some(6002));
+        assert!(proxy2.is_running(&id2), "不得误关新代代理");
+    }
+
+    /// MarkRunning CAS：CDP 探活 await 期间并发 stop 把行置 stopped → CAS 失败、
+    /// 状态保持 stopped、不发事件；pid 被新代换掉同样失败；只有仍 starting 且
+    /// pid 未变时才置 running
+    #[tokio::test]
+    async fn mark_running_if_still_starting_loses_to_concurrent_stop_and_pid_change() {
+        let (repo, id) = setup_instance(InstanceStatus::Starting, Some(7001));
+        assert!(repo.mark_stopped_if_alive(&id, 123).unwrap());
+        let won = mark_running_if_still_starting(&repo, &id, Some(7001), 456).unwrap();
+        assert!(!won, "并发 stop 后 MarkRunning CAS 必须输");
+        let row = repo.get(&id).unwrap();
+        assert_eq!(row.status, InstanceStatus::Stopped, "不得把 stopped 写回 running（幽灵 running）");
+        assert_eq!(row.stopped_at, Some(123));
+
+        let (repo2, id2) = setup_instance(InstanceStatus::Starting, Some(7002));
+        repo2
+            .update_runtime(
+                &id2,
+                RuntimeUpdate { pid: Some(7003), ..Default::default() },
+            )
+            .unwrap();
+        let won = mark_running_if_still_starting(&repo2, &id2, Some(7002), 456).unwrap();
+        assert!(!won, "pid 已换（新 start）时旧对账不得补置 running");
+        let row = repo2.get(&id2).unwrap();
+        assert_eq!(row.status, InstanceStatus::Starting);
+        assert_eq!(row.pid, Some(7003));
+
+        let (repo3, id3) = setup_instance(InstanceStatus::Starting, Some(7004));
+        let won = mark_running_if_still_starting(&repo3, &id3, Some(7004), 456).unwrap();
+        assert!(won, "仍 starting 且 pid 未变 → 抢到置位权");
+        let row = repo3.get(&id3).unwrap();
+        assert_eq!(row.status, InstanceStatus::Running);
+        assert_eq!(row.started_at, Some(456));
+    }
+
+    /// 源码守卫：MarkRunning 的 emit("instance-started") 与 diagnostics.spawn 必须在
+    /// CAS 成功分支内（CAS 输时不发事件、不挂 watcher），且不再用无条件 update_runtime
+    #[test]
+    fn mark_running_branch_emits_and_spawns_only_after_cas_win() {
+        let src = include_str!("reconciler.rs");
+        let start = src.find("StartingTimeoutAction::MarkRunning =>").expect("MarkRunning 分支");
+        let end = src[start..]
+            .find("StartingTimeoutAction::MarkError =>")
+            .map(|i| i + start)
+            .expect("MarkError 边界");
+        let branch = &src[start..end];
+        assert!(!branch.contains("update_runtime"), "MarkRunning 不得再无条件覆盖并发状态");
+        let cas = branch
+            .find("let won = mark_running_if_still_starting(")
+            .expect("走 CAS");
+        let gate = branch.find("if won {").expect("CAS 成功门控");
+        let emit = branch.find("self.emit(\"instance-started\"").expect("发 instance-started");
+        let spawn = branch
+            .find("self.diagnostics.spawn(&ins.id, port)")
+            .expect("补挂诊断 watcher");
+        assert!(cas < gate, "先 CAS 再门控");
+        assert!(gate < emit && gate < spawn, "emit 与 spawn 只在 CAS 成功分支内");
     }
 }

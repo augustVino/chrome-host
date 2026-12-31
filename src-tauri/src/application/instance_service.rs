@@ -2055,10 +2055,11 @@ impl InstanceService {
         let mut n = 0;
         let mut envs_to_refresh: Vec<String> = Vec::new();
         for ins in rows.iter().filter(|i| i.status.is_alive_status()) {
-            // 既无 hosts 快照又未绑定套组的实例从未启过代理（Chrome 不带 --proxy-server）
+            // 与启动路径同口径：无 hosts 快照且未绑套组/套组编译后为空时从未启过代理
+            //（Chrome 不带 --proxy-server），重挂必须同样跳过
             let snapshot = ins.host_rules.as_deref();
             let bound_set = self.resolve_bound_proxy_set(ins);
-            if snapshot.is_none() && bound_set.is_none() {
+            if !proxy_needed_for_reattach(snapshot.is_some(), bound_set.as_ref()) {
                 continue;
             }
             let Some(port) = ins.proxy_port else {
@@ -2448,6 +2449,14 @@ async fn reconcile_runtime_extensions(
     sync
 }
 
+/// 重挂路径与启动路径（launch_and_wait 的 proxy_needed）同口径的纯判定：
+/// 有 hosts 快照，或绑定套组编译后非空（有效 maps / 实例级 upstream）才需要代理。
+/// 绑定空套组且无 hosts 快照的实例启动时没带 --proxy-server，重挂若起了代理会让
+/// update_hosts 把实际直连的更新误计为 updated，且规则在重启前永不生效。
+fn proxy_needed_for_reattach(has_hosts_snapshot: bool, bound_set: Option<&CompiledSet>) -> bool {
+    has_hosts_snapshot || bound_set.is_some_and(|s| !s.is_empty())
+}
+
 /// 启动重挂代理时的快照解析：损坏 → 告警并按空表起（代理照常起来，未命中直连/
 /// 上游，后台刷新会把它换掉）。与 fallback_snapshot_for 的「损坏即失败」不同：
 /// 重挂发生在应用启动的同步路径，缺环境实例优于实例无代理
@@ -2720,6 +2729,41 @@ mod tests {
         for forbidden in network_calls {
             assert!(!helper.contains(forbidden), "snapshot_rules_or_empty 不得调用 {forbidden}");
         }
+    }
+
+    /// 源码守卫：reattach_proxies 的「是否需要代理」判据必须与启动路径同口径——
+    /// 无 hosts 快照且未绑套组/套组为空（规则全 disabled 且无 upstream）时跳过重挂。
+    #[test]
+    fn reattach_proxy_needed_matches_launch_criteria() {
+        let src = include_str!("instance_service.rs");
+        let f = method_block(src, "pub async fn reattach_proxies(");
+        assert!(
+            !f.contains("snapshot.is_none() && bound_set.is_none()"),
+            "旧判据把绑定了空套组的实例也重挂代理，与启动路径不一致"
+        );
+        assert!(
+            f.contains("proxy_needed_for_reattach("),
+            "重挂必须用与启动路径同口径的纯函数判据"
+        );
+
+        let empty = compiled_set(None, None, None);
+        let non_empty = compiled_set(
+            Some(&[serde_json::json!({"protocol": "https", "host": "example.com", "path": "/*", "localDir": "/tmp/dist"})]),
+            None,
+            None,
+        );
+        assert!(empty.is_empty() && !non_empty.is_empty());
+        assert!(
+            !proxy_needed_for_reattach(false, Some(&empty)),
+            "无 hosts 快照 + 空套组：与启动路径一致不重挂"
+        );
+        assert!(!proxy_needed_for_reattach(false, None), "无快照未绑套组不重挂");
+        assert!(
+            proxy_needed_for_reattach(false, Some(&non_empty)),
+            "无 hosts 快照 + 非空套组：启动会起代理，重挂也必须重挂"
+        );
+        assert!(proxy_needed_for_reattach(true, Some(&empty)), "有 hosts 快照始终需要代理");
+        assert!(proxy_needed_for_reattach(true, None), "有 hosts 快照未绑套组需要代理");
     }
 
     /// 架构守卫：绑定/解绑代理套组的顺序不变量——① 套组存在性校验必须早于落库（不能把

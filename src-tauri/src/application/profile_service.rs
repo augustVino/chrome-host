@@ -189,12 +189,10 @@ impl ProfileService {
     /// first-login 自动捕获）。
     pub async fn capture(&self, env_id: &str) -> Result<LoginProfileView, AppError> {
         let env = self.envs.get(env_id)?;
-        let profile = self.get_or_create(&env)?;
+        self.get_or_create(&env)?;
         let _gate = self.gate.lock().await;
-
-        if profile.status == LoginProfileStatus::Capturing {
-            return Err(AppError::conflict("PROFILE_IN_USE", "快照捕获已在进行中"));
-        }
+        // 锁外旧行可能已被并发捕获置 Capturing / 推进版本号；状态判断与版本+1 都以锁内最新行为准
+        let profile = fresh_profile_under_lock(&self.profiles, env_id)?;
 
         // 遗留登录浏览器（旧版本 launch 子系统升级前遗留）→ 代为终止。
         // terminate 内置 SIGTERM→SIGKILL+等待；返回后探活复核（不轻信单次读数）
@@ -241,12 +239,11 @@ impl ProfileService {
         source_dir: &Path,
     ) -> Result<LoginProfileView, AppError> {
         let env = self.envs.get(env_id)?;
-        let profile = self.get_or_create(&env)?;
+        self.get_or_create(&env)?;
         let _gate = self.gate.lock().await;
+        // 同 capture：拿到 gate 后重读最新行，防止旧 Ready 快照绕过并发捕获检查并把版本写回同值
+        let profile = fresh_profile_under_lock(&self.profiles, env_id)?;
 
-        if profile.status == LoginProfileStatus::Capturing {
-            return Err(AppError::conflict("PROFILE_IN_USE", "快照捕获已在进行中"));
-        }
         // 母本上有遗留登录浏览器在写 → 文件层不可变约定，与 capture 一致拒做
         if self.orphan_pid(Path::new(&profile.profile_dir)).is_some() {
             return Err(AppError::conflict(
@@ -473,6 +470,22 @@ impl ProfileService {
     }
 }
 
+/// 锁内重读母本最新行并做 Capturing 冲突检查。锁外读到的行可能被并发捕获置
+/// capturing 或推进版本号；所有状态判断、consolidate 与版本 +1 必须以锁内最新行为准，
+/// 否则并发第二次捕获会用旧 Ready 绕过 409 并把版本写回同值（丢一代）。
+fn fresh_profile_under_lock(
+    profiles: &LoginProfileRepository,
+    env_id: &str,
+) -> Result<LoginProfile, AppError> {
+    let profile = profiles
+        .find_by_env(env_id)?
+        .ok_or_else(|| AppError::internal(format!("登录 profile 行不存在: {env_id}")))?;
+    if profile.status == LoginProfileStatus::Capturing {
+        return Err(AppError::conflict("PROFILE_IN_USE", "快照捕获已在进行中"));
+    }
+    Ok(profile)
+}
+
 /// 固化来源预检（纯函数，不改任何状态）：来源目录不存在或白名单清单为空 → 409
 /// SESSION_CAPTURE_FAILED。入口：传统 capture（母本自身）与 capture_files_from（实例目录）
 /// 均在 mark_capturing 之前调用。
@@ -558,6 +571,100 @@ mod tests {
             assert!(gate.try_lock().is_err(), "guard 存活期间 gate 保持互斥");
         }
         assert!(try_acquire_gate(&gate).is_ok(), "释放后可再次获取");
+    }
+
+    /// 源码守卫：capture / capture_files_from 必须在拿到 gate 之后按 env 重读最新行，
+    /// 不能拿锁外读到的旧快照判断 Capturing 或作为版本号基线（并发第二次捕获会用
+    /// 旧 Ready 绕过检查并把版本号写回同值）。
+    #[test]
+    fn capture_refreshes_profile_after_gate() {
+        let src = include_str!("profile_service.rs");
+        for (fn_name, next_fn) in [
+            ("pub async fn capture(", "pub async fn capture_files_from("),
+            ("pub async fn capture_files_from(", "fn consolidate_from("),
+        ] {
+            let start = src.find(fn_name).unwrap_or_else(|| panic!("{fn_name} 存在"));
+            let end = src.find(next_fn).unwrap();
+            let body = &src[start..end];
+            let gate = body
+                .find("let _gate = self.gate.lock().await;")
+                .unwrap_or_else(|| panic!("{fn_name}: 必须先拿 gate"));
+            let fresh = body
+                .find("fresh_profile_under_lock(&self.profiles, env_id)")
+                .unwrap_or_else(|| panic!("{fn_name}: 锁内必须按 env 重读最新行"));
+            let capturing = body.find("mark_capturing").unwrap();
+            let mark_ready = body.find("mark_ready").unwrap();
+            assert!(gate < fresh, "{fn_name}: 重读在拿 gate 之后");
+            assert!(fresh < capturing, "{fn_name}: 重读先于 mark_capturing");
+            assert!(fresh < mark_ready, "{fn_name}: 版本基线来自锁内最新行");
+            assert!(
+                !body.contains("let profile = self.get_or_create(&env)?;"),
+                "{fn_name}: 锁外旧快照不得作为后续状态/版本依据"
+            );
+        }
+    }
+
+    fn profile_repo_fixture() -> (LoginProfileRepository, EnvironmentRepository, String) {
+        use crate::domain::environment::Environment;
+        use crate::infrastructure::db::client;
+        use crate::infrastructure::db::schema;
+        use crate::infrastructure::db::repositories::environment_repository::EnvironmentRepository;
+
+        let dir = std::env::temp_dir().join(format!("cem-profile-svc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = client::init_pool(&dir.join("test.db")).unwrap();
+        schema::init_schema(&pool).unwrap();
+        let envs = EnvironmentRepository::new(pool.clone());
+        let profiles = LoginProfileRepository::new(pool);
+        let env = Environment {
+            id: "env_a".into(),
+            name: "qa".into(),
+            hosts_source_type: Default::default(),
+            hosts_local_text: None,
+            hosts_source_url: None,
+            icon: None,
+            startup_args: None,
+            keep_alive: false,
+            session_capture: Default::default(),
+            color: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        envs.insert(&env).unwrap();
+        profiles
+            .get_or_create(&env.id, "qa Login", &dir.join("profile").to_string_lossy())
+            .unwrap();
+        (profiles, envs, env.id)
+    }
+
+    /// 锁内最新行已 Capturing → 第二次捕获必须 409 PROFILE_IN_USE，且不改状态/版本
+    #[test]
+    fn fresh_profile_under_lock_rejects_concurrent_capturing_without_touching_state() {
+        let (profiles, _envs, env_id) = profile_repo_fixture();
+        let row = profiles.find_by_env(&env_id).unwrap().unwrap();
+        profiles.mark_ready(&row.id, 2).unwrap();
+        profiles.mark_capturing(&row.id).unwrap();
+
+        let err = fresh_profile_under_lock(&profiles, &env_id).unwrap_err();
+        assert_eq!(err.status(), 409);
+        assert_eq!(err.code(), "PROFILE_IN_USE");
+        let after = profiles.find_by_env(&env_id).unwrap().unwrap();
+        assert_eq!(after.status, LoginProfileStatus::Capturing, "并发捕获状态不被旧快照覆盖");
+        assert_eq!(after.snapshot_version, 2, "版本号保持不变");
+    }
+
+    /// 版本基线取自锁内最新行：并发已推进到 v5 时下一次 ready 必须 +1 → v6
+    #[test]
+    fn fresh_profile_under_lock_uses_latest_version_as_baseline() {
+        let (profiles, _envs, env_id) = profile_repo_fixture();
+        let row = profiles.find_by_env(&env_id).unwrap().unwrap();
+        profiles.mark_ready(&row.id, 5).unwrap();
+        let fresh = fresh_profile_under_lock(&profiles, &env_id).unwrap();
+        assert_eq!(fresh.snapshot_version, 5, "读到锁内最新版本号而非锁外旧值");
+        profiles.mark_ready(&fresh.id, fresh.snapshot_version + 1).unwrap();
+        let after = profiles.find_by_env(&env_id).unwrap().unwrap();
+        assert_eq!(after.status, LoginProfileStatus::Ready);
+        assert_eq!(after.snapshot_version, 6, "版本号落在最新值 +1");
     }
 
     /// 源码守卫：delete_for_env 必须把 guard 绑定到函数作用域（而非只判 is_err）

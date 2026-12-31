@@ -85,6 +85,37 @@ static PENDING_CHILDREN: once_cell::sync::Lazy<
     std::sync::Mutex<std::collections::HashMap<u32, std::process::Child>>,
 > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// 探测暂存 Child 是否仍存活：父进程未 reap 的僵尸对 kill(pid, 0) 仍返回 0，
+/// 必须先 try_wait 判死活。返回 None = pid 不在暂存区或 try_wait 失败（调用方退回
+/// 平台探活）；Some(false) = 已退出并回收（从暂存区移除）；Some(true) = 仍活着且
+/// Child 保留在暂存区（不得移除，attach_exit_watcher 还要取走它）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn probe_pending_child(
+    pid: u32,
+    pending: &std::sync::Mutex<std::collections::HashMap<u32, std::process::Child>>,
+) -> Option<bool> {
+    let mut map = pending.lock().ok()?;
+    let outcome = map.get_mut(&pid)?.try_wait();
+    match outcome {
+        Ok(Some(_)) => {
+            map.remove(&pid);
+            Some(false)
+        }
+        Ok(None) => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// Linux 沙箱重试窗口的探活：先 try_wait 暂存 Child（僵尸判死并回收），
+/// 不在暂存区再退回 kill -0
+#[cfg(target_os = "linux")]
+fn launch_probe_alive(pid: u32) -> bool {
+    match probe_pending_child(pid, &PENDING_CHILDREN) {
+        Some(alive) => alive,
+        None => process_alive_by_kill0(pid),
+    }
+}
+
 pub struct DefaultProcessManager;
 
 impl DefaultProcessManager {
@@ -183,14 +214,14 @@ fn launch_platform(executable: &Path, args: &[String]) -> std::io::Result<u32> {
 
     let first = spawn_platform(executable, args, &[])?;
     std::thread::sleep(Duration::from_millis(800));
-    if process_alive_by_kill0(first) {
+    if launch_probe_alive(first) {
         return Ok(first);
     }
     tracing::warn!("[process] Linux 启动后立即退出，尝试 --no-sandbox 重试");
     reap_pending(first);
     let retry = spawn_platform(executable, args, &["--no-sandbox"])?;
     std::thread::sleep(Duration::from_millis(800));
-    if process_alive_by_kill0(retry) {
+    if launch_probe_alive(retry) {
         Ok(retry)
     } else {
         reap_pending(retry);
@@ -431,6 +462,77 @@ mod tests {
         let fresh = build_args(&spec(None, vec![]));
         assert!(!fresh.iter().any(|a| a == "--restore-last-session"));
         assert!(!fresh.iter().any(|a| a == "--hide-crash-restore-bubble"));
+    }
+
+    /// 已退出的暂存 Child 必须被 try_wait 判死并回收：僵尸对 kill -0 仍返回 0，
+    /// 不这么做 --no-sandbox 重试分支会永远不可达
+    #[cfg(unix)]
+    #[test]
+    fn probe_pending_child_reaps_exited_child() {
+        use std::os::unix::process::CommandExt;
+
+        let child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let pending = std::sync::Mutex::new(std::collections::HashMap::new());
+        // 先验证存活 child 不被移除（watcher 仍需取走它）
+        let live = std::process::Command::new("sleep")
+            .arg("5")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let live_pid = live.id();
+        let pending_for_exit = std::sync::Mutex::new(std::collections::HashMap::new());
+        pending_for_exit.lock().unwrap().insert(pid, child);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            match probe_pending_child(pid, &pending_for_exit) {
+                Some(true) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Some(false) => {
+                    exited = true;
+                    break;
+                }
+                other => panic!("暂存 child 探测不应返回 {other:?}"),
+            }
+        }
+        assert!(exited, "已退出的 child 必须被判定为死");
+        assert!(
+            !pending_for_exit.lock().unwrap().contains_key(&pid),
+            "已退出 child 必须从暂存区移除（已回收，不再僵尸）"
+        );
+
+        pending.lock().unwrap().insert(live_pid, live);
+        assert_eq!(probe_pending_child(live_pid, &pending), Some(true));
+        assert!(
+            pending.lock().unwrap().contains_key(&live_pid),
+            "存活 child 不得移除，保持可被 watcher 取走"
+        );
+        let mut live = pending.lock().unwrap().remove(&live_pid).unwrap();
+        let _ = live.kill();
+        let _ = live.wait();
+    }
+
+    /// 源码守卫：Linux 沙箱重试探测不得直接用 kill -0（父进程未 reap 的僵尸
+    /// kill(pid,0) 仍返回 0，会把 800ms 内退出的子进程判活而跳过 --no-sandbox 重试）
+    #[test]
+    fn linux_sandbox_retry_probes_pending_child_before_kill0() {
+        let src = include_str!("manager.rs");
+        let start = src.find("Linux 云桌面内核常禁").expect("Linux launch_platform 分支");
+        let body = &src[start..];
+        let end = body
+            .find("#[cfg(not(target_os = \"linux\"))]")
+            .expect("非 Linux 分支边界");
+        let body = &body[..end];
+        assert!(
+            !body.contains("process_alive_by_kill0(first)") && !body.contains("process_alive_by_kill0(retry)"),
+            "Linux 重试必须经暂存 Child 的 try_wait 先判死活"
+        );
+        assert!(body.contains("launch_probe_alive(first)"), "首次探测走带 try_wait 的探活");
+        assert!(body.contains("launch_probe_alive(retry)"), "重试探测走带 try_wait 的探活");
     }
 
     /// 真实进程验证：spawn → watcher reap → terminate 秒级退出、无僵尸残留

@@ -28,6 +28,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::error::AppError;
@@ -35,6 +36,18 @@ use crate::error::AppError;
 /// 单命令超时。CDP 命令通常是毫秒级；放宽到 15s 覆盖大批量 setCookies、
 /// 截图等重命令（client.rs 的 1.5s 只够 HTTP 探活，不够 WS 命令）。
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// CDP WS 单帧/单消息上限：默认 16 MiB / 64 MiB 会被大页面整树查询
+///（Accessibility.getFullAXTree）、全页截图、outerHTML 的大响应帧触发 Error::Capacity，
+/// 导致 reader_loop 退出并打断整条常驻连接。256 MiB 仍能抑制异常巨帧无界吃内存。
+const CDP_WS_MAX_FRAME_SIZE: usize = 256 * 1024 * 1024;
+const CDP_WS_MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
+
+fn cdp_ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_frame_size(Some(CDP_WS_MAX_FRAME_SIZE))
+        .max_message_size(Some(CDP_WS_MAX_MESSAGE_SIZE))
+}
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>>;
@@ -132,7 +145,12 @@ impl CdpConnection {
         timeout: Duration,
         events: Option<EventSink>,
     ) -> Result<Self, AppError> {
-        let (ws, _resp) = match tokio::time::timeout(timeout, tokio_tungstenite::connect_async(ws_url)).await {
+        let (ws, _resp) = match tokio::time::timeout(
+            timeout,
+            tokio_tungstenite::connect_async_with_config(ws_url, Some(cdp_ws_config()), false),
+        )
+        .await
+        {
             Ok(Ok(pair)) => pair,
             Ok(Err(e)) => {
                 return Err(AppError::business(
@@ -856,6 +874,61 @@ mod tests {
             "握手必须在 timeout 内返回: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn ws_config_raises_limits_above_tungstenite_defaults() {
+        let cfg = cdp_ws_config();
+        assert_eq!(cfg.max_frame_size, Some(CDP_WS_MAX_FRAME_SIZE));
+        assert_eq!(cfg.max_message_size, Some(CDP_WS_MAX_MESSAGE_SIZE));
+        assert!(
+            cfg.max_frame_size.unwrap() > 16 * 1024 * 1024,
+            "max_frame_size 必须高于 tungstenite 默认 16 MiB"
+        );
+        assert!(
+            cfg.max_message_size.unwrap() > 64 * 1024 * 1024,
+            "max_message_size 必须高于 tungstenite 默认 64 MiB"
+        );
+    }
+
+    /// 超大响应帧（> tungstenite 默认 16 MiB 单帧上限）不得触发 Error::Capacity
+    /// 打断整条连接：本地 listener 回一个超限帧，应完整收到
+    #[tokio::test]
+    async fn large_response_frame_over_default_limit_is_received() {
+        const BIG_LEN: usize = 16 * 1024 * 1024 + 4096;
+        let app = Router::new().route(
+            "/ws",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(msg)) = socket.recv().await {
+                        let Message::Text(text) = msg else { continue };
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let Some(id) = v.get("id").and_then(|x| x.as_u64()) else {
+                            continue;
+                        };
+                        let data = "x".repeat(BIG_LEN);
+                        let reply = json!({ "id": id, "result": { "data": data } }).to_string();
+                        let _ = socket.send(Message::Text(reply.into())).await;
+                    }
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("ws://127.0.0.1:{}/ws", addr.port());
+        let conn = CdpConnection::connect_ws(&url, Duration::from_secs(30))
+            .await
+            .unwrap();
+        let raw = tokio::time::timeout(
+            Duration::from_secs(30),
+            conn.send_raw("Echo.big", json!({}), None),
+        )
+        .await
+        .expect("大帧响应不应超时")
+        .expect("超过默认 16MiB 的响应帧必须能完整接收");
+        assert!(raw.len() > BIG_LEN, "收到完整大响应（{} 字节）", raw.len());
+        assert!(raw.contains("\"data\":\"xxx"), "响应内容完整");
     }
 
     /// raw 通道关闭 drain：必须返回明确错误文本（CDP 连接已关闭），而非空串导致

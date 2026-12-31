@@ -154,6 +154,25 @@ impl InstanceRepository {
         Ok(n > 0)
     }
 
+    /// 启动超时兜底置 running 的 CAS：仅 starting 且 pid 未变 → running。
+    /// reconciler 在 CDP 探活 await 期间用户 stop / 新 start 并发时，旧对账不得
+    /// 把行写回 running（幽灵 running），也不得重复发 instance-started。
+    pub fn mark_running_if_starting(
+        &self,
+        id: &str,
+        pid: Option<u32>,
+        started_at: i64,
+    ) -> Result<bool, AppError> {
+        let conn = self.pool.get()?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let n = conn.execute(
+            "UPDATE instances SET status = 'running', started_at = ?1, updated_at = ?2 \
+             WHERE id = ?3 AND status = 'starting' AND pid IS ?4",
+            params![started_at, now, id, pid],
+        )?;
+        Ok(n > 0)
+    }
+
     /// 启动失败置 error 的 CAS：仅 starting → error。启动流程的失败收尾与用户 stop /
     /// 退出 watcher 并发时，不覆盖它们抢先置的 stopped（用户显式停掉的实例不应显示异常）
     pub fn mark_error_if_starting(&self, id: &str) -> Result<bool, AppError> {
