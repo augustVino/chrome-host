@@ -113,6 +113,25 @@ async fn finalize_dead(
     }
 }
 
+/// starting 超时兜底补置 running 的 CAS 收尾：仅当行仍为 starting 且 pid 未变时置 running。
+/// CDP 探活 await 期间用户 stop（行已 stopped）或重新 start（换了 pid）时返回 false，
+/// 不允许旧对账把行写回 running 或发 instance-started / 挂 watcher。
+fn mark_running_if_still_starting(
+    instances: &InstanceRepository,
+    id: &str,
+    pid: Option<u32>,
+    started_at: i64,
+) -> Result<bool, AppError> {
+    let latest = match instances.get(id) {
+        Ok(row) => row,
+        Err(_) => return Ok(false),
+    };
+    if latest.status != InstanceStatus::Starting || latest.pid != pid {
+        return Ok(false);
+    }
+    instances.mark_running_if_starting(id, pid, started_at)
+}
+
 pub struct Reconciler {
     instances: Arc<InstanceRepository>,
     process: Arc<dyn ProcessManager>,
@@ -225,25 +244,34 @@ impl Reconciler {
         match starting_timeout_action(alive, ins.pid.is_some(), elapsed, cdp_alive) {
             StartingTimeoutAction::Keep => ins.clone(),
             StartingTimeoutAction::MarkRunning => {
-                let _ = self.instances.update_runtime(
+                // CAS 置 InstanceStatus::Running（仅 starting 且 pid 未变）：CDP 探活 await
+                // 期间被并发 stop / 新 start 抢先时不得覆盖、不发事件、不挂 watcher
+                let won = mark_running_if_still_starting(
+                    &self.instances,
                     &ins.id,
-                    RuntimeUpdate {
-                        status: Some(InstanceStatus::Running),
-                        started_at: Some(ins.started_at.unwrap_or(now)),
-                        ..Default::default()
-                    },
-                );
-                tracing::info!(
-                    "[reconcile] starting 超时但进程存活且 CDP 可达，补置 running: ins={} pid={:?} updated_at 距今 {}ms",
-                    ins.id,
                     ins.pid,
-                    elapsed
-                );
-                self.emit("instance-started", &ins.id);
-                // 补挂常驻诊断 watcher：该路径绕过了 launch_and_wait 的 spawn，
-                // 不补则被救回的实例 console/network 查询面一直是假空数据/409
-                if let Some(port) = ins.cdp_port {
-                    self.diagnostics.spawn(&ins.id, port);
+                    ins.started_at.unwrap_or(now),
+                )
+                .unwrap_or(false);
+                if won {
+                    tracing::info!(
+                        "[reconcile] starting 超时但进程存活且 CDP 可达，补置 running: ins={} pid={:?} updated_at 距今 {}ms",
+                        ins.id,
+                        ins.pid,
+                        elapsed
+                    );
+                    self.emit("instance-started", &ins.id);
+                    // 补挂常驻诊断 watcher：该路径绕过了 launch_and_wait 的 spawn，
+                    // 不补则被救回的实例 console/network 查询面一直是假空数据/409
+                    if let Some(port) = ins.cdp_port {
+                        self.diagnostics.spawn(&ins.id, port);
+                    }
+                } else {
+                    tracing::info!(
+                        "[reconcile] starting 补置 running 的 CAS 输给并发状态变更，保留最新状态: ins={} status={:?}",
+                        ins.id,
+                        ins.status
+                    );
                 }
                 self.fresh(ins)
             }
@@ -666,5 +694,63 @@ mod tests {
         assert_eq!(row2.status, InstanceStatus::Starting);
         assert_eq!(row2.pid, Some(6002));
         assert!(proxy2.is_running(&id2), "不得误关新代代理");
+    }
+
+    /// MarkRunning CAS：CDP 探活 await 期间并发 stop 把行置 stopped → CAS 失败、
+    /// 状态保持 stopped、不发事件；pid 被新代换掉同样失败；只有仍 starting 且
+    /// pid 未变时才置 running
+    #[tokio::test]
+    async fn mark_running_if_still_starting_loses_to_concurrent_stop_and_pid_change() {
+        let (repo, id) = setup_instance(InstanceStatus::Starting, Some(7001));
+        assert!(repo.mark_stopped_if_alive(&id, 123).unwrap());
+        let won = mark_running_if_still_starting(&repo, &id, Some(7001), 456).unwrap();
+        assert!(!won, "并发 stop 后 MarkRunning CAS 必须输");
+        let row = repo.get(&id).unwrap();
+        assert_eq!(row.status, InstanceStatus::Stopped, "不得把 stopped 写回 running（幽灵 running）");
+        assert_eq!(row.stopped_at, Some(123));
+
+        let (repo2, id2) = setup_instance(InstanceStatus::Starting, Some(7002));
+        repo2
+            .update_runtime(
+                &id2,
+                RuntimeUpdate { pid: Some(7003), ..Default::default() },
+            )
+            .unwrap();
+        let won = mark_running_if_still_starting(&repo2, &id2, Some(7002), 456).unwrap();
+        assert!(!won, "pid 已换（新 start）时旧对账不得补置 running");
+        let row = repo2.get(&id2).unwrap();
+        assert_eq!(row.status, InstanceStatus::Starting);
+        assert_eq!(row.pid, Some(7003));
+
+        let (repo3, id3) = setup_instance(InstanceStatus::Starting, Some(7004));
+        let won = mark_running_if_still_starting(&repo3, &id3, Some(7004), 456).unwrap();
+        assert!(won, "仍 starting 且 pid 未变 → 抢到置位权");
+        let row = repo3.get(&id3).unwrap();
+        assert_eq!(row.status, InstanceStatus::Running);
+        assert_eq!(row.started_at, Some(456));
+    }
+
+    /// 源码守卫：MarkRunning 的 emit("instance-started") 与 diagnostics.spawn 必须在
+    /// CAS 成功分支内（CAS 输时不发事件、不挂 watcher），且不再用无条件 update_runtime
+    #[test]
+    fn mark_running_branch_emits_and_spawns_only_after_cas_win() {
+        let src = include_str!("reconciler.rs");
+        let start = src.find("StartingTimeoutAction::MarkRunning =>").expect("MarkRunning 分支");
+        let end = src[start..]
+            .find("StartingTimeoutAction::MarkError =>")
+            .map(|i| i + start)
+            .expect("MarkError 边界");
+        let branch = &src[start..end];
+        assert!(!branch.contains("update_runtime"), "MarkRunning 不得再无条件覆盖并发状态");
+        let cas = branch
+            .find("let won = mark_running_if_still_starting(")
+            .expect("走 CAS");
+        let gate = branch.find("if won {").expect("CAS 成功门控");
+        let emit = branch.find("self.emit(\"instance-started\"").expect("发 instance-started");
+        let spawn = branch
+            .find("self.diagnostics.spawn(&ins.id, port)")
+            .expect("补挂诊断 watcher");
+        assert!(cas < gate, "先 CAS 再门控");
+        assert!(gate < emit && gate < spawn, "emit 与 spawn 只在 CAS 成功分支内");
     }
 }
