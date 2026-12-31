@@ -357,7 +357,9 @@ fn expand_grid(rows: &[&RowFacts], keep_header_only_label: bool) -> Grid {
         for cell in &row.cells {
             // 逻辑列：声明 colindex 用声明值，否则顺序占位（跳过覆盖位）
             let mut c = match cell.aria_col_index {
-                Some(ci) if ci >= 1 => (ci - 1) as usize,
+                // 逻辑列号同受 MAX_SPAN 钳制：伪造的巨大 aria-colindex 与巨大
+                // colspan 一样能把单行撑成上亿列（OOM / 长卡死）
+                Some(ci) if ci >= 1 => (ci - 1).min(MAX_SPAN as i64 - 1) as usize,
                 _ => {
                     while covered.contains(&(r, cursor)) {
                         cursor += 1;
@@ -854,5 +856,24 @@ mod tests {
         let out = normalize(&f);
         assert!(start.elapsed().as_millis() < 1000, "大 rowspan 必须秒回: {:?}", start.elapsed());
         assert_eq!(out["meta"]["spans"][0]["rowspan"], MAX_SPAN);
+    }
+
+    /// 伪造超大 aria-colindex（非表格元素也可声明）：逻辑列号必须与 rowspan/
+    /// colspan 同口径钳到 MAX_SPAN，否则一行即分配上亿列 → OOM / 长卡死
+    #[test]
+    fn huge_aria_col_index_is_clamped_and_fast() {
+        let f = facts(json!([
+            { "kind": "flat", "rows": [
+                row([json!({ "text": "远", "ariaColIndex": 100000000, "rowSpan": 1, "colSpan": 1 })]),
+            ]},
+        ]));
+        let start = std::time::Instant::now();
+        let out = normalize(&f);
+        assert!(start.elapsed().as_millis() < 1000, "大 ariaColIndex 必须秒回: {:?}", start.elapsed());
+        assert!(
+            out["meta"]["columnCount"].as_u64().unwrap() <= MAX_SPAN as u64,
+            "列宽必须钳在 MAX_SPAN 内，实际 {}",
+            out["meta"]["columnCount"]
+        );
     }
 }
