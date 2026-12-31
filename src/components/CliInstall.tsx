@@ -93,9 +93,10 @@ export function CliInstallCard({ compact = false }: { compact?: boolean }) {
                     已安装 <span className="font-mono text-ink-2">{cliTool.installedPath}</span> ✓
                   </p>
                 ) : cliTool.installedPath ? (
-                  <p className="text-amber">
+                  <p className="text-ink-2">
+                    <span className="mr-1 inline-block size-1.5 rounded-full bg-amber-fill align-middle" aria-hidden />
                     已存在 <span className="break-all font-mono">{cliTool.installedPath}</span>
-                    （版本不一致或链接失效）
+                    （<span className="text-amber">版本不一致或链接失效</span>）
                   </p>
                 ) : (
                   <p className="text-ink-2">未安装</p>
@@ -115,8 +116,10 @@ export function CliInstallCard({ compact = false }: { compact?: boolean }) {
               </div>
             </div>
             {!cliTool.upToDate && cliTool.symlinkTarget && (
-              <p className="break-all text-xs text-amber">
-                链接指向 <span className="font-mono">{cliTool.symlinkTarget}</span>（旧版本或已失效），安装后可修复
+              <p className="break-all text-xs text-ink-2">
+                <span className="mr-1 inline-block size-1.5 rounded-full bg-amber-fill align-middle" aria-hidden />
+                链接指向 <span className="font-mono">{cliTool.symlinkTarget}</span>（
+                <span className="text-amber">旧版本或已失效</span>），安装后可修复
               </p>
             )}
           </div>
@@ -143,8 +146,10 @@ export function CliInstallCard({ compact = false }: { compact?: boolean }) {
             </p>
           )}
           {!cliTool?.upToDate && cliTool?.symlinkTarget && (
-            <p className="mt-1 text-xs text-amber">
-              链接指向 <span className="font-mono">{cliTool.symlinkTarget}</span>（旧版本或已失效），安装后可修复
+            <p className="mt-1 text-xs break-all text-ink-2">
+              <span className="mr-1 inline-block size-1.5 rounded-full bg-amber-fill align-middle" aria-hidden />
+              链接指向 <span className="font-mono">{cliTool.symlinkTarget}</span>（
+              <span className="text-amber">旧版本或已失效</span>），安装后可修复
             </p>
           )}
         </div>

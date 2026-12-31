@@ -116,6 +116,8 @@ function RemoteCliIndicator({
 /** 隧道 lastError 是后端透传的 SSH stderr 原文，直接铺在界面上既难懂又会撑破行宽；
  *  展示层收敛为中文摘要，原文只出现在 title 与「详情」里（后端契约不变）。 */
 function sshErrorSummary(raw: string): string {
+  // 后端在非 unix 主机上把 lastError 直接设成中文原因，中文即人话，原样返回才不会丢掉真实原因
+  if (/[\u4e00-\u9fff]/.test(raw)) return raw;
   const s = raw.toLowerCase();
   if (/connection closed|closed by remote host|broken pipe|unknown port/.test(s)) return 'SSH 连接被远端关闭';
   if (/timed out/.test(s)) return 'SSH 连接超时';
@@ -129,10 +131,19 @@ function sshErrorSummary(raw: string): string {
 
 /** 隧道错误行：中文摘要 + 可展开原文（等宽小字 break-all，长英文不撑破布局） */
 function TunnelError({ raw }: { raw: string }) {
+  const summary = sshErrorSummary(raw);
+  // 原文就是中文原因（摘要与原文等价）时不展开原文，避免「详情」重复同一句话
+  if (summary === raw) {
+    return (
+      <span className="min-w-0 truncate text-status-error" title={raw}>
+        {summary}
+      </span>
+    );
+  }
   return (
     <details className="min-w-0 flex-1">
       <summary className="flex cursor-pointer select-none list-none items-center gap-1.5" title={raw}>
-        <span className="min-w-0 truncate text-status-error">{sshErrorSummary(raw)}</span>
+        <span className="min-w-0 truncate text-status-error">{summary}</span>
         <span className="shrink-0 text-ink-3">详情</span>
       </summary>
       <p className="mt-1 break-all font-mono text-xs leading-4 text-ink-2">{raw}</p>
