@@ -491,21 +491,44 @@ impl JsonRedactor {
     /// 非法 JSON——消费方按 JSON 解析 HAR/body 时不能碎）
     fn number(&mut self, sensitive: bool) -> Result<(), RedactReject> {
         let start = self.pos;
+        // 严格按 RFC 8259 number 文法：-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+        // 宽松呑字符会把 1.2.3 / 2024-01-01 / 1e 当合法数字放行，破坏
+        // 「语法不合法 → Unparseable」契约
         if self.peek() == Some('-') {
             self.pos += 1;
         }
-        let mut digits = 0;
-        while let Some(c) = self.peek() {
-            match c {
-                '0'..='9' => {
+        match self.peek() {
+            Some('0') => self.pos += 1,
+            Some('1'..='9') => {
+                while matches!(self.peek(), Some('0'..='9')) {
                     self.pos += 1;
-                    digits += 1;
                 }
-                '.' | 'e' | 'E' | '+' | '-' => self.pos += 1,
-                _ => break,
+            }
+            _ => return Err(RedactReject::Unparseable),
+        }
+        if self.peek() == Some('.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return Err(RedactReject::Unparseable);
+            }
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.pos += 1;
             }
         }
-        if digits == 0 {
+        if matches!(self.peek(), Some('e' | 'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return Err(RedactReject::Unparseable);
+            }
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.pos += 1;
+            }
+        }
+        // 数字后紧跟字母 / 数字 / `.` / `+` / `-` 均非合法定界（如 01 / 1.2.3 / 1abc）
+        if matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-')) {
             return Err(RedactReject::Unparseable);
         }
         if sensitive {
@@ -1241,6 +1264,36 @@ mod tests {
         assert!(redact_json_body(&ok_depth).is_ok(), "24 层内合法");
         let too_deep = format!("{}{}", "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1));
         assert_eq!(redact_json_body(&too_deep), Err(RedactReject::TooDeep));
+    }
+
+    /// JSON number 文法严格化：非法数字形态必须判 Unparseable，不能原样放行
+    /// （否则 bodyState 误记为 available，破坏「语法不合法 → redact-failed」契约）
+    #[test]
+    fn json_rejects_malformed_numbers() {
+        for src in [
+            r#"{"a":1.2.3}"#,
+            r#"{"a":2024-01-01}"#,
+            r#"{"a":1e}"#,
+            r#"{"a":1e+}"#,
+            r#"{"a":1.}"#,
+            r#"{"a":01}"#,
+            r#"{"a":-}"#,
+            r#"{"a":1abc}"#,
+        ] {
+            assert_eq!(
+                redact_json_body(src),
+                Err(RedactReject::Unparseable),
+                "非法数字必须拒绝: {src}"
+            );
+        }
+        // 合法形态原样保留（含 64 位大数与指数）
+        for (src, expected) in [
+            (r#"{"a":-0.5e+10}"#, r#"{"a":-0.5e+10}"#),
+            (r#"{"a":0}"#, r#"{"a":0}"#),
+            (r#"{"a":9007199254740993}"#, r#"{"a":9007199254740993}"#),
+        ] {
+            assert_eq!(redact_json_body(src).unwrap(), expected, "{src}");
+        }
     }
 
     // ---------- 文本模式 ----------

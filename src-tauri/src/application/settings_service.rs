@@ -307,16 +307,30 @@ impl SettingsService {
     }
 }
 
-/// 校验全局默认起始页：空值合法（= 未配置，启动时打开 about:blank）；非空须 http(s) URL。
+/// 校验全局默认起始页：空值合法（= 未配置，启动时打开 about:blank）；非空须能
+/// 真正解析出 http(s) scheme 与非空 host——只比对前缀会让 `https://` /
+/// `http://a b` 落库，启动实例时 open_start_page 恒失败并回收进程。
 fn validate_start_url(value: &str) -> Result<String, AppError> {
     let v = value.trim();
     if v.is_empty() {
         return Ok(String::new());
     }
-    if !v.starts_with("http://") && !v.starts_with("https://") {
-        return Err(AppError::invalid_request(
-            "默认起始页必须为 http(s):// 开头的合法 URL",
-        ));
+    let invalid = || AppError::invalid_request("默认起始页必须为合法的 http(s) URL");
+    if v.chars().any(char::is_whitespace) {
+        return Err(invalid());
+    }
+    let url = url::Url::parse(v).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+        return Err(invalid());
+    }
+    // WHATWG 解析会把 `https:///path` 补成 `https://path/`（host 变成 path），
+    // 因此另看原始串：`://` 后的 authority 必须非空
+    let Some((_, rest)) = v.split_once("://") else {
+        return Err(invalid());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(invalid());
     }
     Ok(v.to_string())
 }
@@ -429,6 +443,36 @@ mod tests {
         let err = s.update(None, None, Some("not-a-url".into()), None, None, None, None, None, None).unwrap_err();
         assert_eq!(err.status(), 400);
         assert_eq!(s.get().unwrap().default_start_url, "https://a.example.com");
+    }
+
+    /// 默认起始页只比对前缀会让 "https://" / "http://a b" 落库，设置保存
+    /// 成功但启动实例时 open_start_page 必失败并回收进程
+    #[test]
+    fn default_start_url_rejects_unusable_urls() {
+        let s = setup();
+        for bad in ["https://", "http://a b", "https:///path"] {
+            let err = s
+                .update(None, None, Some(bad.into()), None, None, None, None, None, None)
+                .unwrap_err();
+            assert_eq!(err.status(), 400, "{bad}");
+            assert_eq!(s.get().unwrap().default_start_url, "", "校验失败不得落库: {bad}");
+        }
+        s.update(
+            None,
+            None,
+            Some("https://home.example.com".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(s.get().unwrap().default_start_url, "https://home.example.com");
+        // 空串（含空白）= 清除，仍合法
+        s.update(None, None, Some("   ".into()), None, None, None, None, None, None).unwrap();
+        assert_eq!(s.get().unwrap().default_start_url, "");
     }
 
     /// 远程接入设置生命周期：默认关/空 → 开启前置校验 → 令牌自动生成/保留/轮换 → 不变量

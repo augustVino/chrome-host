@@ -161,14 +161,32 @@ pub fn parse_match_url(raw: &str) -> Result<(String, String, String), AppError> 
         return Err(invalid("match", "host 不支持通配（* 只能出现在 path 尾部）"));
     }
     // 端口必须随 host 保留：丢掉端口会让 `http://localhost:3000/*` 退化成全端口
-    // 命中，且与结构化 `{"host":"localhost:3000"}` 的语义不一致
-    let host_with_port = match url.port() {
+    // 命中，且与结构化 `{"host":"localhost:3000"}` 的语义不一致。
+    // `url.port()` 对显式默认端口（http:80 / https:443）返回 None，须回看原始
+    // authority 才能区分「写了 :80」与「未写端口」
+    let port = url.port().or_else(|| explicit_port_in_url(&with_scheme));
+    let host_with_port = match port {
         Some(p) => format!("{host_raw}:{p}"),
         None => host_raw.to_string(),
     };
     let path = url.path().to_string();
     let path = if path.is_empty() { "/*".to_string() } else { path };
     Ok((protocol, normalize_host(&host_with_port), normalize_path(&path)))
+}
+
+/// 从原始 URL 串的 authority 里取显式写出的端口（含默认端口）。
+/// userinfo 可能含冒号，先取最后一个 `@` 之后的 host:port 段。
+fn explicit_port_in_url(raw: &str) -> Option<u16> {
+    let after_scheme = raw.split_once("://")?.1;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or(after_scheme);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let port_str = if let Some(rest) = host_port.strip_prefix('[') {
+        // IPv6 字面量：[::1]:8080 / [::1]
+        rest.split_once(']')?.1.strip_prefix(':')?
+    } else {
+        host_port.rsplit_once(':')?.1
+    };
+    port_str.parse::<u16>().ok()
 }
 
 /// 规则 host（可能带端口）拆成 (host 本体, 端口)。支持形态：`example.com` /
@@ -375,7 +393,8 @@ fn parse_local_map(v: &Value, at: &str) -> Result<LocalMapRule, AppError> {
         return Err(invalid(at, "host 不支持通配（* 只能出现在 path 尾部）"));
     }
     validate_rule_host(&host, at)?;
-    let path = path.unwrap_or_else(|| "/*".to_string());
+    // 与 remoteMap 同口径：`/` 与空 ≡ `/*`（整站）
+    let path = effective_rule_path(&path.unwrap_or_default());
     check_wildcard_tail(&path, at)?;
     let local_dir = match opt_str(obj, "localDir", at)? {
         Some(d) => d,
@@ -947,11 +966,15 @@ pub fn upstream_url_from_json(v: Option<&Value>) -> Result<Option<String>, AppEr
             } else {
                 host.to_string()
             };
-            Ok(Some(if port == 0 {
+            // 拼出规范串后交给字符串形态同一校验入口：对象形态的 host 同样可能
+            // 夹带路径 / userinfo / 查询串，保存期不拒就会出现「保存 200、启动
+            // parse_upstream 拒绝 → 整套规则不可用」的分叉
+            let raw = if port == 0 {
                 format!("{scheme}://{host}")
             } else {
                 format!("{scheme}://{host}:{port}")
-            }))
+            };
+            upstream_url_from_string(&raw).map(Some)
         }
         _ => Err(AppError::business(
             400,
@@ -997,6 +1020,56 @@ mod tests {
         let (p, h, path) = parse_match_url("//Example.com/app/x").unwrap();
         assert_eq!((p.as_str(), h.as_str(), path.as_str()), ("https", "example.com", "/app/x"));
         assert!(parse_match_url("example.com/app/").is_err());
+    }
+
+    /// match 形态必须保留显式写出的默认端口（:80 / :443）：`url.port()` 对默认端口
+    /// 返回 None，丢了端口就变成「任意端口命中」，与结构化 host 语义不一致
+    #[test]
+    fn match_url_keeps_explicit_default_port() {
+        let (_, host, path) = parse_match_url("http://example.com:80/app/*").unwrap();
+        assert_eq!(host, "example.com:80");
+        assert_eq!(path, "/app/*");
+        let rule = local(&json!({"match": "http://example.com:80/app/*", "targetDir": "/d"}));
+        assert!(
+            rule_matches(&rule.protocol, &rule.host, &rule.path, rule.case_sensitive, &url("http://example.com/app/x")).is_some(),
+            "命中 80 端口"
+        );
+        assert!(
+            rule_matches(&rule.protocol, &rule.host, &rule.path, rule.case_sensitive, &url("http://example.com:8123/app/x")).is_none(),
+            "不得命中 8123"
+        );
+        // https 默认端口同理
+        let (_, host, _) = parse_match_url("https://example.com:443/*").unwrap();
+        assert_eq!(host, "example.com:443");
+        // userinfo 里的冒号不是端口；显式端口仍要保留
+        let (_, host, _) = parse_match_url("http://user:pw@example.com:80/*").unwrap();
+        assert_eq!(host, "example.com:80");
+        // 未写端口：保持不带端口（任意端口命中）
+        let (_, host, _) = parse_match_url("http://example.com/app/*").unwrap();
+        assert_eq!(host, "example.com");
+    }
+
+    /// localMap 的 match 形态裸 origin（无路径）：`/` 必须与 `/*` 归一，否则
+    /// 精确路径 `/` 不命中 `/a.js`，与结构化缺省 path / remoteMap 口径不一致
+    #[test]
+    fn local_map_match_bare_origin_normalizes_root_to_wildcard() {
+        let r = local(&json!({"match": "http://example.com", "targetDir": "/d"}));
+        assert_eq!(r.path, "/*", "裸 origin 归一为整站通配");
+        assert!(
+            rule_matches(&r.protocol, &r.host, &r.path, r.case_sensitive, &url("http://example.com/a.js")).is_some(),
+            "裸 origin 必须能命中任意路径"
+        );
+        // 结构化显式 path 语义不变
+        let exact = local(&json!({"protocol": "http", "host": "example.com", "path": "/x", "localDir": "/d"}));
+        assert_eq!(exact.path, "/x");
+        assert!(
+            rule_matches(&exact.protocol, &exact.host, &exact.path, exact.case_sensitive, &url("http://example.com/x")).is_some(),
+            "精确路径仍能命中自身"
+        );
+        assert!(
+            rule_matches(&exact.protocol, &exact.host, &exact.path, exact.case_sensitive, &url("http://example.com/y")).is_none(),
+            "精确路径不得退化成整站通配"
+        );
     }
 
     // 2. 校验拒绝矩阵
@@ -1336,6 +1409,35 @@ mod tests {
         assert_eq!(
             upstream_url_from_json(Some(&json!("socks5://[::1]:1081"))).unwrap().as_deref(),
             Some("socks5://[::1]:1081")
+        );
+    }
+
+    /// 对象形态必须与字符串形态同口径：host 里塞路径 / 凭据 / 查询串在保存期
+    /// 就要 400 UPSTREAM_PROXY_INVALID（否则保存 200、实例启动 parse_upstream
+    /// 拒绝路径 → 整套规则不可用）
+    #[test]
+    fn upstream_object_form_validates_like_string_form() {
+        let bad_hosts = [
+            "proxy.example.com/path",
+            "user:pw@proxy.example.com",
+            "proxy.example.com?x=1",
+        ];
+        for host in bad_hosts {
+            let err = upstream_url_from_json(Some(&json!({
+                "scheme": "http", "host": host, "port": 8080
+            })))
+            .unwrap_err();
+            assert_eq!(err.status(), 400, "{host}");
+            assert_eq!(err.code(), "UPSTREAM_PROXY_INVALID", "{host}");
+        }
+        assert_eq!(
+            upstream_url_from_json(Some(&json!({
+                "scheme": "http", "host": "proxy.example.com", "port": 8080
+            })))
+            .unwrap()
+            .as_deref(),
+            Some("http://proxy.example.com:8080"),
+            "合法对象仍返回规范串"
         );
     }
 
