@@ -555,7 +555,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
       )}
 
       <div className="mb-4">
-        <Seg<Tab> value={tab} options={TAB_OPTIONS} onChange={setTab} />
+        <Seg<Tab> ariaLabel="实例视图" value={tab} options={TAB_OPTIONS} onChange={setTab} />
       </div>
 
       <Modal open={tabDialogOpen} title="打开标签页" onClose={closeTabDialog}>
@@ -1202,7 +1202,7 @@ function NetworkTab({
 
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <h3 className="text-xs font-medium text-ink-2">请求日志</h3>
-              <Seg<KindFilter> value={kindFilter} options={KIND_OPTIONS} onChange={setKindFilter} />
+              <Seg<KindFilter> ariaLabel="请求日志筛选" value={kindFilter} options={KIND_OPTIONS} onChange={setKindFilter} />
               <div className="w-48">
                 <input
                   className={inputCls}

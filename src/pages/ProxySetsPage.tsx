@@ -524,6 +524,7 @@ function UrlFields({
   return (
     <div className="grid grid-cols-1 gap-2 sm:grid-cols-[auto_1fr_1fr]">
       <Seg<ProtocolKey>
+        ariaLabel="协议"
         value={protocol}
         options={protocolOptions}
         onChange={onProtocol}
@@ -674,6 +675,7 @@ function UpstreamCard({ upstream, onChange }: { upstream: ProxySetUpstream | nul
       {upstream && (
         <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-[auto_1fr_100px]">
           <Seg<'http' | 'socks5'>
+            ariaLabel="上游代理协议"
             value={scheme === 'socks5' ? 'socks5' : 'http'}
             options={[
               ['http', 'http'],

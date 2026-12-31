@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { api, errorText, RequestError } from '../api/client';
 import type { EnvironmentSummary, HostsSourceType } from '../api/types';
@@ -420,6 +420,8 @@ export default function EnvironmentsPage() {
   const [heroOpen, setHeroOpen] = useState(false);
   const [deckOpen, setDeckOpen] = useState(false);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const heroTitleId = useId();
+  const deckTitleId = useId();
   const viewMenuRef = useRef<HTMLDivElement>(null);
   const [feedOpen, setFeedOpen] = useState(false);
   const feedBtnRef = useRef<HTMLButtonElement>(null);
@@ -894,11 +896,11 @@ export default function EnvironmentsPage() {
 
       {feedOpen && <EventDrawer onClose={() => setFeedOpen(false)} returnFocusRef={feedBtnRef} />}
 
-      <ModalShell open={heroOpen} onBackdrop={() => setHeroOpen(false)} width="min(620px, 100%)">
+      <ModalShell open={heroOpen} onBackdrop={() => setHeroOpen(false)} width="min(620px, 100%)" labelledBy={heroTitleId}>
         <div className="mb-3 flex items-start justify-between gap-3">
           <div>
             <p className="eyebrow text-ink-2">运行概览</p>
-            <h2>
+            <h2 id={heroTitleId}>
               运行中 {totalRun} / 全部 {totalIns}
             </h2>
           </div>
@@ -913,11 +915,12 @@ export default function EnvironmentsPage() {
         open={deckOpen && view === 'env' && envs.length > 0}
         onBackdrop={() => setDeckOpen(false)}
         width="min(560px, 100%)"
+        labelledBy={deckTitleId}
       >
         <div className="mb-3 flex items-center justify-between gap-3">
           <div>
             <p className="eyebrow text-ink-2">演示模式</p>
-            <h2>环境卡片叠</h2>
+            <h2 id={deckTitleId}>环境卡片叠</h2>
           </div>
           <button type="button" className={btnGhostSm} onClick={() => setDeckOpen(false)}>
             关闭

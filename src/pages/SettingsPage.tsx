@@ -501,6 +501,7 @@ export default function SettingsPage() {
                     </p>
                   </div>
                   <Seg<QualityPref>
+                    ariaLabel="动效档位"
                     value={motionPref}
                     onChange={setMotionPref}
                     options={[
@@ -672,6 +673,7 @@ export default function SettingsPage() {
                 </p>
                 <div className="mt-3">
                   <Seg<'strict' | 'fallback-cache'>
+                    ariaLabel="远程 hosts 启动策略"
                     value={settings?.hostsStartupPolicy ?? 'strict'}
                     onChange={(v) => void changeHostsStartupPolicy(v)}
                     options={[

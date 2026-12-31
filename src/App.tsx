@@ -204,6 +204,8 @@ function Shell() {
   //    之后的 3s 轮询会自动覆盖这些已加载的 key。
   useEffect(() => {
     useStore.getState().fetchKernel();
+    // 设置（开发者模式等）是全应用共享的展示开关：启动即拉一次，避免工作台实例行等技术字段门控在未访问设置页时永远读不到
+    useStore.getState().fetchSettings();
   }, []);
   useEffect(() => {
     const s = useStore.getState();

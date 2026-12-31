@@ -25,7 +25,7 @@ const ACTIVITY_LABELS: Record<string, string> = {
   'proxy-set-needs-restart': '代理套组需重启生效',
   'proxy-set-unavailable': '代理套组不可用',
   'session_cookies_exported': '登录 Cookie 已保存',
-  'session_captured_from_instance': '已从实例固化登录态',
+  'session_captured_from_instance': '已保存登录态',
   'session_restored': '登录态历史代已回滚',
   'session_reset': '登录态已重置',
   'session_promote_failed': '登录态保存失败',

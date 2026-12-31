@@ -457,7 +457,7 @@ export default function EnvironmentDetailPage() {
       </div>
 
       <div className="rv mb-4">
-        <Seg<Section> value={section} options={SECTION_OPTIONS} onChange={setSection} />
+        <Seg<Section> ariaLabel="环境详情分段" value={section} options={SECTION_OPTIONS} onChange={setSection} />
       </div>
 
       {section === 'instances' && (

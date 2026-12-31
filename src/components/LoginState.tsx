@@ -239,7 +239,7 @@ export function SessionPolicyControl({
     <div>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs font-medium text-ink">回写策略</span>
-        <Seg<SessionCapture> value={value} options={POLICY_OPTIONS} onChange={(v) => void change(v)} />
+        <Seg<SessionCapture> ariaLabel="登录态回写策略" value={value} options={POLICY_OPTIONS} onChange={(v) => void change(v)} />
         {saving && <span className="text-xs text-ink-2">保存中…</span>}
       </div>
       <p className="mt-1.5 text-xs leading-4 text-ink-2">{SESSION_POLICY_EXPLAIN[value]}</p>
