@@ -78,6 +78,11 @@ export default function ProxySetsPage() {
   const [drafts, setDrafts] = useState<Record<string, ProxySetView>>({});
   /** 最近一次成功保存的快照（JSON 串），用于 dirty 判定与保存后去抖 */
   const savedSnap = useRef<Record<string, string>>({});
+  /** 草稿最新值：flush 在串行队列里执行时再读，避免闭包捕获旧 render 的 drafts */
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
+  /** 每个套组的防抖定时器：按 id 管理，切走 selectedId 不清旧 id 的待保存 */
+  const timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const [saveState, setSaveState] = useState<{ status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[]; httpsOnly?: string[]; needsRestart?: string[] }>({ status: 'idle' });
 
   const root = useRef<HTMLDivElement>(null);
@@ -170,43 +175,73 @@ export default function ProxySetsPage() {
   /** 串行保存队列：同一时刻只有一个 PUT 在途；保存成功后比对快照决定是否继续 */
   const chain = useRef<Promise<void>>(Promise.resolve());
 
-  const flush = useCallback(
-    (id: string) => {
-      const draft = drafts[id];
-      if (!draft) return;
+  const flush = useCallback((id: string) => {
+    /** 当前仍需保存的草稿与快照（null = 无草稿/已删除或已与快照一致） */
+    const pending = () => {
+      const draft = draftsRef.current[id];
+      if (!draft) return null;
       const snap = JSON.stringify(draft);
-      if (savedSnap.current[id] === snap) return;
-      chain.current = chain.current.then(async () => {
-        setSaveState({ status: 'saving' });
-        try {
-          const r = await api.saveProxySet({
-            id: draft.id,
-            name: draft.name.trim() || '未命名套组',
-            localMaps: draft.localMaps,
-            remoteMaps: draft.remoteMaps,
-            upstream: draft.upstream,
-          });
-          savedSnap.current[id] = JSON.stringify(draft);
-          setSets((prev) => (prev ?? []).map((s) => (s.id === id ? r.set : s)));
-          // 服务端规范化（补 id / 补缺省字段）后的形态作为新基线；本地草稿不回滚
-          setDrafts((prev) => ({ ...prev, [id]: { ...draft, id: r.set.id } }));
-          setSaveState({ status: 'saved', appliedTo: r.appliedTo, httpsOnly: r.httpsOnly, needsRestart: r.needsRestart });
-        } catch (e) {
-          // 失败不回滚草稿：用户改一下再触发下一次保存即可
-          setSaveState({ status: 'error', msg: errorText(e) });
-        }
-      });
-    },
-    [drafts],
-  );
+      if (savedSnap.current[id] === snap) return null;
+      return { draft, snap };
+    };
+    if (!pending()) return;
+    chain.current = chain.current.then(async () => {
+      // 排队期间可能已被前一个 PUT 保存 / 用户又改了 / 套组被删：执行前重查，
+      // 避免重复 PUT 或保存错内容
+      const cur = pending();
+      if (!cur) return;
+      const { draft, snap } = cur;
+      setSaveState({ status: 'saving' });
+      try {
+        const r = await api.saveProxySet({
+          id: draft.id,
+          name: draft.name.trim() || '未命名套组',
+          localMaps: draft.localMaps,
+          remoteMaps: draft.remoteMaps,
+          upstream: draft.upstream,
+        });
+        // 服务端已知内容 = 实际发出的 draft（下次比对基准）
+        savedSnap.current[id] = snap;
+        setSets((prev) => (prev ?? []).map((s) => (s.id === id ? r.set : s)));
+        setDrafts((prev) => {
+          const latest = prev[id];
+          if (!latest) return prev;
+          // 请求在途期间用户又改了：保留新输入（只合并服务端回的 id）；
+          // 仍等于发出的 draft 时才用 draft 回写（含服务端规范化后的 id）
+          return { ...prev, [id]: { ...(latest === draft ? draft : latest), id: r.set.id } };
+        });
+        setSaveState({ status: 'saved', appliedTo: r.appliedTo, httpsOnly: r.httpsOnly, needsRestart: r.needsRestart });
+      } catch (e) {
+        // 失败不回滚草稿：用户改一下再触发下一次保存即可
+        setSaveState({ status: 'error', msg: errorText(e) });
+      }
+    });
+  }, []);
 
   /** 自动保存：草稿变化后 500ms 防抖。savedSnap 没有该 id = 套组尚未落库（理论不会发生），跳过 */
   useEffect(() => {
     if (!selectedId) return;
     if (!(selectedId in savedSnap.current)) return;
-    const t = setTimeout(() => flush(selectedId), AUTOSAVE_MS);
-    return () => clearTimeout(t);
+    const id = selectedId;
+    const prev = timers.current[id];
+    if (prev) clearTimeout(prev);
+    timers.current[id] = setTimeout(() => {
+      delete timers.current[id];
+      flush(id);
+    }, AUTOSAVE_MS);
   }, [selectedId, drafts, flush]);
+
+  /** 离开页面：立即落库尚未到点的防抖编辑（clear 后直接 flush） */
+  useEffect(
+    () => () => {
+      for (const id of Object.keys(timers.current)) {
+        clearTimeout(timers.current[id]);
+        delete timers.current[id];
+        flush(id);
+      }
+    },
+    [flush],
+  );
 
   /** 左栏计数文案 */
   const countLine = (s: ProxySetView) =>
