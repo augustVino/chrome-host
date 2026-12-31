@@ -4,8 +4,8 @@ import type { Instance } from '../api/types';
 import type { InstanceAction, RunOptions } from '../hooks/useInstanceActions';
 import { useStore } from '../store';
 import { copyText } from '../lib/clipboard';
-import { confirmDeleteInstance } from '../lib/instanceDelete';
 import { StatusDot, btnGhostSm, btnMint } from './ui';
+import { confirm } from './confirm';
 import { OverflowMenu, type OverflowMenuItem } from './OverflowMenu';
 
 /** 复制命令里的 url：仅 http/https 可执行（CLI instance open 缺协议/非 http 会被拒），否则占位 */
@@ -23,14 +23,14 @@ function shellArg(raw: string): string {
 export const INSTANCE_ROW_LABELS = {
   focus: '打开',
   stop: '停止',
-  start: '启动',
+  start: '启动此实例',
   restart: '重启',
   cdp: '复制 CDP',
   copyName: '复制实例名',
   copyCommand: '复制命令',
   diagnose: '诊断',
   detail: '实例详情',
-  delete: '删除',
+  delete: '删除实例',
 } as const;
 
 export interface UseInstanceRowActionsOptions {
@@ -104,7 +104,12 @@ export function useInstanceRowActions({
 
   const remove = useCallback(async () => {
     if (busy) return;
-    if (!(await confirmDeleteInstance(displayName))) return;
+    const ok = await confirm({
+      title: '删除实例',
+      message: [`将删除实例「${displayName}」及其本地 profile 数据，不可恢复。`, '确定删除？'],
+      confirmText: '删除实例',
+    });
+    if (!ok) return;
     onRun(ins, 'delete');
   }, [busy, displayName, ins, onRun]);
 
@@ -198,10 +203,14 @@ export function InstanceRow({
       <span className="ins-name" title={displayName}>
         {displayName}
       </span>
-      {envName && <span className="ins-env">{envName}</span>}
-      <span className="ins-port mono">
-        CDP {ins.cdpPort ?? '—'}
-        {ins.proxyPort ? ` · 代理 ${ins.proxyPort}` : ''}
+      {envName && (
+        <span className="ins-env text-xs text-ink-2" title={envName}>
+          {envName}
+        </span>
+      )}
+      <span className="ins-port mono text-xs text-ink-2 max-[900px]:hidden">
+        CDP：{ins.cdpPort ?? '—'}
+        {ins.proxyPort ? ` · 代理：${ins.proxyPort}` : ''}
       </span>
       <span className="ins-actions">
         {actions.running && (
@@ -210,6 +219,7 @@ export function InstanceRow({
               type="button"
               className={btnGhostSm}
               disabled={busy}
+              title={busy ? '操作进行中，请稍候' : undefined}
               onClick={(e) => {
                 e.stopPropagation();
                 actions.focus();
@@ -221,6 +231,7 @@ export function InstanceRow({
               type="button"
               className={btnGhostSm}
               disabled={busy}
+              title={busy ? '操作进行中，请稍候' : undefined}
               onClick={(e) => {
                 e.stopPropagation();
                 actions.stop();
@@ -235,6 +246,7 @@ export function InstanceRow({
             type="button"
             className={`${btnMint} btn-xs`}
             disabled={busy}
+            title={busy ? '操作进行中，请稍候' : undefined}
             onClick={(e) => {
               e.stopPropagation();
               actions.start();
