@@ -40,7 +40,7 @@ use crate::domain::proxy_rules::{
 
 use super::log::ProxyLogStore;
 use super::upstream::{connect_tcp, dial_via_upstream, Upstream, UpstreamScheme};
-use super::manager::{InstancePolicy, Policy};
+use super::manager::{InstancePolicy, LogCloseGate, Policy};
 
 /// 读首块的目标大小：足以覆盖「请求行 + 头」的常见形态
 const FIRST_CHUNK: usize = 8 * 1024;
@@ -77,6 +77,8 @@ pub(super) struct ProxyCtx {
     pub(super) upstream: UpstreamRef,
     pub(super) hits: Hits,
     pub(super) logs: Arc<ProxyLogStore>,
+    /// 在途连接计数 + 延迟日志关闭（accept 侧 enter，连接任务 drop 时归零触发）
+    pub(super) gate: Arc<LogCloseGate>,
 }
 
 /// 处理一条入站连接。所有错误只记日志（连接级故障不应影响 accept loop）。
@@ -1266,11 +1268,13 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn test_ctx(policy: InstancePolicy) -> Arc<ProxyCtx> {
+        let logs = ProxyLogStore::new(None);
         Arc::new(ProxyCtx {
             policy: Arc::new(RwLock::new(policy)),
             upstream: Arc::new(RwLock::new(None)),
             hits: Arc::new(RwLock::new(HashMap::new())),
-            logs: ProxyLogStore::new(None),
+            gate: LogCloseGate::new(Arc::clone(&logs)),
+            logs,
         })
     }
 

@@ -2,6 +2,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::Json;
 use serde::Deserialize;
+use super::json::AppJson;
 use super::query::AppQuery;
 use serde_json::json;
 
@@ -34,7 +35,7 @@ pub struct RegisterBody {
 /// 安全边界：注册是用户主动行为；实例加载只引用注册表，无按路径加载。
 pub async fn register(
     State(state): State<ApiState>,
-    Json(body): Json<RegisterBody>,
+    AppJson(body): AppJson<RegisterBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     if body.path.trim().is_empty() {
         return Err(AppError::invalid_request("path 不能为空"));
@@ -52,7 +53,7 @@ pub struct PatchBody {
 pub async fn patch(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<PatchBody>,
+    AppJson(body): AppJson<PatchBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let ext = state.extension_service.set_enabled(&id, body.enabled)?;
     Ok(Json(json!(ext)))

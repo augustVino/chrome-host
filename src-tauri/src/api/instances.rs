@@ -3,6 +3,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
+use super::json::AppJson;
 use super::query::AppQuery;
 use serde_json::json;
 
@@ -494,7 +495,7 @@ pub async fn tabs(
 pub async fn open_tab(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<OpenTabBody>,
+    AppJson(body): AppJson<OpenTabBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
     let target = state.instance_service.open_tab(&id, &body.url).await?;
     Ok((StatusCode::CREATED, Json(json!(target))))
@@ -504,7 +505,7 @@ pub async fn open_tab(
 pub async fn navigate(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<NavigateBody>,
+    AppJson(body): AppJson<NavigateBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let target = state
         .instance_service

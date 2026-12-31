@@ -3,6 +3,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde_json::json;
 
+use super::json::AppJson;
 use super::query::AppQuery;
 use crate::application::instance_service::HostsRuntimeUpdate;
 use crate::domain::environment::{CreateEnvironmentInput, Environment, UpdateEnvironmentInput};
@@ -32,7 +33,7 @@ pub(crate) fn refresh_hosts_response(
 /// POST /api/v1/environments
 pub async fn create(
     State(state): State<ApiState>,
-    Json(input): Json<CreateEnvironmentInput>,
+    AppJson(input): AppJson<CreateEnvironmentInput>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
     let env = state.env_service.create(input).await?;
     Ok((StatusCode::CREATED, Json(json!(env))))
@@ -61,7 +62,7 @@ pub async fn get(
 pub async fn patch(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(input): Json<UpdateEnvironmentInput>,
+    AppJson(input): AppJson<UpdateEnvironmentInput>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let (env, rules) = state.env_service.update(&id, input).await?;
     if let Some(rules) = rules {
