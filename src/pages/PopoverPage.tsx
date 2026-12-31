@@ -91,9 +91,10 @@ export default function PopoverPage() {
     if (inflight.current) return;
     inflight.current = true;
     try {
-      const s = useStore.getState();
-      await s.fetchEnvs();
-      await Promise.all(s.envs.map((e) => s.fetchInstances(e.id)));
+      await useStore.getState().fetchEnvs();
+      // fetchEnvs 后重新取 store：首开时旧的 s.envs 还是空数组，会漏拉全部实例
+      const latest = useStore.getState();
+      await Promise.all(latest.envs.map((e) => latest.fetchInstances(e.id)));
     } finally {
       inflight.current = false;
     }
@@ -180,8 +181,14 @@ export default function PopoverPage() {
 
       <div ref={listRef} className="relative min-h-0 flex-1 overflow-y-auto" style={{ scrollbarWidth: 'none' }}>
         <div ref={contentRef} className="flex flex-col gap-2.5 p-3">
-          {envs.length === 0 && (
-            <p className="py-10 text-center text-xs text-ink-3">暂无环境，去主窗口创建</p>
+          {envs.length === 0 && !envsLoaded && (
+            <div className="flex flex-col gap-2.5" aria-busy="true" aria-label="正在读取环境">
+              <div className="h-16 animate-pulse rounded-2xl bg-surface-inset" aria-hidden />
+              <div className="h-16 animate-pulse rounded-2xl bg-surface-inset" aria-hidden />
+            </div>
+          )}
+          {envs.length === 0 && envsLoaded && (
+            <p className="py-10 text-center text-xs text-ink-2">暂无环境，去主窗口创建</p>
           )}
           {envList.list.map((g) => (
             <PopEnv
@@ -288,15 +295,18 @@ function PopRow({ ins, name, envId, busy, g, onRelease, onOpenDetail, run }: {
       }}
     >
       <StatusDot status={ins.status} label={false} insId={ins.id} flyFromEnv={g.enter.mode === 'pop' ? envId : undefined} />
-      <span className="ml-[-2px] flex-1 text-[11.5px] font-semibold text-ink-2" title={name}>
+      <span className="ml-[-2px] flex-1 truncate text-xs font-semibold text-ink-2" title={name}>
         {name}
       </span>
       <span className="inline-flex gap-1.5">
         {actions.running && (
           <button
             key="focus"
+            type="button"
             className="ib"
             data-tip="聚焦"
+            aria-label="聚焦"
+            title="聚焦"
             disabled={busy}
             onClick={(e) => {
               e.stopPropagation();
@@ -309,8 +319,11 @@ function PopRow({ ins, name, envId, busy, g, onRelease, onOpenDetail, run }: {
         {actions.running && (
           <button
             key="cdp"
+            type="button"
             className="ib"
             data-tip="复制 CDP"
+            aria-label="复制 CDP"
+            title="复制 CDP"
             disabled={busy}
             onClick={(e) => {
               e.stopPropagation();
@@ -323,8 +336,11 @@ function PopRow({ ins, name, envId, busy, g, onRelease, onOpenDetail, run }: {
         {actions.running && (
           <button
             key="restart"
+            type="button"
             className="ib"
             data-tip="重启"
+            aria-label="重启"
+            title="重启"
             disabled={busy}
             onClick={(e) => {
               e.stopPropagation();
@@ -339,8 +355,11 @@ function PopRow({ ins, name, envId, busy, g, onRelease, onOpenDetail, run }: {
         {actions.canToggle && (
           <button
             key="toggle"
+            type="button"
             className="ib"
-            data-tip={actions.running ? '停止' : '启动'}
+            data-tip={actions.running ? '停止此实例' : '启动此实例'}
+            aria-label={actions.running ? '停止此实例' : '启动此实例'}
+            title={actions.running ? '停止此实例' : '启动此实例'}
             disabled={busy}
             onClick={(e) => {
               e.stopPropagation();
@@ -420,21 +439,36 @@ function PopEnv({ g, instances, loaded, isBusy, onRelease, onNew, onDelete, run 
     <div ref={el} className={`pop-env g${envGradient(env.id, env.color)} ${running > 0 ? 'live' : ''}`}>
       <i className="bar" />
       <div className="flex items-center gap-2">
-        <b className="min-w-0 flex-1 truncate text-[13px] font-bold">{env.name}</b>
-        <small className={`text-[10.5px] font-bold ${running ? 'text-run-text' : 'text-ink-3 dark:text-ink-2'}`}>
-          {running ? `● ${running} 个运行中` : instances.length ? '○ 空闲' : '○ 无实例'}
+        <b className="min-w-0 flex-1 truncate text-[13px] font-bold" title={env.name}>
+          {env.name}
+        </b>
+        <small className={`shrink-0 text-xs font-bold ${running ? 'text-run-text' : 'text-ink-2'}`}>
+          {!loaded ? '…' : running ? `● ${running} 个运行中` : instances.length ? '○ 空闲' : '○ 无实例'}
         </small>
         <button
+          type="button"
           className={armed ? `${btnDanger} btn-xs` : btnQuietDanger}
-          title={armed ? '将删除登录快照与全部实例数据，不可恢复' : '删除环境'}
+          title={
+            envBusy
+              ? '正在处理，请稍候'
+              : armed
+                ? `将删除环境「${env.name}」及其登录快照与全部实例数据，不可恢复`
+                : '删除环境'
+          }
           disabled={envBusy}
           onBlur={disarm}
           onClick={() => (armed ? (disarm(), onDelete(env)) : arm())}
         >
-          {envBusy ? '…' : armed ? (alive > 0 ? '停止并删除' : '确认删除') : '删除'}
+          {envBusy ? '…' : armed ? (alive > 0 ? '停止并删除环境' : '确认删除环境') : '删除环境'}
         </button>
-        <button className={`${btnPrimary} btn-xs`} disabled={envBusy} onClick={(e) => onNew(env, e.currentTarget)}>
-          {envBusy ? '…' : '启动实例'}
+        <button
+          type="button"
+          className={`${btnPrimary} btn-xs`}
+          disabled={envBusy}
+          title={envBusy ? '正在处理，请稍候' : '启动新实例'}
+          onClick={(e) => onNew(env, e.currentTarget)}
+        >
+          {envBusy ? '…' : '启动新实例'}
         </button>
       </div>
       {rows.list.length > 0 && (

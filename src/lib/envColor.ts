@@ -15,6 +15,18 @@ export const ENV_COLOR_SWATCHES: ReadonlyArray<{ key: string; color: string }> =
   { key: 'g8', color: '#8591b0' },
 ];
 
+const ENV_COLOR_NAME_LIST = ['靛蓝', '天蓝', '珊瑚', '湖青', '玫瑰', '杏橙', '雾蓝', '灰蓝'] as const;
+
+/** 色号 → 人类可读色名（界面展示与无障碍名称用，gN 只作为内部值） */
+export const ENV_COLOR_NAMES: Readonly<Record<string, string>> = Object.fromEntries(
+  ENV_COLOR_SWATCHES.map((c, i) => [c.key, ENV_COLOR_NAME_LIST[i]]),
+);
+
+/** 1..8 色号 → 色名 */
+export function envColorLabel(index: number): string {
+  return ENV_COLOR_NAMES[`g${index}`] ?? `颜色 ${index}`;
+}
+
 /** 环境渐变色：显式 g1..g8 覆盖优先，否则按 id 哈希确定性映射到 g1..g8 */
 export function envGradient(id: string, colorOverride?: string | null): number {
   if (colorOverride) {

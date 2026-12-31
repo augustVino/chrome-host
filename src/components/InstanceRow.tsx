@@ -23,14 +23,14 @@ function shellArg(raw: string): string {
 export const INSTANCE_ROW_LABELS = {
   focus: '打开',
   stop: '停止',
-  start: '启动',
+  start: '启动此实例',
   restart: '重启',
   cdp: '复制 CDP',
   copyName: '复制实例名',
   copyCommand: '复制命令',
   diagnose: '诊断',
   detail: '实例详情',
-  delete: '删除',
+  delete: '删除实例',
 } as const;
 
 export interface UseInstanceRowActionsOptions {
@@ -177,6 +177,7 @@ export function InstanceRow({
   compact?: boolean;
 }) {
   const actions = useInstanceRowActions({ ins, displayName, busy, onRun, onOpenDetail });
+  const developerMode = useStore((s) => s.settings?.developerMode);
 
   const open = (e: RMouseEvent | RKeyboardEvent) => {
     if ((e.target as HTMLElement).closest('button, a, input, textarea, select, [role="menu"]')) return;
@@ -198,11 +199,17 @@ export function InstanceRow({
       <span className="ins-name" title={displayName}>
         {displayName}
       </span>
-      {envName && <span className="ins-env">{envName}</span>}
-      <span className="ins-port mono">
-        CDP {ins.cdpPort ?? '—'}
-        {ins.proxyPort ? ` · 代理 ${ins.proxyPort}` : ''}
-      </span>
+      {envName && (
+        <span className="ins-env text-xs text-ink-2" title={envName}>
+          {envName}
+        </span>
+      )}
+      {developerMode && (
+        <span className="ins-port mono text-xs text-ink-2 max-[900px]:hidden">
+          CDP：{ins.cdpPort ?? '—'}
+          {ins.proxyPort ? ` · 代理：${ins.proxyPort}` : ''}
+        </span>
+      )}
       <span className="ins-actions">
         {actions.running && (
           <>
@@ -210,6 +217,7 @@ export function InstanceRow({
               type="button"
               className={btnGhostSm}
               disabled={busy}
+              title={busy ? '操作进行中，请稍候' : undefined}
               onClick={(e) => {
                 e.stopPropagation();
                 actions.focus();
@@ -221,6 +229,7 @@ export function InstanceRow({
               type="button"
               className={btnGhostSm}
               disabled={busy}
+              title={busy ? '操作进行中，请稍候' : undefined}
               onClick={(e) => {
                 e.stopPropagation();
                 actions.stop();
@@ -235,6 +244,7 @@ export function InstanceRow({
             type="button"
             className={`${btnMint} btn-xs`}
             disabled={busy}
+            title={busy ? '操作进行中，请稍候' : undefined}
             onClick={(e) => {
               e.stopPropagation();
               actions.start();

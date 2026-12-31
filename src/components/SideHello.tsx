@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { NavLink } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { useStore } from '../store';
 import { AMB, qMode } from '../motion/quality';
 import { useGSAP } from '../motion/gsap';
@@ -10,7 +10,31 @@ import { useGSAP } from '../motion/gsap';
  */
 export function SideHello() {
   const root = useRef<HTMLDivElement>(null);
-  const running = useStore((s) => s.envs.reduce((a, e) => a + e.runningInstances, 0));
+  const navigate = useNavigate();
+  const envs = useStore((s) => s.envs);
+  const envCount = envs.length;
+  const running = envs.reduce((a, e) => a + e.runningInstances, 0);
+  const total = envs.reduce((a, e) => a + e.totalInstances, 0);
+  const stopped = Math.max(0, total - running);
+  const state =
+    envCount === 0
+      ? 'empty'
+      : total === 0
+        ? 'ready'
+        : stopped > 0
+          ? 'stopped'
+          : 'running';
+  const title = state === 'empty' ? '开始使用' : state === 'ready' ? '环境已就绪' : '欢迎回来';
+  const desc =
+    state === 'empty'
+      ? '先新建一个环境，再启动浏览器'
+      : state === 'ready'
+        ? '点「启动新实例」打开浏览器'
+        : state === 'stopped'
+          ? `有 ${stopped} 个实例已停止，可随时启动`
+          : `${running} 个实例正在运行，一切就绪`;
+  const openCreate = () => navigate('/', { state: { createEnv: true } });
+  const goWorkbench = () => navigate('/');
 
   useGSAP(
     () => {
@@ -60,11 +84,17 @@ export function SideHello() {
         <circle className="sh-o2" cx="22" cy="78" r="6" style={{ fill: 'rgb(var(--peach))' }} />
         <path d="M144 70l2.2 5 5 2.2-5 2.2-2.2 5-2.2-5-5-2.2 5-2.2z" style={{ fill: 'rgb(var(--brand-2) / 0.8)' }} />
       </svg>
-      <b>欢迎回来</b>
-      <p>{running > 0 ? `${running} 个实例正在运行，一切就绪` : '还没有运行中的实例，去工作台点「启动实例」即可开始'}</p>
-      <NavLink to="/access" className="btn btn-ghost btn-xs">
-        接入 AI Agent
-      </NavLink>
+      <b>{title}</b>
+      <p className="text-xs">{desc}</p>
+      {state === 'empty' ? (
+        <button type="button" className="btn btn-brand btn-xs" onClick={openCreate}>
+          新建环境
+        </button>
+      ) : (
+        <button type="button" className="btn btn-ghost btn-xs" onClick={goWorkbench}>
+          去工作台
+        </button>
+      )}
     </div>
   );
 }

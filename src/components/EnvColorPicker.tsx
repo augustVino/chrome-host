@@ -1,4 +1,4 @@
-import { ENV_COLOR_SWATCHES, envGradient, envInitial } from '../lib/envColor';
+import { ENV_COLOR_NAMES, ENV_COLOR_SWATCHES, envGradient, envInitial } from '../lib/envColor';
 
 /** 身份色选择器：8 个色块 + 自动项（环境为「按环境派生」= 按 id 哈希；实例为「继承环境色」）；选中即预览 */
 export function EnvColorPicker({
@@ -29,8 +29,9 @@ export function EnvColorPicker({
     : 0;
   const gi = selectedIndex > 0 ? selectedIndex : (autoIndex ?? envGradient(id, null));
   const neutral = selectedIndex === 0 && neutralAutoPreview;
+  const selectedName = value ? ENV_COLOR_NAMES[value] : undefined;
   return (
-    <div className="flex flex-wrap items-center gap-3">
+    <div className="flex items-start gap-3">
       <span
         className={neutral ? 'tile' : `tile g${gi}`}
         style={
@@ -41,35 +42,40 @@ export function EnvColorPicker({
       >
         {envInitial(name)}
       </span>
-      <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          disabled={disabled}
-          aria-pressed={value === null}
-          onClick={() => onChange(null)}
-          className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ring-1 transition disabled:opacity-50 ${
-            value === null
-              ? 'bg-brand/15 text-brand ring-brand'
-              : 'bg-surface-inset text-ink-2 ring-hairline hover:text-ink'
-          }`}
-        >
-          {autoLabel}
-        </button>
-        {ENV_COLOR_SWATCHES.map(({ key, color }) => (
+      <div className="min-w-0 flex-1">
+        <div className="grid w-max grid-cols-4 gap-2" role="group" aria-label="环境颜色">
+          {ENV_COLOR_SWATCHES.map(({ key, color }) => (
+            <button
+              key={key}
+              type="button"
+              disabled={disabled}
+              aria-label={`环境颜色：${ENV_COLOR_NAMES[key] ?? key}`}
+              aria-pressed={value === key}
+              title={ENV_COLOR_NAMES[key] ?? key}
+              onClick={() => onChange(key)}
+              className={`h-8 w-8 rounded-full ring-1 ring-hairline transition disabled:opacity-50 ${
+                value === key ? 'ring-2 ring-brand' : 'hover:scale-105'
+              }`}
+              style={{ background: color }}
+            />
+          ))}
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
           <button
-            key={key}
             type="button"
             disabled={disabled}
-            aria-label={`环境颜色 ${key}`}
-            aria-pressed={value === key}
-            title={key}
-            onClick={() => onChange(key)}
-            className={`h-7 w-7 rounded-full ring-1 ring-hairline transition disabled:opacity-50 ${
-              value === key ? 'ring-2 ring-brand' : 'hover:scale-105'
+            aria-pressed={value === null}
+            onClick={() => onChange(null)}
+            className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 transition disabled:opacity-50 ${
+              value === null
+                ? 'bg-brand/15 text-brand ring-brand'
+                : 'bg-surface-inset text-ink-2 ring-hairline hover:text-ink'
             }`}
-            style={{ background: color }}
-          />
-        ))}
+          >
+            {autoLabel}
+          </button>
+          {selectedName && <span className="text-xs text-ink-2">已选：{selectedName}</span>}
+        </div>
       </div>
     </div>
   );
