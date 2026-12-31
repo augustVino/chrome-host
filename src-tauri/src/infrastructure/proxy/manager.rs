@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -151,6 +152,74 @@ impl From<HostRules> for InstanceProxyConfig {
 
 pub(super) type Policy = Arc<RwLock<InstancePolicy>>;
 
+/// 在途连接计数 + 日志关闭意图。
+///
+/// shutdown 只停 accept（已建立连接不主动断——Chrome 退出时自然断开，主动断会让
+/// 尚未关掉的页面报网络错误），所以日志关闭不能跟着 shutdown 立即发生：store 一关，
+/// 这些连接上的 `record` 就变成 no-op，在途请求的日志与 `persistedFailedLines` 静默丢。
+/// 由连接 guard 的生命周期触发：shutdown 记下关闭意图，无在途连接立即 close，否则等
+/// 最后一个连接退出时 close/flush——「连接在，日志在；连接全部退出后收尾」。
+pub(super) struct LogCloseGate {
+    active: AtomicUsize,
+    close_pending: AtomicBool,
+    /// close 只执行一次（shutdown 与最后一个 guard 可能同时触发）
+    closing: AtomicBool,
+    logs: Arc<ProxyLogStore>,
+}
+
+/// 一条在途连接；drop（连接任务结束）时减计数，计数归零且已有关闭意图时触发 close
+pub(super) struct ConnGuard(Arc<LogCloseGate>);
+
+impl LogCloseGate {
+    pub(super) fn new(logs: Arc<ProxyLogStore>) -> Arc<Self> {
+        Arc::new(LogCloseGate {
+            active: AtomicUsize::new(0),
+            close_pending: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            logs,
+        })
+    }
+
+    /// accept 时调用：在途连接 +1，返回的 guard 随连接任务结束而 drop
+    pub(super) fn enter(self: &Arc<Self>) -> ConnGuard {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        ConnGuard(Arc::clone(self))
+    }
+
+    /// shutdown 调用（端口释放后）：无在途连接立即 close；否则只记意图，由最后一个
+    /// 连接退出时 close。调用方不等待连接结束——「返回即端口可释放」不受影响
+    pub(super) async fn close_when_idle(self: &Arc<Self>) {
+        self.close_pending.store(true, Ordering::SeqCst);
+        if self.active.load(Ordering::SeqCst) == 0 {
+            self.close_now().await;
+        }
+    }
+
+    async fn close_now(&self) {
+        if self.closing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.logs.close().await;
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let remaining = self.0.active.fetch_sub(1, Ordering::SeqCst) - 1;
+        if remaining == 0
+            && self.0.close_pending.load(Ordering::SeqCst)
+            && !self.0.closing.load(Ordering::SeqCst)
+        {
+            // 连接任务内 drop：异步 close/flush 不能在 drop 里 await，交给 runtime 收尾；
+            // 无 runtime（同步单测）时留给 ProxyLogStore::drop 的同步刷盘兜底
+            let gate = Arc::clone(&self.0);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move { gate.close_now().await });
+            }
+        }
+    }
+}
+
 struct ProxyHandle {
     port: u16,
     policy: Policy,
@@ -158,6 +227,8 @@ struct ProxyHandle {
     hits: server::Hits,
     /// 请求日志（内存环 + 可选 JSONL 落盘）
     logs: Arc<ProxyLogStore>,
+    /// 日志关闭时机（与已建立连接的生命周期对齐）
+    gate: Arc<LogCloseGate>,
     /// 显式发 true 通知 accept loop 退出；随 handle drop 关闭 channel 是第二道兜底
     /// （changed() 在 channel 关闭时同样返回 Err）
     cancel: watch::Sender<bool>,
@@ -265,12 +336,14 @@ impl ProxyRegistry {
         }));
         let hits: server::Hits = Arc::new(RwLock::new(HashMap::new()));
         let logs = ProxyLogStore::new(self.log_file(ins_id));
+        let gate = LogCloseGate::new(Arc::clone(&logs));
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let handle = Arc::new(ProxyHandle {
             port,
             policy: Arc::clone(&policy),
             hits: Arc::clone(&hits),
             logs: Arc::clone(&logs),
+            gate: Arc::clone(&gate),
             cancel: cancel_tx,
         });
         lock_or_poison(&self.inner).insert(ins_id.to_string(), Arc::clone(&handle));
@@ -285,6 +358,7 @@ impl ProxyRegistry {
             upstream,
             hits,
             logs: Arc::clone(&logs),
+            gate,
         };
         tokio::spawn(logs.run_flusher(cancel_rx.clone()));
         tokio::spawn(accept_loop(listener, Arc::new(ctx), cancel_rx));
@@ -303,8 +377,7 @@ impl ProxyRegistry {
         // 显式发信号 → accept loop 的 changed() 唤醒 → break → drop listener
         let port = handle.port;
         let _ = handle.cancel.send(true);
-        // shutdown 后不会再有合法请求：停止接收并尽力把待写日志刷盘
-        handle.logs.close().await;
+        let gate = Arc::clone(&handle.gate);
         drop(handle);
         for _ in 0..RELEASE_WAIT_ATTEMPTS {
             if port_allocator::is_free(port).await {
@@ -312,6 +385,10 @@ impl ProxyRegistry {
             }
             tokio::time::sleep(RELEASE_WAIT_STEP).await;
         }
+        // 端口已释放（accept in-flight 已全部计数）：日志关闭与已建立连接对齐，
+        // 无在途连接立即刷盘关闭，否则记意图、由最后一个连接退出时 close（不等待连接，
+        // 已建立连接不主动断，让 Chrome 自然断开）
+        gate.close_when_idle().await;
         tracing::info!("[proxy] 实例 {ins_id} 代理已停止");
     }
 }
@@ -555,7 +632,10 @@ async fn accept_loop(
                     }
                 };
                 let ctx = Arc::clone(&ctx);
+                // 在途连接计数：guard 随连接任务结束 drop（计数归零 + 有关闭意图 → close）
+                let guard = ctx.gate.enter();
                 tokio::spawn(async move {
+                    let _guard = guard;
                     server::handle(stream, ctx, self_port).await;
                 });
             }
@@ -1666,6 +1746,99 @@ mod tests {
         assert_eq!(v.meta.persisted_lines, 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 0, "文件截断");
         proxy.shutdown("ins_file").await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// shutdown 只停 accept（已建立连接不主动断）：这些连接上的请求日志必须仍被记录，
+    /// 日志关闭推迟到最后一个连接退出——否则 shutdown 立即 close 后 `record` 变 no-op，
+    /// 在途请求日志与 persistedFailedLines 静默丢失。同时验证 shutdown 仍「返回即端口释放」
+    #[tokio::test]
+    async fn shutdown_keeps_logging_live_connections_until_last_exits() {
+        let dir = std::env::temp_dir().join(format!("cem-proxy-live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ins_live.jsonl");
+        let proxy = ProxyRegistry::with_log_dir(dir.clone());
+
+        // 受控上游：接受两条连接，各读完请求后等自己的 release 再回响应——两个请求
+        // 都能稳定地「跳越 shutdown」
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = listener.local_addr().unwrap().port();
+        let (got_tx, mut got_rx) = tokio::sync::mpsc::channel::<()>(2);
+        let (rel_a_tx, rel_a_rx) = tokio::sync::oneshot::channel::<()>();
+        let (rel_b_tx, rel_b_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            for rel in [rel_a_rx, rel_b_rx] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let got = got_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    got.send(()).await.unwrap();
+                    let _ = rel.await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let port = free_port().await;
+        proxy.start("ins_live", port, rules("api.test", "127.0.0.1").into()).await.unwrap();
+
+        async fn open_client(port: u16, up_port: u16, suffix: &str) -> tokio::net::TcpStream {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            c.write_all(
+                format!("GET http://api.test:{up_port}{suffix} HTTP/1.1\r\nHost: api.test:{up_port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+            c
+        }
+        let mut client_a = open_client(port, up_port, "/a").await;
+        let mut client_b = open_client(port, up_port, "/b").await;
+        // 两个请求都已到上游：连接在途
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(3), got_rx.recv()).await.unwrap().unwrap();
+        }
+
+        proxy.shutdown("ins_live").await;
+        assert!(port_allocator::is_free(port).await, "shutdown 返回即端口可释放");
+
+        // 连接 A 结束：B 仍在途 → 日志未关闭，A 的日志仍在内存/待写队列里不丢
+        rel_a_tx.send(()).unwrap();
+        assert!(read_until_closed(&mut client_a).await.starts_with("HTTP/1.1 200"));
+        drop(client_a);
+        let lines = || {
+            std::fs::read_to_string(&path)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(lines(), 0, "还有在途连接时不 close/不刷盘");
+
+        // 最后一个连接退出：才 close/flush
+        rel_b_tx.send(()).unwrap();
+        assert!(read_until_closed(&mut client_b).await.starts_with("HTTP/1.1 200"));
+        drop(client_b);
+        for _ in 0..200 {
+            if lines() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("日志未在最后一个连接退出后 close/刷盘（{path:?}）: {e}"));
+        assert_eq!(
+            content.lines().count(),
+            2,
+            "shutdown 后才完成的请求日志全部落盘: {content}"
+        );
+        for line in content.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["host"], "api.test");
+            assert_eq!(v["status"], 200);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
