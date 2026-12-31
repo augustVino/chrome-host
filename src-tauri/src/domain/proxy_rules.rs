@@ -947,11 +947,15 @@ pub fn upstream_url_from_json(v: Option<&Value>) -> Result<Option<String>, AppEr
             } else {
                 host.to_string()
             };
-            Ok(Some(if port == 0 {
+            // 拼出规范串后交给字符串形态同一校验入口：对象形态的 host 同样可能
+            // 夹带路径 / userinfo / 查询串，保存期不拒就会出现「保存 200、启动
+            // parse_upstream 拒绝 → 整套规则不可用」的分叉
+            let raw = if port == 0 {
                 format!("{scheme}://{host}")
             } else {
                 format!("{scheme}://{host}:{port}")
-            }))
+            };
+            upstream_url_from_string(&raw).map(Some)
         }
         _ => Err(AppError::business(
             400,
@@ -1336,6 +1340,35 @@ mod tests {
         assert_eq!(
             upstream_url_from_json(Some(&json!("socks5://[::1]:1081"))).unwrap().as_deref(),
             Some("socks5://[::1]:1081")
+        );
+    }
+
+    /// 对象形态必须与字符串形态同口径：host 里塞路径 / 凭据 / 查询串在保存期
+    /// 就要 400 UPSTREAM_PROXY_INVALID（否则保存 200、实例启动 parse_upstream
+    /// 拒绝路径 → 整套规则不可用）
+    #[test]
+    fn upstream_object_form_validates_like_string_form() {
+        let bad_hosts = [
+            "proxy.example.com/path",
+            "user:pw@proxy.example.com",
+            "proxy.example.com?x=1",
+        ];
+        for host in bad_hosts {
+            let err = upstream_url_from_json(Some(&json!({
+                "scheme": "http", "host": host, "port": 8080
+            })))
+            .unwrap_err();
+            assert_eq!(err.status(), 400, "{host}");
+            assert_eq!(err.code(), "UPSTREAM_PROXY_INVALID", "{host}");
+        }
+        assert_eq!(
+            upstream_url_from_json(Some(&json!({
+                "scheme": "http", "host": "proxy.example.com", "port": 8080
+            })))
+            .unwrap()
+            .as_deref(),
+            Some("http://proxy.example.com:8080"),
+            "合法对象仍返回规范串"
         );
     }
 
