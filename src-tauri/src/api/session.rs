@@ -5,6 +5,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::json::AppJson;
 use crate::error::AppError;
 
 use super::server::ApiState;
@@ -29,7 +30,7 @@ pub struct RestoreBody {
 pub async fn restore(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<RestoreBody>,
+    AppJson(body): AppJson<RestoreBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     Ok(Json(json!(state.session_service.restore(&id, body.generation).await?)))
 }

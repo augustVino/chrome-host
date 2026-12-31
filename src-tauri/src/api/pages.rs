@@ -12,6 +12,7 @@
 use axum::extract::{Path, State};
 use axum::Json;
 use serde::Deserialize;
+use super::json::AppJson;
 use super::query::AppQuery;
 use serde_json::Value;
 
@@ -390,7 +391,7 @@ pub struct RecordStopBody {
 pub async fn snap(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<SnapBody>,
+    AppJson(body): AppJson<SnapBody>,
 ) -> Result<Json<Value>, AppError> {
     let depth = match body.depth {
         Some(d) if d > usize::MAX as u64 => {
@@ -417,7 +418,7 @@ pub async fn snap(
 pub async fn click(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<ClickBody>,
+    AppJson(body): AppJson<ClickBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -435,7 +436,7 @@ pub async fn click(
 pub async fn hover(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<HoverBody>,
+    AppJson(body): AppJson<HoverBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -447,7 +448,7 @@ pub async fn hover(
 pub async fn scroll(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<ScrollBody>,
+    AppJson(body): AppJson<ScrollBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -465,7 +466,7 @@ pub async fn scroll(
 pub async fn drag(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<DragBody>,
+    AppJson(body): AppJson<DragBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -477,7 +478,7 @@ pub async fn drag(
 pub async fn select(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<SelectBody>,
+    AppJson(body): AppJson<SelectBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -494,7 +495,7 @@ pub async fn select(
 pub async fn check(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<CheckBody>,
+    AppJson(body): AppJson<CheckBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -511,7 +512,7 @@ pub async fn check(
 pub async fn tap(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<TapBody>,
+    AppJson(body): AppJson<TapBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -523,7 +524,7 @@ pub async fn tap(
 pub async fn fill(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<FillBody>,
+    AppJson(body): AppJson<FillBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -540,7 +541,7 @@ pub async fn fill(
 pub async fn press(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<PressBody>,
+    AppJson(body): AppJson<PressBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -557,7 +558,7 @@ pub async fn press(
 pub async fn wait(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<WaitBody>,
+    AppJson(body): AppJson<WaitBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -587,7 +588,7 @@ pub async fn dialogs(
 pub async fn eval(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<EvalBody>,
+    AppJson(body): AppJson<EvalBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -615,7 +616,7 @@ pub struct RawBody {
 pub async fn raw(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<RawBody>,
+    AppJson(body): AppJson<RawBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -633,7 +634,7 @@ pub async fn raw(
 pub async fn html(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<HtmlBody>,
+    AppJson(body): AppJson<HtmlBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -649,7 +650,7 @@ pub async fn html(
 pub async fn clickxy(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<ClickxyBody>,
+    AppJson(body): AppJson<ClickxyBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -661,7 +662,7 @@ pub async fn clickxy(
 pub async fn loadall(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<LoadallBody>,
+    AppJson(body): AppJson<LoadallBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -682,7 +683,7 @@ pub async fn loadall(
 pub async fn intercept_set(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<Value>,
+    AppJson(body): AppJson<Value>,
 ) -> Result<Json<Value>, AppError> {
     let tab = body.get("tab").and_then(Value::as_str).unwrap_or("");
     let resp = state.page.intercept_set(&id, tab, &body).await?;
@@ -710,7 +711,7 @@ pub async fn intercept_get(
 pub async fn r#type(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<TypeBody>,
+    AppJson(body): AppJson<TypeBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -724,7 +725,7 @@ pub async fn r#type(
 pub async fn navigate(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<NavigateBody>,
+    AppJson(body): AppJson<NavigateBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -736,7 +737,7 @@ pub async fn navigate(
 pub async fn screenshot(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<ScreenshotBody>,
+    AppJson(body): AppJson<ScreenshotBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -755,7 +756,7 @@ pub async fn screenshot(
 pub async fn back(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<NavHistoryBody>,
+    AppJson(body): AppJson<NavHistoryBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -769,7 +770,7 @@ pub async fn back(
 pub async fn forward(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<NavHistoryBody>,
+    AppJson(body): AppJson<NavHistoryBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -781,7 +782,7 @@ pub async fn forward(
 pub async fn pdf(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<PdfBody>,
+    AppJson(body): AppJson<PdfBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -801,7 +802,7 @@ pub async fn pdf(
 pub async fn diff(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<DiffBody>,
+    AppJson(body): AppJson<DiffBody>,
 ) -> Result<Json<Value>, AppError> {
     let params = crate::application::page_service::SnapParams {
         compact: body.compact.unwrap_or(false),
@@ -826,7 +827,7 @@ pub async fn diff(
 pub async fn diff_shot(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<DiffShotBody>,
+    AppJson(body): AppJson<DiffShotBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -844,7 +845,7 @@ pub async fn diff_shot(
 pub async fn profiler_start(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<ProfilerStartBody>,
+    AppJson(body): AppJson<ProfilerStartBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -857,7 +858,7 @@ pub async fn profiler_start(
 pub async fn profiler_stop(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<ProfilerStopBody>,
+    AppJson(body): AppJson<ProfilerStopBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state.page.profiler_stop(&id, body.out).await?;
     Ok(Json(resp))
@@ -867,7 +868,7 @@ pub async fn profiler_stop(
 pub async fn record_start(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<RecordStartBody>,
+    AppJson(body): AppJson<RecordStartBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -886,7 +887,7 @@ pub async fn record_start(
 pub async fn record_stop(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<RecordStopBody>,
+    AppJson(body): AppJson<RecordStopBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -899,7 +900,7 @@ pub async fn record_stop(
 pub async fn reload(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<ReloadBody>,
+    AppJson(body): AppJson<ReloadBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -924,7 +925,7 @@ pub struct ExtractBody {
 pub async fn extract(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<ExtractBody>,
+    AppJson(body): AppJson<ExtractBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -940,7 +941,7 @@ pub async fn extract(
 pub async fn emulate(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<EmulateBody>,
+    AppJson(body): AppJson<EmulateBody>,
 ) -> Result<Json<Value>, AppError> {
     let req = crate::domain::emulate::EmulateRequest {
         preset: body.preset,
@@ -967,7 +968,7 @@ pub async fn emulate(
 pub async fn download_wait(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<DownloadWaitBody>,
+    AppJson(body): AppJson<DownloadWaitBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page
@@ -994,7 +995,7 @@ pub async fn downloads(
 pub async fn upload(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<UploadBody>,
+    AppJson(body): AppJson<UploadBody>,
 ) -> Result<Json<Value>, AppError> {
     let resp = state
         .page

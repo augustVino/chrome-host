@@ -6,6 +6,7 @@ pub mod events;
 pub mod extensions;
 pub mod error;
 pub mod health;
+pub mod json;
 pub mod instances;
 pub mod kernel;
 pub mod login_profiles;

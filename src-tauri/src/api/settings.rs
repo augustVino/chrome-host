@@ -3,6 +3,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::json::AppJson;
 use crate::error::AppError;
 
 use super::server::ApiState;
@@ -45,7 +46,7 @@ pub struct UpdateSettingsBody {
 /// PUT /api/v1/settings（部分更新：只更新传入字段）
 pub async fn put(
     State(state): State<ApiState>,
-    Json(body): Json<UpdateSettingsBody>,
+    AppJson(body): AppJson<UpdateSettingsBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     // 上游代理：先切后存。切换可能被拒（回环上游指向运行中实例端口 → 400），此时不能让
     // 设置先落库——库里记着一个没生效的上游，重启后还会按它拉 hosts；存失败则切回旧值，
