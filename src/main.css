@@ -1265,7 +1265,9 @@ kbd {
     text-align: center;
     color: rgb(var(--ink-2));
   }
-  .empty svg {
+  /* 只命中空态自身的装饰 SVG：后代选择器会连 action 按钮里的图标一起套上 110px，
+     与 .btn svg 同特异性且定义更晚，直接把按钮图标撑爆 */
+  .empty > svg {
     width: 110px;
     height: 110px;
     fill: none;
