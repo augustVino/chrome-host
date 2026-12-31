@@ -84,6 +84,8 @@ export default function ProxySetsPage() {
   /** 每个套组的防抖定时器：按 id 管理，切走 selectedId 不清旧 id 的待保存 */
   const timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const [saveState, setSaveState] = useState<{ status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[]; httpsOnly?: string[]; needsRestart?: string[] }>({ status: 'idle' });
+  /** 规则优先级与生效范围：实现规则不进副标题，需要时才展开 */
+  const [helpOpen, setHelpOpen] = useState(false);
 
   const root = useRef<HTMLDivElement>(null);
   usePageEnter(root);
@@ -253,48 +255,93 @@ export default function ProxySetsPage() {
     <div ref={root} className="mx-auto max-w-6xl">
       <PageHeader
         title="代理套组"
-        sub="本地目录映射 · 远程 URL 改写 · 套组级上游；按实例绑定，保存即热更新。优先级：hosts > 本地映射 > 远程映射 > 套组上游 > 全局上游 > 直连"
+        sub="把线上资源换成本地文件，或把请求改到另一台主机。"
         right={
-          <button className={`${btnPrimary} btn-lg`} onClick={() => void create()}>
-            + 新建套组
-          </button>
+          <>
+            <button className={btnGhostSm} aria-expanded={helpOpen} onClick={() => setHelpOpen((v) => !v)}>
+              ? 规则优先级
+            </button>
+            {/* 空态时唯一主 CTA 在页面中间，避免两个一样的按钮并存 */}
+            {sets !== null && sets.length > 0 && (
+              <button className={`${btnPrimary} btn-lg`} onClick={() => void create()}>
+                + 新建套组
+              </button>
+            )}
+          </>
         }
       />
 
-      {loadErr && <p className="mb-3 text-xs text-coral">{loadErr}</p>}
-      {sets === null && !loadErr && <p className="text-xs text-ink-3">加载中…</p>}
+      {helpOpen && (
+        <section className="gcard rv mb-4 p-4 text-xs leading-5 text-ink-2">
+          <h2 className="text-sm font-medium text-ink">规则优先级与生效范围</h2>
+          <p className="mt-1">
+            命中顺序：hosts &gt; 本地映射 &gt; 远程映射 &gt; 套组上游 &gt; 全局上游 &gt; 直连。命中 hosts 的流量永远优先于映射、不经上游。
+          </p>
+          <p className="mt-1">
+            保存后：已绑定且带代理的运行中实例立即热更新；HTTPS 映射在页面层（CDP Fetch）完成，随时生效，明文
+            HTTP 映射在代理层完成，与套组上游一样需重启实例才生效；未运行的实例下次启动生效。
+          </p>
+          <p className="mt-1">
+            映射只覆盖 page / iframe 会话：service worker / worker 发起的请求不经映射，WebSocket 不可映射。
+          </p>
+        </section>
+      )}
 
-      {sets !== null && (
+      {loadErr && <p className="mb-3 text-xs text-coral">{loadErr}</p>}
+      {sets === null && !loadErr && (
+        <section className="gcard p-4" aria-busy="true">
+          <p className="text-xs text-ink-2">加载中…</p>
+          <div className="mt-3 space-y-2.5">
+            <div className="h-4 w-1/3 animate-pulse rounded bg-ink/10" />
+            <div className="h-4 w-1/4 animate-pulse rounded bg-ink/10" />
+          </div>
+        </section>
+      )}
+
+      {sets !== null && sets.length === 0 && (
+        <section className="gcard rv flex flex-col items-center px-6 py-8 text-center">
+          <EmptyState
+            title="还没有套组"
+            desc="把线上资源换成本地文件，或把请求改到另一台主机。"
+            action={
+              <button className={`${btnPrimary} btn-lg`} onClick={() => void create()}>
+                + 新建套组
+              </button>
+            }
+          />
+          <button className="mt-3 text-xs font-semibold text-brand hover:underline" onClick={() => setHelpOpen(true)}>
+            规则优先级与生效范围
+          </button>
+        </section>
+      )}
+
+      {sets !== null && sets.length > 0 && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-[300px_1fr]">
           {/* 左：套组列表 */}
           <section className="gcard rv p-3">
-            {sets.length === 0 ? (
-              <EmptyState title="还没有套组" desc="点「新建套组」开始：把线上路径映射到本地目录，或把请求改写到另一台主机。" />
-            ) : (
-              <ul className="space-y-1">
-                {sets.map((s) => {
-                  const d = drafts[s.id] ?? s;
-                  const dirty = JSON.stringify(d) !== savedSnap.current[s.id];
-                  return (
-                    <li key={s.id}>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedId(s.id)}
-                        className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left transition hover:bg-ink/5 ${
-                          selectedId === s.id ? 'bg-brand/15' : ''
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-medium text-ink">{d.name || '未命名套组'}</p>
-                          <p className="truncate text-[11px] text-ink-3">{countLine(d)}</p>
-                        </div>
-                        {dirty && <span className="badge warn">未保存</span>}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
+            <ul className="space-y-1">
+              {sets.map((s) => {
+                const d = drafts[s.id] ?? s;
+                const dirty = JSON.stringify(d) !== savedSnap.current[s.id];
+                return (
+                  <li key={s.id}>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedId(s.id)}
+                      className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left transition hover:bg-ink/5 ${
+                        selectedId === s.id ? 'bg-brand/15' : ''
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-xs font-medium text-ink">{d.name || '未命名套组'}</p>
+                        <p className="truncate text-xs text-ink-2">{countLine(d)}</p>
+                      </div>
+                      {dirty && <span className="badge warn">未保存</span>}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           </section>
 
           {/* 右：规则表单 */}
@@ -311,7 +358,9 @@ export default function ProxySetsPage() {
                   />
                   <div className="mt-2 flex flex-wrap items-center gap-2">
                     <SaveStatus state={saveState} />
-                    <span className="text-[11px] text-ink-3">修改后 0.5s 自动保存；规则变更立即热更新到绑定的运行中实例</span>
+                    <span className="text-xs text-ink-2">
+                      修改后 0.5 秒自动保存；保存后立即热更新已绑定实例，明文 HTTP 映射与套组上游需重启后生效
+                    </span>
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -354,14 +403,10 @@ export default function ProxySetsPage() {
                   onChange={(u) => mutate((d) => (d.upstream = u))}
                 />
               </div>
-
-              <p className="mt-5 text-[11px] leading-4 text-ink-3">
-                明文 HTTP 的映射在代理层完成，HTTPS 的映射在页面层（CDP Fetch）完成——同一份匹配语义，绑定 / 保存即对运行中实例生效；只覆盖 page / iframe 会话（service worker / worker 发起的请求不经映射），WebSocket 不可映射。套组上游对 HTTP 与 HTTPS 都生效。命中 hosts 的流量永远优先于映射、不经上游。
-              </p>
             </section>
           ) : (
             <section className="gcard rv flex items-center justify-center p-8">
-              <p className="text-xs text-ink-3">{sets.length === 0 ? '先新建一个套组' : '在左侧选择一个套组'}</p>
+              <p className="text-xs text-ink-2">在左侧选择一个套组</p>
             </section>
           )}
         </div>
@@ -373,7 +418,7 @@ export default function ProxySetsPage() {
 function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 'error'; msg?: string; appliedTo?: string[]; httpsOnly?: string[]; needsRestart?: string[] } }) {
   if (state.status === 'saving') {
     return (
-      <span className="flex items-center gap-1.5 text-[11px] text-ink-3">
+      <span className="flex items-center gap-1.5 text-xs text-ink-2">
         <StatusDot status="starting" />
         保存中…
       </span>
@@ -381,7 +426,7 @@ function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 
   }
   if (state.status === 'error') {
     return (
-      <span className="flex items-center gap-1.5 text-[11px] text-coral">
+      <span className="flex items-center gap-1.5 text-xs text-coral">
         <StatusDot status="error" />
         保存失败：{state.msg}
       </span>
@@ -394,7 +439,7 @@ function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 
     const h = state.httpsOnly?.length ?? 0;
     const m = state.needsRestart?.length ?? 0;
     return (
-      <span className="flex items-center gap-1.5 text-[11px] text-ink-2">
+      <span className="flex items-center gap-1.5 text-xs text-ink-2">
         <StatusDot status="running" />
         已保存
         {n > 0 ? ` · 已热更新 ${n} 个实例` : h + m > 0 ? '' : ' · 无运行中实例绑定，下次启动生效'}
@@ -403,7 +448,7 @@ function SaveStatus({ state }: { state: { status: 'idle' | 'saving' | 'saved' | 
       </span>
     );
   }
-  return <span className="text-[11px] text-ink-3">已保存</span>;
+  return <span className="text-xs text-ink-2">已保存</span>;
 }
 
 function RulesCard({
@@ -431,10 +476,10 @@ function RulesCard({
           </button>
         )}
       </div>
-      <p className="mt-1 text-[11px] leading-4 text-ink-3">{hint}</p>
+      <p className="mt-1 text-xs leading-5 text-ink-2">{hint}</p>
       <div className="mt-3 space-y-3">
         {children}
-        {!canAdd && <p className="text-[11px] text-amber">已达上限 {MAX_MAPS} 条</p>}
+        {!canAdd && <p className="text-xs text-amber">已达上限 {MAX_MAPS} 条</p>}
       </div>
     </div>
   );
@@ -518,7 +563,7 @@ function LocalMapCard({ rule, onChange, onRemove }: { rule: LocalMapRule; onChan
         <Switch checked={rule.enabled} onClick={() => set({ enabled: !rule.enabled })} label="启用" />
         <span className="text-xs font-medium text-ink">{rule.enabled ? '启用' : '已停用'}</span>
         <div className="ml-auto flex items-center gap-1.5">
-          <label className="flex items-center gap-1 text-[11px] text-ink-3">
+          <label className="flex items-center gap-1 text-xs text-ink-2">
             <input type="checkbox" className="size-3.5 accent-brand" checked={rule.caseSensitive} onChange={(e) => set({ caseSensitive: e.target.checked })} />
             区分大小写
           </label>
@@ -568,7 +613,7 @@ function RemoteMapCard({ rule, onChange, onRemove }: { rule: RemoteMapRule; onCh
         <Switch checked={rule.enabled} onClick={() => set({ enabled: !rule.enabled })} label="启用" />
         <span className="text-xs font-medium text-ink">{rule.enabled ? '启用' : '已停用'}</span>
         <div className="ml-auto flex items-center gap-1.5">
-          <label className="flex items-center gap-1 text-[11px] text-ink-3">
+          <label className="flex items-center gap-1 text-xs text-ink-2">
             <input type="checkbox" className="size-3.5 accent-brand" checked={rule.caseSensitive} onChange={(e) => set({ caseSensitive: e.target.checked })} />
             区分大小写
           </label>
@@ -577,7 +622,7 @@ function RemoteMapCard({ rule, onChange, onRemove }: { rule: RemoteMapRule; onCh
           </button>
         </div>
       </div>
-      <p className="mt-2 text-[11px] font-medium text-ink-3">来源</p>
+      <p className="mt-2 text-xs font-medium text-ink-2">来源</p>
       <div className="mt-1">
         <UrlFields
           protocol={(rule.protocol ?? '') as ProtocolKey}
@@ -591,7 +636,7 @@ function RemoteMapCard({ rule, onChange, onRemove }: { rule: RemoteMapRule; onCh
           idPrefix="远程来源"
         />
       </div>
-      <p className="mt-2 text-[11px] font-medium text-ink-3">目标</p>
+      <p className="mt-2 text-xs font-medium text-ink-2">目标</p>
       <div className="mt-1">
         <UrlFields
           protocol={(rule.targetProtocol || 'https') as ProtocolKey}
@@ -620,7 +665,7 @@ function UpstreamCard({ upstream, onChange }: { upstream: ProxySetUpstream | nul
     <div className="rounded-2xl bg-surface-inset p-4">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-sm font-medium text-ink">上游代理</h2>
-        <span className="text-[11px] text-ink-3">命中 hosts 的流量仍直连，不经上游；未命中流量优先走这里，其次全局上游</span>
+        <span className="text-xs text-ink-2">命中 hosts 的流量仍直连，不经上游；未命中流量优先走这里，其次全局上游</span>
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <Switch checked={enabled} onClick={() => (enabled ? onChange(null) : setAll({ enabled: true }))} label="启用套组级上游" />
