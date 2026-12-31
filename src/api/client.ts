@@ -35,10 +35,17 @@ export class RequestError extends Error {
   }
 }
 
+/** 网络层错误的统一中文兑底：界面不出现 Failed to fetch / Load failed 这类英文堆栈 */
+const NETWORK_ERROR_TEXT = '无法连接本地服务，请确认 Chrome Host 仍在运行';
+const TIMEOUT_ERROR_TEXT = '读取超时，请稍后重试';
+const CANCELLED_ERROR_TEXT = '请求已取消';
+/** 仅当消息本身是中文（后端业务文案）时才直接展示 */
+const CJK = /[\u4e00-\u9fff]/;
+
 const ERROR_TEXT: Record<string, string> = {
   HOSTS_SOURCE_INVALID: 'hosts 配置源须为 http(s):// 开头的合法 URL',
   HOSTS_FETCH_FAILED: 'hosts 配置拉取失败（源不可达或服务异常）',
-  HOSTS_EMPTY: 'hosts 配置为空（源无有效记录）',
+  HOSTS_EMPTY: 'hosts 配置中没有可生效的映射（127.0.0.1 / ::1 / 0.0.0.0 等回环/系统地址会被过滤）',
   KERNEL_NOT_READY: '未找到 Google Chrome（或 chromePath 失效）',
   INSTANCE_START_FAILED: '浏览器启动失败（CDP 未就绪）',
   INSTANCE_ALREADY_RUNNING: '实例已在运行',
@@ -57,7 +64,7 @@ const ERROR_TEXT: Record<string, string> = {
   UPSTREAM_PROXY_INVALID: '上游代理无效（仅支持 http:// / socks5://，不接受账号密码与路径）',
   UNAUTHORIZED: '远程访问令牌缺失或不正确（Bearer token）',
   REMOTE_ACCESS_TARGET_INVALID: 'SSH 目标不能为空，且不能以 - 开头或包含空白字符',
-  CLIENT_TIMEOUT: '请求超时，请重试',
+  CLIENT_TIMEOUT: TIMEOUT_ERROR_TEXT,
 };
 
 /** 状态已变的冲突（Chrome 已退出/实例已不在）不是用户错误：静默刷新而非报错 */
@@ -70,10 +77,20 @@ export function isStaleConflict(e: unknown): boolean {
 
 export function errorText(e: unknown): string {
   if (e instanceof RequestError) {
-    return ERROR_TEXT[e.code] ?? e.message;
+    const known = ERROR_TEXT[e.code];
+    if (known) return known;
+    // 未入映射表：后端 message 可能是可读中文，否则用错误码兑底，不透传英文技术文案
+    return CJK.test(e.message) ? e.message : `请求失败（${e.code}）`;
   }
-  if (e instanceof Error) return e.message;
-  return String(e);
+  // setTimeout 超时已被 request 转成 CLIENT_TIMEOUT；此处剩下的是外部取消与浏览器网络层错误
+  if (e instanceof Error) {
+    if (e.name === 'AbortError') return CANCELLED_ERROR_TEXT;
+    if (e.name === 'TimeoutError') return TIMEOUT_ERROR_TEXT;
+    if (e instanceof TypeError) return NETWORK_ERROR_TEXT;
+    return CJK.test(e.message) ? e.message : NETWORK_ERROR_TEXT;
+  }
+  if (typeof e === 'string') return CJK.test(e) ? e : NETWORK_ERROR_TEXT;
+  return NETWORK_ERROR_TEXT;
 }
 
 /** 默认请求超时 15s：对账型 GET 在 CDP 探活卡住时不无限挂起（否则 busy 态永久锁死）；长操作调用处显式传 timeoutMs */
@@ -134,7 +151,7 @@ async function request<T>(path: string, { timeoutMs = DEFAULT_TIMEOUT_MS, ...ini
     // 超时 abort 抛的是 DOMException（AbortError），不是 RequestError：转成统一错误对象供 errorText 映射文案
     if (e instanceof RequestError) throw e;
     if (external?.aborted) throw e; // 调用方主动取消：透传 AbortError
-    if (ctl.signal.aborted) throw new RequestError({ code: 'CLIENT_TIMEOUT', message: '请求超时，请重试' });
+    if (ctl.signal.aborted) throw new RequestError({ code: 'CLIENT_TIMEOUT', message: TIMEOUT_ERROR_TEXT });
     throw e;
   } finally {
     clearTimeout(timer);

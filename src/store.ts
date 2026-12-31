@@ -24,7 +24,8 @@ interface AppStore {
   envsLoaded: boolean;
   kernel: KernelStatus | null;
   toast: { kind: 'ok' | 'err'; text: string } | null;
-  /** 轮询失败去重标记：仅在“成功→失败”翻转时 toast 一次，避免 API 故障期每 3s 闪红条 */
+  /** 轮询失败标记：仅在“成功↔失败”翻转时变更，避免 API 故障期每 3s 闪红条；
+   *  失联期间界面由常驻失联条说明，不再重复弹 Toast */
   envsFetchFailed: boolean;
   instancesFetchFailed: boolean;
   settings: AppSettings | null;
@@ -73,6 +74,7 @@ export const useStore = create<AppStore>((set, get) => ({
     try {
       const envs = (await api.listEnvironments()) as EnvironmentSummary[];
       envFetchAt = Date.now();
+      const recovered = get().envsFetchFailed;
       set((s) => {
         const same = JSON.stringify(s.envs) === JSON.stringify(envs);
         // 数据与标志位均未变化：返回原 state（同一引用，zustand 不通知），避免 3s 轮询的无谓重渲染
@@ -85,8 +87,10 @@ export const useStore = create<AppStore>((set, get) => ({
           envsFetchFailed: false,
         };
       });
+      if (recovered) get().showToast('ok', '已恢复连接');
     } catch (e) {
-      if (!get().envsFetchFailed) get().showToast('err', `环境列表加载失败: ${errorText(e)}`);
+      // 失联条已常驻提示，首轮失败不再弹重复 Toast，只留日志
+      if (!get().envsFetchFailed) console.warn('[chrome-host] 环境列表拉取失败', e);
       set({ envsFetchFailed: true, envsLoading: false });
     }
   },
@@ -100,6 +104,7 @@ export const useStore = create<AppStore>((set, get) => ({
     try {
       const list = (await api.listInstances(envId)) as Instance[];
       if (!isLatest()) return;
+      const recovered = get().instancesFetchFailed;
       set((s) => {
         if (JSON.stringify(s.instancesByEnv[envId]) === JSON.stringify(list)) {
           // 数据未变且无失败标记待清除：返回原 state，避免 3s 轮询的无谓重渲染
@@ -108,6 +113,7 @@ export const useStore = create<AppStore>((set, get) => ({
         }
         return { instancesByEnv: { ...s.instancesByEnv, [envId]: list }, instancesFetchFailed: false };
       });
+      if (recovered) get().showToast('ok', '已恢复连接');
     } catch (e) {
       // 旧请求的失败晚到同样丢弃：不得覆盖新结果或清掉新状态
       if (!isLatest()) return;
@@ -120,7 +126,7 @@ export const useStore = create<AppStore>((set, get) => ({
         });
         return;
       }
-      if (!get().instancesFetchFailed) get().showToast('err', `实例列表加载失败: ${errorText(e)}`);
+      if (!get().instancesFetchFailed) console.warn('[chrome-host] 实例列表拉取失败', e);
       set({ instancesFetchFailed: true });
     }
   },

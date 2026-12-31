@@ -2,11 +2,18 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { api, errorText } from '../api/client';
+import { copyText } from '../lib/clipboard';
 import { useStore } from '../store';
 import { confirm } from '../components/confirm';
 import { PageHeader, btnGhostSm, btnPrimary, btnQuietDanger, inputCls } from '../components/ui';
 import { usePageEnter } from '../motion/hooks';
 import type { Extension } from '../api/types';
+
+/** 内置系统扩展在后端 manifest 里的 name 是英文专名：界面上补中文名，不改后端契约 */
+const EXT_NAME_ALIAS: Record<string, string> = {
+  'Environment Label': '环境标识（Environment Label）',
+};
+const displayName = (ext: Extension) => EXT_NAME_ALIAS[ext.name] ?? ext.name;
 
 /** 展示层状态 → 语义色（DESIGN.md：状态点 bg-status-*，异常文字加深） */
 function StatusBadge({ status }: { status: Extension['status'] }) {
@@ -96,6 +103,7 @@ function ConfigEditor({ ext, onClose }: { ext: Extension; onClose: () => void })
           className="rounded-xl bg-surface-raised px-2.5 py-1.5 text-xs font-semibold outline-none ring-1 ring-hairline"
           value={scope}
           onChange={(e) => setScope(e.target.value)}
+          aria-label="配置作用域"
         >
           <option value="">全局默认（未单独配置的环境）</option>
           {envs.map((env) => (
@@ -104,7 +112,7 @@ function ConfigEditor({ ext, onClose }: { ext: Extension; onClose: () => void })
             </option>
           ))}
         </select>
-        <span className="ml-auto text-[11px] text-ink-3">仅影响之后启动的实例</span>
+        <span className="ml-auto text-xs text-ink-2">仅影响之后启动的实例</span>
       </div>
       <textarea
         className={`${inputCls} h-40 resize-y font-mono text-xs`}
@@ -128,6 +136,7 @@ function ConfigEditor({ ext, onClose }: { ext: Extension; onClose: () => void })
 function ExtensionRow({ ext }: { ext: Extension }) {
   const { showToast, fetchExtensions } = useStore();
   const [editing, setEditing] = useState(false);
+  const [detail, setDetail] = useState(false);
 
   const toggle = useCallback(async () => {
     try {
@@ -141,7 +150,7 @@ function ExtensionRow({ ext }: { ext: Extension }) {
   const remove = useCallback(async () => {
     const ok = await confirm({
       title: '移除扩展',
-      message: [`将从 chrome-host 移除「${ext.name}」的注册。`, '已启动的实例不受影响；源文件不会被删除。'],
+      message: [`将从 chrome-host 移除「${displayName(ext)}」的注册。`, '已启动的实例不受影响；源文件不会被删除。'],
       confirmText: '移除',
     });
     if (!ok) return;
@@ -151,7 +160,7 @@ function ExtensionRow({ ext }: { ext: Extension }) {
     } catch (e) {
       showToast('err', errorText(e));
     }
-  }, [ext.name, ext.id, fetchExtensions, showToast]);
+  }, [ext, fetchExtensions, showToast]);
 
   const openFolder = useCallback(async () => {
     try {
@@ -165,15 +174,12 @@ function ExtensionRow({ ext }: { ext: Extension }) {
     <div className="px-4 py-3">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="truncate text-sm font-medium text-ink">{ext.name}</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="truncate text-sm font-medium text-ink">{displayName(ext)}</span>
+            {ext.version && <span className="shrink-0 font-mono text-xs text-ink-2">v{ext.version}</span>}
             <StatusBadge status={ext.status} />
-            {ext.version && <span className="shrink-0 font-mono text-[11px] text-ink-3">v{ext.version}</span>}
           </div>
-          {ext.description && <p className="mt-0.5 truncate text-xs text-ink-2">{ext.description}</p>}
-          <p className="mt-1 truncate font-mono text-[11px] text-ink-3" title={ext.sourcePath}>
-            {ext.sourcePath}
-          </p>
+          {ext.description && <p className="mt-0.5 text-xs text-ink-2">{ext.description}</p>}
         </div>
         <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
           {ext.type === 'system' && ext.configurable && (
@@ -186,43 +192,78 @@ function ExtensionRow({ ext }: { ext: Extension }) {
               <button className={btnGhostSm} onClick={toggle}>
                 {ext.enabled ? '设为默认禁用' : '设为默认启用'}
               </button>
-              <button className={btnGhostSm} onClick={openFolder}>
-                打开所在目录
-              </button>
               <button className={btnQuietDanger} onClick={remove}>
                 移除
               </button>
             </>
           )}
+          {/* 本机绝对路径默认收起：共享屏幕时不该顺带暴露目录结构，但它对排障仍有用 */}
+          <button className={btnGhostSm} aria-expanded={detail} onClick={() => setDetail((v) => !v)}>
+            详情
+          </button>
         </div>
       </div>
+      {detail && (
+        <div className="mt-2 rounded-xl bg-surface-inset px-3 py-2">
+          <p className="text-xs text-ink-2">源目录</p>
+          <p className="mt-0.5 break-all font-mono text-xs text-ink-2">{ext.sourcePath}</p>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            <button
+              className={btnGhostSm}
+              onClick={async () => {
+                try {
+                  await copyText(ext.sourcePath);
+                  showToast('ok', '源目录路径已复制');
+                } catch (e) {
+                  showToast('err', `复制失败：${errorText(e)}`);
+                }
+              }}
+            >
+              复制路径
+            </button>
+            <button className={btnGhostSm} onClick={() => void openFolder()}>
+              在文件夹中显示
+            </button>
+          </div>
+        </div>
+      )}
       {editing && <ConfigEditor ext={ext} onClose={() => setEditing(false)} />}
     </div>
   );
 }
 
-function GroupCard({ title, items }: { title: string; items: Extension[] }) {
-  if (items.length === 0) return null;
+function GroupCard({ title, items, children }: { title: string; items: Extension[]; children?: React.ReactNode }) {
   return (
     <section className="gcard row-in mb-4">
       <div className="flex items-center justify-between px-4 pt-4 pb-2">
         <h2 className="text-sm font-medium text-ink">{title}</h2>
-        <span className="text-[11px] text-ink-3">{items.length} 项</span>
+        <span className="text-xs text-ink-2">{items.length} 项</span>
       </div>
-      <div className="divide-y divide-hairline-soft border-t border-hairline-soft pb-1">
-        {items.map((ext) => (
-          <ExtensionRow key={ext.id} ext={ext} />
-        ))}
-      </div>
+      {items.length > 0 ? (
+        <div className="divide-y divide-hairline-soft border-t border-hairline-soft pb-1">
+          {items.map((ext) => (
+            <ExtensionRow key={ext.id} ext={ext} />
+          ))}
+        </div>
+      ) : (
+        children
+      )}
     </section>
   );
 }
 
 export default function ExtensionsPage() {
   const { extensions, fetchExtensions, showToast } = useStore();
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    fetchExtensions();
+    let alive = true;
+    fetchExtensions().finally(() => {
+      if (alive) setLoading(false);
+    });
+    return () => {
+      alive = false;
+    };
   }, [fetchExtensions]);
 
   const add = useCallback(async () => {
@@ -247,7 +288,7 @@ export default function ExtensionsPage() {
     <div ref={root} className="mx-auto max-w-4xl">
       <PageHeader
         title="扩展"
-        sub="默认启用的用户扩展会自动加载进未按实例配置的新启动实例；实例详情「配置」段可显式勾选覆盖（列入即生效）；配置变化只影响之后启动的实例"
+        sub="这里管理浏览器启动时自动加载的扩展。修改只影响之后启动的实例；实例可在「配置」里单独调整。"
         right={
           <button className={`${btnPrimary} btn-lg`} onClick={add}>
             + 添加扩展
@@ -255,8 +296,34 @@ export default function ExtensionsPage() {
         }
       />
 
-      <GroupCard title="系统扩展" items={system} />
-      <GroupCard title="用户扩展" items={user} />
+      {loading && extensions.length === 0 && (
+        <section className="gcard mb-4 p-4" aria-busy="true">
+          <p className="text-xs text-ink-2">加载中…</p>
+          <div className="mt-3 space-y-2.5">
+            <div className="h-4 w-1/3 animate-pulse rounded bg-ink/10" />
+            <div className="h-4 w-1/4 animate-pulse rounded bg-ink/10" />
+          </div>
+        </section>
+      )}
+
+      {!loading && (
+        <>
+          <GroupCard title="系统扩展" items={system}>
+            <p className="border-t border-hairline-soft px-4 py-4 text-xs text-ink-2">没有内置系统扩展。</p>
+          </GroupCard>
+          <GroupCard title="用户扩展" items={user}>
+            <div className="border-t border-hairline-soft px-4 py-5">
+              <p className="text-xs text-ink-2">
+                还没有用户扩展。点右上角「添加扩展」，选择一个已解压的 Chrome 扩展目录（目录内需含 manifest.json，Manifest V3 优先）。
+                注册后默认启用，新启动的实例会自动加载。
+              </p>
+              <button className={`${btnGhostSm} mt-3`} onClick={add}>
+                选择扩展目录
+              </button>
+            </div>
+          </GroupCard>
+        </>
+      )}
     </div>
   );
 }

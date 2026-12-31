@@ -16,8 +16,9 @@
     "check:api": "node scripts/check-api-catalog.mjs",
     "check:mcp": "node scripts/check-mcp-tools.mjs",
     "check:colors": "node scripts/check-color-palette.mjs",
+    "check:contrast": "node scripts/check-contrast.mjs",
     "check:open-source": "node scripts/check-open-source.mjs",
-    "check": "pnpm check:api && pnpm check:mcp && pnpm check:colors && pnpm check:open-source"
+    "check": "pnpm check:api && pnpm check:mcp && pnpm check:colors && pnpm check:contrast && pnpm check:open-source"
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "^5.3.0",

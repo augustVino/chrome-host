@@ -23,7 +23,7 @@ const MCP_JSON = `{
 function StepHead({ n, title }: { n: number; title: string }) {
   return (
     <div className="flex items-center gap-2">
-      <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-brand/10 text-[10px] font-bold text-brand">
+      <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-brand/10 text-xs font-bold text-brand">
         {n}
       </span>
       <h3 className="text-xs font-semibold text-ink">{title}</h3>
@@ -70,8 +70,8 @@ export function AccessWizard({ apiUp }: { apiUp: boolean | null }) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <h2 className="text-sm font-medium text-ink">接入向导</h2>
-          <p className="mt-0.5 text-[11px] text-ink-3">
-            AI Agent / CLI / MCP 接入：依次确认应用探活、安装 CLI、配置 MCP，全部走本机回环地址。
+          <p className="mt-0.5 text-xs text-ink-2">
+            三步把 AI Agent 接到本机：确认应用在线 → 安装命令行工具 → 注册 MCP。
           </p>
         </div>
         <div className="flex shrink-0 flex-wrap gap-2">
@@ -99,18 +99,14 @@ export function AccessWizard({ apiUp }: { apiUp: boolean | null }) {
                 apiUp === false
                   ? 'text-status-error'
                   : apiUp === null
-                    ? 'text-ink-3'
+                    ? 'text-ink-2'
                     : 'text-run-text'
               }
             >
               {apiUp === false ? '未连接' : apiUp === null ? '检测中…' : '已连接'}
             </span>
-            <span className="truncate font-mono text-ink-3">{ROOT}</span>
-            <button className={btnGhostSm} onClick={() => void copy(ROOT, 'API 地址已复制')}>
-              复制地址
-            </button>
           </div>
-          <p className="mt-1.5 text-[11px] text-ink-3">
+          <p className="mt-1.5 text-xs text-ink-2">
             应用启动后本地 API 自动监听；未连接时请确认应用正在运行且 17890 端口未被占用。
           </p>
         </div>
@@ -121,7 +117,7 @@ export function AccessWizard({ apiUp }: { apiUp: boolean | null }) {
           <div className="mt-2">
             <CliInstallCard compact />
           </div>
-          <p className="mt-1.5 text-[11px] text-ink-3">
+          <p className="mt-1.5 text-xs text-ink-2">
             安装后可在终端用 chrome-host 命令管理环境与实例，版本随应用升级同步。
           </p>
         </div>
@@ -131,7 +127,7 @@ export function AccessWizard({ apiUp }: { apiUp: boolean | null }) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <StepHead n={3} title="MCP 接入" />
             <div className="flex min-w-0 items-center gap-2">
-              <code className="truncate font-mono text-[10px] text-ink-3">{MCP_URL}</code>
+              <code className="truncate font-mono text-xs text-ink-2">{MCP_URL}</code>
               <button className={btnGhostSm} onClick={() => void copy(MCP_URL, 'MCP 端点已复制')}>
                 复制端点
               </button>
@@ -139,13 +135,13 @@ export function AccessWizard({ apiUp }: { apiUp: boolean | null }) {
           </div>
           <div className="mt-2 grid grid-cols-1 gap-2">
             <div className="flex items-center gap-2 rounded-xl bg-surface-card px-2.5 py-1.5">
-              <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink">{MCP_CMD}</code>
+              <code className="min-w-0 flex-1 truncate font-mono text-xs text-ink">{MCP_CMD}</code>
               <button className={`${btnGhostSm} shrink-0`} onClick={() => void copy(MCP_CMD, 'Claude Code 注册命令已复制')}>
                 复制注册命令
               </button>
             </div>
             <div className="flex items-start gap-2 rounded-xl bg-surface-card px-2.5 py-1.5">
-              <pre className="min-w-0 flex-1 overflow-x-auto font-mono text-[10.5px] leading-4 text-ink-2">
+              <pre className="min-w-0 flex-1 overflow-x-auto font-mono text-xs leading-4 text-ink-2">
                 {MCP_JSON}
               </pre>
               <button className={`${btnGhostSm} shrink-0`} onClick={() => void copy(MCP_JSON, 'MCP JSON 配置已复制')}>
@@ -153,7 +149,7 @@ export function AccessWizard({ apiUp }: { apiUp: boolean | null }) {
               </button>
             </div>
           </div>
-          <details className="mt-2 text-[11px] text-ink-3">
+          <details className="mt-2 text-xs text-ink-2">
             <summary className="cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden">
               客户端与工具覆盖范围
             </summary>
@@ -174,7 +170,7 @@ export function AccessWizard({ apiUp }: { apiUp: boolean | null }) {
         >
           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 [&::-webkit-details-marker]:hidden">
             <StepHead n={4} title="远程 / 云桌面（可选）" />
-            <span className="flex items-center gap-2 text-[11px] text-ink-3">
+            <span className="flex items-center gap-2 text-xs text-ink-2">
               {settings === null ? '读取中…' : remoteEnabled ? '已开启' : '未开启'}
               <span aria-hidden>{remoteOpen ? '▾' : '▸'}</span>
             </span>
@@ -188,7 +184,7 @@ export function AccessWizard({ apiUp }: { apiUp: boolean | null }) {
                   ? `已开启${remoteTarget ? `（SSH 目标 ${remoteTarget}）` : ''}`
                   : '未开启'}
             </p>
-            <p className="text-[11px] text-ink-3">
+            <p className="text-xs text-ink-2">
               远程接入隧道的开关、SSH 目标、访问令牌与云桌面 CLI 安装/更新都在设置页的「远程接入（云桌面 / CI）」中配置。
             </p>
             <Link to="/settings" className={btnGhostSm}>

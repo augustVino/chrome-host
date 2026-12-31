@@ -28,18 +28,25 @@ body,
   --bg: 231 234 245;
   --ink: 26 27 48;
   --ink-2: 98 101 122;
-  --ink-3: 163 166 186;
-  --brand: 79 91 224;
-  --brand-hover: 66 78 205;
+  /* 辅助文字在卡片底（--glass-solid）上须 ≥ 4.5:1（WCAG AA），并留出叠加 inset 底色后的余量 */
+  --ink-3: 100 104 124;
+  --brand: 71 82 212;
+  --brand-hover: 62 72 196;
   /* brand-2 与 brand 色相仅差约 8°：渐变近乎纯色（对标 Finpay 的扁平主色），需要彻底纯色时令其等于 --brand */
-  --brand-2: 96 106 232;
+  --brand-2: 84 94 222;
+  /* 承载白色文字的填充色：暗色下 --brand 提亮用于文字（对比度），填充另取深色才够白字 4.5:1 */
+  --brand-fill: var(--brand);
+  --brand-fill-2: var(--brand-2);
   --mint: 46 204 168;
   --peach: 255 208 196;
   /* sky 在亮/暗主题中均取淡薰衣草紫（极光左下色块），名称沿用以免改动引用处 */
   --sky: 196 186 255;
-  --coral: 238 108 112;
-  --amber: 240 163 40;
-  --run-text: 17 140 108;
+  /* coral / amber 同时充当下标文字与淡底色，取深值保证在卡片与淡底上都 ≥ 4.5:1 */
+  --coral: 176 44 50;
+  --amber: 136 86 4;
+  --run-text: 13 114 88;
+  /* 承载白色文字的危险填充色（危险按钮 / 错误 Toast） */
+  --danger-fill: var(--coral);
   --hl: 255 255 255;
   --toast: 26 27 48;
   --k: 0.65;
@@ -68,16 +75,20 @@ body,
     --bg: 17 18 28;
     --ink: 240 241 249;
     --ink-2: 172 175 199;
-    --ink-3: 130 133 160;
-    --brand: 122 130 238;
-    --brand-hover: 142 149 245;
-    --brand-2: 138 146 244;
+    --ink-3: 146 149 174;
+    --brand: 140 148 250;
+    --brand-hover: 156 163 252;
+    --brand-2: 150 156 250;
+    /* 浅色主题下填充色沿用 --brand；暗色下 --brand 偏亮，白字只有 ~2.7:1，填充改取深靛蓝 */
+    --brand-fill: 80 88 196;
+    --brand-fill-2: 92 100 212;
     --mint: 58 208 175;
     --peach: 240 170 150;
     --sky: 150 140 230;
     --coral: 240 128 128;
     --amber: 244 178 60;
     --run-text: 58 208 175;
+    --danger-fill: 180 52 58;
     --toast: 43 44 66;
     --k: 0.5;
 
@@ -277,7 +288,7 @@ kbd {
     height: 40px;
     border-radius: 14px;
     z-index: 0;
-    background: linear-gradient(135deg, rgb(var(--brand)), rgb(var(--brand-2)));
+    background: linear-gradient(135deg, rgb(var(--brand-fill)), rgb(var(--brand-fill-2)));
     box-shadow: 0 10px 24px -8px rgb(var(--brand) / 0.4);
   }
   .nav-item {
@@ -314,7 +325,7 @@ kbd {
   .nav-badge {
     font-style: normal;
     margin-left: auto;
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 700;
     padding: 1px 7px;
     border-radius: 99px;
@@ -351,7 +362,7 @@ kbd {
   }
   .side-hello p {
     margin: 6px 0 12px;
-    font-size: 11px;
+    font-size: 12px;
     line-height: 1.55;
     color: rgb(var(--ink-2));
   }
@@ -366,7 +377,7 @@ kbd {
   }
   .side-foot {
     padding: 0 8px;
-    font-size: 10.5px;
+    font-size: 12px;
     color: rgb(var(--ink-3));
     display: flex;
     align-items: center;
@@ -436,7 +447,7 @@ kbd {
     padding: 6px 12px;
     border-radius: 99px;
     background: var(--glass-2);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     color: rgb(var(--ink-2));
     box-shadow: inset 0 0 0 1px var(--line);
@@ -456,7 +467,7 @@ kbd {
     box-shadow: 0 0 8px rgb(var(--coral));
   }
   .eyebrow {
-    font-size: 10.5px;
+    font-size: 12px;
     font-weight: 700;
     letter-spacing: 1.4px;
     text-transform: uppercase;
@@ -490,7 +501,7 @@ kbd {
   .btn-xs {
     height: 26px;
     padding: 0 10px;
-    font-size: 11px;
+    font-size: 12px;
   }
   .btn svg {
     width: 15px;
@@ -507,7 +518,7 @@ kbd {
   }
   .btn-brand {
     color: #fff;
-    background: linear-gradient(135deg, rgb(var(--brand)), rgb(var(--brand-2)));
+    background: linear-gradient(135deg, rgb(var(--brand-fill)), rgb(var(--brand-fill-2)));
     box-shadow: 0 10px 24px -8px rgb(var(--brand) / 0.42);
   }
   .btn-brand:hover {
@@ -529,9 +540,10 @@ kbd {
   .btn-ghost:hover {
     color: rgb(var(--ink));
   }
+  /* 只往更深处渐变：与白字混色会把底色提亮，白字对比度反而跌破 4.5 */
   .btn-danger {
     color: #fff;
-    background: linear-gradient(135deg, rgb(var(--coral)), color-mix(in srgb, rgb(var(--coral)) 80%, white));
+    background: linear-gradient(135deg, rgb(var(--danger-fill)), color-mix(in srgb, rgb(var(--danger-fill)) 88%, black));
     box-shadow: 0 10px 24px -8px rgb(var(--coral) / 0.42);
   }
   /* 无底色的危险文字按钮（删除环境等低强调破坏性操作） */
@@ -627,7 +639,7 @@ kbd {
     border-radius: 8px;
     background: rgb(var(--ink));
     color: rgb(var(--bg));
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     white-space: nowrap;
     opacity: 0;
@@ -671,7 +683,7 @@ kbd {
     left: 0;
     width: 0;
     border-radius: 99px;
-    background: linear-gradient(135deg, rgb(var(--brand)), rgb(var(--brand-2)));
+    background: linear-gradient(135deg, rgb(var(--brand-fill)), rgb(var(--brand-fill-2)));
     box-shadow: 0 8px 18px -6px rgb(var(--brand) / 0.42);
   }
 
@@ -698,7 +710,7 @@ kbd {
     align-items: center;
     background: radial-gradient(500px 240px at 90% 0%, rgb(var(--mint) / 0.3), transparent 70%),
       radial-gradient(420px 260px at 0% 100%, rgb(var(--peach) / 0.25), transparent 70%),
-      linear-gradient(135deg, rgb(var(--brand)), rgb(var(--brand-2)));
+      linear-gradient(135deg, rgb(var(--brand-fill)), rgb(var(--brand-fill-2)));
     box-shadow: 0 30px 60px -26px rgb(var(--brand) / 0.5), 0 0 0 1px rgba(255, 255, 255, 0.18) inset;
   }
   .hero::after {
@@ -774,7 +786,7 @@ kbd {
     flex-wrap: wrap;
   }
   .hero-chips span {
-    font-size: 11px;
+    font-size: 12px;
     padding: 5px 11px;
     border-radius: 99px;
     background: rgba(255, 255, 255, 0.16);
@@ -925,12 +937,12 @@ kbd {
     text-overflow: ellipsis;
   }
   .meta {
-    font-size: 11.5px;
+    font-size: 12px;
     color: rgb(var(--ink-3));
     margin-top: 1px;
   }
   .badge {
-    font-size: 10.5px;
+    font-size: 12px;
     font-weight: 700;
     padding: 3px 9px;
     border-radius: 99px;
@@ -964,12 +976,12 @@ kbd {
     padding: 3px 10px 3px 6px;
     border-radius: 99px;
     background: var(--inset);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 700;
     color: rgb(var(--ink-2));
   }
   .chip-empty {
-    font-size: 11.5px;
+    font-size: 12px;
     color: rgb(var(--ink-3));
     padding: 4px 2px;
   }
@@ -1100,7 +1112,7 @@ kbd {
   }
   .hint {
     margin-top: 10px;
-    font-size: 11px;
+    font-size: 12px;
     color: rgb(var(--ink-3));
     line-height: 1.5;
   }
@@ -1152,7 +1164,7 @@ kbd {
     align-items: center;
   }
   .dk-chip {
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 800;
     letter-spacing: 1.5px;
     opacity: 0.85;
@@ -1180,7 +1192,7 @@ kbd {
   }
   .dk-row small {
     display: block;
-    font-size: 9px;
+    font-size: 12px;
     letter-spacing: 1.2px;
     opacity: 0.7;
     font-weight: 700;
@@ -1242,7 +1254,7 @@ kbd {
     font-weight: 600;
   }
   .feed li time {
-    font-size: 11px;
+    font-size: 12px;
     color: rgb(var(--ink-3));
     font-family: var(--mono);
   }
@@ -1343,7 +1355,7 @@ kbd {
     background: rgb(var(--bg) / 0.55);
     box-shadow: inset 0 0 0 1px var(--line);
     font-family: var(--mono);
-    font-size: 11.5px;
+    font-size: 12px;
     line-height: 1.7;
     white-space: pre-wrap;
     color: rgb(var(--ink-2));
@@ -1358,7 +1370,7 @@ kbd {
     display: inline-block;
     border-radius: 7px;
     padding: 2px 6px;
-    font-size: 9.5px;
+    font-size: 12px;
     font-weight: 800;
     text-align: center;
   }
@@ -1448,7 +1460,7 @@ kbd {
     box-shadow: 0 24px 50px -12px rgba(0, 0, 0, 0.5), 0 0 0 1px rgb(var(--mint) / 0.5), 0 0 30px -6px rgb(var(--mint) / 0.6);
   }
   .toast.err {
-    background: linear-gradient(135deg, rgb(var(--coral)), color-mix(in srgb, rgb(var(--coral)) 80%, white));
+    background: linear-gradient(135deg, rgb(var(--danger-fill)), color-mix(in srgb, rgb(var(--danger-fill)) 88%, black));
   }
   .toast .tp {
     position: absolute;
@@ -1526,7 +1538,7 @@ kbd {
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 800;
     letter-spacing: 1.1px;
     text-transform: uppercase;
@@ -1588,7 +1600,7 @@ kbd {
     justify-content: flex-end;
   }
   .ws-refresh {
-    font-size: 11px;
+    font-size: 12px;
     color: rgb(var(--ink-3));
     white-space: nowrap;
   }
@@ -1598,7 +1610,7 @@ kbd {
     border-radius: 14px;
     background: rgb(var(--coral) / 0.12);
     color: rgb(var(--coral));
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     box-shadow: inset 0 0 0 1px rgb(var(--coral) / 0.25);
   }
@@ -1612,7 +1624,7 @@ kbd {
     border-radius: 14px;
     background: rgb(var(--brand) / 0.08);
     box-shadow: inset 0 0 0 1px rgb(var(--brand) / 0.18);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     color: rgb(var(--ink-2));
   }
@@ -1695,7 +1707,7 @@ kbd {
     color: rgb(var(--coral));
   }
   .hero-summary-act {
-    font-size: 11px;
+    font-size: 12px;
     color: rgb(var(--ink-3));
     white-space: nowrap;
   }
@@ -1704,7 +1716,7 @@ kbd {
     border-radius: 16px;
     background: var(--glass-2);
     box-shadow: inset 0 0 0 1px var(--line);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     color: rgb(var(--ink-2));
     white-space: nowrap;
@@ -1766,7 +1778,7 @@ kbd {
   }
   .name-launch-input {
     height: 30px;
-    font-size: 11.5px;
+    font-size: 12px;
     padding: 0 10px;
   }
 
@@ -1802,11 +1814,11 @@ kbd {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 11px;
+    font-size: 12px;
     color: rgb(var(--ink-3));
   }
   .ins-port {
-    font-size: 10.5px;
+    font-size: 12px;
     color: rgb(var(--ink-3));
     white-space: nowrap;
   }
@@ -1861,7 +1873,7 @@ kbd {
     background: rgb(var(--ink) / 0.07);
   }
   .ins-row.compact .ins-name {
-    font-size: 11.5px;
+    font-size: 12px;
     max-width: 132px;
   }
   .ins-row.compact .ins-port {
@@ -1874,7 +1886,7 @@ kbd {
   .ins-row.compact .btn {
     height: 22px;
     padding: 0 7px;
-    font-size: 10px;
+    font-size: 12px;
   }
   .ins-row.compact .om-trigger {
     width: 22px;
@@ -1981,7 +1993,7 @@ kbd {
   }
   .nav-caret {
     margin-left: auto;
-    font-size: 10px;
+    font-size: 12px;
     opacity: 0.8;
     transition: transform 0.2s;
   }
