@@ -63,8 +63,8 @@ export function SideHello() {
         <ellipse cx="80" cy="102" rx="46" ry="5" style={{ fill: 'rgb(var(--brand) / 0.16)' }} />
         <g className="sh-win">
           <rect x="28" y="16" width="104" height="76" rx="14" style={{ fill: 'var(--glass-2)', stroke: 'rgb(var(--brand) / 0.35)' }} strokeWidth="1.2" />
-          <circle cx="42" cy="29" r="2.6" style={{ fill: 'rgb(var(--coral))' }} />
-          <circle cx="51" cy="29" r="2.6" style={{ fill: 'rgb(var(--amber))' }} />
+          <circle cx="42" cy="29" r="2.6" style={{ fill: 'rgb(var(--coral-fill))' }} />
+          <circle cx="51" cy="29" r="2.6" style={{ fill: 'rgb(var(--amber-fill))' }} />
           <circle cx="60" cy="29" r="2.6" style={{ fill: 'rgb(var(--mint))' }} />
           <line x1="28" y1="40" x2="132" y2="40" style={{ stroke: 'rgb(var(--brand) / 0.18)' }} strokeWidth="1" />
           <circle cx="80" cy="62" r="15" fill="none" style={{ stroke: 'rgb(var(--brand) / 0.18)' }} strokeWidth="5" />

@@ -10,7 +10,9 @@
  * 覆盖的组合（每个主题各算一份）：
  *   正文 / 辅助说明 / 元信息（ink、ink-2、ink-3）在卡片底与 inset 底上
  *   状态文字（run-text、coral、amber、brand）在卡片底与各自的淡色底（徽标 / 横幅）上
+ *   淡色底的底色来自 *-fill 装饰 token（界面实际如此），文字仍用文字 token（coral / amber）
  *   白字在品牌填充（brand-fill ×2）、危险填充（danger-fill）、Toast 底上
+ *   Hero 白字 / 半透明白字在 brand-fill ×2 上（运行概览模态把 Hero 放进了 .panel）
  *   薄荷主按钮的深绿字（.btn-mint 的 color）在 mint 上
  * 渐变按钮只查基准色：渐变另一端若朝更深处（见 main.css 注释）只会提高白字对比度；
  * 若哪天有人把另一端改成朝白色混色，需在下方补一条「最亮 stop」的检查。
@@ -145,8 +147,14 @@ function buildChecks(raw, name) {
   const mint = t('mint');
   const coral = t('coral');
   const amber = t('amber');
+  // 非文字装饰色（圆点 / 徽标淡底 / 光晕）：缺任何一个都直接 fail（t() 内部检查）
+  const coralFill = t('coral-fill');
+  const amberFill = t('amber-fill');
   const brand = t('brand');
-  const tint = (c, a) => over(c, card, a);
+  const brandFill = t('brand-fill');
+  const brandFill2 = t('brand-fill-2');
+  const heroChip = t('hero-chip');
+  const tint = (c, a, base = card) => over(c, base, a);
   return [
     { label: '正文 ink on 卡片底', fg: t('ink'), bg: card },
     { label: '正文 ink-2 on 卡片底', fg: t('ink-2'), bg: card },
@@ -155,13 +163,23 @@ function buildChecks(raw, name) {
     { label: '运行/成功 run-text on 卡片底', fg: t('run-text'), bg: card },
     { label: '运行/成功 run-text on mint 18% 徽标底', fg: t('run-text'), bg: tint(mint, 0.18) },
     { label: '错误 coral on 卡片底', fg: coral, bg: card },
-    { label: '错误 coral on coral 16% 淡底', fg: coral, bg: tint(coral, 0.16) },
+    { label: '错误 coral on coral-fill 15% 淡底', fg: coral, bg: tint(coralFill, 0.15) },
+    { label: '错误 coral on coral-fill 16% 淡底', fg: coral, bg: tint(coralFill, 0.16) },
     { label: '警示 amber on 卡片底', fg: amber, bg: card },
-    { label: '警示 amber on amber 16% 淡底', fg: amber, bg: tint(amber, 0.16) },
+    { label: '警示 amber on amber-fill 16% 淡底', fg: amber, bg: tint(amberFill, 0.16) },
+    { label: '警示 amber on amber-fill 18% 淡底', fg: amber, bg: tint(amberFill, 0.18) },
     { label: '链接 brand on 卡片底', fg: brand, bg: card },
     { label: '链接 brand on brand 15% 淡底', fg: brand, bg: tint(brand, 0.15) },
-    { label: '按钮白字 on brand-fill', fg: WHITE, bg: t('brand-fill') },
-    { label: '按钮白字 on brand-fill-2', fg: WHITE, bg: t('brand-fill-2') },
+    { label: '按钮白字 on brand-fill', fg: WHITE, bg: brandFill },
+    { label: '按钮白字 on brand-fill-2', fg: WHITE, bg: brandFill2 },
+    { label: 'Hero 副标题白字 on brand-fill', fg: WHITE, bg: brandFill },
+    { label: 'Hero 副标题白字 on brand-fill-2', fg: WHITE, bg: brandFill2 },
+    { label: 'Hero 次要白字 95% on brand-fill-2', fg: over(WHITE, brandFill2, 0.95), bg: brandFill2 },
+    {
+      label: 'Hero 徽标白字 on hero-chip 淡底叠 brand-fill-2',
+      fg: WHITE,
+      bg: over(heroChip, brandFill2, heroChip[3]),
+    },
     { label: '危险按钮白字 on danger-fill', fg: WHITE, bg: t('danger-fill') },
     { label: 'Toast 白字 on toast 底', fg: WHITE, bg: t('toast') },
     { label: '薄荷按钮深绿字 on mint', fg: MINT_BTN_TEXT, bg: mint },

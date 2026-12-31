@@ -91,7 +91,7 @@ export function AccessWizard({ apiUp }: { apiUp: boolean | null }) {
           <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
             <span
               className={`size-2 shrink-0 rounded-full ${
-                apiUp === false ? 'bg-status-error' : apiUp === null ? 'bg-status-stopped' : 'bg-status-running'
+                apiUp === false ? 'bg-coral-fill' : apiUp === null ? 'bg-status-stopped' : 'bg-status-running'
               }`}
             />
             <span

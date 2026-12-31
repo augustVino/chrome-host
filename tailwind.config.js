@@ -23,8 +23,15 @@ export default {
                 mint: 'rgb(var(--mint) / <alpha-value>)',
                 peach: 'rgb(var(--peach) / <alpha-value>)',
                 sky: 'rgb(var(--sky) / <alpha-value>)',
-                coral: 'rgb(var(--coral) / <alpha-value>)',
-                amber: 'rgb(var(--amber) / <alpha-value>)',
+                coral: {
+                    // DEFAULT（文字/图标）取深值保对比度；fill 是非文字装饰（圆点 / 淡底 / 光晕），取鲜亮原值
+                    DEFAULT: 'rgb(var(--coral) / <alpha-value>)',
+                    fill: 'rgb(var(--coral-fill) / <alpha-value>)',
+                },
+                amber: {
+                    DEFAULT: 'rgb(var(--amber) / <alpha-value>)',
+                    fill: 'rgb(var(--amber-fill) / <alpha-value>)',
+                },
                 // 旧语义名 → 新色板映射（未改造页面自动继承）
                 accent: {
                     DEFAULT: 'rgb(var(--brand) / <alpha-value>)',
@@ -49,6 +56,8 @@ export default {
                 },
                 toast: 'rgb(var(--toast) / <alpha-value>)',
                 status: {
+                    // 语义状态色仍指向文字 token（SettingsPage 等处以 text-status-error 承载错误文案）；
+                    // 圆点/装饰请用 bg-coral-fill / bg-amber-fill
                     running: 'rgb(var(--mint) / <alpha-value>)',
                     starting: 'rgb(var(--amber) / <alpha-value>)',
                     stopped: 'rgb(var(--ink-3) / <alpha-value>)',

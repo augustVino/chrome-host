@@ -75,10 +75,10 @@ export function useEnvLoginState(envId: string) {
 
 export function loginProfileStatus(profile: LoginProfileView): { label: string; cls: string } {
   if (profile.status === 'capturing') {
-    return { label: '保存中', cls: 'bg-amber/15 text-amber' };
+    return { label: '保存中', cls: 'bg-amber-fill/15 text-amber' };
   }
   if (profile.status === 'error') {
-    return { label: '保存失败', cls: 'bg-coral/15 text-coral' };
+    return { label: '保存失败', cls: 'bg-coral-fill/15 text-coral' };
   }
   if (profile.snapshotVersion > 0) {
     return { label: '已保存登录 ✓', cls: 'bg-mint/15 text-run-text' };

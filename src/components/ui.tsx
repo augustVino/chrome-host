@@ -379,6 +379,25 @@ export function Seg<T extends string>({
       move();
     });
   }, [move]);
+  useEffect(() => {
+    // 隐藏挂载（如设置页各 tab 的 hidden 面板）时 offsetWidth 与 offsetLeft 都是 0，
+    // value/options 不会再变，切出来后必须靠尺寸变化重测，否则指示器停在 width:0
+    const w = wrap.current;
+    if (!w || typeof ResizeObserver === 'undefined') return;
+    let prevW = w.offsetWidth;
+    const ro = new ResizeObserver(() => {
+      const width = w.offsetWidth;
+      if (width === prevW) return;
+      const revealed = prevW === 0 && width > 0;
+      prevW = width;
+      if (width === 0) return;
+      // 从隐藏到可见：瞬时落到正确位置，不从 0 宽度做动画
+      if (revealed) first.current = true;
+      move();
+    });
+    ro.observe(w);
+    return () => ro.disconnect();
+  }, [move]);
   // radiogroup 习惯：左右方向键切项并跟随焦点（roving tabindex，Tab 只停在选中项）
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;

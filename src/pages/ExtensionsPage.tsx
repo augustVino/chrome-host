@@ -20,7 +20,7 @@ function StatusBadge({ status }: { status: Extension['status'] }) {
   const map = {
     ready: { dot: 'bg-status-running', text: 'text-ink-2', label: '正常' },
     missing: { dot: 'bg-status-stopped', text: 'text-ink-2', label: '源目录缺失' },
-    invalid: { dot: 'bg-status-error', text: 'text-status-error', label: 'manifest 无效' },
+    invalid: { dot: 'bg-coral-fill', text: 'text-status-error', label: 'manifest 无效' },
   } as const;
   const s = map[status];
   return (
