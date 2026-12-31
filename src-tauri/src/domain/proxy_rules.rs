@@ -161,14 +161,32 @@ pub fn parse_match_url(raw: &str) -> Result<(String, String, String), AppError> 
         return Err(invalid("match", "host 不支持通配（* 只能出现在 path 尾部）"));
     }
     // 端口必须随 host 保留：丢掉端口会让 `http://localhost:3000/*` 退化成全端口
-    // 命中，且与结构化 `{"host":"localhost:3000"}` 的语义不一致
-    let host_with_port = match url.port() {
+    // 命中，且与结构化 `{"host":"localhost:3000"}` 的语义不一致。
+    // `url.port()` 对显式默认端口（http:80 / https:443）返回 None，须回看原始
+    // authority 才能区分「写了 :80」与「未写端口」
+    let port = url.port().or_else(|| explicit_port_in_url(&with_scheme));
+    let host_with_port = match port {
         Some(p) => format!("{host_raw}:{p}"),
         None => host_raw.to_string(),
     };
     let path = url.path().to_string();
     let path = if path.is_empty() { "/*".to_string() } else { path };
     Ok((protocol, normalize_host(&host_with_port), normalize_path(&path)))
+}
+
+/// 从原始 URL 串的 authority 里取显式写出的端口（含默认端口）。
+/// userinfo 可能含冒号，先取最后一个 `@` 之后的 host:port 段。
+fn explicit_port_in_url(raw: &str) -> Option<u16> {
+    let after_scheme = raw.split_once("://")?.1;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or(after_scheme);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let port_str = if let Some(rest) = host_port.strip_prefix('[') {
+        // IPv6 字面量：[::1]:8080 / [::1]
+        rest.split_once(']')?.1.strip_prefix(':')?
+    } else {
+        host_port.rsplit_once(':')?.1
+    };
+    port_str.parse::<u16>().ok()
 }
 
 /// 规则 host（可能带端口）拆成 (host 本体, 端口)。支持形态：`example.com` /
@@ -1001,6 +1019,33 @@ mod tests {
         let (p, h, path) = parse_match_url("//Example.com/app/x").unwrap();
         assert_eq!((p.as_str(), h.as_str(), path.as_str()), ("https", "example.com", "/app/x"));
         assert!(parse_match_url("example.com/app/").is_err());
+    }
+
+    /// match 形态必须保留显式写出的默认端口（:80 / :443）：`url.port()` 对默认端口
+    /// 返回 None，丢了端口就变成「任意端口命中」，与结构化 host 语义不一致
+    #[test]
+    fn match_url_keeps_explicit_default_port() {
+        let (_, host, path) = parse_match_url("http://example.com:80/app/*").unwrap();
+        assert_eq!(host, "example.com:80");
+        assert_eq!(path, "/app/*");
+        let rule = local(&json!({"match": "http://example.com:80/app/*", "targetDir": "/d"}));
+        assert!(
+            rule_matches(&rule.protocol, &rule.host, &rule.path, rule.case_sensitive, &url("http://example.com/app/x")).is_some(),
+            "命中 80 端口"
+        );
+        assert!(
+            rule_matches(&rule.protocol, &rule.host, &rule.path, rule.case_sensitive, &url("http://example.com:8123/app/x")).is_none(),
+            "不得命中 8123"
+        );
+        // https 默认端口同理
+        let (_, host, _) = parse_match_url("https://example.com:443/*").unwrap();
+        assert_eq!(host, "example.com:443");
+        // userinfo 里的冒号不是端口；显式端口仍要保留
+        let (_, host, _) = parse_match_url("http://user:pw@example.com:80/*").unwrap();
+        assert_eq!(host, "example.com:80");
+        // 未写端口：保持不带端口（任意端口命中）
+        let (_, host, _) = parse_match_url("http://example.com/app/*").unwrap();
+        assert_eq!(host, "example.com");
     }
 
     // 2. 校验拒绝矩阵
