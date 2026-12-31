@@ -5,8 +5,13 @@ use crate::error::AppError;
 use crate::infrastructure::cdp::page_cdp::SharedPageConn;
 use serde_json::{json, Value};
 /// JS Number 的 toString 形态（150.0 → "150"）：结果文案里的坐标格式基准。
+/// 仅当 n 在 i64 可表示范围内才转整数；i64::MAX as f64 恰等于 2^63（不可
+/// 表示），故上界用严格小于 2^63：超出范围时 `as i64` 会饱和成 i64::MAX/MIN
+/// （2**70 变成 9223372036854775807，伪装成合法但错误的数值），改走 f64 字符串。
 pub(crate) fn js_num(n: f64) -> String {
-    if n.is_finite() && n.fract() == 0.0 {
+    const I64_MIN_F: f64 = -9223372036854775808.0; // -2^63，可精确表示
+    const I64_MAX_EXCLUSIVE: f64 = 9223372036854775808.0; // 2^63，可精确表示
+    if n.is_finite() && n.fract() == 0.0 && n >= I64_MIN_F && n < I64_MAX_EXCLUSIVE {
         format!("{}", n as i64)
     } else {
         n.to_string()
@@ -266,5 +271,38 @@ pub(crate) async fn html_tool(
         }
         // 整文档路径不会返回 null；防御空串（不装作成功也不 panic）
         _ => Ok(json!({ "html": "" })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::js_num;
+
+    /// 超出 i64 可表示范围的大整数不得 `as i64` 饱和（2**70 会变成
+    /// 9223372036854775807，伪装成合法但错误的整数）；应走 f64 字符串形态，
+    /// 且输出可解析回原值。
+    #[test]
+    fn js_num_does_not_saturate_integers_outside_i64_range() {
+        let big = 2f64.powi(70);
+        let s = js_num(big);
+        assert_ne!(s, i64::MAX.to_string(), "不得饱和为 i64::MAX");
+        assert_eq!(s.parse::<f64>().unwrap(), big, "输出可无损解析回原值");
+        let neg = -2f64.powi(70);
+        let sn = js_num(neg);
+        assert_ne!(sn, i64::MIN.to_string(), "不得饱和为 i64::MIN");
+        assert_eq!(sn.parse::<f64>().unwrap(), neg);
+        // 2^63 恰等于 i64::MAX as f64（不可表示边界），同样不得饱和
+        let edge = i64::MAX as f64;
+        let se = js_num(edge);
+        assert_ne!(se, i64::MAX.to_string());
+        assert_eq!(se.parse::<f64>().unwrap(), edge);
+    }
+
+    #[test]
+    fn js_num_integers_within_i64_stay_plain() {
+        assert_eq!(js_num(150.0), "150");
+        assert_eq!(js_num(-3.0), "-3");
+        assert_eq!(js_num(0.0), "0");
+        assert_eq!(js_num(1.5), "1.5");
     }
 }

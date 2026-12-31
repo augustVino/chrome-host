@@ -1,6 +1,6 @@
 use super::{cdp_send, require_conn};
 use crate::application::page_service::frames::iframe_sessions_view;
-use crate::application::page_service::refs::{is_ref_target, require_ref};
+use crate::application::page_service::refs::{is_ref_target, map_kit_error, require_ref};
 use crate::application::page_service::state::Watched;
 use crate::domain::page_control::{normalize_ref, PageControlError};
 use crate::error::AppError;
@@ -119,6 +119,25 @@ fn ensure_file_input(desc_resp: &Value, target_desc: &str) -> Result<(), AppErro
     }
 }
 
+/// DOM.querySelector 的 CDP 错误归一：非法选择器（Chrome 报 "Illegal selector"
+/// 或 "... is not a valid selector"）→ 400 INVALID_REQUEST，与 click/fill 等
+/// 选择器解析点同语义（调用方按码区分语法错与控制面故障）；其余 CDP 错误
+/// 原样返回，保留 500 CDP_COMMAND_FAILED，不误伤控制面故障。
+fn map_query_selector_error(e: AppError) -> AppError {
+    let raw = e.to_string();
+    let m = raw.to_lowercase();
+    if m.contains("invalid selector") {
+        map_kit_error(&raw, "upload")
+    } else if m.contains("illegal selector") || m.contains("not a valid selector") {
+        // refs::map_kit_error 的 Invalid selector 规则同码（400 INVALID_REQUEST）；
+        // 该函数只认 "invalid selector" 文案，Chrome 实际报的是 "Illegal selector" /
+        // "... is not a valid selector"，此处补齐同一语义（不误伤其它 CDP 错误）
+        AppError::invalid_request(raw)
+    } else {
+        e
+    }
+}
+
 /// upload 工具编排：定位（ref → backendNodeId + 帧会话路由；selector →
 /// nodeId，同 fill 的定位链）→ describeNode 校验 file input →
 /// DOM.setFileInputFiles（不拷贝文件，CDP 直接引用主机路径）。
@@ -173,7 +192,8 @@ pub(crate) async fn upload_tool(
             json!({ "nodeId": root, "selector": target }),
             Some(sid),
         )
-        .await?;
+        .await
+        .map_err(map_query_selector_error)?;
         let node_id = q.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
         if node_id == 0 {
             return Err(PageControlError::element_not_found(target).into());
@@ -201,4 +221,53 @@ pub(crate) async fn upload_tool(
         "fileName": file_name,
         "bytes": size,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_query_selector_error;
+    use crate::error::AppError;
+
+    fn code(e: &AppError) -> (&'static str, u16) {
+        (e.code(), e.status())
+    }
+
+    /// 非法选择器的 CDP 拒绝（Illegal selector / not a valid selector）→
+    /// 400 INVALID_REQUEST，与 click/fill 等保持一致，不落 500 控制面故障。
+    #[test]
+    fn query_selector_invalid_selector_maps_to_400() {
+        for raw in [
+            "CDP 命令 DOM.querySelector 被拒绝: Illegal selector",
+            "CDP 命令 DOM.querySelector 被拒绝: DOM.querySelector: 'div[' is not a valid selector",
+        ] {
+            let e = AppError::business(500, "CDP_COMMAND_FAILED", raw);
+            let mapped = map_query_selector_error(e);
+            assert_eq!(code(&mapped), ("INVALID_REQUEST", 400), "{raw}");
+            assert!(mapped.to_string().contains(raw), "原文透传不吞");
+        }
+    }
+
+    /// 其余 CDP 错误原样返回 500 CDP_COMMAND_FAILED（不误伤控制面故障）。
+    #[test]
+    fn query_selector_other_cdp_errors_unchanged() {
+        for raw in [
+            "CDP 命令 DOM.querySelector 超时（15000ms）",
+            "CDP 命令 DOM.getDocument 被拒绝: boom",
+        ] {
+            let e = AppError::business(500, "CDP_COMMAND_FAILED", raw);
+            assert_eq!(code(&map_query_selector_error(e)), ("CDP_COMMAND_FAILED", 500), "{raw}");
+        }
+    }
+
+    /// 源码级：DOM.querySelector 调用点确实经该映射（防只写纯函数未接线）。
+    #[test]
+    fn upload_wires_query_selector_error_mapping() {
+        let src = include_str!("upload.rs");
+        let q = src.find("\"DOM.querySelector\"").expect("DOM.querySelector 调用点");
+        let after = &src[q..(q + 300).min(src.len())];
+        assert!(
+            after.contains("map_err(map_query_selector_error)"),
+            "DOM.querySelector 错误须经 map_query_selector_error 映射: {after}"
+        );
+    }
 }

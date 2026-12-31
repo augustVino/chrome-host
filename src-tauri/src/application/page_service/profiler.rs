@@ -139,10 +139,13 @@ pub(crate) async fn profiler_start_tool(
 }
 
 /// stop 工具：take-out 模式（锁内不 await，跨 await 持有 owned 状态）→
-/// kit profiler_stop → 成功 = 终结（不回填）；失败（如 30s 收集超时）=
-/// 回填原状态，调用方可重试 stop（tracing 仍 active）。事件流溢出
-///（PAGE_PROFILER_INCOMPLETE）**不回填**：本地状态与 Chrome 侧大概率已
-/// complete 的事实对齐，避免「超时→回填→重试→再超时」死循环。
+/// kit profiler_stop → 成功 = 终结（不回填）；失败（如 Tracing.end 被拒 /
+/// 超时等 Chrome 侧可能仍在 tracing 的情形）= 回填且 active 复原为 true，
+/// 调用方可重试 stop。两类例外不回填：事件流溢出
+///（PAGE_PROFILER_INCOMPLETE）——本地状态与 Chrome 侧大概率已 complete 的
+/// 事实对齐，避免「超时→回填→重试→再超时」死循环；以及
+/// PAGE_PROFILER_NOT_RUNNING——Chrome 侧本就无 tracing，回填只会留下
+/// active=false 的 Some 占位导致 start/stop 永久互锁。
 pub(crate) async fn profiler_stop_tool(watched: &Watched, out: &str) -> Result<Value, AppError> {
     // 占位守卫（R3 对齐 record 的 starting 纪律）：占位期 take→kit Err→回填虽然
     // 当前恰巧安全（依赖 kit 检查早于一切 await 的实现细节），显式拒绝消除该依赖
@@ -194,8 +197,16 @@ pub(crate) async fn profiler_stop_tool(watched: &Watched, out: &str) -> Result<V
         }
         Err(e) => {
             let mapped = map_profiler_error(&e, "stop");
-            if mapped.code() != "PAGE_PROFILER_INCOMPLETE" {
-                // 回填：kit 超时路径 active 保持 true，重试 stop 可再走完整收集
+            if mapped.code() == "PAGE_PROFILER_NOT_RUNNING" {
+                // Chrome 侧本就无 tracing（本地状态与 Chrome 事实已脱节）：
+                // 丢弃槽位不回填——active=false 的 Some 会被 start/stop 的占位
+                // 守卫判成「另一启动流程进行中」，永久 409 互锁
+            } else if mapped.code() != "PAGE_PROFILER_INCOMPLETE" {
+                // 回填：kit profiler_stop 入口即把 active 置 false（为让 early-return
+                // 后能重新 start），但除 NOT_RUNNING/INCOMPLETE 外的失败（超时 /
+                // Tracing.end 被拒等）Chrome 侧可能仍在 tracing——回填时须把 active
+                // 复原为 true，重试 stop 才能通过占位守卫并走完整收集
+                state.tracing.active = true;
                 watched.profiler.lock().unwrap().replace(state);
             }
             Err(mapped)

@@ -7,6 +7,18 @@ use crate::application::page_service::state::Watched;
 use crate::domain::page_control::PageControlError;
 use crate::error::AppError;
 use serde_json::{json, Value};
+
+/// exceptionDetails → 异常文案。description 优先（真机形态：Chrome 的 text
+/// 恒为 "Uncaught"，异常原文在 exception.description；与 eval.rs 同口径），
+/// text 兜底（无 exception 对象形态）。
+fn exception_text(details: &Value) -> &str {
+    details
+        .pointer("/exception/description")
+        .and_then(Value::as_str)
+        .or_else(|| details.get("text").and_then(Value::as_str))
+        .unwrap_or("unknown error")
+}
+
 // ============================================================================
 // 6a-2. 表格结构化提取（收集编排 + 归一化接线）
 // ============================================================================
@@ -71,15 +83,10 @@ pub(crate) async fn extract_tool(
             )
             .await;
             if let Some(d) = resp.get("exceptionDetails") {
-                let text = d
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .or_else(|| d.pointer("/exception/description").and_then(Value::as_str))
-                    .unwrap_or("unknown error");
                 return Err(AppError::business(
                     500,
                     "PAGE_EVAL_FAILED",
-                    text.to_string(),
+                    exception_text(d).to_string(),
                 ));
             }
             let s = resp
@@ -126,4 +133,30 @@ pub(crate) async fn extract_tool(
     let mut out = table_extract::normalize(&facts);
     out["meta"]["target"] = json!(target_desc);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exception_text;
+    use serde_json::json;
+
+    /// 真机形态 text 恒为 "Uncaught"，真实异常在 exception.description：
+    /// 取错字段会让调用方只看到 "Uncaught"，丢失可诊断信息。
+    #[test]
+    fn exception_text_prefers_description_over_uncaught_text() {
+        let details = json!({
+            "text": "Uncaught",
+            "exception": { "description": "TypeError: collector failed\n    at <anonymous>:1:1" }
+        });
+        assert_eq!(
+            exception_text(&details),
+            "TypeError: collector failed\n    at <anonymous>:1:1"
+        );
+    }
+
+    #[test]
+    fn exception_text_falls_back_to_text_without_description() {
+        assert_eq!(exception_text(&json!({ "text": "Uncaught" })), "Uncaught");
+        assert_eq!(exception_text(&json!({})), "unknown error");
+    }
 }

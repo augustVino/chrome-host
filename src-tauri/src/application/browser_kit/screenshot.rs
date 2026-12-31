@@ -360,8 +360,24 @@ async fn get_document_rect_for_selector(
     let Some(rect) = get_rect_for_object(client, &effective_session_id, &object_id).await? else {
         return Ok(None);
     };
-    let offset = get_document_offset_for_object(client, &effective_session_id, &object_id).await?;
-    Ok(Some(offset_rect(rect, offset)))
+    let document_offset =
+        get_document_offset_for_object(client, &effective_session_id, &object_id).await?;
+    // 跨进程 iframe（OOPIF）：rect 在帧会话坐标系内，帧内 win.frameElement 为
+    // null → document_offset 只含帧内滚动；还需叠加该帧会话视口在 page 中的
+    // 偏移，否则发给 page 会话 Page.captureScreenshot 的 clip 会截到主文档
+    // 同坐标的无关区域（或超界）
+    let session_offset = if effective_session_id == session_id {
+        (0.0, 0.0)
+    } else {
+        super::element::session_viewport_offset(
+            client,
+            session_id,
+            &effective_session_id,
+            iframe_sessions,
+        )
+        .await?
+    };
+    Ok(Some(page_space_rect(rect, document_offset, session_offset)))
 }
 
 /// Offset that turns the element's viewport rect into top document
@@ -409,6 +425,13 @@ fn offset_rect(mut rect: Rect, (scroll_x, scroll_y): (f64, f64)) -> Rect {
     rect.x += scroll_x;
     rect.y += scroll_y;
     rect
+}
+
+/// 帧内 rect → page 文档坐标：先加帧内文档偏移（同进程 frameElement 链 +
+/// 滚动），再加跨进程帧会话的视口偏移（OOPIF 里 frameElement 不可访问，
+/// 帧内脚本拿不到主文档偏移，只能由 session_viewport_offset 提供）。
+fn page_space_rect(rect: Rect, document_offset: (f64, f64), session_offset: (f64, f64)) -> Rect {
+    offset_rect(offset_rect(rect, document_offset), session_offset)
 }
 
 async fn get_rect_for_object(
@@ -794,6 +817,28 @@ mod tests {
         let projected = project_annotations(&annotations, None, Some((10.0, 1000.0)));
         assert_eq!(projected[0].box_.x, 15);
         assert_eq!(projected[0].box_.y, 1012);
+    }
+
+    /// 跨域 iframe（OOPIF）：帧内 rect 在帧会话坐标系内，win.frameElement
+    /// 为 null → get_document_offset_for_object 只含帧内滚动；必须叠加
+    /// session_viewport_offset 的帧视口在 page 中的偏移，否则 clip 发给
+    /// page 会话会截到主文档同坐标的无关区域。
+    #[test]
+    fn cross_process_frame_rect_adds_session_viewport_offset() {
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        let shifted = page_space_rect(rect.clone(), (0.0, 30.0), (120.0, 240.0));
+        assert_eq!(shifted.x, 130.0, "x = 帧内 x + 帧会话视口偏移 x");
+        assert_eq!(shifted.y, 290.0, "y = 帧内 y + 文档偏移 + 帧会话视口偏移 y");
+        assert_eq!(shifted.width, 100.0);
+        assert_eq!(shifted.height, 50.0);
+        // 同会话（session_offset=(0,0)）不改变原行为
+        let same = page_space_rect(rect, (5.0, 6.0), (0.0, 0.0));
+        assert_eq!((same.x, same.y), (15.0, 26.0));
     }
 
     #[test]

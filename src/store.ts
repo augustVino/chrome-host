@@ -40,6 +40,8 @@ interface AppStore {
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
+/** 每个环境实例列表请求的最新序号：重叠轮询乱序落地时丢弃旧响应 */
+const instancesReqSeq = new Map<string, number>();
 /** 最近一次环境列表拉取成功时刻（epoch ms，非响应式模块级时钟：展示用，不触发 store 通知/轮询重渲染） */
 let envFetchAt: number | null = null;
 export function getLastEnvFetchAt(): number | null {
@@ -90,8 +92,14 @@ export const useStore = create<AppStore>((set, get) => ({
   },
 
   fetchInstances: async (envId) => {
+    // 后端对账探活可能超过 3s 轮询间隔：为每个环境记录最新请求序号，
+    // 重叠的两轮响应乱序落地时丢弃旧快照（否则会把 running 刷回旧状态）
+    const seq = (instancesReqSeq.get(envId) ?? 0) + 1;
+    instancesReqSeq.set(envId, seq);
+    const isLatest = () => instancesReqSeq.get(envId) === seq;
     try {
       const list = (await api.listInstances(envId)) as Instance[];
+      if (!isLatest()) return;
       set((s) => {
         if (JSON.stringify(s.instancesByEnv[envId]) === JSON.stringify(list)) {
           // 数据未变且无失败标记待清除：返回原 state，避免 3s 轮询的无谓重渲染
@@ -101,6 +109,8 @@ export const useStore = create<AppStore>((set, get) => ({
         return { instancesByEnv: { ...s.instancesByEnv, [envId]: list }, instancesFetchFailed: false };
       });
     } catch (e) {
+      // 旧请求的失败晚到同样丢弃：不得覆盖新结果或清掉新状态
+      if (!isLatest()) return;
       // 环境已删除：清掉缓存键，轮询自然停止（否则每 3s 报一次"环境不存在"）
       if (e instanceof RequestError && e.code === 'ENVIRONMENT_NOT_FOUND') {
         set((s) => {

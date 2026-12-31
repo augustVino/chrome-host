@@ -5895,6 +5895,94 @@ fn out_path_exists(p: &str) -> bool {
     std::path::Path::new(p).exists()
 }
 
+/// stop 失败（非 INCOMPLETE，如 Tracing.end 被拒）回填的状态必须保持 active=true：
+/// 槽位不能是 active=false 的占位（占位会被 start/stop 的守卫判成「另一启动流程
+/// 进行中」→ 永久 409 互锁），且重试 stop 能走完整收集。
+#[tokio::test]
+async fn profiler_stop_failure_restores_active_state_and_allows_retry() {
+    let (svc, watched, calls, script) = armed();
+    let out_path = std::env::temp_dir()
+        .join(format!("ins-page-stop-fail-{}.json", uuid::Uuid::new_v4()))
+        .to_string_lossy()
+        .to_string();
+    svc.profiler_start(INS, "T1", None).await.unwrap();
+    script
+        .lock()
+        .unwrap()
+        .insert("Tracing.end".into(), vec![Err("Tracing.end rejected by chrome".into())].into());
+    let e = svc.profiler_stop(INS, Some(out_path.clone())).await.unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_ACTION_FAILED", 500), "{e}");
+    assert!(
+        watched
+            .profiler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.tracing.active),
+        "失败回填的运行态仍须 active=true（Chrome 侧可能仍在 tracing，且不得成占位）"
+    );
+    // 重试 stop：第二次 Tracing.end 默认 Ok，注入事件完成任务
+    let calls2 = Arc::clone(&calls);
+    let bus = watched.event_bus.clone();
+    let injector = tokio::spawn(async move {
+        eventually("重试 stop 的 Tracing.end 发出", || {
+            calls2
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "Tracing.end")
+                .count()
+                >= 2
+        })
+        .await;
+        let _ = bus.send(crate::application::browser_kit::CdpEvent {
+            method: "Tracing.dataCollected".into(),
+            params: json!({ "value": [{ "name": "a" }] }),
+            session_id: Some("S1".into()),
+        });
+        let _ = bus.send(crate::application::browser_kit::CdpEvent {
+            method: "Tracing.tracingComplete".into(),
+            params: json!({}),
+            session_id: Some("S1".into()),
+        });
+    });
+    let r = svc.profiler_stop(INS, Some(out_path.clone())).await.unwrap();
+    injector.await.unwrap();
+    assert_eq!(r["eventCount"], json!(1), "重试 stop 完成收集: {r}");
+    assert!(watched.profiler.lock().unwrap().is_none(), "stop 成功后运行态终结");
+    let _ = std::fs::remove_file(&out_path);
+}
+
+/// stop 时 Chrome 侧报 no profiling in progress（本地状态与 Chrome 事实已脱节）
+/// → 409 PAGE_PROFILER_NOT_RUNNING 且丢弃槽位（不回填）：否则 active=false 的
+/// Some 占位会让 start/stop 永久 409，直到连接重建。
+#[tokio::test]
+async fn profiler_stop_not_running_error_discards_slot_and_allows_restart() {
+    let (svc, watched, _calls, script) = armed();
+    svc.profiler_start(INS, "T1", None).await.unwrap();
+    script
+        .lock()
+        .unwrap()
+        .insert("Tracing.end".into(), vec![Err("No profiling in progress".into())].into());
+    let e = svc.profiler_stop(INS, None).await.unwrap_err();
+    assert_eq!((e.code(), e.status()), ("PAGE_PROFILER_NOT_RUNNING", 409), "{e}");
+    assert!(
+        watched.profiler.lock().unwrap().is_none(),
+        "Chrome 侧本就无 tracing → 丢弃槽位，不残留 active=false 占位"
+    );
+    // 丢弃后可立即重新 start（不被占位守卫误判）
+    svc.profiler_start(INS, "T1", None).await.unwrap();
+    assert!(
+        watched
+            .profiler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.tracing.active),
+        "重新 start 成功且运行态 active"
+    );
+}
+
 /// F-G-03：profiler 与 record 互斥（screencast 帧流会让 trace 收集溢出）
 /// ——录制占用时 profiler start → 409 PAGE_RECORD_ALREADY_ACTIVE；profiler
 /// 占用时 record start → 409 PAGE_PROFILER_ALREADY_ACTIVE。
