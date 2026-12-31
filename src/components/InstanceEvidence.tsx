@@ -168,7 +168,7 @@ export function InstanceEvidence({
     <div className="mt-2 w-full rounded-2xl bg-surface-inset p-3">
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <span className="text-xs font-medium text-ink">浏览器证据</span>
-        <span className="text-[11px] text-ink-3">
+        <span className="text-xs text-ink-2">
           console 错误 / 失败请求{showScreenshot ? ' / 当前页截图' : ''}（进程内态，实例重启即清）
         </span>
         <div className="ml-auto flex gap-1.5">
@@ -185,11 +185,11 @@ export function InstanceEvidence({
         </div>
       </div>
       {!running ? (
-        <p className="text-xs text-ink-3">实例未运行：进程内 console / 网络证据不可用（重启即清）。</p>
+        <p className="text-xs text-ink-2">启动后可观察 console / 网络证据。</p>
       ) : (
         <>
           {err && <p className="text-xs text-coral">{err}</p>}
-          {loading && !loaded && <p className="text-xs text-ink-3">读取中…</p>}
+          {loading && !loaded && <p className="text-xs text-ink-2">读取中…</p>}
           {!err && (loaded || !loading) && (
             <div className="flex flex-wrap items-start gap-3">
               {showScreenshot && (
@@ -201,7 +201,7 @@ export function InstanceEvidence({
                       className="w-full rounded-xl ring-1 ring-hairline"
                     />
                   ) : (
-                    <div className="flex w-full items-center justify-center rounded-xl bg-surface-card px-2 py-8 text-center text-[11px] text-ink-3 ring-1 ring-hairline">
+                    <div className="flex w-full items-center justify-center rounded-xl bg-surface-card px-2 py-8 text-center text-xs text-ink-2 ring-1 ring-hairline">
                       {shotErr ?? '尚未加载截图'}
                     </div>
                   )}
@@ -212,22 +212,31 @@ export function InstanceEvidence({
               )}
               <div className="min-w-0 flex-1 space-y-2">
                 <div id={`instance-evidence-console-${insId}`}>
-                  <p className="text-[11px] font-medium text-ink-2">
+                  <p className="text-xs font-medium text-ink-2">
                     console 错误（最近 {errors.length} 条{errors.length >= EVIDENCE_LIMIT ? '，已达查询上限' : ''}）
                   </p>
                   {errorsMeta && (
-                    <p
-                      className={`mt-0.5 text-[10.5px] leading-4 ${
-                        metaWarn(errorsMeta) ? 'text-amber' : 'text-ink-3'
-                      }`}
-                    >
-                      {metaText(errorsMeta, 'console')}
-                    </p>
+                    <details className="mt-0.5 group">
+                      <summary className="flex cursor-pointer select-none list-none items-center gap-1 text-xs text-ink-2">
+                        <span className="text-xs transition-transform group-open:rotate-90" aria-hidden>
+                          ▶
+                        </span>
+                        诊断详情
+                        {metaWarn(errorsMeta) && <span className="text-amber">证据边界异常</span>}
+                      </summary>
+                      <p
+                        className={`mt-1 text-xs leading-5 ${
+                          metaWarn(errorsMeta) ? 'text-amber' : 'text-ink-2'
+                        }`}
+                      >
+                        {metaText(errorsMeta, 'console')}
+                      </p>
+                    </details>
                   )}
                   {errors.length === 0 ? (
-                    <p className="text-[11px] text-ink-3">无</p>
+                    <p className="text-xs text-ink-2">无</p>
                   ) : (
-                    <ul className="max-h-28 space-y-0.5 overflow-y-auto font-mono text-[11px] leading-4 text-ink-2">
+                    <ul className="max-h-28 space-y-0.5 overflow-y-auto font-mono text-xs leading-4 text-ink-2">
                       {errors.map((e, i) => (
                         <li key={i} className="truncate" title={`${e.source}: ${e.text}`}>
                           {fmtTime(e.ts)} [{e.source}] {e.text}
@@ -237,23 +246,32 @@ export function InstanceEvidence({
                   )}
                 </div>
                 <div id={`instance-evidence-network-${insId}`}>
-                  <p className="text-[11px] font-medium text-ink-2">
+                  <p className="text-xs font-medium text-ink-2">
                     失败请求（失败或 HTTP≥400，最近 {failed.length} 条
                     {failed.length >= EVIDENCE_LIMIT ? '，已达查询上限' : ''}）
                   </p>
                   {failedMeta && (
-                    <p
-                      className={`mt-0.5 text-[10.5px] leading-4 ${
-                        metaWarn(failedMeta) ? 'text-amber' : 'text-ink-3'
-                      }`}
-                    >
-                      {metaText(failedMeta, 'network')}
-                    </p>
+                    <details className="mt-0.5 group">
+                      <summary className="flex cursor-pointer select-none list-none items-center gap-1 text-xs text-ink-2">
+                        <span className="text-xs transition-transform group-open:rotate-90" aria-hidden>
+                          ▶
+                        </span>
+                        诊断详情
+                        {metaWarn(failedMeta) && <span className="text-amber">证据边界异常</span>}
+                      </summary>
+                      <p
+                        className={`mt-1 text-xs leading-5 ${
+                          metaWarn(failedMeta) ? 'text-amber' : 'text-ink-2'
+                        }`}
+                      >
+                        {metaText(failedMeta, 'network')}
+                      </p>
+                    </details>
                   )}
                   {failed.length === 0 ? (
-                    <p className="text-[11px] text-ink-3">无</p>
+                    <p className="text-xs text-ink-2">无</p>
                   ) : (
-                    <ul className="max-h-28 space-y-0.5 overflow-y-auto font-mono text-[11px] leading-4 text-ink-2">
+                    <ul className="max-h-28 space-y-0.5 overflow-y-auto font-mono text-xs leading-4 text-ink-2">
                       {failed.map((f, i) => (
                         <li key={i} className="truncate" title={f.url}>
                           {fmtTime(f.ts)} {f.method} {f.status ?? `失败(${f.error ?? '?'})`} {f.url}

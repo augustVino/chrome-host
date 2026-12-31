@@ -166,11 +166,11 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
     <section className="gcard p-4">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-sm font-medium text-ink">实例观察</h2>
-        <span className="text-[11px] text-ink-3">最近数据 · 可手动刷新</span>
+        <span className="text-xs text-ink-2">最近数据 · 可手动刷新</span>
         {showErrors && (
           <button
             type="button"
-            className="rounded-full bg-coral/15 px-2 py-0.5 text-[11px] font-bold text-coral transition hover:bg-coral/25"
+            className="rounded-full bg-coral/15 px-2 py-0.5 text-xs font-bold text-coral transition hover:bg-coral/25"
             title={`站点自身 console error，不是 chrome-host 故障；${
               errorsAtLimit ? `至少 ${EVIDENCE_LIMIT} 条（已到查询上限）` : '点击查看证据'
             }`}
@@ -183,7 +183,7 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
         {showFailed && (
           <button
             type="button"
-            className="rounded-full bg-coral/15 px-2 py-0.5 text-[11px] font-bold text-coral transition hover:bg-coral/25"
+            className="rounded-full bg-coral/15 px-2 py-0.5 text-xs font-bold text-coral transition hover:bg-coral/25"
             title={`站点自身失败请求（失败或 HTTP≥400），不是 chrome-host 故障；${
               failedAtLimit ? `至少 ${EVIDENCE_LIMIT} 条（已到查询上限）` : '点击查看证据'
             }`}
@@ -201,19 +201,19 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
       </div>
 
       {!running ? (
-        <div className="mt-3 rounded-2xl bg-surface-inset p-3 text-xs text-ink-3">
-          实例未运行：截图不可用，标签页暂不可读取；启动后可查看。
+        <div className="mt-3 rounded-2xl bg-surface-inset p-3 text-xs text-ink-2">
+          启动后可观察截图、标签页与 console / 网络证据。
         </div>
       ) : (
         <div className="mt-3 flex flex-wrap items-start gap-3">
           <div className="min-w-[16rem] flex-1 rounded-2xl bg-surface-inset p-3">
             <div className="flex items-center gap-2">
-              <p className="text-[11px] font-medium text-ink-2">
+              <p className="text-xs font-medium text-ink-2">
                 当前标签页{tabs ? `（${tabs.length}）` : ''}
               </p>
               <button
                 type="button"
-                className="ml-auto text-[11px] text-ink-3 transition hover:text-ink-2"
+                className="ml-auto text-xs text-ink-2 transition hover:text-ink-2"
                 disabled={tabsLoading}
                 onClick={() => void loadTabs()}
               >
@@ -221,15 +221,15 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
               </button>
             </div>
             {tabsLoading && tabs === null ? (
-              <p className="mt-1.5 text-xs text-ink-3">读取中…</p>
+              <p className="mt-1.5 text-xs text-ink-2">读取中…</p>
             ) : tabsErr ? (
-              <p className="mt-1.5 text-xs text-ink-3" title={tabsErr}>
+              <p className="mt-1.5 text-xs text-ink-2" title={tabsErr}>
                 读取失败
               </p>
             ) : tabs === null ? (
-              <p className="mt-1.5 text-xs text-ink-3">尚未读取</p>
+              <p className="mt-1.5 text-xs text-ink-2">尚未读取</p>
             ) : tabs.length === 0 ? (
-              <p className="mt-1.5 text-xs text-ink-3">暂无页面标签</p>
+              <p className="mt-1.5 text-xs text-ink-2">暂无页面标签</p>
             ) : (
               <>
                 <ul className="mt-1.5 space-y-1.5">
@@ -240,7 +240,7 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
                           {t.title || '（无标题）'}
                         </span>
                         <span
-                          className="block truncate font-mono text-[10.5px] text-ink-3"
+                          className="block truncate font-mono text-xs text-ink-2"
                           title={t.url}
                         >
                           {t.url}
@@ -248,7 +248,7 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
                       </span>
                       <button
                         type="button"
-                        className="shrink-0 text-[10.5px] text-ink-3 transition hover:text-ink-2"
+                        className="shrink-0 text-xs text-ink-2 transition hover:text-ink-2"
                         aria-label={`复制标签页 URL ${t.url}`}
                         onClick={() => void copyUrl(t.url)}
                       >
@@ -260,7 +260,7 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
                 {tabs.length > MAX_TABS && (
                   <button
                     type="button"
-                    className="mt-1.5 text-[11px] text-brand hover:underline"
+                    className="mt-1.5 text-xs text-brand hover:underline"
                     onClick={() => setTabsExpanded((v) => !v)}
                   >
                     {tabsExpanded ? '收起' : `展开全部（共 ${tabs.length} 个）`}
@@ -271,7 +271,7 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
           </div>
 
           <div className="w-64 shrink-0 rounded-2xl bg-surface-inset p-3">
-            <p className="text-[11px] font-medium text-ink-2">当前页面截图</p>
+            <p className="text-xs font-medium text-ink-2">当前页面截图</p>
             <div className="mt-1.5">
               {shot ? (
                 <img
@@ -280,12 +280,12 @@ export function InstanceObserver({ ins }: { ins: Instance }) {
                   className="w-full rounded-xl ring-1 ring-hairline"
                 />
               ) : (
-                <div className="flex w-full min-h-24 items-center justify-center rounded-xl bg-surface-card px-2 py-6 text-center text-[11px] text-ink-3 ring-1 ring-hairline">
+                <div className="flex w-full min-h-24 items-center justify-center rounded-xl bg-surface-card px-2 py-6 text-center text-xs text-ink-2 ring-1 ring-hairline">
                   {shotLoading ? '截图加载中…' : shotErr ?? '尚未加载截图'}
                 </div>
               )}
             </div>
-            {shot && shotErr && <p className="mt-1.5 text-[10.5px] leading-4 text-coral">{shotErr}</p>}
+            {shot && shotErr && <p className="mt-1.5 text-xs leading-4 text-coral">{shotErr}</p>}
             <button
               className={`${btnGhostSm} mt-1.5`}
               disabled={!running || shotLoading}

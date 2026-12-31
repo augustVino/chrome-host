@@ -16,12 +16,11 @@ import { useStore } from '../store';
 import { copyText } from '../lib/clipboard';
 import { confirm } from '../components/confirm';
 import { EnvColorPicker } from '../components/EnvColorPicker';
-import { envGradient, resolveInstanceGradient } from '../lib/envColor';
+import { envGradient } from '../lib/envColor';
 import {
   EmptyState,
   Field,
   Modal,
-  PageHeader,
   Seg,
   StatusDot,
   btnGhost,
@@ -30,6 +29,7 @@ import {
   btnQuietDanger,
   inputCls,
 } from '../components/ui';
+import { OverflowMenu, type OverflowMenuItem } from '../components/OverflowMenu';
 import { InstanceObserver } from '../components/InstanceObserver';
 import { SESSION_POLICY_LABEL, useEnvLoginState } from '../components/LoginState';
 import { usePageEnter } from '../motion/hooks';
@@ -82,11 +82,11 @@ const KIND_LABEL: Record<ProxyLogEntry['kind'], string> = {
 
 const KIND_CLASS: Record<ProxyLogEntry['kind'], string> = {
   hosts: 'badge on',
-  'local-map': 'rounded-full bg-mint/15 px-1.5 py-0.5 text-[10px] font-bold text-run-text',
-  'remote-map': 'rounded-full bg-amber/15 px-1.5 py-0.5 text-[10px] font-bold text-amber',
+  'local-map': 'rounded-full bg-mint/15 px-1.5 py-0.5 text-xs font-bold text-run-text',
+  'remote-map': 'rounded-full bg-amber/15 px-1.5 py-0.5 text-xs font-bold text-amber',
   error: 'badge err',
   direct: 'badge',
-  upstream: 'rounded-full bg-brand/15 px-1.5 py-0.5 text-[10px] font-bold text-brand',
+  upstream: 'rounded-full bg-brand/15 px-1.5 py-0.5 text-xs font-bold text-brand',
 };
 
 const TAB_OPTIONS = [
@@ -125,11 +125,22 @@ function WorkbenchFallback({ loading }: { loading: boolean }) {
   usePageEnter(root);
   return (
     <div ref={root} className="mx-auto max-w-5xl">
-      <Link to="/?view=all" className="rv inline-flex items-center gap-1 text-xs font-semibold text-ink-3 transition hover:text-ink-2">
+      <Link to="/?view=all" className="rv inline-flex items-center gap-1 text-xs font-semibold text-ink-2 transition hover:text-ink-2">
         ← 实例列表
       </Link>
       {loading ? (
-        <p className="py-20 text-center text-xs text-ink-3">加载中…</p>
+        <div className="mt-6 space-y-3" aria-busy="true">
+          <div className="h-8 w-52 max-w-full animate-pulse rounded-xl bg-surface-inset" />
+          <p className="text-xs text-ink-2">正在读取实例信息…</p>
+          <div className="gcard space-y-2 p-4">
+            <div className="h-4 w-44 max-w-full animate-pulse rounded-lg bg-surface-inset" />
+            <div className="h-3 w-64 max-w-full animate-pulse rounded-lg bg-surface-inset" />
+            <div className="flex gap-2 pt-1">
+              <div className="h-8 w-20 animate-pulse rounded-full bg-surface-inset" />
+              <div className="h-8 w-24 animate-pulse rounded-full bg-surface-inset" />
+            </div>
+          </div>
+        </div>
       ) : (
         <EmptyState title="实例不存在" desc="可能已被删除或所属环境已移除。" />
       )}
@@ -140,7 +151,7 @@ function WorkbenchFallback({ loading }: { loading: boolean }) {
 function InfoRow({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div className="flex min-w-0 items-baseline gap-2">
-      <span className="w-20 shrink-0 text-[11px] text-ink-3">{label}</span>
+      <span className="w-20 shrink-0 text-xs text-ink-2">{label}</span>
       <span className="min-w-0 break-all text-xs text-ink-2">{value}</span>
     </div>
   );
@@ -158,7 +169,8 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
 
   const { profile, refresh: refreshLogin } = useEnvLoginState(env.id);
   const envInstances = useStore((s) => s.instancesByEnv[env.id]);
-  const [tab, setTab] = useState<Tab>('observe');
+  // 默认段按实例状态决定：运行中看观察证据，未运行先落在配置
+  const [tab, setTab] = useState<Tab>(() => (ins.status === 'running' ? 'observe' : 'config'));
   /** 仅打开标签页弹窗自身提交中的忙碌态（实例级操作忙碌在 useInstanceActions.busy） */
   const [tabBusy, setTabBusy] = useState(false);
 
@@ -387,132 +399,160 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
   const inherited = Boolean(ins.loginProfileId);
   const snapshotV = profile?.snapshotVersion ?? 0;
   const extSelectedCount = extView ? extView.extensions.filter((e) => e.selected).length : 0;
+  const running = ins.status === 'running';
+  const canStart = stopped || ins.status === 'error' || ins.status === 'crashed' || ins.status === 'created';
+  const devMode = Boolean(settings?.developerMode);
+  const actionBusy = busy.has(ins.id) || tabBusy;
+  const hostRulesText = useMemo(() => {
+    if (!ins.hostRules) return '';
+    try {
+      return JSON.stringify(JSON.parse(ins.hostRules), null, 2);
+    } catch {
+      return ins.hostRules;
+    }
+  }, [ins.hostRules]);
+
+  const copyId = async () => {
+    try {
+      await copyText(ins.id);
+      showToast('ok', '已复制实例 ID');
+    } catch (e) {
+      showToast('err', errorText(e));
+    }
+  };
+
+  // 次级操作收进 ⋯：运行中只留 CDP / 复制类；未运行复用共享动作层（删除 + 复制类）
+  const menuItems: OverflowMenuItem[] = running
+    ? [
+        { key: 'cdp', label: INSTANCE_ROW_LABELS.cdp, disabled: actionBusy, onClick: rowActions.cdp },
+        { key: 'name', label: INSTANCE_ROW_LABELS.copyName, onClick: rowActions.copyName },
+        { key: 'cmd', label: INSTANCE_ROW_LABELS.copyCommand, onClick: rowActions.copyCommand },
+      ]
+    : rowActions.menuItems.map((it) =>
+        it.key === 'delete' ? { ...it, label: '删除实例' } : it,
+      );
 
   return (
     <div ref={root} className="mx-auto max-w-5xl">
-      <nav className="rv mb-3 flex flex-wrap items-center gap-1.5 text-xs text-ink-3">
-        <Link to="/?view=all" className="font-semibold transition hover:text-ink-2">
+      <nav className="rv mb-3 flex flex-wrap items-center gap-1.5 text-xs text-ink-2">
+        <Link to="/?view=all" className="font-semibold transition hover:text-ink">
           ← 实例列表
         </Link>
-        <span>/</span>
-        <Link to={`/environments/${env.id}`} className="transition hover:text-ink-2">
-          {env.name}
-        </Link>
-        <span>/</span>
-        <span className="font-mono">{shortId(ins.id)}</span>
       </nav>
 
-      <PageHeader
-        title={displayName}
-        sub={
-          <>
-            所属环境{' '}
-            <Link to={`/environments/${env.id}`} className="text-brand hover:underline">
-              {env.name}
-            </Link>{' '}
-            · 实例 <span className="font-mono">{shortId(ins.id)}</span>
-          </>
-        }
-      />
-
-      <div className="gcard rv mb-4 p-4">
-        <div className="flex flex-wrap items-center gap-3">
-          <StatusDot status={ins.status} insId={ins.id} />
-          <div className="min-w-0">
-            <p className="truncate text-sm font-medium text-ink">{displayName}</p>
-            <p className="mt-0.5 truncate text-xs text-ink-3">
-              <span className="font-mono">{ins.id}</span>
-              {' · '}
-              <Link to={`/environments/${env.id}`} className="hover:text-ink-2">
+      {/* 标题行：实例名 + 环境名链接 + 状态（身份信息全页只在这里出现） */}
+      <header className="ph rv mb-4">
+        <div className="min-w-0">
+          <h1 className="title truncate" style={{ fontSize: 26 }} title={displayName}>
+            {displayName}
+          </h1>
+          <p className="sub flex flex-wrap items-center gap-2">
+            <StatusDot status={ins.status} insId={ins.id} />
+            <span>
+              环境{' '}
+              <Link to={`/environments/${env.id}`} className="text-brand hover:underline">
                 {env.name}
               </Link>
-            </p>
-          </div>
+            </span>
+          </p>
+        </div>
+      </header>
+
+      {/* 头部卡：主操作 + ⋯；实例 ID 只出现一次（中间省略 + 复制，不折行） */}
+      <div className="gcard rv mb-4 p-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="select-all whitespace-nowrap font-mono text-xs text-ink-2" title={ins.id}>
+            实例 ID：{shortId(ins.id)}
+          </span>
+          <button
+            type="button"
+            className={btnGhostSm}
+            aria-label="复制完整实例 ID"
+            title="复制完整实例 ID"
+            onClick={() => void copyId()}
+          >
+            复制
+          </button>
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
-            {ins.status === 'running' && (
+            {running ? (
               <>
-                <button
-                  className={btnGhostSm}
-                  disabled={busy.has(ins.id) || tabBusy}
-                  onClick={rowActions.focus}
-                >
+                <button className={btnPrimary} disabled={actionBusy} onClick={rowActions.focus}>
                   {INSTANCE_ROW_LABELS.focus}
                 </button>
-                <button
-                  className={btnGhostSm}
-                  disabled={busy.has(ins.id) || tabBusy}
-                  onClick={rowActions.cdp}
-                >
-                  {INSTANCE_ROW_LABELS.cdp}
+                <button className={btnGhostSm} disabled={actionBusy} onClick={rowActions.stop}>
+                  {INSTANCE_ROW_LABELS.stop}
+                </button>
+                <button className={btnGhostSm} disabled={actionBusy} onClick={rowActions.restart}>
+                  {INSTANCE_ROW_LABELS.restart}
                 </button>
                 <button
                   className={btnGhostSm}
-                  disabled={busy.has(ins.id) || tabBusy}
+                  disabled={actionBusy}
                   title="在新标签页打开 URL"
                   onClick={openTabDialog}
                 >
                   打开标签页
                 </button>
-                <button
-                  className={btnGhostSm}
-                  disabled={busy.has(ins.id) || tabBusy}
-                  onClick={rowActions.restart}
-                >
-                  {INSTANCE_ROW_LABELS.restart}
-                </button>
-                <button
-                  className={btnGhostSm}
-                  disabled={busy.has(ins.id) || tabBusy}
-                  onClick={rowActions.stop}
-                >
-                  {INSTANCE_ROW_LABELS.stop}
-                </button>
               </>
-            )}
-            {(stopped || ins.status === 'error' || ins.status === 'created') && (
-              <>
-                <button
-                  className={btnGhostSm}
-                  disabled={busy.has(ins.id) || tabBusy}
-                  onClick={rowActions.start}
-                >
-                  {INSTANCE_ROW_LABELS.start}
+            ) : (
+              canStart && (
+                <button className={btnPrimary} disabled={actionBusy} onClick={rowActions.start}>
+                  {actionBusy ? '处理中…' : '启动实例'}
                 </button>
-                <button
-                  className={btnQuietDanger}
-                  disabled={busy.has(ins.id) || tabBusy}
-                  onClick={rowActions.remove}
-                >
-                  {INSTANCE_ROW_LABELS.delete}
-                </button>
-              </>
+              )
             )}
+            <OverflowMenu ariaLabel="实例更多操作" items={menuItems} />
           </div>
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-ink-3">
-          <span>PID {ins.pid ?? '—'}</span>
-          <span>CDP {ins.cdpPort ?? '—'}</span>
-          <span>代理 {ins.proxyPort ?? '—'}</span>
-          <span>启动时间 {fmtDT(ins.startedAt)}</span>
-        </div>
-
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          <span className="badge">
-            颜色 g{resolveInstanceGradient(env.id, env.color, ins.color)}
-            {ins.color ? `（覆盖 ${ins.color}）` : '（继承环境）'}
+          <span className="badge text-xs">颜色：{ins.color ? '覆盖色' : '继承环境色'}</span>
+          <span className={`badge text-xs ${inherited ? 'on' : ''}`}>
+            登录态：{inherited ? (snapshotV > 0 ? `已继承（v${snapshotV}）` : '已继承') : '未继承'}
           </span>
-          <span className="badge">hosts 规则 {hostsCount} 条</span>
-          <span className={`badge ${inherited ? 'on' : ''}`}>
-            环境登录态 {inherited ? (snapshotV > 0 ? `v${snapshotV}（继承）` : '（继承）') : '未继承'}
+          <span className="badge text-xs">扩展：{extSelectedCount} 个</span>
+          <span className={`badge text-xs ${ins.proxySetId ? 'on' : ''}`}>
+            代理套组：{ins.proxySetId ? '已绑定' : '未绑定'}
           </span>
-          <span className="badge">扩展 {extSelectedCount} 个</span>
-          <span className={`badge ${ins.proxySetId ? 'on' : ''}`}>代理套组 {ins.proxySetId ? '已绑定' : '未绑'}</span>
-          <span className={`badge ${ins.status === 'running' ? 'on' : ''}`}>
-            网络日志 · {ins.status === 'running' ? '运行中' : '已停止'}
+          <span className={`badge text-xs ${ins.status === 'running' ? 'on' : ''}`}>
+            网络日志：{ins.status === 'running' ? '运行中' : '已停止'}
           </span>
+          {devMode && <span className="badge text-xs">hosts 规则：{hostsCount} 条</span>}
         </div>
       </div>
+
+      {/* 技术信息：统一由开发者模式控制，关闭时整块不可见 */}
+      {devMode && (
+        <details className="gcard rv group mb-4 p-4">
+          <summary className="flex cursor-pointer select-none list-none items-center gap-2 text-sm font-medium text-ink">
+            <span className="text-xs text-ink-2 transition-transform group-open:rotate-90" aria-hidden>
+              ▶
+            </span>
+            技术信息
+            <span className="text-xs font-normal text-ink-2">时间 · PID · 端口 · Profile · hosts 规则</span>
+          </summary>
+          <div className="mt-3 grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-2">
+            <InfoRow label="创建时间" value={fmtDT(ins.createdAt)} />
+            <InfoRow label="启动时间" value={fmtDT(ins.startedAt)} />
+            <InfoRow label="停止时间" value={fmtDT(ins.stoppedAt)} />
+            <InfoRow label="PID" value={<span className="font-mono">{ins.pid ?? '—'}</span>} />
+            <InfoRow label="CDP 端口" value={<span className="font-mono">{ins.cdpPort ?? '—'}</span>} />
+            <InfoRow label="代理端口" value={<span className="font-mono">{ins.proxyPort ?? '—'}</span>} />
+            <InfoRow label="Profile 目录" value={<span className="break-all font-mono">{ins.profileDir}</span>} />
+            <InfoRow label="hosts 规则" value={`${hostsCount} 条`} />
+          </div>
+          <div className="mt-3">
+            <p className="text-xs text-ink-2">hostRules（脱敏截断展示）</p>
+            <pre className="mt-1 max-h-40 overflow-auto rounded-2xl bg-surface-inset p-3 font-mono text-xs leading-5 text-ink-2">
+              {hostRulesText
+                ? hostRulesText.length > 2000
+                  ? `${hostRulesText.slice(0, 2000)}\n…（已截断）`
+                  : hostRulesText
+                : '—'}
+            </pre>
+          </div>
+        </details>
+      )}
 
       <div className="mb-4">
         <Seg<Tab> value={tab} options={TAB_OPTIONS} onChange={setTab} />
@@ -554,6 +594,7 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
       {tab === 'observe' && (
         <ObserveTab
           ins={ins}
+          devMode={devMode}
           activity={activity}
           proxy={proxy}
           proxyErr={proxyErr}
@@ -565,7 +606,6 @@ function Workbench({ ins, env }: { ins: Instance; env: Environment }) {
         <ConfigTab
           ins={ins}
           env={env}
-          settings={settings}
           profile={profile}
           extView={extView}
           onProxySetSaved={async () => {
@@ -670,9 +710,9 @@ function ProxySetCard({
   const running = ins.status === 'running';
   return (
     <div className="rounded-2xl bg-surface-inset p-3">
-      <p className="text-[11px] font-medium text-ink-2">代理套组</p>
+      <p className="text-xs font-medium text-ink-2">代理套组</p>
       {ins.proxySetId && !sets ? (
-        <p className="mt-1 text-[11px] text-ink-3">加载中…</p>
+        <p className="mt-1 text-xs text-ink-2">加载中…</p>
       ) : ins.proxySetId && sets && !bound ? (
         <p className="mt-1 text-xs text-coral">套组已删除（绑定已失效，运行中实例仍按已加载规则走，下次启动回直连）</p>
       ) : bound ? (
@@ -712,7 +752,7 @@ function ProxySetCard({
           修改规则去代理套组页
         </Link>
       </div>
-      <p className="mt-1.5 text-[11px] text-ink-3">
+      <p className="mt-1.5 text-xs text-ink-2">
         {running ? '保存即热更新（新连接生效，在途连接不重连）；启动时未经代理的实例 HTTPS 映射立即生效、明文 HTTP 映射与套组上游重启后生效' : '下次启动生效'}
         {' · '}明文 HTTP 的映射在代理层完成，HTTPS 的映射在页面层完成（仅页面 / iframe 会话）
       </p>
@@ -722,6 +762,7 @@ function ProxySetCard({
 
 function ObserveTab({
   ins,
+  devMode,
   activity,
   proxy,
   proxyErr,
@@ -729,17 +770,28 @@ function ObserveTab({
   onClearProxy,
 }: {
   ins: Instance;
+  devMode: boolean;
   activity: AppEvent[] | null;
   proxy: ProxyStatsView | null;
   proxyErr: string | null;
   onRefreshProxy: () => void;
   onClearProxy: () => void;
 }) {
+  // 未运行时观察段只留一行提示，避免把内部证据完整性文案铺到停止态首屏
+  if (ins.status !== 'running') {
+    return (
+      <section className="gcard p-5 text-xs text-ink-2">
+        启动后可观察截图、标签页与 console / 网络证据。
+      </section>
+    );
+  }
+
   return (
     <div className="space-y-4">
       <InstanceObserver ins={ins} />
       <NetworkTab
         ins={ins}
+        devMode={devMode}
         proxy={proxy}
         proxyErr={proxyErr}
         onRefresh={onRefreshProxy}
@@ -748,14 +800,14 @@ function ObserveTab({
       <section className="gcard p-5">
         <h2 className="text-sm font-medium text-ink">最近活动</h2>
         {activity === null ? (
-          <p className="mt-2 text-xs text-ink-3">加载中…</p>
+          <p className="mt-2 text-xs text-ink-2">加载中…</p>
         ) : activity.length === 0 ? (
-          <p className="mt-2 text-xs text-ink-3">该实例暂无事件</p>
+          <p className="mt-2 text-xs text-ink-2">该实例暂无事件</p>
         ) : (
           <ul className="mt-2 max-h-60 space-y-1 overflow-y-auto">
             {activity.map((e, i) => (
               <li key={`${e.ts}-${i}`} className="flex items-baseline gap-2 text-xs">
-                <span className="shrink-0 font-mono text-[10px] text-ink-3">
+                <span className="shrink-0 font-mono text-xs text-ink-2">
                   {new Date(e.ts).toLocaleTimeString('zh-CN', { hour12: false })}
                 </span>
                 <span
@@ -769,7 +821,7 @@ function ObserveTab({
                 >
                   {activityLabel(e.event)}
                 </span>
-                {e.message && <span className="truncate text-ink-3">{e.message}</span>}
+                {e.message && <span className="truncate text-ink-2">{e.message}</span>}
               </li>
             ))}
           </ul>
@@ -782,7 +834,6 @@ function ObserveTab({
 function ConfigTab({
   ins,
   env,
-  settings,
   profile,
   extView,
   onProxySetSaved,
@@ -790,26 +841,15 @@ function ConfigTab({
 }: {
   ins: Instance;
   env: Environment;
-  settings: ReturnType<typeof useStore.getState>['settings'];
   profile: ReturnType<typeof useEnvLoginState>['profile'];
   extView: InstanceExtensionsView | null;
   onProxySetSaved: () => Promise<void>;
   children?: React.ReactNode;
 }) {
-  const hostRulesText = useMemo(() => {
-    if (!ins.hostRules) return '';
-    try {
-      return JSON.stringify(JSON.parse(ins.hostRules), null, 2);
-    } catch {
-      return ins.hostRules;
-    }
-  }, [ins.hostRules]);
-
   const fetchInstances = useStore((s) => s.fetchInstances);
   const showToast = useStore((s) => s.showToast);
   const [colorBusy, setColorBusy] = useState(false);
   const envColorIndex = envGradient(env.id, env.color);
-  const effectiveColorIndex = resolveInstanceGradient(env.id, env.color, ins.color);
   const changeInstanceColor = async (next: string | null) => {
     setColorBusy(true);
     try {
@@ -817,7 +857,7 @@ function ConfigTab({
       await fetchInstances(env.id);
       showToast(
         'ok',
-        next ? `实例颜色已覆盖为 ${next}（下次启动/重启生效）` : '已恢复继承环境色（下次启动/重启生效）',
+        next ? '实例颜色已保存（下次启动/重启生效）' : '已恢复继承环境色（下次启动/重启生效）',
       );
     } catch (e) {
       showToast('err', errorText(e));
@@ -833,39 +873,10 @@ function ConfigTab({
   return (
     <div className="space-y-4">
       <section className="gcard p-5">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-medium text-ink">基本信息</h2>
-          <Link to={`/environments/${env.id}`} className={btnGhostSm}>
-            打开环境详情
-          </Link>
-        </div>
-        <div className="mt-3 grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-2">
-          <InfoRow label="实例 ID" value={<span className="font-mono">{ins.id}</span>} />
-          <InfoRow label="名称" value={ins.name || '未命名'} />
-          <InfoRow
-            label="所属环境"
-            value={
-              <Link to={`/environments/${env.id}`} className="text-brand hover:underline">
-                {env.name}
-              </Link>
-            }
-          />
-          <InfoRow label="状态" value={<StatusDot status={ins.status} insId={ins.id} />} />
-          <InfoRow label="创建时间" value={fmtDT(ins.createdAt)} />
-          <InfoRow label="启动时间" value={fmtDT(ins.startedAt)} />
-          <InfoRow label="停止时间" value={fmtDT(ins.stoppedAt)} />
-          <InfoRow label="PID" value={<span className="font-mono">{ins.pid ?? '—'}</span>} />
-          <InfoRow label="CDP 端口" value={<span className="font-mono">{ins.cdpPort ?? '—'}</span>} />
-          <InfoRow label="代理端口" value={<span className="font-mono">{ins.proxyPort ?? '—'}</span>} />
-        </div>
-      </section>
-
-      <section className="gcard p-5">
         <h2 className="text-sm font-medium text-ink">实例颜色</h2>
-        <p className="mt-1 text-xs text-ink-3">
-          当前：
-          {ins.color ? `覆盖 ${ins.color}` : `继承环境（g${envColorIndex}）`}
-          {' · '}有效色 g{effectiveColorIndex}（驱动 Chrome 主题色 / 头像 / 系统色标 / 页面角标）
+        <p className="mt-1 text-xs text-ink-2">
+          当前：{ins.color ? '覆盖色' : '继承环境色'}
+          {' · '}颜色用于 Chrome 主题色 / 头像 / 系统色标 / 页面角标
           {' · '}下次启动/重启生效
         </p>
         <div className="mt-3">
@@ -881,53 +892,31 @@ function ConfigTab({
         </div>
       </section>
 
-      {settings?.developerMode && (
-        <section className="gcard p-5">
-          <h2 className="text-sm font-medium text-ink">开发者模式</h2>
-          <div className="mt-2 space-y-2">
-            <div>
-              <p className="text-[11px] text-ink-3">配置目录</p>
-              <p className="mt-0.5 break-all font-mono text-[11px] text-ink-2">{ins.profileDir}</p>
-            </div>
-            <div>
-              <p className="text-[11px] text-ink-3">hostRules（脱敏截断展示）</p>
-              <pre className="mt-1 max-h-40 overflow-auto rounded-2xl bg-surface-inset p-3 font-mono text-[10.5px] leading-4 text-ink-2">
-                {hostRulesText
-                  ? hostRulesText.length > 2000
-                    ? `${hostRulesText.slice(0, 2000)}\n…（已截断）`
-                    : hostRulesText
-                  : '—'}
-              </pre>
-            </div>
-          </div>
-        </section>
-      )}
-
       <section className="gcard p-5">
         <h2 className="text-sm font-medium text-ink">绑定摘要</h2>
         <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
           <div className="rounded-2xl bg-surface-inset p-3">
-            <p className="text-[11px] font-medium text-ink-2">环境登录态继承</p>
+            <p className="text-xs font-medium text-ink-2">登录态继承</p>
             <p className={`mt-1 text-xs ${ins.loginProfileId ? 'text-run-text' : 'text-ink-2'}`}>
               {ins.loginProfileId ? '创建时继承环境登录态' : '未继承（创建时无可用快照或策略）'}
             </p>
-            <p className="mt-1 text-[11px] text-ink-3">
-              {profile ? `快照 v${profile.snapshotVersion}` : '快照读取中'}
-              {' · '}策略 {SESSION_POLICY_LABEL[env.sessionCapture]}
+            <p className="mt-1 text-xs text-ink-2">
+              {profile ? `快照：v${profile.snapshotVersion}` : '快照：读取中'}
+              {' · '}回写策略：{SESSION_POLICY_LABEL[env.sessionCapture]}
             </p>
             <Link to={`/environments/${env.id}`} className={`${btnGhostSm} mt-2`}>
               查看登录态
             </Link>
           </div>
           <div className="rounded-2xl bg-surface-inset p-3">
-            <p className="text-[11px] font-medium text-ink-2">实例扩展绑定</p>
+            <p className="text-xs font-medium text-ink-2">实例扩展绑定</p>
             {extView ? (
               <>
                 <p className="mt-1 text-xs text-ink-2">
                   {extView.configured ? '已按实例配置' : '未按实例配置（跟随默认启用）'}
                   {' · '}已选 {selectedExts.length} 个（用户 {userSelected.length} · 系统 {systemExts.length}）
                 </p>
-                <p className="mt-1 truncate text-[11px] text-ink-3" title={selectedExts.map((e) => e.name).join('、')}>
+                <p className="mt-1 truncate text-xs text-ink-2" title={selectedExts.map((e) => e.name).join('、')}>
                   系统扩展：{systemExts.length > 0 ? systemExts.map((e) => e.name).join('、') : '无'}
                 </p>
                 <button
@@ -942,7 +931,7 @@ function ConfigTab({
                 </button>
               </>
             ) : (
-              <p className="mt-1 text-[11px] text-ink-3">加载中…</p>
+              <p className="mt-1 text-xs text-ink-2">加载中…</p>
             )}
           </div>
           <ProxySetCard ins={ins} onSaved={onProxySetSaved} />
@@ -975,12 +964,14 @@ interface HostGroup {
 
 function NetworkTab({
   ins,
+  devMode,
   proxy,
   proxyErr,
   onRefresh,
   onClear,
 }: {
   ins: Instance;
+  devMode: boolean;
   proxy: ProxyStatsView | null;
   proxyErr: string | null;
   onRefresh: () => void;
@@ -1117,8 +1108,8 @@ function NetworkTab({
               {proxy.running ? '运行中（写内存 + 落盘）' : '已停止（从落盘回读）'}
             </span>
           )}
-          {proxy && proxy.proxyPort != null && (
-            <span className="font-mono text-[11px] text-ink-3">代理端口 {proxy.proxyPort}</span>
+          {devMode && proxy && proxy.proxyPort != null && (
+            <span className="font-mono text-xs text-ink-2">代理端口 {proxy.proxyPort}</span>
           )}
           <div className="ml-auto flex gap-1.5">
             <button className={btnGhostSm} onClick={onRefresh}>
@@ -1131,43 +1122,59 @@ function NetworkTab({
         </div>
 
         {proxyErr && <p className="mt-2 text-xs text-coral">{proxyErr}</p>}
-        {!proxy && !proxyErr && <p className="mt-2 text-xs text-ink-3">加载中…</p>}
+        {!proxy && !proxyErr && <p className="mt-2 text-xs text-ink-2">加载中…</p>}
 
         {proxy && (
           <>
-            {proxy.meta.dropped > 0 || proxy.meta.truncatedLines > 0 || (proxy.meta.persistedFailedLines ?? 0) > 0 ? (
-              <p className="mt-2 text-[11px] leading-4 text-amber">
-                证据不完整：
-                {[
-                  proxy.meta.dropped > 0 ? `内存环溢出丢弃 ${proxy.meta.dropped} 条` : '',
-                  proxy.meta.truncatedLines > 0 ? `落盘文件裁剪 ${proxy.meta.truncatedLines} 条` : '',
-                  (proxy.meta.persistedFailedLines ?? 0) > 0
-                    ? `落盘失败 ${proxy.meta.persistedFailedLines} 行（磁盘满 / 权限变更，文件里缺这些行且无标记）`
-                    : '',
-                ]
-                  .filter(Boolean)
-                  .join('；')}
-                （环形容量 {proxy.meta.capacity}）。仅展示已保留的尾部证据。
-              </p>
-            ) : (
-              <p className="mt-2 text-[11px] leading-4 text-ink-3">
-                证据完整：无内存溢出丢弃、无落盘裁剪、无落盘失败（环形容量 {proxy.meta.capacity}）。
-              </p>
-            )}
-            {!proxy.running && (
-              <p className="mt-1 text-[11px] leading-4 text-ink-3">
-                已从落盘回读尾部 {proxy.meta.persistedLines} 行（当前展示 {proxy.logs.length} 条
-                {proxy.meta.persisted ? '' : ' · 落盘未启用'}）。
-              </p>
-            )}
+            {/* 证据边界属于排障细节：默认折叠，摘要行只在确实有缺口时提示 */}
+            <details className="group mt-2">
+              <summary className="flex cursor-pointer select-none list-none items-center gap-1.5 text-xs text-ink-2">
+                <span className="text-xs transition-transform group-open:rotate-90" aria-hidden>
+                  ▶
+                </span>
+                诊断详情
+                {(proxy.meta.dropped > 0 ||
+                  proxy.meta.truncatedLines > 0 ||
+                  (proxy.meta.persistedFailedLines ?? 0) > 0) && (
+                  <span className="text-amber">证据不完整</span>
+                )}
+              </summary>
+              <div className="mt-1.5 space-y-1 text-xs leading-5 text-ink-2">
+                {proxy.meta.dropped > 0 ||
+                proxy.meta.truncatedLines > 0 ||
+                (proxy.meta.persistedFailedLines ?? 0) > 0 ? (
+                  <p className="text-amber">
+                    证据不完整：
+                    {[
+                      proxy.meta.dropped > 0 ? `内存环溢出丢弃 ${proxy.meta.dropped} 条` : '',
+                      proxy.meta.truncatedLines > 0 ? `落盘文件裁剪 ${proxy.meta.truncatedLines} 条` : '',
+                      (proxy.meta.persistedFailedLines ?? 0) > 0
+                        ? `落盘失败 ${proxy.meta.persistedFailedLines} 行（磁盘满 / 权限变更，文件里缺这些行且无标记）`
+                        : '',
+                    ]
+                      .filter(Boolean)
+                      .join('；')}
+                    （环形容量 {proxy.meta.capacity}）。仅展示已保留的尾部证据。
+                  </p>
+                ) : (
+                  <p>证据完整：无内存溢出丢弃、无落盘裁剪、无落盘失败（环形容量 {proxy.meta.capacity}）。</p>
+                )}
+                {!proxy.running && (
+                  <p>
+                    已从落盘回读尾部 {proxy.meta.persistedLines} 行（当前展示 {proxy.logs.length} 条
+                    {proxy.meta.persisted ? '' : ' · 落盘未启用'}）。
+                  </p>
+                )}
+              </div>
+            </details>
 
             <h3 className="mt-4 text-xs font-medium text-ink-2">hosts 命中</h3>
             {proxy.hostsHits.length === 0 ? (
-              <p className="mt-1.5 text-xs text-ink-3">暂无 hosts 命中</p>
+              <p className="mt-1.5 text-xs text-ink-2">暂无 hosts 命中</p>
             ) : (
               <div className="mt-1.5 overflow-x-auto rounded-2xl bg-surface-inset">
-                <table className="w-full min-w-[560px] text-left text-[11px]">
-                  <thead className="text-ink-3">
+                <table className="w-full min-w-[560px] text-left text-xs">
+                  <thead className="text-ink-2">
                     <tr>
                       <th className="px-3 py-2 font-medium">主机</th>
                       <th className="px-3 py-2 font-medium">配置 IP</th>
@@ -1208,18 +1215,18 @@ function NetworkTab({
               <button className={btnGhostSm} onClick={() => setOrder((o) => (o === 'desc' ? 'asc' : 'desc'))}>
                 时间：{order === 'desc' ? '最新在前' : '最早在前'}
               </button>
-              <span className="ml-auto text-[11px] text-ink-3">
+              <span className="ml-auto text-xs text-ink-2">
                 匹配 {filtered.length} / {proxy.logs.length} 条
               </span>
             </div>
             {kindFilter === 'interesting' && directCount > 0 && (
-              <p className="mt-1.5 text-[11px] text-ink-3">
+              <p className="mt-1.5 text-xs text-ink-2">
                 已隐藏 {directCount} 条直连（浏览器后台）请求，切换「全部」查看
               </p>
             )}
 
             {filtered.length === 0 ? (
-              <p className="mt-2 text-xs text-ink-3">暂无请求日志</p>
+              <p className="mt-2 text-xs text-ink-2">暂无请求日志</p>
             ) : (
               <div className="mt-2 space-y-2">
                 {groups.map((g) => {
@@ -1231,10 +1238,10 @@ function NetworkTab({
                         className="flex w-full items-center gap-2 px-3 py-2 text-left"
                         onClick={() => toggleHost(g.host)}
                       >
-                        <span className={`text-[10px] text-ink-3 transition ${collapsed ? '' : 'rotate-90'}`}>▶</span>
+                        <span className={`text-xs text-ink-2 transition ${collapsed ? '' : 'rotate-90'}`}>▶</span>
                         <span className="truncate font-mono text-xs text-ink">{g.host}</span>
-                        <span className="text-[11px] text-ink-3">{g.entries.length} 条</span>
-                        <span className="ml-auto font-mono text-[11px] text-ink-3" title={fmtFull(g.latestTs)}>
+                        <span className="text-xs text-ink-2">{g.entries.length} 条</span>
+                        <span className="ml-auto font-mono text-xs text-ink-2" title={fmtFull(g.latestTs)}>
                           {fmtClock(g.latestTs)}
                         </span>
                       </button>
@@ -1255,15 +1262,15 @@ function NetworkTab({
                                 >
                                   <span className={methodClass(agg.method)}>{agg.method}</span>
                                   <span
-                                    className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2"
+                                    className="min-w-0 flex-1 truncate font-mono text-xs text-ink-2"
                                     title={agg.entries[0] ? stripQuery(agg.entries[0].url) : undefined}
                                   >
                                     {truncateMiddle(agg.path, 64)}
                                   </span>
                                   {agg.count > 1 && (
-                                    <span className="shrink-0 text-[11px] font-bold text-ink-2">×{agg.count}</span>
+                                    <span className="shrink-0 text-xs font-bold text-ink-2">×{agg.count}</span>
                                   )}
-                                  <span className="shrink-0 font-mono text-[11px] text-ink-3">{statusText(agg)}</span>
+                                  <span className="shrink-0 font-mono text-xs text-ink-2">{statusText(agg)}</span>
                                   <span className="flex shrink-0 flex-wrap gap-1">
                                     {[...agg.kinds].map((k) => (
                                       <span key={k} className={KIND_CLASS[k as ProxyLogEntry['kind']]}>
@@ -1272,33 +1279,33 @@ function NetworkTab({
                                     ))}
                                   </span>
                                   <span
-                                    className="max-w-[160px] shrink-0 truncate font-mono text-[10.5px] text-ink-3"
+                                    className="max-w-[160px] shrink-0 truncate font-mono text-xs text-ink-2"
                                     title={upstreamText(agg)}
                                   >
                                     {upstreamText(agg)}
                                   </span>
                                   {errSummary && (
                                     <span
-                                      className="max-w-[160px] shrink-0 truncate text-[10.5px] text-coral"
+                                      className="max-w-[160px] shrink-0 truncate text-xs text-coral"
                                       title={errSummary}
                                     >
                                       {errSummary}
                                     </span>
                                   )}
                                   {diff && (
-                                    <span className="shrink-0 rounded-full bg-amber/15 px-1.5 py-0.5 text-[10px] font-bold text-amber">
+                                    <span className="shrink-0 rounded-full bg-amber/15 px-1.5 py-0.5 text-xs font-bold text-amber">
                                       有差异
                                     </span>
                                   )}
                                   <span
-                                    className="shrink-0 font-mono text-[10.5px] text-ink-3"
+                                    className="shrink-0 font-mono text-xs text-ink-2"
                                     title={fmtFull(agg.latestTs)}
                                   >
                                     {fmtClock(agg.latestTs)}
                                   </span>
                                 </button>
                                 {agg.count > 1 && open && (
-                                  <ul className="bg-surface-card px-3 pb-2 font-mono text-[10.5px] text-ink-3">
+                                  <ul className="bg-surface-card px-3 pb-2 font-mono text-xs text-ink-2">
                                     {agg.entries.map((e, i) => (
                                       <li
                                         key={`${e.ts}-${i}`}
@@ -1332,7 +1339,7 @@ function NetworkTab({
               </div>
             )}
 
-            <p className="mt-3 text-[11px] leading-4 text-ink-3">
+            <p className="mt-3 text-xs leading-4 text-ink-2">
               运行中写内存 + 落盘 <code className="font-mono">&lt;数据目录&gt;/logs/proxy/{ins.id}.jsonl</code>
               ；已停止 / 重启后从落盘回读尾部。URL 已由后端脱敏（敏感 query 值为 [redacted]）。
             </p>
@@ -1346,7 +1353,7 @@ function NetworkTab({
           <button className={btnGhostSm} disabled={harBusy} onClick={() => void copyHar()}>
             {harBusy ? '读取中…' : '复制 HAR'}
           </button>
-          <p className="text-[11px] text-ink-3">
+          <p className="text-xs text-ink-2">
             复制走系统剪贴板（无剪贴板的环境会提示改走 API）；需要落成 .har 文件或 HAR 很大时经{' '}
             <Link to="/access" className="text-brand hover:underline">
               Agent API
@@ -1402,7 +1409,7 @@ function ExtensionsTab({
         </div>
       </div>
 
-      <p className="text-[11px] leading-4 text-ink-3">
+      <p className="text-xs leading-4 text-ink-2">
         当前配置仅在下次启动 / 重启实例后生效；系统扩展始终加载，不可取消勾选；用户扩展以本页选择为准（列入即生效，不受库默认启用影响）。
       </p>
 
@@ -1410,10 +1417,10 @@ function ExtensionsTab({
 
       {!view ? (
         loading ? (
-          <p className="text-xs text-ink-3">加载中…</p>
+          <p className="text-xs text-ink-2">加载中…</p>
         ) : null
       ) : view.extensions.length === 0 ? (
-        <p className="text-xs text-ink-3">暂无已注册扩展</p>
+        <p className="text-xs text-ink-2">暂无已注册扩展</p>
       ) : (
         <>
           <ul className="divide-y divide-hairline-soft rounded-2xl bg-surface-inset">
@@ -1433,14 +1440,14 @@ function ExtensionsTab({
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="truncate text-xs font-medium text-ink">{ext.name}</span>
-                      {ext.version && <span className="font-mono text-[10.5px] text-ink-3">版本 {ext.version}</span>}
+                      {ext.version && <span className="font-mono text-xs text-ink-2">版本 {ext.version}</span>}
                       <span className="badge">{system ? '系统' : ext.type === 'user' ? '用户' : '未知'}</span>
                       <span className={`badge ${ext.enabled ? 'on' : ''}`}>{ext.enabled ? '已启用' : '已禁用'}</span>
                       {ext.status !== 'ready' && <span className="badge err">{ext.status === 'missing' ? '缺失' : ext.status === 'invalid' ? '无效' : '异常'}</span>}
                     </div>
-                    {system && <p className="mt-0.5 text-[10.5px] text-ink-3">系统扩展始终加载</p>}
+                    {system && <p className="mt-0.5 text-xs text-ink-2">系统扩展始终加载</p>}
                     {!system && !ext.enabled && (
-                      <p className="mt-0.5 text-[10.5px] text-ink-3">库默认禁用（实例显式选择仍生效）</p>
+                      <p className="mt-0.5 text-xs text-ink-2">库默认禁用（实例显式选择仍生效）</p>
                     )}
                   </div>
                 </li>
@@ -1459,9 +1466,9 @@ function ExtensionsTab({
             <button className={btnGhostSm} disabled={!dirty || saving} onClick={onSave}>
               {saving ? '保存中…' : '保存'}
             </button>
-            {dirty && <span className="text-[11px] text-amber">有未保存的改动</span>}
+            {dirty && <span className="text-xs text-amber">有未保存的改动</span>}
             {view.configured && view.extensionIds && (
-              <span className="ml-auto text-[11px] text-ink-3">
+              <span className="ml-auto text-xs text-ink-2">
                 已选用户扩展 {view.extensionIds.length} 个
               </span>
             )}
