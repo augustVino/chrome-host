@@ -83,7 +83,7 @@ const KIND_LABEL: Record<ProxyLogEntry['kind'], string> = {
 const KIND_CLASS: Record<ProxyLogEntry['kind'], string> = {
   hosts: 'badge on',
   'local-map': 'rounded-full bg-mint/15 px-1.5 py-0.5 text-xs font-bold text-run-text',
-  'remote-map': 'rounded-full bg-amber/15 px-1.5 py-0.5 text-xs font-bold text-amber',
+  'remote-map': 'rounded-full bg-amber-fill/15 px-1.5 py-0.5 text-xs font-bold text-amber',
   error: 'badge err',
   direct: 'badge',
   upstream: 'rounded-full bg-brand/15 px-1.5 py-0.5 text-xs font-bold text-brand',
@@ -1293,7 +1293,7 @@ function NetworkTab({
                                     </span>
                                   )}
                                   {diff && (
-                                    <span className="shrink-0 rounded-full bg-amber/15 px-1.5 py-0.5 text-xs font-bold text-amber">
+                                    <span className="shrink-0 rounded-full bg-amber-fill/15 px-1.5 py-0.5 text-xs font-bold text-amber">
                                       有差异
                                     </span>
                                   )}
