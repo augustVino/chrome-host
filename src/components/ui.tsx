@@ -331,11 +331,14 @@ export function Seg<T extends string>({
   options,
   onChange,
   className = '',
+  ariaLabel,
 }: {
   value: T;
   options: readonly (readonly [T, string])[];
   onChange: (v: T) => void;
   className?: string;
+  /** radiogroup 的可访问名称（无可见标题的分段控件必须给） */
+  ariaLabel?: string;
 }) {
   const wrap = useRef<HTMLDivElement>(null);
   const first = useRef(true);
@@ -376,7 +379,7 @@ export function Seg<T extends string>({
     wrap.current?.querySelectorAll<HTMLButtonElement>('button')[next]?.focus();
   };
   return (
-    <div className={`seg ${className}`} ref={wrap} role="radiogroup" onKeyDown={onKeyDown}>
+    <div className={`seg ${className}`} ref={wrap} role="radiogroup" aria-label={ariaLabel} onKeyDown={onKeyDown}>
       <i className="seg-ind" aria-hidden />
       {options.map(([v, label]) => (
         <button
